@@ -10,7 +10,7 @@
 	import TierTrend from '$lib/components/TierTrend.svelte';
 	import ScoresOverview from '$lib/components/ScoresOverview.svelte';
 	import EngagementHeatmap from '$lib/components/EngagementHeatmap.svelte';
-	import { formatValue, STALLED_DAYS } from '$lib/pipeline';
+	import { formatValue, stageBars, STALLED_DAYS } from '$lib/pipeline';
 	import DeliverabilityAlerts from '$lib/components/DeliverabilityAlerts.svelte';
 	import StatGroup from '$lib/components/StatGroup.svelte';
 	import StatCell from '$lib/components/StatCell.svelte';
@@ -548,9 +548,10 @@
 {/snippet}
 
 {#snippet pipelineStages()}
-	<!-- #775 (Sales): open stages with their active cards' count, value and a bar by count. -->
+	<!-- #775 (Sales): open stages with their active cards' count and value. #782: the bar is by
+	     value, or by count when every value is 0; the card says which. -->
 	{@const stages = data.sales?.stages ?? []}
-	{@const maxCount = Math.max(1, ...stages.map((st) => st.count))}
+	{@const bars = stageBars(stages)}
 	<section class="card stages">
 		<div class="cardhead">
 			<h2>Pipeline by stage</h2>
@@ -559,12 +560,13 @@
 		{#if stages.length === 0}
 			<p class="muted">No open stages.</p>
 		{:else}
+			<p class="muted basis">{bars.basis === 'value' ? 'Bars show open value per stage.' : 'Bars show the number of deals per stage (no deal has a value yet).'}</p>
 			<ul class="items">
-				{#each stages as st (st.id)}
+				{#each stages as st, i (st.id)}
 					<li class="item stage-row">
 						<a class="what" href="/pipeline"><StagePill name={st.name} color={st.color} /></a>
 						<span class="when">{plural(st.count, 'deal')} · {formatValue(st.total)}</span>
-						<span class="bar" aria-hidden="true"><span style="width: {(st.count / maxCount) * 100}%"></span></span>
+						<span class="bar" aria-hidden="true"><span style="width: {bars.widths[i]}%"></span></span>
 					</li>
 				{/each}
 			</ul>
@@ -944,8 +946,14 @@
 		line-height: var(--line-s);
 		letter-spacing: var(--letter-spacing-s);
 	}
-	/* #775 (Sales): Pipeline by stage — one bar per open stage, length by card count (one hue;
-	   the count and value are in the text beside it). */
+	/* #775 (Sales): Pipeline by stage — one bar per open stage (one hue; the count and value are in
+	   the text beside it). #782: length by value, else by count (`stageBars`). */
+	.basis {
+		margin: var(--space-xs) 0 0;
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		letter-spacing: var(--letter-spacing-s);
+	}
 	.stage-row {
 		flex-wrap: wrap;
 		row-gap: var(--space-xxs);

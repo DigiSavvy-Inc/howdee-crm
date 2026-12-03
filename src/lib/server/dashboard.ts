@@ -6,6 +6,7 @@ import { awaitingReplyCount } from './conversations';
 import { visibleCampaignSql } from './system-mail';
 import { resendPassBreakdown, type PassBreakdown } from './resend-read'; // not './resend' — that reaches send/postmark (MCP graph)
 import { multiGroupLabels } from './campaign-audience';
+import { loadPipelineSummary } from './pipeline-dashboard'; // #782: one source for the pipeline numbers
 import { formatLocal } from './businessdays';
 import { rate, delta } from '../last-campaign';
 
@@ -86,19 +87,13 @@ export type PipelineTile = {
 };
 
 /** The dashboard Pipeline tile (#207). "Won this month" = cards sitting in a won stage whose
- *  `entered_stage_at` is in the current UTC month (a card moved back out no longer counts). */
-export async function loadPipelineTile(db: D1Database): Promise<PipelineTile> {
-	const row = await db
-		.prepare(
-			`SELECT
-			   COALESCE(SUM(s.kind = 'open'), 0) AS open_count,
-			   COALESCE(SUM(CASE WHEN s.kind = 'open' THEN pc.value END), 0) AS open_value,
-			   COALESCE(SUM(s.kind = 'won' AND pc.entered_stage_at >= strftime('%Y-%m-01 00:00:00', 'now')), 0) AS won_month_count,
-			   COALESCE(SUM(CASE WHEN s.kind = 'won' AND pc.entered_stage_at >= strftime('%Y-%m-01 00:00:00', 'now') THEN pc.value END), 0) AS won_month_value
-			 FROM pipeline_cards pc JOIN pipeline_stages s ON s.id = pc.stage_id`
-		)
-		.first<PipelineTile>();
-	return row ?? { open_count: 0, open_value: 0, won_month_count: 0, won_month_value: 0 };
+ *  `entered_stage_at` is in the current UTC month (a card moved back out no longer counts).
+ *  #782: read through `loadPipelineSummary` (the Sales tiles and the Pipeline strip use it too), so
+ *  every workspace mode shows the same numbers: cards of archived contacts don't count, and the
+ *  month comes from `now`, not the database clock. */
+export async function loadPipelineTile(db: D1Database, now: Date = new Date()): Promise<PipelineTile> {
+	const { open_count, open_value, won_month_count, won_month_value } = await loadPipelineSummary(db, now);
+	return { open_count, open_value, won_month_count, won_month_value };
 }
 
 export type RecentCampaign = {

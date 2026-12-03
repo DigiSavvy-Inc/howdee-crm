@@ -135,13 +135,19 @@ Sales-only cards (`src/lib/server/pipeline-dashboard.ts`, read-only, loaded only
 `salesDashboardFor`):
 
 - **Pipeline by stage**: each open stage in board order with its colour dot (StagePill), card count,
-  total value and a bar proportional to the count; links to `/pipeline`.
+  total value and a bar; links to `/pipeline`. #782: the bar is proportional to the stage's open
+  value, or to its card count when every stage's value is 0 (`stageBars` in `$lib/pipeline`); a
+  line in the card says which ("Bars show open value per stage." / "Bars show the number of deals
+  per stage (no deal has a value yet).").
 - **Deals needing attention**: up to 5 open cards longest in their stage: contact name (to the
   contact's Pipeline card), stage pill, value, days in stage.
 
 Both, and the Sales tiles, leave out cards whose contact is archived (`contacts.archived_at`);
-the two cards and the open / stalled numbers count open stages only. The single Pipeline tile of
-Email and CRM mode still uses `loadPipelineTile`, which counts every card, as before.
+the two cards and the open / stalled numbers count open stages only. #782: the single Pipeline
+tile of Email and CRM mode (`loadPipelineTile`) now reads `loadPipelineSummary` too, so it also
+leaves archived contacts' cards out and takes the month from the page's clock. In Email mode that
+tile's numbers can be lower than before #782 when archived contacts hold cards; nothing else on
+the Email Dashboard changed.
 
 **One pipeline summary** (#777): `loadPipelineSummary(db, now)` in
 `src/lib/server/pipeline-dashboard.ts` is the only place Open deals, Open value, Won this month
@@ -149,7 +155,13 @@ and Stalled deals are computed. Active contacts only; open = stages of kind `ope
 = cards sitting in a `won` stage whose `entered_stage_at` is on or after the first of the current
 UTC month (the `loadPipelineTile` rule, with the month taken from `now`); Stalled = open-stage
 cards whose `entered_stage_at` is more than 30 days before `now` (UTC). The Sales Dashboard tiles
-(`salesDashboardFor` → `summary`) and the Pipeline page's strip both call it, so they always agree.
+(`salesDashboardFor` → `summary`), the Email / CRM Pipeline tile (`loadPipelineTile`, #782) and
+the Pipeline page's strip all call it, so they always agree.
+
+**Pipeline page header** (#782): the line next to the title counts every card on the board (open,
+won and lost, with the owner / search filter applied) and their value. In Sales mode, where the
+strip below counts open cards of the whole pipeline, it reads "N cards on the board, all stages ·
+$X"; in Email and CRM mode its text is unchanged ("N · $X"), with a tooltip saying what it counts.
 
 The page's load calls `depends('app:user')`, so switching the mode re-runs it and the page
 re-orders without a reload.

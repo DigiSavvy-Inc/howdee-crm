@@ -32,6 +32,19 @@ export function formatValue(v: number | null | undefined): string {
 /** #775: an open deal in its stage longer than this many days counts as stalled (Sales Dashboard). */
 export const STALLED_DAYS = 30;
 
+/** #782: what the Sales Dashboard's "Pipeline by stage" bars measure: the stage's open value, or
+ *  its deal count when every value is 0 (nothing has a value yet). */
+export type StageBarBasis = 'value' | 'count';
+
+/** Bar widths (0 to 100, relative to the largest stage) for "Pipeline by stage": by value unless
+ *  every stage's total is 0, then by count. Same order as `stages`. */
+export function stageBars(stages: { count: number; total: number }[]): { basis: StageBarBasis; widths: number[] } {
+	const basis: StageBarBasis = stages.some((s) => (s.total ?? 0) > 0) ? 'value' : 'count';
+	const pick = (s: { count: number; total: number }) => Math.max(0, (basis === 'value' ? s.total : s.count) ?? 0);
+	const max = Math.max(0, ...stages.map(pick));
+	return { basis, widths: stages.map((s) => (max > 0 ? (pick(s) / max) * 100 : 0)) };
+}
+
 /** Whole days between a UTC 'YYYY-MM-DD HH:MM:SS' timestamp and now (never negative). */
 export function daysSince(ts: string | null | undefined, now: Date = new Date()): number {
 	if (!ts) return 0;

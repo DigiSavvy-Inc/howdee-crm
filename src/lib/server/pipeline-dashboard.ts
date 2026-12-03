@@ -2,7 +2,8 @@
 // pipeline numbers (Open deals, Open value, Won this month, Stalled deals). Read-only, no SvelteKit
 // imports. Only cards whose contact is not archived count (`contacts.archived_at IS NULL`).
 // #777: `loadPipelineSummary` is the one source for those numbers: the Sales Dashboard tiles and
-// the Pipeline page's summary strip both read it, so they can never disagree.
+// the Pipeline page's summary strip both read it, so they can never disagree. #782: the single
+// Pipeline tile of the other modes (`loadPipelineTile`) reads it too.
 
 import { daysSince, STALLED_DAYS } from '$lib/pipeline';
 import { parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
@@ -52,7 +53,7 @@ function sqlTime(d: Date): string {
 
 /**
  * Open deals, Open value, Won this month and Stalled deals in one read, over cards whose contact
- * is active. "Won this month" follows the dashboard Pipeline tile (`loadPipelineTile`, #207): a
+ * is active (#782: also behind the Email / CRM Pipeline tile, `loadPipelineTile`). "Won this month" is the #207 rule: a
  * card in a won stage whose `entered_stage_at` is on or after the first of the current UTC month
  * (`strftime('%Y-%m-01 00:00:00', …)`), taken from `now` instead of SQLite's clock so both rules
  * use one clock. Stalled = an open-stage card with `entered_stage_at` more than STALLED_DAYS days

@@ -152,11 +152,11 @@ the first one, so the app works that out itself.
 
 **Sending.** The app sends up to 100 messages per call to `POST /emails/batch`. Resend refuses the
 whole call when one message in it is invalid (a 422 or a 400 `validation_error`). The app splits
-such a batch only when Resend's message is about a recipient address: the `to`, `cc`, `bcc` or
-`reply_to` field. Then it sends each half again, down to single messages. Only the refused message
-is marked with Resend's error, permanently, and the others go out. A bad key, or a problem with a
-field every message shares (the From address, a missing field, an attachment, a header or a tag),
-fails the call once and is not split. A bad key says "Resend rejected the API key" and is not
+such a batch only when Resend's message is about the contact's own address, the `to` field. Then
+it sends each half again, down to single messages. Only the refused message is marked with
+Resend's error, permanently, and the others go out. A bad key, or a problem with a field every
+message shares (the From address, the `cc`, `bcc` or `reply_to` address, a missing field, an
+attachment, a header or a tag), fails the call once and is not split. A bad key says "Resend rejected the API key" and is not
 permanent.
 
 The split is breadth first: every part of one level is sent before any part is split again, so the
@@ -165,21 +165,70 @@ refused messages cost up to 26 extra calls. Splitting stops after 32 calls for o
 (`RESEND_SPLIT_MAX_CALLS`), so a batch full of bad addresses can't use up the Worker's outgoing
 requests. The messages left when the limit is reached are the ones in parts Resend still refused.
 They are not sent. Their rows say "Not sent: Resend refused this batch and the limit on resending
-its parts was reached." That is not permanent: they are sent when the campaign is sent again. Only a
-call Resend refused as a whole is split. A call that timed out or ended on a 409, 429 or server
-error is not, and the other parts are still sent. Each call carries an `Idempotency-Key` (a part gets its own, made
-from the batch's key and its place in the batch) and the app's `User-Agent`. When Resend answers 429 (rate limit) or a
-server error, or the connection drops, the same call is retried up to twice with the same key, so
-nothing is sent twice. A 409 `concurrent_idempotent_requests` means an earlier try with that key is
-still being processed: the app waits and asks again with the same key. If the tries run out there,
-the rows say "Resend is still processing this batch; it may have been sent." That is not a
-permanent failure. Check the email log in Resend before you send to those rows again.
+its parts was reached." That is not a permanent failure (see **Rows that end with an error** below).
+Only a call Resend refused as a whole is split. A call that timed out or ended on a 409, 429 or
+server error is not, and the other parts are still sent. Each call carries an `Idempotency-Key` (a
+part gets its own, made from the batch's key and its place in the batch) and the app's
+`User-Agent`. When Resend answers 429 (rate limit) or a server error, or the connection drops, the
+same call is retried up to twice with the same key, so nothing is sent twice. A 409
+`concurrent_idempotent_requests` means an earlier try with that key is still being processed: the
+app waits and asks again with the same key. If the tries run out there, the rows say "Resend is
+still processing this batch; it may have been sent." That is not a permanent failure. Check the
+email log in Resend before you send to those rows again.
 
-A quota error (`daily_quota_exceeded` or `monthly_quota_exceeded`) is not retried; the rows say
-which quota was reached. A 422 or a 400 `validation_error` on a single message is a permanent
-refusal. When Resend
-accepts a batch but returns a different number of ids than messages sent, no id is guessed: the
-rows say the answer could not be matched.
+A 429 is labelled by what Resend says it is. `rate_limit_exceeded` (too many requests per second)
+is retried with the same key after `retry-after`; if the tries run out, the rows say "Not sent:
+Resend's request rate limit was reached (too many requests per second)." A quota error
+(`daily_quota_exceeded` or `monthly_quota_exceeded`) is not retried; the rows say "Not sent:
+Resend's daily sending quota was reached." (or monthly). Both are followed by Resend's own message
+and neither is permanent. After a quota error the app makes no more calls to Resend for the rest
+of that run, and the messages not sent yet get the same quota error; messages Resend already
+accepted keep their ids. A run is one send started in the app, or one heartbeat run (about a
+minute). The heartbeat run sends every automation email step, every due scheduled
+campaign, the best-time queue and scheduled resends through the same connection, so after a quota
+answer nothing else is sent through Resend in that heartbeat run, including other campaigns and
+automation steps. The next run tries again. This is a known limit: a later, smaller send in the
+same run is not attempted even if Resend might still have accepted it. An automation step is tried
+again on the next run; a broadcast row stays as an error.
+
+When an earlier try of the same call timed out or lost its connection, Resend may have accepted the
+batch even though the app never saw the answer. If that call then ends on a 429 (rate limit or
+quota), the rows do not say "Not sent". They say "Resend may have sent this batch: an earlier try
+timed out or lost its connection, then Resend answered 429. Check the email log in Resend before
+sending to these contacts again." That is not a permanent failure.
+
+A 422 or a 400 `validation_error` that refuses a single message for its `to` address is permanent,
+and the row says "Resend refused this address:" followed by Resend's message. When the refusal is
+about the `cc`, `bcc` or `reply_to` field instead (an address set on the campaign or the step,
+not the contact's own, and the same for every message), the call is not split: it fails once and
+every row in it names the field, for example "Resend refused the bcc field of this message:"
+followed by Resend's message. That is permanent too: the message is refused again until the address
+is changed.
+
+Each row keeps the answer of the call it was in. A 429 is never split, so when a part holds a bad
+address and a good one and that part's call gets a 429, both rows show the 429 (the good address
+was not sent because of it, and the bad one was never checked on its own).
+
+**Rows that end with an error.** For a broadcast, rows that end with an error are not retried
+automatically. Before you send again, check the email log in Resend, and send only to the contacts
+whose rows errored: sending a duplicate of the whole campaign reaches everyone again, including the
+contacts who already got it. For an automation step, an error that is not permanent is tried again
+later; a permanent one ends that contact's pass.
+
+The app accepts addresses with non-ASCII characters (they are valid addresses), so it does not
+refuse them before sending. Resend has been observed refusing a message with a non-ASCII `to`
+address. When that happens, the split leaves that message on its own, and its row shows Resend's
+error.
+
+The calls are paced: each call after the first made in one run waits 150 ms
+(`RESEND_PART_GAP_MS`). This holds between the parts of a split, between one batch of 100 and the
+next, and, in a heartbeat run, between every send in it, automation step sends included. After a
+call that ran out of tries on the rate limit, the next call waits for that call's `retry-after`
+instead (at most 2 s), so a run stays under Resend's request rate on its own.
+A split makes at most 32 calls, so 31 gaps: about 4.65 seconds at 150 ms each, and up to 62
+seconds when every gap is a capped `retry-after`. When Resend accepts a batch but returns a
+different number of ids than messages sent, no id is guessed: the rows say the answer could not be
+matched.
 
 **Suppressions.** Suppression sync with Resend is not built yet. The CRM's list is the source of
 truth and is checked before any message reaches Resend. Webhooks keep it current: bounces,

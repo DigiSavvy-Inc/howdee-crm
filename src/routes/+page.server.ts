@@ -33,6 +33,8 @@ export const load: PageServerLoad = async (event) => {
 	// The mode switch invalidates `app:user`, so this load re-runs and the page re-orders.
 	event.depends?.('app:user');
 	const mode = parseWorkspaceMode(event.locals?.user?.workspaceMode);
+	// #782: one clock for every pipeline number on the page (tile, Sales tiles, cards).
+	const now = new Date();
 	const [tiles, activity, recent, upcoming, unsubscribes, engagement, goingQuiet, trend, heatmap, cold, segments, automations, pipeline, alerts, digest, last, scores, stuck] = await Promise.all([
 		loadTiles(db),
 		recentActivity(db, { limit: feedSize, types: feedTypes(feed) }),
@@ -51,7 +53,7 @@ export const load: PageServerLoad = async (event) => {
 			.all<{ id: number; name: string }>()
 			.then((r) => r.results),
 		listActiveAutomations(db),
-		loadPipelineTile(db), // #207
+		loadPipelineTile(db, now), // #207; #782: = loadPipelineSummary
 		activeAlerts(db), // #305
 		weeklyDigest(db),
 		lastCampaign(db, tz), // #451
@@ -59,7 +61,7 @@ export const load: PageServerLoad = async (event) => {
 		stuckSends(db) // #536
 	]);
 	// #775: Pipeline by stage, Deals needing attention, Stalled deals — read in Sales mode only.
-	const sales = await salesDashboardFor(db, mode, new Date());
+	const sales = await salesDashboardFor(db, mode, now);
 
 	// Automation health (#26). The heartbeat crons every minute (#92); a tick older than ~10
 	// intervals (or never, with active automations) means the heartbeat is down. Overdue =

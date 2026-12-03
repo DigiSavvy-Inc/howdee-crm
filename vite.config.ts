@@ -1,9 +1,10 @@
 import adapter from '@sveltejs/adapter-cloudflare';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
+import { fileURLToPath } from 'node:url';
 import { latestMigration } from './scripts/latest-migration.mjs';
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
 	plugins: [
 		// #741: SvelteKit 3 reads its configuration here; svelte.config.js is no longer supported
 		// (it is an error for the file to exist).
@@ -28,5 +29,12 @@ export default defineConfig({
 		})
 	],
 	// #609: Settings → Setup compares the database's newest applied migration with this.
-	define: { __LATEST_MIGRATION__: JSON.stringify(latestMigration()) }
-});
+	define: { __LATEST_MIGRATION__: JSON.stringify(latestMigration()) },
+	// #782: `vite dev` only. The pre-bundled papaparse asks for Node's `stream`, which the dev runtime
+	// can't load ("Failed to load url stream", /contacts answered 500). Point the bare `stream`
+	// specifier at a stub while serving; `vite build` (command 'build') gets no alias, so the
+	// production output is unchanged. The test pool uses vitest.config.ts, not this file.
+	...(command === 'serve'
+		? { resolve: { alias: [{ find: /^stream$/, replacement: fileURLToPath(new URL('./scripts/dev-stream-stub.mjs', import.meta.url)) }] } }
+		: {})
+}));

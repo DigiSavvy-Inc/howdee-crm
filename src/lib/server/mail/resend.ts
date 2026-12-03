@@ -3,13 +3,20 @@
 //
 // - Sending: `POST /emails/batch`, up to 100 messages per call. Validation is strict: one invalid
 //   message fails the whole call, and `data[i]` matches message `i` only on a success. A call
-//   refused as a whole because of a recipient address (#745, `isRecipientRefusal`) is split in
+//   refused as a whole because of a `to` address (#745, `refusedRecipientField`) is split in
 //   halves, breadth first, down to single messages, so only the refused message fails; bounded by
-//   `RESEND_SPLIT_MAX_CALLS`. A bad key or a problem with a shared field fails the call once. Each
+//   `RESEND_SPLIT_MAX_CALLS`. A bad key or a problem with a shared field (`cc`, `bcc` and
+//   `reply_to` included: the sender sets them alike for every message) fails the call once. Each
 //   call has an `Idempotency-Key`, reused when a 429 / 5xx / dropped connection / 409
 //   `concurrent_idempotent_requests` is retried, so a retry can't send twice; a part gets its own
 //   key derived from the batch's key and its slice. Every request sends our `User-Agent` (Resend
-//   answers 403 without one).
+//   answers 403 without one). #764: calls are paced (`RESEND_PART_GAP_MS`, carried from one batch
+//   to the next through the same provider), and a 429 is labelled by what it is (`classify429`):
+//   the request rate (retried) or a quota (not retried, and no further call is made through this
+//   provider). One provider instance serves a whole run (the heartbeat tick makes one for every
+//   automation step, scheduled campaign, best-time and resend send in that run), so the pacing
+//   and the quota stop cover that run. After a timeout or a dropped connection the batch may have
+//   been sent, so a later 429 never says "Not sent".
 // - Streams: Resend has none. The message's stream kind goes out as a tag (`stream`), with the
 //   campaign and contact ids, and comes back on every webhook event.
 // - Events: `/api/webhook/resend` (Svix-signed). Each event is turned into the Postmark-shaped
@@ -139,6 +146,11 @@ function errorText(status: number, body: unknown): { name: string; message: stri
  *  the same key was still being processed) and no attempt succeeded: not permanent, and not a
  *  plain failure, because the batch may have gone out. */
 export const RESEND_STILL_PROCESSING_ERROR = 'Resend is still processing this batch; it may have been sent.';
+/** #764: the rows' error when an earlier attempt of the same call timed out or lost its connection
+ *  (Resend may have accepted it) and the call then ended on a 429 (rate limit or quota). Not
+ *  permanent and not `transport`: the batch may have been sent. */
+export const RESEND_MAYBE_SENT_ERROR =
+	'Resend may have sent this batch: an earlier try timed out or lost its connection, then Resend answered 429. Check the email log in Resend before sending to these contacts again.';
 /** A success whose `data` doesn't line up with the messages sent: no id is guessed. */
 export const RESEND_UNMATCHED_ERROR = 'Resend accepted the batch, but its answer could not be matched to the messages; they may have been sent.';
 
@@ -148,7 +160,8 @@ export const RESEND_SPLIT_LIMIT_ERROR = 'Not sent: Resend refused this batch and
 
 /**
  * #745: true when Resend's error message is about a recipient address field (`to`, `cc`, `bcc` or
- * `reply_to`), so splitting the batch can isolate the message it is about. Written against
+ * `reply_to`). Since #764 only a `to` refusal splits the batch (`sendOne`); a refused `cc`, `bcc`
+ * or `reply_to` fails the call once, since the sender sets those alike for every message. Written against
  * Resend's wording "Invalid `to` field. The email address needs to follow the `email@example.com`
  * format." and "The `to` field ..." (the same shape names `from`: "The `from` field is invalid.").
  * The field name may be wrapped in backticks or quotes, any case, and must be followed by the word
@@ -156,9 +169,20 @@ export const RESEND_SPLIT_LIMIT_ERROR = 'Not sent: Resend refused this batch and
  * message that isn't a readable string: false (never split on a guess).
  */
 export function isRecipientRefusal(message: unknown): boolean {
-	if (typeof message !== 'string' || !message.trim()) return false;
-	if (/\bmissing\b/i.test(message)) return false;
-	return /(?:^|[^a-z0-9_])[`'"]?(?:to|cc|bcc|reply[_-]?to)[`'"]?\s+field\b/i.test(message);
+	return refusedRecipientField(message) !== null;
+}
+
+export type RecipientField = 'to' | 'cc' | 'bcc' | 'reply_to';
+
+/** #764: which recipient field a refusal names (the first one, same rules as
+ *  `isRecipientRefusal`), or null. `reply-to` / `replyto` read as `reply_to`. */
+export function refusedRecipientField(message: unknown): RecipientField | null {
+	if (typeof message !== 'string' || !message.trim()) return null;
+	if (/\bmissing\b/i.test(message)) return null;
+	const m = /(?:^|[^a-z0-9_])[`'"]?(to|cc|bcc|reply[_-]?to)[`'"]?\s+field\b/i.exec(message);
+	if (!m) return null;
+	const f = m[1].toLowerCase();
+	return f.startsWith('reply') ? 'reply_to' : (f as RecipientField);
 }
 
 /** The rows' error when Resend refused the API key on a send. */
@@ -192,11 +216,69 @@ export function fromResendBatch(n: number, body: unknown): SendResult[] {
 	});
 }
 
-/** 429 `daily_quota_exceeded` / `monthly_quota_exceeded`: waiting a second won't help. */
-function quotaName(status: number, name: string): string | null {
-	if (status !== 429 || !name.endsWith('quota_exceeded')) return null;
-	return name.startsWith('daily') ? 'daily' : name.startsWith('monthly') ? 'monthly' : name;
+/**
+ * #764: what a 429 from Resend is about. Resend names three: `rate_limit_exceeded` (too many
+ * requests per second; waiting helps) and `daily_quota_exceeded` / `monthly_quota_exceeded` (the
+ * account's sending quota; waiting a second won't help). The name decides when it is one of those;
+ * another `*_quota_exceeded` name is a quota of some other kind. Only when the name is missing or
+ * unknown is the message read (quota wording, not "per second"); anything else is taken as the
+ * request rate limit, the safe reading: it is retried with the same idempotency key.
+ *
+ * Resend's docs: all three names answer 429, the rate limit is 10 requests per second per team, and
+ * `retry-after` is in seconds.
+ *   https://resend.com/docs/api-reference/errors
+ *   https://resend.com/docs/api-reference/rate-limit
+ */
+export type Resend429Kind = 'rate_limit' | 'daily_quota' | 'monthly_quota' | 'quota';
+export function classify429(name: string, message: string): Resend429Kind {
+	const n = name.trim().toLowerCase();
+	if (n === 'rate_limit_exceeded') return 'rate_limit';
+	if (n === 'daily_quota_exceeded') return 'daily_quota';
+	if (n === 'monthly_quota_exceeded') return 'monthly_quota';
+	if (n.endsWith('quota_exceeded')) return 'quota';
+	const m = message.toLowerCase();
+	if (/\bquota\b/.test(m) && !/per second|too many requests/.test(m)) {
+		if (/\bdaily\b/.test(m)) return 'daily_quota';
+		if (/\bmonthly\b/.test(m)) return 'monthly_quota';
+		return 'quota';
+	}
+	return 'rate_limit';
 }
+
+/** #764: the rows' error for each kind of 429 (Resend's own message follows, key scrubbed). */
+export const RESEND_RATE_LIMIT_ERROR = "Not sent: Resend's request rate limit was reached (too many requests per second).";
+export const RESEND_DAILY_QUOTA_ERROR = "Not sent: Resend's daily sending quota was reached.";
+export const RESEND_MONTHLY_QUOTA_ERROR = "Not sent: Resend's monthly sending quota was reached.";
+export const RESEND_QUOTA_ERROR = 'Not sent: a Resend sending quota was reached.';
+/** #764: the start of the permanent error of one message Resend refused because of its `to`
+ *  address (the contact's own address). */
+export const RESEND_ADDRESS_REFUSED_ERROR = 'Resend refused this address:';
+/** #764: the start of the error of every message of a call Resend refused for its `cc`, `bcc` or
+ *  `reply_to` field: an address the sender set, not the contact's, so the call is not split.
+ *  Still permanent: the same message would be refused again until that address is changed. */
+export function resendFieldRefusedError(field: Exclude<RecipientField, 'to'>): string {
+	return `Resend refused the ${field} field of this message:`;
+}
+
+function rateErrorText(kind: Resend429Kind, name: string, message: string, apiKey: string): string {
+	const head =
+		kind === 'rate_limit'
+			? RESEND_RATE_LIMIT_ERROR
+			: kind === 'daily_quota'
+				? RESEND_DAILY_QUOTA_ERROR
+				: kind === 'monthly_quota'
+					? RESEND_MONTHLY_QUOTA_ERROR
+					: `${RESEND_QUOTA_ERROR} (${name})`;
+	return scrubKey(`${head} Resend: ${message}`, apiKey).slice(0, 300);
+}
+
+/** #764: pause before each call after the first made through one provider (the parts of a split,
+ *  and the first call of the next batch), so its calls stay under Resend's request rate (10
+ *  requests per second per team, shared with other sends). After a call that ran out of attempts
+ *  on the rate limit, the next call waits for its `retry-after` (≤ `MAX_RETRY_WAIT_MS`) instead.
+ *  A split makes at most `RESEND_SPLIT_MAX_CALLS` calls, so 31 gaps: about 4.65 s at 150 ms each,
+ *  up to 62 s when every gap is a capped `retry-after`. */
+export const RESEND_PART_GAP_MS = 150;
 
 function retryAfterMs(res: Response): number {
 	const v = Number(res.headers.get('retry-after'));
@@ -580,6 +662,13 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 	const fetchFn = opts.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
 	const sleep = opts.sleep ?? defaultSleep;
 	const streams = { broadcast: opts.broadcast || 'broadcast', transactional: opts.transactional || 'outbound' };
+	// #764: kept across batches sent through this provider instance. One instance serves a whole
+	// run (a heartbeat tick: every automation step, scheduled campaign, best-time and resend send),
+	// so the wait before the next call (0 before the first) and the quota answer that stops further
+	// calls cover the rest of that run. A later, smaller send in the run is not attempted after a
+	// quota answer; the next run tries again.
+	let pendingWait = 0;
+	let quotaStop: SendResult | null = null;
 
 	const provider: MailProvider = {
 		id: 'resend',
@@ -662,9 +751,17 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 	 * retry of that part reuses it and no two parts share one. A part that ends on a timeout, a 409, a
 	 * 429 or a 5xx is never split: its rows keep that retryable error and the rest of the level is
 	 * still sent. At most `RESEND_SPLIT_MAX_CALLS` calls per batch; the parts not sent by then (all
-	 * halves of a refused part) get `RESEND_SPLIT_LIMIT_ERROR` (not permanent).
+	 * halves of a refused part) get `RESEND_SPLIT_LIMIT_ERROR` (not permanent). #764: calls after the
+	 * first wait `pendingWait` (`RESEND_PART_GAP_MS`, or a rate-limited call's `retry-after`; the
+	 * wait carries into the next batch through this provider), and every part keeps its own answer:
+	 * a part with a good and a bad address that ends on a 429 isn't split, so both rows say what
+	 * that 429 was (rate limit or quota), not the refusal. Once a call ends on a quota answer, no
+	 * further call is made: the parts not sent yet (and every later batch through this provider)
+	 * get that quota error. Rows already answered keep their own answer.
 	 */
 	async function sendSplitting(batch: OutboundMessage[]): Promise<SendResult[]> {
+		const stopped = quotaStop;
+		if (stopped) return batch.map(() => ({ ...stopped }));
 		const batchKey = `crm-batch-${crypto.randomUUID()}`;
 		const out: SendResult[] = new Array(batch.length);
 		let callsLeft = RESEND_SPLIT_MAX_CALLS;
@@ -672,19 +769,28 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 		while (level.length) {
 			const next: [number, number][] = [];
 			for (const [start, end] of level) {
+				// Never sent (no call made for these rows), so the quota error is true for them.
+				if (quotaStop) {
+					for (let i = start; i < end; i++) out[i] = { ...quotaStop };
+					continue;
+				}
 				if (callsLeft <= 0) {
 					for (let i = start; i < end; i++) out[i] = { ok: false, error: RESEND_SPLIT_LIMIT_ERROR, permanent: false };
 					continue;
 				}
 				callsLeft--;
+				if (pendingWait > 0) await sleep(pendingWait);
 				const whole = start === 0 && end === batch.length;
 				const key = whole ? batchKey : `${batchKey}-${start}-${end}`;
 				const r = await sendOne(batch.slice(start, end), key);
+				pendingWait = Math.max(RESEND_PART_GAP_MS, r.waitMs ?? 0);
+				if (r.quota) quotaStop = r.quota;
 				if (r.refused && end - start > 1) {
 					const mid = start + Math.ceil((end - start) / 2);
 					next.push([start, mid], [mid, end]);
 					continue;
 				}
+				// Each part's rows get that part's own answer (a 429 or a refusal of this call only).
 				r.rows.forEach((res, i) => (out[start + i] = res));
 			}
 			level = next;
@@ -698,15 +804,28 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 	 *  (the earlier attempt may have sent the batch). A rejected key (401 / 403, or 400
 	 *  `validation_error` "API key is invalid", `isRejectedKey`) fails every row once, not
 	 *  permanently. `refused` = Resend refused the whole call for validation (422, or 400
-	 *  `validation_error`), its message is about a recipient address (`isRecipientRefusal`) and no
-	 *  409 was seen, so nothing was accepted and splitting can isolate the bad message. */
-	async function sendOne(batch: OutboundMessage[], idempotencyKey: string): Promise<{ rows: SendResult[]; refused: boolean }> {
-		const done = (rows: SendResult[], refused = false) => ({ rows, refused });
+	 *  `validation_error`), its message is about the `to` field (`refusedRecipientField`) and no
+	 *  409 was seen, so nothing was accepted and splitting can isolate the bad message. A refused
+	 *  `cc` / `bcc` / `reply_to` is not split: every row gets `resendFieldRefusedError(field)`. #764: once an
+	 *  attempt timed out or lost its connection (`maybeSent`: Resend may have accepted it), a call
+	 *  that ends on a 429 gives `RESEND_MAYBE_SENT_ERROR`, never a "Not sent" text. `quota` = the
+	 *  plain quota row when the call ended on a quota answer, for the parts never sent. */
+	async function sendOne(
+		batch: OutboundMessage[],
+		idempotencyKey: string
+	): Promise<{ rows: SendResult[]; refused: boolean; waitMs?: number; quota?: SendResult }> {
+		const done = (rows: SendResult[], refused = false, waitMs?: number) => ({ rows, refused, ...(waitMs ? { waitMs } : {}) });
+		// #764: set when the last attempt's answer was the request rate limit (reset at the top of
+		// every attempt): the next call waits this long.
+		let rateWait = 0;
 		const body = JSON.stringify(batch.map(toResendEmail));
 		let last: SendResult[] | null = null;
 		let inFlight = false;
+		let maybeSent = false;
 		const stillProcessing = () => failAll(batch.length, RESEND_STILL_PROCESSING_ERROR, { permanent: false, code: 409 });
+		const mayHaveSent = () => failAll(batch.length, RESEND_MAYBE_SENT_ERROR, { permanent: false, code: 429 });
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+			rateWait = 0;
 			let res: Response;
 			try {
 				res = await fetchFn(`${RESEND_API}/emails/batch`, {
@@ -722,6 +841,8 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 					signal: AbortSignal.timeout(TIMEOUT_MS)
 				});
 			} catch (e) {
+				// #764: Resend may have accepted this attempt before the connection ended.
+				maybeSent = true;
 				const why = scrubKey((e instanceof Error ? e.message : String(e)).slice(0, 200), apiKey);
 				last = failAll(batch.length, `Resend request failed: ${why}`, { permanent: false, transport: true });
 				if (attempt < MAX_ATTEMPTS) await sleep(500);
@@ -741,14 +862,25 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 				if (attempt < MAX_ATTEMPTS) await sleep(retryAfterMs(res));
 				continue;
 			}
-			const quota = quotaName(res.status, name);
-			if (quota) {
-				const what = quota === 'daily' || quota === 'monthly' ? `${quota} sending quota` : `sending quota (${quota})`;
-				return done(failAll(batch.length, scrubKey(`Resend ${what} reached: ${message}`, apiKey).slice(0, 300), { permanent: false, code: 429 }));
+			if (res.status === 429) {
+				const kind = classify429(name, message);
+				const error = rateErrorText(kind, name, message, apiKey);
+				const notSent = failAll(batch.length, error, { permanent: false, code: 429 });
+				// A quota: waiting won't help, so no retry, and no further call (`quota`). After a 409
+				// or a dropped attempt the batch may have gone out: that stays the rows' error.
+				if (kind !== 'rate_limit') {
+					const quota: SendResult = { ok: false, error, permanent: false, code: 429 };
+					return { ...done(inFlight ? stillProcessing() : maybeSent ? mayHaveSent() : notSent), quota };
+				}
+				// The request rate: retried with the same key after `retry-after`; never split.
+				last = notSent;
+				rateWait = retryAfterMs(res);
+				if (attempt < MAX_ATTEMPTS) await sleep(rateWait);
+				continue;
 			}
-			if (res.status === 429 || res.status >= 500) {
-				last = failAll(batch.length, text, { permanent: false, code: res.status, ...(res.status >= 500 ? { transport: true } : {}) });
-				if (attempt < MAX_ATTEMPTS) await sleep(res.status === 429 ? retryAfterMs(res) : 500);
+			if (res.status >= 500) {
+				last = failAll(batch.length, text, { permanent: false, code: res.status, transport: true });
+				if (attempt < MAX_ATTEMPTS) await sleep(500);
 				continue;
 			}
 			if (isRejectedKey({ status: res.status, body: parsed })) {
@@ -759,11 +891,23 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 			}
 			const permanent = isPermanentSendError(res.status, name);
 			const rawMessage = (parsed && typeof parsed === 'object' ? (parsed as ResendError).message : undefined) as unknown;
-			const refused = permanent && !inFlight && name !== 'missing_required_field' && isRecipientRefusal(rawMessage);
-			return done(failAll(batch.length, text, { permanent, code: res.status }), refused);
+			const field = permanent && !inFlight && name !== 'missing_required_field' ? refusedRecipientField(rawMessage) : null;
+			// #764: only the contact's own address (`to`) differs per message, so only a `to` refusal
+			// splits. `cc` / `bcc` / `reply_to` are set by the sender the same way for every message:
+			// every part would fail alike, so the call fails once, every row naming the field.
+			const refused = field === 'to';
+			const rowError =
+				field && field !== 'to'
+					? scrubKey(`${resendFieldRefusedError(field)} ${message}`, apiKey).slice(0, 300)
+					: refused && batch.length === 1
+						? scrubKey(`${RESEND_ADDRESS_REFUSED_ERROR} ${message}`, apiKey).slice(0, 300)
+						: text;
+			return done(failAll(batch.length, rowError, { permanent, code: res.status }), refused);
 		}
 		if (inFlight) return done(stillProcessing());
-		return done(last ?? failAll(batch.length, 'Resend request failed.', { permanent: false, transport: true }));
+		// #764: out of attempts on the rate limit after a dropped attempt: it may have been sent.
+		if (maybeSent && rateWait > 0) return done(mayHaveSent(), false, rateWait);
+		return done(last ?? failAll(batch.length, 'Resend request failed.', { permanent: false, transport: true }), false, rateWait);
 	}
 
 	return provider;

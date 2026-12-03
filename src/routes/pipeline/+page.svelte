@@ -325,7 +325,9 @@
 
 <div class="head">
 	<h1>Pipeline</h1>
-	<span class="muted count">{allCards.length} · {formatValue(totalValue)}</span>
+	<!-- #782: this counts every card shown on the board (open, won and lost; owner / search filter
+	     applied). With the Sales strip below (open cards only, whole pipeline) it says so in words. -->
+	<span class="muted count" title="Cards on the board, every stage (open, won and lost), with the filter applied">{#if data.summary}{allCards.length} {allCards.length === 1 ? 'card' : 'cards'} on the board, all stages · {formatValue(totalValue)}{:else}{allCards.length} · {formatValue(totalValue)}{/if}</span>
 	<div class="view-toggle" role="group" aria-label="View">
 		<a href={urlWith({ view: 'kanban' })} class:active={view === 'kanban'} aria-current={view === 'kanban' ? 'true' : undefined} data-sveltekit-reset="false"><Icon name="kanban" size={16} />Board</a>
 		<a href={urlWith({ view: 'list' })} class:active={view === 'list'} aria-current={view === 'list' ? 'true' : undefined} data-sveltekit-reset="false"><Icon name="list" size={16} />List</a>

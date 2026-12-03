@@ -16,7 +16,7 @@ export const insightTools: Tool[] = [
 		input_schema: { type: 'object', properties: {} },
 		summarize: () => 'dashboard tiles',
 		handler: async (ctx) => {
-			const [tiles, pipeline] = await Promise.all([loadTiles(ctx.db), loadPipelineTile(ctx.db)]);
+			const [tiles, pipeline] = await Promise.all([loadTiles(ctx.db), loadPipelineTile(ctx.db, ctx.now)]);
 			return { ...tiles, pipeline };
 		}
 	},

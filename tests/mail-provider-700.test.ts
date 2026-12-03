@@ -283,8 +283,15 @@ describe('the Postmark adapter', () => {
 			stream: 'broadcast',
 			replyToInbound: 'abc@inbound.postmarkapp.com'
 		};
-		await sendCampaignEmail(db, { ...common, token: 'pm-token' });
-		await sendCampaignEmail(db, { ...common, provider: postmarkProvider({ token: 'pm-token', broadcast: 'broadcast', transactional: 'outbound' }) });
+		// #783: the unsubscribe token carries its issue time in seconds, so both sends must read the
+		// same clock or the bodies differ across a second boundary. One fixed Date.now for both.
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 2, 12, 0, 0));
+		try {
+			await sendCampaignEmail(db, { ...common, token: 'pm-token' });
+			await sendCampaignEmail(db, { ...common, provider: postmarkProvider({ token: 'pm-token', broadcast: 'broadcast', transactional: 'outbound' }) });
+		} finally {
+			clock.mockRestore();
+		}
 		expect(seen).toHaveLength(2);
 		expect(seen[0].url).toBe('https://api.postmarkapp.com/email/batch');
 		expect(seen[1].body).toEqual(seen[0].body);
