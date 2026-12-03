@@ -14,6 +14,7 @@
 	import GrowthChart from '$lib/components/GrowthChart.svelte';
 	import ActivityFeed from '$lib/components/ActivityFeed.svelte';
 	import { PERIODS } from '$lib/contacts-overview';
+	import { MODE_CONFIG, orderByKeys, parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
 	import type { ContactsOverview } from '$lib/server/contacts-overview';
 	import type { ActivityExtra, ActivityGroup, ActivityItem } from '$lib/server/activity';
 
@@ -40,7 +41,8 @@
 		urlWith,
 		clearHref,
 		onCreate,
-		form = null
+		form = null,
+		mode = 'email'
 	}: {
 		overview: ContactsOverview;
 		feed: Feed;
@@ -52,7 +54,10 @@
 		clearHref: string;
 		onCreate: (kind: 'list' | 'segment' | 'tag') => void;
 		form?: { viewSaved?: boolean; bulkSuccess?: string; bulkError?: string; bulkHref?: string | null } | null;
+		/** #776: the viewer's workspace mode — orders the tiles (Email = as before). */
+		mode?: WorkspaceMode;
 	} = $props();
+	const tiles = $derived(orderByKeys(overview.tiles, (t) => t.key, MODE_CONFIG[parseWorkspaceMode(mode)].contactsTiles));
 
 	// Collapsed state per browser; SSR renders it open, the saved choice applies on mount.
 	const LS_KEY = 'contacts.overview';
@@ -163,7 +168,7 @@
 		{/if}
 
 		<StatGroup label="Contacts overview">
-			{#each overview.tiles as t (t.key)}
+			{#each tiles as t (t.key)}
 				<StatCell label={t.label} value={fmt(t.value)} sub={t.sub} href={t.href ?? undefined} />
 			{/each}
 		</StatGroup>

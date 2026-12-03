@@ -336,7 +336,8 @@ Enjoy the newsletter.
 <p><strong>Engagement tiers</strong> shows how many contacts are hot / warm / cool / cold with a 90-day trend; <strong>When people engage</strong> is a weekday × hour heatmap in your timezone; <strong>Going cold this month</strong> lists contacts whose tier dropped, with one-click Add to segment or Enroll. An unsubscribed contact is always <em>cold</em>, whatever their score; resubscribing brings the score-based tier back. Tiers are automatic; an automation, the bulk bar, the assistant or you (contact page → Engagement → <strong>Set tier…</strong>) can override one, until cleared or for N days, and the automatic tier keeps computing underneath. <strong>Back to automatic</strong> clears it.</p>
 <p><strong>Scanner clicks</strong> don't raise engagement: a burst of 3+ different links within 10 seconds, or the unsubscribe link plus another link, is a security scanner, not a person (window and link count are in Settings → General → Engagement). The contact page shows them greyed as "Link scanned by security software". Unsubscribe-page visits never count either.</p>
 <p><strong>Scores</strong> (under Engagement tiers) has one line per active score: contacts per band as a bar, and how many changed band in the last 7 days. Click a score for its Score distribution report.</p>
-<p><strong>Activity</strong> is everything that happened, newest first — filter with the chips, pick 25/50/100 rows. For one group of contacts, use the Overview on the Contacts page: the same feed, limited to the filter. The side cards cover accounts to look at, deliverability this week, recent and upcoming campaigns and recent unsubscribes. Red or orange banners at the top flag a stopped heartbeat, overdue enrollments, broken domain authentication or deliverability alerts.</p>`
+<p><strong>Activity</strong> is everything that happened, newest first — filter with the chips, pick 25/50/100 rows. For one group of contacts, use the Overview on the Contacts page: the same feed, limited to the filter. The side cards cover accounts to look at, deliverability this week, recent and upcoming campaigns and recent unsubscribes. Red or orange banners at the top flag a stopped heartbeat, overdue enrollments, broken domain authentication or deliverability alerts.</p>
+<p><strong>Workspace modes</strong> rearrange the Dashboard; nothing is removed. <strong>Email</strong> is the layout above. <strong>CRM</strong> puts Add contacts first, leads the tiles with subscribers, awaiting replies and companies going quiet, and starts with Activity beside Accounts to look at and Recent unsubscribes. <strong>Sales</strong> puts Add to pipeline first, splits the pipeline into Open deals, Open value, Won this month and <strong>Stalled deals</strong> (open deals in the same stage for over 30 days), and starts with <strong>Pipeline by stage</strong> (cards and value per open stage) and <strong>Deals needing attention</strong> (the 5 open deals longest in their stage). Archived contacts' deals are left out of those two cards and of the Open deals, Open value, Won this month and Stalled deals tiles, which show the same numbers as the Pipeline page's summary strip in Sales mode.</p>`
 		},
 		{
 			id: 'health',
@@ -355,10 +356,21 @@ Enjoy the newsletter.
 		{
 			id: 'workspace-modes',
 			title: 'Workspace modes',
-			routes: ['/settings'],
+			routes: ['/settings', '/contacts'],
 			body: `<p>Three workspace modes arrange the app for the way you work: <strong>Email</strong> (campaigns and automations first: the app as it has always looked), <strong>CRM</strong> (contacts, companies and conversations first) and <strong>Sales</strong> (the pipeline and the people in your deals first).</p>
+<p><strong>Contacts:</strong> each mode has its own default columns (CRM adds Tier; Sales shows Stage, Score and Tier) and remembers the columns you pick separately, so changing them in one mode leaves the others alone. The Overview tiles and the Filters sections follow the mode too. On a <strong>contact page</strong> the cards are ordered for the mode (CRM: company, tags, fields and conversations first; Sales: the pipeline first), and in Sales a contact who isn't on the board gets <strong>Add to pipeline</strong> at the top (it adds them to the first open stage).</p>
 <p>Switch with the <strong>Email · CRM · Sales</strong> buttons at the upper right, just under the navigation (on a phone they show icons only), or in Settings → General → <strong>Workspace mode</strong>. Use the Left and Right arrow keys to move between them. The page changes at once and your choice follows you to every device.</p>
-<p>A mode only changes order and emphasis, starting with the order of the navigation and of the welcome tour. It never hides a feature and never changes your data, who can do what, sending or automations.</p>`
+<p>A mode only changes order and emphasis, starting with the order of the navigation, the welcome tour and the Dashboard. It never hides a feature and never changes your data, who can do what, sending or automations.</p>
+<p><strong>Dashboard:</strong> each mode orders the header buttons (its main action first), the tiles and the cards for its work; see Help → Dashboard.</p>
+<p>What each mode puts first on these screens (Email keeps them as they always were):</p>
+<ul>
+<li><strong>Pipeline:</strong> in Sales mode a summary strip above the board shows open deals, open value, deals won this month and stalled deals (open cards more than 30 days in their stage).</li>
+<li><strong>Companies:</strong> in CRM and Sales mode the list opens sorted by last touch. The overview tiles start with Companies, Active 30d and Going quiet (CRM) or Going quiet, Active 30d and Companies (Sales).</li>
+<li><strong>Conversations:</strong> in CRM and Sales mode the page opens on <strong>Awaiting my reply</strong>; <strong>All</strong> is the first tab.</li>
+<li><strong>Search</strong> (the search button or ${k('Mod+K')}): results list Contacts, then Companies, then Campaigns and Automations; Sales mode lists Automations before Campaigns.</li>
+<li><strong>Welcome tour:</strong> the first step says what your mode puts first.</li>
+</ul>
+<p>A sort or tab you pick yourself (it shows in the address) always wins over the mode's default.</p>`
 		},
 		{
 			id: 'passwords',

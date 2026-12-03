@@ -6,10 +6,11 @@ import { briefsForCompanies } from '$lib/server/ai/account-brief';
 import { canSeeBilling } from '$lib/server/integrations/zoho';
 import { loadCompanyOverview, sourceState } from '$lib/server/company-overview';
 import { briefPlainText } from '$lib/account-brief';
+import { modeOfUser } from '$lib/workspace-mode';
 import {
 	billingVisible,
+	companyDefaultSort,
 	defaultDirFor,
-	defaultSortFor,
 	parseCompanyFilter,
 	parseCompanySort,
 	visibleFilters
@@ -24,6 +25,9 @@ const PER = 50;
 // viewer who may see it — otherwise it never leaves this loader.
 export const load: PageServerLoad = async (event) => {
 	const params = event.url.searchParams;
+	// #777: the workspace mode decides the default sort (and the tile order on the page).
+	event.depends?.('app:user');
+	const mode = modeOfUser(event.locals?.user);
 	const q = (params.get('q') ?? '').trim().slice(0, 100);
 	let page = Math.floor(Number(params.get('page')) || 1);
 	if (page < 1) page = 1;
@@ -33,7 +37,7 @@ export const load: PageServerLoad = async (event) => {
 	const state = sourceState(ov, seeBilling);
 	const billing = billingVisible(state);
 	const filter = parseCompanyFilter(params.get('filter'), state);
-	const sort = parseCompanySort(params.get('sort'), billing) ?? defaultSortFor(filter);
+	const sort = parseCompanySort(params.get('sort'), billing) ?? companyDefaultSort(filter, mode);
 	const rawDir = params.get('dir');
 	const dir: 'asc' | 'desc' = rawDir === 'asc' || rawDir === 'desc' ? rawDir : defaultDirFor(sort);
 	const opts = { q, sort, dir, filter, billing, limit: PER };
@@ -52,6 +56,7 @@ export const load: PageServerLoad = async (event) => {
 	const isAdmin = event.locals.user?.role === 'admin';
 	return {
 		q,
+		mode,
 		filter,
 		sort,
 		dir,

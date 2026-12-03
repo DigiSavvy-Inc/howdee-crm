@@ -598,7 +598,7 @@
 		</main>
 	</div>
 	<HelpPanel />
-	<SearchPalette bind:open={searchOpen} isAdmin={data.user?.role === 'admin'} />
+	<SearchPalette bind:open={searchOpen} isAdmin={data.user?.role === 'admin'} mode={workspaceMode} />
 	{#if data.showAssistant}<AssistantPanel /><AssistantFab />{/if}
 	<!-- #714: the suggestions pill / card, above the assistant bubble (feature on + open to this user). -->
 	{#if data.suggestions && data.user}<SuggestionsPanel summary={data.suggestions} userId={data.user.id} aboveFab={data.showAssistant} />{/if}

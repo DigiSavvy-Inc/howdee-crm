@@ -9,8 +9,9 @@
 	import { fmtHours } from '$lib/timing-format';
 	import { money, moneyTile, moneyWhole } from '$lib/money';
 	import {
+		companyDefaultSort,
+		companyTileOrder,
 		defaultDirFor,
-		defaultSortFor,
 		filterLabel,
 		lastTouchSource,
 		tileVisibility,
@@ -35,7 +36,8 @@
 			lastPushed = data.q;
 		}
 	});
-	// Every URL carries q + filter; sort / dir only when they differ from the filter's defaults.
+	// Every URL carries q + filter; sort / dir only when they differ from the defaults (the
+	// filter's own, or the workspace mode's, #777 — the loader applies the same rule).
 	function params(opts: { q?: string; filter?: CompanyFilterKey; sort?: CompanySortKey; dir?: 'asc' | 'desc'; page?: number }) {
 		const p = new URLSearchParams();
 		const qv = opts.q ?? data.q;
@@ -44,7 +46,7 @@
 		const dir = opts.dir ?? data.dir;
 		if (qv) p.set('q', qv);
 		if (filter !== 'all') p.set('filter', filter);
-		if (sort !== defaultSortFor(filter)) p.set('sort', sort);
+		if (sort !== companyDefaultSort(filter, data.mode)) p.set('sort', sort);
 		if (dir !== defaultDirFor(sort)) p.set('dir', dir);
 		if (opts.page && opts.page > 1) p.set('page', String(opts.page));
 		return `?${p}`;
@@ -68,9 +70,9 @@
 		const dir = data.sort === col ? (data.dir === 'asc' ? 'desc' : 'asc') : defaultDirFor(col);
 		return params({ sort: col, dir });
 	}
-	// A filter opens with its own default sort (chips keep the search).
+	// A filter opens with its default sort (the filter's, or the mode's; chips keep the search).
 	function filterUrl(f: CompanyFilterKey): string {
-		const sort = defaultSortFor(f);
+		const sort = companyDefaultSort(f, data.mode);
 		return params({ filter: f, sort, dir: defaultDirFor(sort) });
 	}
 	const tileUrl = (f: CompanyFilterKey) => (f === 'all' ? '/companies' : `/companies?filter=${f}`);
@@ -81,6 +83,8 @@
 	const from = $derived(data.total === 0 ? 0 : (data.page - 1) * data.per + 1);
 	const to = $derived(Math.min(data.page * data.per, data.total));
 	const tiles = $derived(tileVisibility(data.state));
+	// #777: tile order per workspace mode (Email = as before); visibility rules unchanged.
+	const tileOrder = $derived(companyTileOrder(data.mode));
 	const ov = $derived(data.overview);
 	const bill = $derived(data.overview.billing);
 	const billTitle = $derived(bill?.mixed ? `In ${bill.currency} + other currencies` : undefined);
@@ -126,31 +130,30 @@
 
 <!-- #436: the pulse across every company (not the search / filter below). -->
 <StatGroup label="Companies overview">
-	<StatCell label="Companies" value={ov.total} href={tileUrl('all')} active={data.filter === 'all'}
-		sub="{ov.linked} connected to Timing, GitHub or Zoho Books" />
-	{#if tiles.active}
-		<StatCell label="Active 30d" value={ov.active} href={tileUrl('active')} active={data.filter === 'active'}
-			sub="{fmtHours(ov.hours30d)} tracked · {fmtHours(ov.hours7d)} in 7d" />
-	{/if}
-	{#if tiles.quiet}
-		<StatCell label="Going quiet" value={ov.quiet} href={tileUrl('quiet')} active={data.filter === 'quiet'}
-			tone={ov.quiet > 0 ? 'warn' : undefined} sub="hours in 90d, none in 30d" />
-	{/if}
-	{#if tiles.issues}
-		<StatCell label="Open issues" value={ov.issuesOpen} href={tileUrl('issues')} active={data.filter === 'issues'}
-			sub="+{ov.opened30d} opened · {ov.closed30d} closed in 30d" />
-	{/if}
-	{#if tiles.outstanding && bill}
-		<StatCell label="Outstanding" value={moneyTile(bill.outstanding, bill.currency)} href={tileUrl('overdue')}
-			active={data.filter === 'overdue'} tone={bill.overdue > 0 ? 'warn' : undefined}
-			title={tileTitle('Outstanding', bill.outstanding)}
-			sub="{bill.overdueCount} overdue · {moneyWhole(bill.overdue, bill.currency)}" />
-	{/if}
-	{#if tiles.invoiced && bill}
-		<StatCell label="Invoiced 12m" value={moneyTile(bill.invoiced12m, bill.currency)}
-			title={tileTitle('Invoiced 12m', bill.invoiced12m)}
-			sub="{moneyWhole(bill.paid12m, bill.currency)} paid" />
-	{/if}
+	{#each tileOrder as key (key)}
+		{#if key === 'companies'}
+			<StatCell label="Companies" value={ov.total} href={tileUrl('all')} active={data.filter === 'all'}
+				sub="{ov.linked} connected to Timing, GitHub or Zoho Books" />
+		{:else if key === 'active' && tiles.active}
+			<StatCell label="Active 30d" value={ov.active} href={tileUrl('active')} active={data.filter === 'active'}
+				sub="{fmtHours(ov.hours30d)} tracked · {fmtHours(ov.hours7d)} in 7d" />
+		{:else if key === 'quiet' && tiles.quiet}
+			<StatCell label="Going quiet" value={ov.quiet} href={tileUrl('quiet')} active={data.filter === 'quiet'}
+				tone={ov.quiet > 0 ? 'warn' : undefined} sub="hours in 90d, none in 30d" />
+		{:else if key === 'issues' && tiles.issues}
+			<StatCell label="Open issues" value={ov.issuesOpen} href={tileUrl('issues')} active={data.filter === 'issues'}
+				sub="+{ov.opened30d} opened · {ov.closed30d} closed in 30d" />
+		{:else if key === 'outstanding' && tiles.outstanding && bill}
+			<StatCell label="Outstanding" value={moneyTile(bill.outstanding, bill.currency)} href={tileUrl('overdue')}
+				active={data.filter === 'overdue'} tone={bill.overdue > 0 ? 'warn' : undefined}
+				title={tileTitle('Outstanding', bill.outstanding)}
+				sub="{bill.overdueCount} overdue · {moneyWhole(bill.overdue, bill.currency)}" />
+		{:else if key === 'invoiced' && tiles.invoiced && bill}
+			<StatCell label="Invoiced 12m" value={moneyTile(bill.invoiced12m, bill.currency)}
+				title={tileTitle('Invoiced 12m', bill.invoiced12m)}
+				sub="{moneyWhole(bill.paid12m, bill.currency)} paid" />
+		{/if}
+	{/each}
 </StatGroup>
 
 {#if data.setup}

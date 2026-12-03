@@ -10,7 +10,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { tour, closeTour, startTour } from '$lib/tour.svelte';
-	import { tourStepsFor } from '$lib/tour-steps';
+	import { tourStepsFor, tourWelcomeSentence } from '$lib/tour-steps';
 	import { SETUP_DISMISSED_KEY, tourShouldAutoStart } from '$lib/tour-start';
 	import { DEFAULT_APP_NAME } from '$lib/branding';
 	import { DEFAULT_WORKSPACE_MODE, type WorkspaceMode } from '$lib/workspace-mode';
@@ -42,6 +42,8 @@
 		if (step.id === 'settings' && isAdmin) {
 			return `${step.body} You're an admin — Settings → Users controls who can sign in.`;
 		}
+		// #777: the welcome step names what the current workspace mode puts first.
+		if (step.id === 'welcome') return `${step.body} ${tourWelcomeSentence(mode)}`;
 		return step.body;
 	});
 

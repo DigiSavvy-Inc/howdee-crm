@@ -19,8 +19,9 @@
 
 	let { data, form } = $props();
 
-	const tabHref = (filter: ConvFilter) => listHref({ filter, q: data.q });
-	const ctx = $derived({ filter: data.filter, q: data.q, page: data.page });
+	// #777: list URLs leave out only the workspace mode's default tab, so "All" stays one click away.
+	const tabHref = (filter: ConvFilter) => listHref({ filter, q: data.q, defaultFilter: data.defaultFilter });
+	const ctx = $derived({ filter: data.filter, q: data.q, page: data.page, defaultFilter: data.defaultFilter });
 
 	const from = $derived(data.total === 0 ? 0 : (data.page - 1) * data.per + 1);
 	const to = $derived(Math.min(data.page * data.per, data.total));
@@ -100,7 +101,7 @@
 <div class="pagehead">
 	<h1>Conversations <span class="muted count">{data.counts.all}</span></h1>
 	<form method="GET" class="search" role="search">
-		{#if data.filter !== 'all'}<input type="hidden" name="filter" value={data.filter} />{/if}
+		{#if data.filter !== data.defaultFilter}<input type="hidden" name="filter" value={data.filter} />{/if}
 		<span class="search-icon muted" aria-hidden="true"><Icon name="search" size={16} /></span>
 		<input
 			type="search"

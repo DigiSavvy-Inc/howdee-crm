@@ -2,6 +2,16 @@
 // last-touch helpers. Pure (client- and server-safe); the SQL lives in
 // $lib/server/company-read.ts (filters) and $lib/server/company-overview.ts (the strip).
 
+import {
+	COMPANY_TILE_KEYS,
+	DEFAULT_WORKSPACE_MODE,
+	MODE_CONFIG,
+	orderByKeys,
+	parseWorkspaceMode,
+	type CompanyTileKey,
+	type WorkspaceMode
+} from '$lib/workspace-mode';
+
 export type CompanyFilterKey = 'all' | 'active' | 'quiet' | 'issues' | 'overdue' | 'unlinked';
 export type CompanySortKey = 'name' | 'hours_30d' | 'open_issues' | 'outstanding' | 'last_touch';
 
@@ -51,6 +61,20 @@ export function parseCompanyFilter(raw: string | null | undefined, s: SourceStat
 /** The sort a filter opens with when no `?sort=` is given. */
 export function defaultSortFor(filter: CompanyFilterKey): CompanySortKey {
 	return COMPANY_FILTERS.find((f) => f.key === filter)?.sort ?? 'name';
+}
+
+/**
+ * #777: the sort used when the URL has no `?sort=`. Email: the filter's own default (as before
+ * workspace modes); CRM and Sales: `MODE_CONFIG[mode].companiesSort` (last touch). An explicit
+ * `?sort=` always wins (the loader only calls this when there is none).
+ */
+export function companyDefaultSort(filter: CompanyFilterKey, mode: WorkspaceMode = DEFAULT_WORKSPACE_MODE): CompanySortKey {
+	return MODE_CONFIG[parseWorkspaceMode(mode)].companiesSort ?? defaultSortFor(filter);
+}
+
+/** #777: the overview tile keys in `mode`'s order (Email = the pre-#777 order). Visibility is separate. */
+export function companyTileOrder(mode: WorkspaceMode = DEFAULT_WORKSPACE_MODE): CompanyTileKey[] {
+	return orderByKeys(COMPANY_TILE_KEYS, (k) => k, MODE_CONFIG[parseWorkspaceMode(mode)].companiesTiles);
 }
 
 /** Name A→Z; every number / date most first. */

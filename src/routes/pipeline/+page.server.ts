@@ -4,6 +4,8 @@ import { getDB } from '$lib/server/db';
 import { boardData, ownerOptions } from '$lib/server/pipeline';
 import { runPipelineAction } from '$lib/server/pipeline-form';
 import { parseView, VIEW_COOKIE } from '$lib/pipeline';
+import { loadPipelineSummary } from '$lib/server/pipeline-dashboard';
+import { MODE_CONFIG, modeOfUser } from '$lib/workspace-mode';
 
 export const load: PageServerLoad = async (event) => {
 	const db = getDB(event);
@@ -27,9 +29,18 @@ export const load: PageServerLoad = async (event) => {
 	const owner = ownerRaw === 'none' ? 'none' : Number(ownerRaw) > 0 ? Number(ownerRaw) : null;
 	const q = (sp.get('q') ?? '').trim().slice(0, 100);
 
-	const [board, owners] = await Promise.all([boardData(db, { owner, q }), ownerOptions(db)]);
+	// #777: the summary strip only in a workspace mode that asks for it (Sales); else null and
+	// the page renders exactly as before. Same function as the Sales Dashboard tiles.
+	event.depends?.('app:user');
+	const withSummary = MODE_CONFIG[modeOfUser(event.locals?.user)].pipelineSummary;
+	const [board, owners, summary] = await Promise.all([
+		boardData(db, { owner, q }),
+		ownerOptions(db),
+		withSummary ? loadPipelineSummary(db) : Promise.resolve(null)
+	]);
 	return {
 		board,
+		summary,
 		owners,
 		view,
 		filter: { owner: ownerRaw === 'none' ? 'none' : owner ? String(owner) : '', q },

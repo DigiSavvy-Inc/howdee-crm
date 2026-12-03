@@ -19,7 +19,7 @@
 	const conv = $derived(data.conv);
 	const cstate = $derived(convState(conv));
 	const ctx = $derived({ filter: data.filter, q: data.q });
-	const back = $derived(listHref({ ...ctx, page: data.page }));
+	const back = $derived(listHref({ ...ctx, page: data.page, defaultFilter: data.defaultFilter }));
 	const prevHref = $derived(data.neighbors.prev ? threadHref(data.neighbors.prev.key, ctx) : null);
 	const nextHref = $derived(data.neighbors.next ? threadHref(data.neighbors.next.key, ctx) : null);
 	const gmailUrl = $derived(conv.gmail_thread_id ? gmailThreadUrl(conv.gmail_thread_id) : null);

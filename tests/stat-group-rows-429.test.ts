@@ -26,8 +26,10 @@ describe('#429 StatGroup rows', () => {
 
 	it('the Contacts overview renders all its tiles as cells of one group', () => {
 		expect(overview).toMatch(
-			/<StatGroup[^>]*>\s*\{#each overview\.tiles as t \(t\.key\)\}\s*<StatCell [^>]*\/>\s*\{\/each\}\s*<\/StatGroup>/
+			/<StatGroup[^>]*>\s*\{#each (?:overview\.)?tiles as t \(t\.key\)\}\s*<StatCell [^>]*\/>\s*\{\/each\}\s*<\/StatGroup>/
 		);
+		// #776: `tiles` is the overview's tiles ordered by workspace mode.
+		expect(overview).toMatch(/orderByKeys\(overview\.tiles/);
 	});
 
 	it('defines exclusive 4 / 5 / 6 column bands for 7–8, 9–10 and 11+ cells', () => {

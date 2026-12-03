@@ -118,3 +118,11 @@ export function tourStepsFor(mode: WorkspaceMode, steps: readonly TourStep[] = S
 	let next = 0;
 	return steps.map((s) => (navHrefOf(s) !== null ? ordered[next++] : s));
 }
+
+/**
+ * #777: the welcome step's extra sentence for a workspace mode — what the mode puts first and
+ * where the switch is. Tour.svelte appends it to the welcome body (rendered as text).
+ */
+export function tourWelcomeSentence(mode: WorkspaceMode | null | undefined): string {
+	return MODE_CONFIG[parseWorkspaceMode(mode)].tourWelcome;
+}

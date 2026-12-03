@@ -8,6 +8,8 @@
 	import Modal from '$lib/components/Modal.svelte';
 	import Avatar from '$lib/components/Avatar.svelte';
 	import StagePill from '$lib/components/StagePill.svelte';
+	import StatGroup from '$lib/components/StatGroup.svelte';
+	import StatCell from '$lib/components/StatCell.svelte';
 	import { relTime } from '$lib/reltime';
 	import { formatValue, initials, sortCards, stageColorVar, type ListSort } from '$lib/pipeline';
 
@@ -331,6 +333,18 @@
 	{#if data.isAdmin}<a class="gear" href="/pipeline/stages" title="Edit stages" aria-label="Edit stages"><Icon name="settings" size={20} /></a>{/if}
 	<button type="button" class="add-btn" onclick={openAdd}>+ Add to pipeline</button>
 </div>
+
+<!-- #777: Sales workspace mode — the deal pulse above the board (whole pipeline, not the filter). -->
+{#if data.summary}
+	<StatGroup label="Pipeline summary">
+		<StatCell label="Open deals" value={data.summary.open_count} sub="cards in an open stage" />
+		<StatCell label="Open value" value={formatValue(data.summary.open_value)} sub="total of open cards" />
+		<StatCell label="Won this month" value={data.summary.won_month_count}
+			sub={data.summary.won_month_value ? `${formatValue(data.summary.won_month_value)} won` : 'reached a won stage'} />
+		<StatCell label="Stalled deals" value={data.summary.stalled_count}
+			tone={data.summary.stalled_count > 0 ? 'warn' : undefined} sub="open over 30 days in their stage" />
+	</StatGroup>
+{/if}
 
 <div class="filters">
 	<label class="owner-filter">

@@ -32,6 +32,7 @@
 		toolbar = false,
 		campaignLabel = '',
 		billing = false,
+		sectionOrder = FILTER_SECTIONS.map((s) => s.key),
 		onApply
 	}: {
 		filter: ContactsFilter;
@@ -49,6 +50,8 @@
 		campaignLabel?: string; // #279: the active campaign-segment filter, kept as a checkbox
 		/** #445: the viewer may see billing (`canSeeBilling`) — offers the Billing metric group. */
 		billing?: boolean;
+		/** #776: section keys in display order (the workspace mode's); default = `FILTER_SECTIONS` order. */
+		sectionOrder?: readonly FilterSectionKey[];
 		onApply?: () => void;
 	} = $props();
 
@@ -70,7 +73,7 @@
 	// Section state: active counts per heading; the first section with an active filter starts open.
 	const counts = $derived(sectionActiveCounts(filter, { toolbar }));
 	let openSec = $state<FilterSectionKey | null>(
-		untrack(() => FILTER_SECTIONS.find((s) => sectionActiveCounts(filter, { toolbar })[s.key] > 0)?.key ?? null)
+		untrack(() => sectionOrder.find((k) => sectionActiveCounts(filter, { toolbar })[k] > 0) ?? null)
 	);
 	function toggleSec(key: FilterSectionKey) {
 		openSec = openSec === key ? null : key;
@@ -191,6 +194,7 @@
 		{#if noMatches}<p class="muted no-match">No filter matches “{find}”.</p>{/if}
 
 		<div class="secs">
+			{#snippet sec_people()}
 			<!-- People -->
 			<section class="sec" hidden={!secShown('people')}>
 				{@render head('people', 'People')}
@@ -290,7 +294,9 @@
 					</label>
 				</div>
 			</section>
+			{/snippet}
 
+			{#snippet sec_engagement()}
 			<!-- Engagement -->
 			<section class="sec" hidden={!secShown('engagement')}>
 				{@render head('engagement', 'Engagement')}
@@ -354,7 +360,9 @@
 					</label>
 				</div>
 			</section>
+			{/snippet}
 
+			{#snippet sec_deliverability()}
 			<!-- Deliverability -->
 			<section class="sec" hidden={!secShown('deliverability')}>
 				{@render head('deliverability', 'Deliverability')}
@@ -400,7 +408,9 @@
 					{/if}
 				</div>
 			</section>
+			{/snippet}
 
+			{#snippet sec_website()}
 			<!-- Website -->
 			<section class="sec" hidden={!secShown('website')}>
 				{@render head('website', 'Website')}
@@ -423,7 +433,9 @@
 					</label>
 				</div>
 			</section>
+			{/snippet}
 
+			{#snippet sec_pipeline()}
 			<!-- Pipeline and company data -->
 			<section class="sec" hidden={!secShown('pipeline')}>
 				{@render head('pipeline', 'Pipeline and company data')}
@@ -463,6 +475,15 @@
 					</div>
 				</div>
 			</section>
+			{/snippet}
+			<!-- #776: sections in the workspace mode's order (Email = as before). -->
+			{#each sectionOrder as key (key)}
+				{#if key === 'people'}{@render sec_people()}
+				{:else if key === 'engagement'}{@render sec_engagement()}
+				{:else if key === 'deliverability'}{@render sec_deliverability()}
+				{:else if key === 'website'}{@render sec_website()}
+				{:else if key === 'pipeline'}{@render sec_pipeline()}{/if}
+			{/each}
 		</div>
 
 		<div class="filter-actions">

@@ -71,7 +71,10 @@ Universal module `src/lib/workspace-mode.ts`:
   `withWorkspaceModeAttr(html, mode)`.
 - `PRIMARY_NAV_HREFS`: the primary nav in its pre-#774 order (= Email).
 - `MODE_CONFIG[mode]`: `label`, `icon`, `summary`, `navOrder` (list of hrefs), `mainAction`
-  (`{ label, href }`), and the per-screen orders that later issues add.
+  (`{ label, href }`), and the per-screen defaults: `pipelineSummary`, `companiesSort`,
+  `companiesTiles`, `conversationsFilter`, `searchGroups`, `tourWelcome` (#777).
+- `modeOfUser(user)`: a session user's mode (no user / missing column → Email). Page loads that
+  read it call `event.depends('app:user')`, so switching modes re-runs them.
 - `orderByKeys(items, keyOf, order)` and `navForMode(items, mode)`: order items by a mode's key
   list; an item whose key isn't listed keeps its relative place after the listed ones, so nothing
   is ever dropped.
@@ -86,31 +89,171 @@ The synthetic API user (`src/lib/server/mcp/tools.ts`) is `email`.
 
 ## Screens
 
-Placeholders, filled in by later issues. Until then every screen is the same in every mode.
+Filled in issue by issue. A screen still marked "To be specified" is the same in every mode.
 
 ### Dashboard
 
-To be specified.
+Issue #775. `MODE_CONFIG[mode].dashboard` = `{ actions, tiles, layout }`; `src/routes/+page.svelte`
+renders all three from those lists, with one Svelte snippet per tile and per card (no markup per
+mode). The alert banners at the top come first, unchanged, in every mode. Nothing is removed in any
+mode.
+
+**Header buttons** (`DASHBOARD_ACTIONS`): the mode's main action first, the only primary-styled
+button; the rest keep their order.
+
+| Email | CRM | Sales |
+|---|---|---|
+| Start a campaign, Add contacts, New automation | Add contacts, Start a campaign, New automation, Add to pipeline | Add to pipeline, Start a campaign, Add contacts, New automation |
+
+**Overview tiles** (`DASHBOARD_TILES`):
+
+- Email: Subscribers, Sent 7d, Opens 7d, Awaiting reply, Automations active, Pipeline, Going quiet
+  (when present) — as before.
+- CRM: Subscribers, Awaiting reply, Going quiet (when present), Pipeline, Automations active, Sent 7d,
+  Opens 7d.
+- Sales: Open deals, Open value, Won this month, Stalled deals, Awaiting reply, Going quiet (when
+  present), Subscribers, Sent 7d, Opens 7d, Automations active. The first three split the Pipeline
+  tile; they and **Stalled deals** come from `loadPipelineSummary` (see "One pipeline summary"
+  below), the same numbers as the Pipeline page's strip. Stalled deals = cards in an open stage
+  whose contact is not archived and whose `entered_stage_at` is more than 30 days old
+  (`STALLED_DAYS`); it links to `/pipeline`.
+
+**Sections** (`layout`, a list of blocks: `row` = cards in auto-fit columns, `grid` = full-width
+cards, then the main column beside a side column, one column at 900px and below):
+
+- Email: row (Engagement tiers, When people engage, Going cold this month); grid (Last campaign;
+  Activity | Accounts to look at, Deliverability this week, Recent campaigns, Upcoming, Recent
+  unsubscribes) — as before.
+- CRM: grid (Activity | Accounts to look at, Recent unsubscribes); row (Going cold this month,
+  Engagement tiers, When people engage); row (Last campaign, Deliverability this week, Recent
+  campaigns, Upcoming).
+- Sales: row (**Pipeline by stage**, **Deals needing attention**, Accounts to look at); grid
+  (Activity | Going cold this month); row (Last campaign, Recent campaigns, Upcoming, Deliverability
+  this week, Engagement tiers, When people engage, Recent unsubscribes).
+
+Sales-only cards (`src/lib/server/pipeline-dashboard.ts`, read-only, loaded only in Sales mode by
+`salesDashboardFor`):
+
+- **Pipeline by stage**: each open stage in board order with its colour dot (StagePill), card count,
+  total value and a bar proportional to the count; links to `/pipeline`.
+- **Deals needing attention**: up to 5 open cards longest in their stage: contact name (to the
+  contact's Pipeline card), stage pill, value, days in stage.
+
+Both, and the Sales tiles, leave out cards whose contact is archived (`contacts.archived_at`);
+the two cards and the open / stalled numbers count open stages only. The single Pipeline tile of
+Email and CRM mode still uses `loadPipelineTile`, which counts every card, as before.
+
+**One pipeline summary** (#777): `loadPipelineSummary(db, now)` in
+`src/lib/server/pipeline-dashboard.ts` is the only place Open deals, Open value, Won this month
+and Stalled deals are computed. Active contacts only; open = stages of kind `open`; Won this month
+= cards sitting in a `won` stage whose `entered_stage_at` is on or after the first of the current
+UTC month (the `loadPipelineTile` rule, with the month taken from `now`); Stalled = open-stage
+cards whose `entered_stage_at` is more than 30 days before `now` (UTC). The Sales Dashboard tiles
+(`salesDashboardFor` → `summary`) and the Pipeline page's strip both call it, so they always agree.
+
+The page's load calls `depends('app:user')`, so switching the mode re-runs it and the page
+re-orders without a reload.
 
 ### Contacts
 
-To be specified.
+Issue #776. `/contacts` (`src/routes/contacts/+page.svelte`). Key lists in `MODE_CONFIG[mode]`:
+`contactColumns`, `contactsTiles`, `contactFilterSections`.
+
+- **Default columns** (when the person hasn't picked their own in that mode; Email is always
+  shown, and the table keeps its column order):
+
+  | Email | CRM | Sales |
+  |---|---|---|
+  | Name, Company, Status, Source, Added | Name, Company, Tier, Status, Added | Name, Company, Stage, Score, Tier |
+
+- **Saved choice per mode:** `contactColumnsStorageKey(mode)` — Email keeps `contacts.columns`;
+  CRM `contacts.columns.crm`, Sales `contacts.columns.sales`. Switching mode loads that mode's
+  choice (or its defaults) and never writes another mode's key. (`contacts.columns.score`, which
+  score the Score column shows, is shared by all modes.) The loader already returns the Stage and
+  Score values for the visible rows whatever is shown, so no loader change was needed.
+- **Overview tiles** (`ContactsOverview`, ordered client-side with `orderByKeys`; a tile that is
+  hidden today stays hidden):
+  - Email: as before (Contacts, Subscribed, New in period, Unsubscribed in period, Never opened,
+    Going cold, Awaiting our reply, In pipeline, Hot no pipeline card).
+  - CRM: Contacts, Subscribed, New in period, Awaiting our reply, Going cold, Never opened,
+    Unsubscribed in period, In pipeline, Hot no pipeline card.
+  - Sales: Contacts, In pipeline, Hot no pipeline card, Awaiting our reply, Going cold,
+    Subscribed, New in period, Never opened, Unsubscribed in period.
+  - The Contacts (total) tile stays first in every mode.
+- **Filters panel sections** (`ContactFilters` prop `sectionOrder`; each section is a snippet
+  rendered in that order, so keyboard order follows; the first section with an active filter in
+  that order starts open):
+  - Email: People, Engagement, Deliverability, Website, Pipeline and company data (as before).
+  - CRM: People, Pipeline and company data, Engagement, Website, Deliverability.
+  - Sales: Pipeline and company data, Engagement, People, Website, Deliverability.
+  - `/lists/[id]` (dynamic segment members) doesn't pass it and keeps the Email order.
 
 ### Contact page
 
-To be specified.
+Issue #776. `/contacts/[id]`: every card below the header is a snippet, rendered from
+`MODE_CONFIG[mode].contactCards`. No card's markup, data, actions, anchors or ids changed, and
+cards that are conditional stay conditional. Keys: `company`, `details` (the Edit details form,
+shown only while editing), `groups` (memberships and tags), `fields` (Custom fields), `summary`
+(Email summary), `automations`, `pipeline`, `unsubscribed`, `engagement`, `scores`, `ratings`,
+`forms`, `site` (Site activity), `activity`, `conversations`.
+
+- Email: as before — Company, (Edit details), memberships and tags, Custom fields, Email summary,
+  Automations, Pipeline, Unsubscribed, Engagement, Scores, Ratings, Forms, Site activity,
+  Activity, Conversations.
+- CRM: (Edit details), Company, memberships and tags, Custom fields, Conversations, Activity,
+  Pipeline, Engagement, Scores, Ratings, Forms, Email summary, Automations, Site activity,
+  Unsubscribed.
+- Sales: (Edit details), Pipeline, Company, Conversations, Scores, Engagement, Activity, Site
+  activity, memberships and tags, Custom fields, Forms, Ratings, Email summary, Automations,
+  Unsubscribed.
+- **Header:** the same buttons in every mode. In Sales, when the contact isn't on the board (and
+  a stage exists), **Add to pipeline** appears in the header as the primary-styled button: it
+  posts the page's existing `?/pipelineAdd` with the first open stage (else the first stage).
+  "Email this person" stays, secondary, after it. Email and CRM headers are unchanged.
 
 ### Companies
 
-To be specified.
+#777. The companies list (`/companies`):
+
+- **Default sort** when the URL has no `sort`: Email = the filter's own default (as before: Name
+  for All); CRM and Sales = `last_touch` (`MODE_CONFIG[mode].companiesSort`, read through
+  `companyDefaultSort(filter, mode)` in `$lib/company-overview.ts`). An explicit `?sort=` always
+  wins; the page's links leave `sort` out only when it equals that default, so a picked sort stays
+  in the URL.
+- **Overview tile order** (`companiesTiles`, `companyTileOrder(mode)`): Email = Companies, Active
+  30d, Going quiet, Open issues, Outstanding, Invoiced 12m (as before); CRM = Companies, Active 30d,
+  Going quiet, then the rest; Sales = Going quiet, Active 30d, Companies, then the rest. Which tiles
+  show is unchanged (Timing / GitHub sources, billing access).
+
+The company page is the same in every mode.
 
 ### Pipeline
 
-To be specified.
+#777. In Sales mode (`MODE_CONFIG.sales.pipelineSummary`) a summary strip sits above the board:
+Open deals, Open value, Won this month and Stalled deals (open cards whose `entered_stage_at` is
+more than 30 days ago), the same numbers as the Sales Dashboard tiles. Loader: `loadPipelineSummary`
+in `src/lib/server/pipeline-dashboard.ts` (see Dashboard → "One pipeline summary"; contacts that are
+archived are left out); it covers the whole pipeline, not the owner / search filter. Other modes:
+no strip, nothing extra is read.
 
 ### Conversations
 
-To be specified.
+#777. The tab when the URL has no `filter` (`conversationsFilter`): Email = All (as before); CRM
+and Sales = Awaiting my reply. The tab is marked as the current one (`aria-current`) like any
+other, and All stays the first tab: list links leave out only the mode's default tab
+(`listQuery` with `defaultFilter`), so in CRM / Sales "All" is `?filter=all`. Thread pages read a
+missing filter as All (thread links always spell out a non-All tab); their back link uses the
+mode's default the same way.
+
+### Search palette
+
+#777. Result group order (`searchGroups`, `searchGroupsFor(mode)` in `$lib/site-search.ts`): Email
+and CRM = Contacts, Companies, Campaigns, Automations (Email unchanged); Sales = Contacts,
+Companies, Automations, Campaigns. The layout passes the current mode to `SearchPalette`.
+
+### Not changed by any mode
+
+Campaigns, Automations, Deliverability, Reports, Creative and the company page.
 
 ### Tour
 
@@ -120,7 +263,14 @@ Conversations, Deliverability) visit the nav items in the current mode's nav ord
 the tour is exactly the tour from before workspace modes (its order is unchanged, Contacts before
 Campaigns), so Email mode equals today.
 
+#777: the welcome step adds one sentence per mode (`MODE_CONFIG[mode].tourWelcome`, via
+`tourWelcomeSentence(mode)`, appended by `Tour.svelte` as text) naming what the mode puts first and
+saying the switch is at the upper right. This sentence also shows in Email mode; it is the one
+place Email differs from before (the issue asks for a sentence per mode).
+
 ### Help
 
-Help → **Workspace modes** explains the three modes and the switch. Later issues add what each
-screen emphasises.
+Help → **Workspace modes** explains the three modes and the switch, plus (#775) that the Dashboard
+follows the mode (details in Help → Dashboard), (#776) what changes on
+Contacts and the contact page, and (#777) what each mode puts first on Pipeline, Companies,
+Conversations, search and the tour.

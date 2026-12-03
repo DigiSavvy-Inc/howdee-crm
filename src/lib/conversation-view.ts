@@ -73,12 +73,18 @@ export const STATE_LABEL: Record<ConvState, string> = {
 	sent: 'Sent'
 };
 
-/** List context carried from the list into a thread (and back): filter, search, page. */
-export type ListCtx = { filter?: ConvFilter; q?: string; page?: number };
+/**
+ * List context carried from the list into a thread (and back): filter, search, page.
+ * `defaultFilter` (#777) = the tab the list opens on without `?filter=` in the viewer's workspace
+ * mode ('all' in Email, 'awaiting' in CRM / Sales): a list URL leaves out only that filter, so
+ * "All" stays reachable as `?filter=all`. Thread URLs ignore it (the thread page reads a missing
+ * filter as 'all').
+ */
+export type ListCtx = { filter?: ConvFilter; q?: string; page?: number; defaultFilter?: ConvFilter };
 
 export function listQuery(ctx: ListCtx): string {
 	const p = new URLSearchParams();
-	if (ctx.filter && ctx.filter !== 'all') p.set('filter', ctx.filter);
+	if (ctx.filter && ctx.filter !== (ctx.defaultFilter ?? 'all')) p.set('filter', ctx.filter);
 	if (ctx.q) p.set('q', ctx.q);
 	if (ctx.page && ctx.page > 1) p.set('page', String(ctx.page));
 	const s = p.toString();
@@ -90,7 +96,13 @@ export function listHref(ctx: ListCtx): string {
 }
 
 export function threadHref(key: string, ctx: ListCtx = {}): string {
-	return `/conversations/${encodeURIComponent(key)}${listQuery(ctx)}`;
+	return `/conversations/${encodeURIComponent(key)}${listQuery({ ...ctx, defaultFilter: undefined })}`;
+}
+
+/** #777: `?filter=` → the tab; none (or unknown) → the workspace mode's default tab. */
+export function convFilterFor(raw: string | null, defaultFilter: ConvFilter): ConvFilter {
+	const keys: ConvFilter[] = ['all', 'awaiting', 'replied', 'sent', 'gmail', 'archived'];
+	return keys.includes(raw as ConvFilter) ? (raw as ConvFilter) : defaultFilter;
 }
 
 /** Long threads show only the newest few; older ones sit behind "Show N earlier messages". */

@@ -3,6 +3,7 @@
 
 import { isMacPlatform, keyLabel } from '$lib/shortcuts';
 import { isLocalPath } from '$lib/local-path';
+import { MODE_CONFIG, orderByKeys, parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
 
 /** A group's `total` stops at this many; the UI then shows "100+". */
 export const SEARCH_TOTAL_CAP = 100;
@@ -18,6 +19,11 @@ export const SEARCH_GROUPS: { key: SearchGroupKey; label: string; noun: string; 
 	{ key: 'campaigns', label: 'Campaigns', noun: 'campaigns', listHref: '/campaigns' },
 	{ key: 'automations', label: 'Automations', noun: 'automations', listHref: '/automations' }
 ];
+
+/** #777: the result groups in a workspace mode's order (Email = SEARCH_GROUPS as is). */
+export function searchGroupsFor(mode: WorkspaceMode | null | undefined): typeof SEARCH_GROUPS {
+	return orderByKeys(SEARCH_GROUPS, (g) => g.key, MODE_CONFIG[parseWorkspaceMode(mode)].searchGroups);
+}
 
 export type ContactHit = { id: number; title: string; email: string; company: string | null; tier: string; href: string };
 export type CompanyHit = { id: number; title: string; domain: string | null; contact_count: number; href: string };

@@ -3,6 +3,7 @@ import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { conversationByKey, conversationNeighbors, isArchived, parseConvFilter } from '$lib/server/conversations';
 import { threadArchiveState } from '$lib/server/conversation-state';
+import { MODE_CONFIG, modeOfUser } from '$lib/workspace-mode';
 
 const PER = 25; // the list page's page size — the back link lands on this thread's page
 
@@ -30,5 +31,9 @@ export const load: PageServerLoad = async (event) => {
 	// delete action in /conversations re-checks the role server-side and 403s members.
 	const isAdmin = event.locals?.user?.role === 'admin';
 
-	return { conv, filter, q, page, neighbors, archived, isAdmin };
+	// #777: the list's default tab in this workspace mode, so the back link can leave it out
+	// (and spell out ?filter=all when the mode opens on Awaiting my reply).
+	const defaultFilter = MODE_CONFIG[modeOfUser(event.locals?.user)].conversationsFilter;
+
+	return { conv, filter, defaultFilter, q, page, neighbors, archived, isAdmin };
 };

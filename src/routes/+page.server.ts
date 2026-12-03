@@ -16,6 +16,8 @@ import { heldSubmissionSummary } from '$lib/server/forms';
 import { BAND_MOVE_DAYS, scoresOverview } from '$lib/server/scoring/reports';
 import { localRequiredAttention } from '$lib/server/setup-checks';
 import { autoEnroll, enrollContactsInAutomation, listActiveAutomations } from '$lib/server/automations';
+import { salesDashboardFor } from '$lib/server/pipeline-dashboard';
+import { parseWorkspaceMode } from '$lib/workspace-mode';
 
 // The send log + campaign tiles moved to /campaigns (#132); the dashboard revamp is a
 // follow-up under #131.
@@ -27,6 +29,10 @@ export const load: PageServerLoad = async (event) => {
 	const feed = parseFeedFilter(event.url.searchParams.get('feed'));
 	const feedSize = await getFeedSize(db);
 	const tz = await getTimezone(db);
+	// #775: the signed-in user's workspace mode orders the page; Sales adds its own reads.
+	// The mode switch invalidates `app:user`, so this load re-runs and the page re-orders.
+	event.depends?.('app:user');
+	const mode = parseWorkspaceMode(event.locals?.user?.workspaceMode);
 	const [tiles, activity, recent, upcoming, unsubscribes, engagement, goingQuiet, trend, heatmap, cold, segments, automations, pipeline, alerts, digest, last, scores, stuck] = await Promise.all([
 		loadTiles(db),
 		recentActivity(db, { limit: feedSize, types: feedTypes(feed) }),
@@ -52,6 +58,8 @@ export const load: PageServerLoad = async (event) => {
 		scoresOverview(db), // #468
 		stuckSends(db) // #536
 	]);
+	// #775: Pipeline by stage, Deals needing attention, Stalled deals — read in Sales mode only.
+	const sales = await salesDashboardFor(db, mode, new Date());
 
 	// Automation health (#26). The heartbeat crons every minute (#92); a tick older than ~10
 	// intervals (or never, with active automations) means the heartbeat is down. Overdue =
@@ -88,6 +96,8 @@ export const load: PageServerLoad = async (event) => {
 			: 0;
 
 	return {
+		mode,
+		sales,
 		tiles,
 		pipeline,
 		activity,

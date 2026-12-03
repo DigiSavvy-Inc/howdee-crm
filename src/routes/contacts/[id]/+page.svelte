@@ -21,6 +21,7 @@
 	import { completedReasonText, timelineText } from '$lib/automation-flow';
 	import SubscriptionControl from '$lib/components/SubscriptionControl.svelte';
 	import { NO_VALUE, YES_VALUE, displayValue, labelFromKey, type FieldOption } from '$lib/custom-fields';
+	import { MODE_CONFIG, parseWorkspaceMode } from '$lib/workspace-mode';
 	let { data, form } = $props();
 	// Engagement card (#114).
 	const eng = $derived(data.engagement);
@@ -86,6 +87,14 @@
 	// History wording (incl. a stage deletion's from = to "Moved to …" row) is shared with the
 	// Activity timeline and the dashboard feed (#207) — see $lib/pipeline.
 	const pipelineEnhance = () => async ({ update }: { update: (o?: { reset?: boolean }) => Promise<void> }) => update({ reset: false });
+
+	// #776: the workspace mode orders the cards below the header (Email = as before) and, in
+	// Sales, puts "Add to pipeline" in the header (first open stage, the card's own action).
+	const mode = $derived(parseWorkspaceMode(data.user?.workspaceMode));
+	const cardOrder = $derived(MODE_CONFIG[mode].contactCards);
+	const headAddStage = $derived(
+		mode === 'sales' && !pc ? (data.pipelineStages.find((s) => s.kind === 'open') ?? data.pipelineStages[0] ?? null) : null
+	);
 </script>
 
 <svelte:head><title>{c.email}</title></svelte:head>
@@ -125,7 +134,14 @@
 				confirmError={form?.confirmError ?? null}
 				confirmOk={form?.confirmOk ?? null}
 			/>
-			<a class="email-btn" href="/compose?to={encodeURIComponent(c.email)}&direct=1">Email this person</a>
+			{#if headAddStage}
+				<!-- #776 Sales: not on the board yet → the primary header action (same action as the Pipeline card). -->
+				<form method="POST" action="?/pipelineAdd" use:enhance={pipelineEnhance} class="head-pipeline">
+					<input type="hidden" name="stage_id" value={headAddStage.id} />
+					<button type="submit" title="Add to the pipeline in {headAddStage.name}">Add to pipeline</button>
+				</form>
+			{/if}
+			<a class="email-btn" class:after-primary={!!headAddStage} href="/compose?to={encodeURIComponent(c.email)}&direct=1">Email this person</a>
 			<button class="secondary edit-btn" onclick={() => (editingDetails = !editingDetails)}>
 				{editingDetails ? 'Close' : 'Edit'}
 			</button>
@@ -162,6 +178,8 @@
 	</div>
 </div>
 
+<!-- #776: the cards below the header, in the workspace mode's order (MODE_CONFIG[mode].contactCards; Email = as before). -->
+{#snippet card_company()}
 {#if data.companyCard}
 	<!-- Company card (#168): hidden when the contact has no linked company. -->
 	<section class="card company-card">
@@ -174,7 +192,9 @@
 		{/if}
 	</section>
 {/if}
+{/snippet}
 
+{#snippet card_details()}
 {#if editingDetails}
 	<form
 		method="POST"
@@ -202,7 +222,9 @@
 		</div>
 	</form>
 {/if}
+{/snippet}
 
+{#snippet card_groups()}
 {#if data.memberships.length > 0}
 	<p class="chips">
 		{#each data.memberships as m (m.id)}
@@ -231,7 +253,9 @@
 	</form>
 </div>
 {#if form?.tagError}<p class="tag-error">{form.tagError}</p>{/if}
+{/snippet}
 
+{#snippet card_fields()}
 <section class="card formdata">
 	<h2>Custom fields</h2>
 	{#if data.formData.length === 0 && data.definedFields.length === 0}
@@ -354,31 +378,17 @@
 	{/if}
 	{#if form?.fieldError}<p class="fd-error">{form.fieldError}</p>{/if}
 </section>
-
-<!-- #619: the value input for a defined field's type. `required` on the add row: an empty pick adds nothing. -->
-{#snippet typedInput(f: FieldOption, value: string, id: string, required: boolean)}
-	{#if f.type === 'yes_no'}
-		<select {id} class="fd-input" name="field_value" value={value === YES_VALUE || value === NO_VALUE ? value : ''} {required}>
-			<option value="">—</option><option value={YES_VALUE}>Yes</option><option value={NO_VALUE}>No</option>
-		</select>
-	{:else if f.type === 'choice'}
-		<select {id} class="fd-input" name="field_value" {value} {required}>
-			<option value="">—</option>
-			{#each f.options as o (o)}<option value={o}>{o}</option>{/each}
-			{#if value && !f.options.includes(value)}<option {value}>{value}</option>{/if}
-		</select>
-	{:else}
-		<!-- svelte-ignore a11y_autofocus -->
-		<input {id} class="fd-input" name="field_value" {value} {required} autofocus={!required} type={f.type === 'number' ? 'number' : f.type === 'date' ? 'date' : 'text'} step={f.type === 'number' ? 'any' : undefined} />
-	{/if}
 {/snippet}
 
+{#snippet card_summary()}
 <StatGroup label="Email summary">
 	<StatCell label="Emails sent" value={data.summary.sent} />
 	<StatCell label="Opened" value={data.summary.opened} sub="{pct(data.summary.opened, data.summary.sent)} of sent" />
 	<StatCell label="Clicked" value={data.summary.clicked} sub="{pct(data.summary.clicked, data.summary.sent)} of sent" />
 </StatGroup>
+{/snippet}
 
+{#snippet card_automations()}
 <section class="card automations">
 	<h2>Automations</h2>
 
@@ -513,7 +523,9 @@
 		<p class="muted">Not in any automation yet.</p>
 	{/if}
 </section>
+{/snippet}
 
+{#snippet card_pipeline()}
 <!-- #714: a suggestion's "Open deal" links to #pipeline. -->
 <section class="card pipeline" id="pipeline">
 	<h2>Pipeline</h2>
@@ -569,7 +581,9 @@
 	{/if}
 	<p class="pl-link"><a href="/pipeline">Open the pipeline →</a></p>
 </section>
+{/snippet}
 
+{#snippet card_unsubscribed()}
 {#if data.unsubs.length > 0}
 	<section class="card danger-soft unsub">
 		<h2>Unsubscribed</h2>
@@ -582,7 +596,9 @@
 		{/each}
 	</section>
 {/if}
+{/snippet}
 
+{#snippet card_engagement()}
 <section class="card engagement">
 	<!-- Engagement (#114): the contact_engagement rollup (#113) + 12 months of opens/clicks. -->
 	<div class="eng-head">
@@ -661,14 +677,23 @@
 		<p class="muted eng-note">Updating — the profile refreshes on the next heartbeat ticks.</p>
 	{/if}
 </section>
+{/snippet}
 
+{#snippet card_scores()}
 <!-- Scores (#466): custom scores from Settings → Scoring. -->
 <ScoresCard scores={data.scores} isAdmin={data.isAdmin} {form} />
+{/snippet}
 
+{#snippet card_ratings()}
 <!-- Ratings (#589): what they rated us through a form's Rating question; hidden when none. -->
 {#if data.ratings.length}<RatingsCard ratings={data.ratings} />{/if}
-{#if data.formSubmissions.length}<FormsCard submissions={data.formSubmissions} email={data.contact.email} />{/if}
+{/snippet}
 
+{#snippet card_forms()}
+{#if data.formSubmissions.length}<FormsCard submissions={data.formSubmissions} email={data.contact.email} />{/if}
+{/snippet}
+
+{#snippet card_site()}
 <section class="card site-activity">
 	<!-- Site activity (#153): from site_events; only known contacts are ever tracked. -->
 	<div class="sa-head">
@@ -708,7 +733,9 @@
 		<p class="muted sa-note">No site visits recorded yet.</p>
 	{/if}
 </section>
+{/snippet}
 
+{#snippet card_activity()}
 {#if data.activity.length > 0}
 	<section class="card activity">
 		<h2>Activity</h2>
@@ -728,7 +755,9 @@
 		</ul>
 	</section>
 {/if}
+{/snippet}
 
+{#snippet card_conversations()}
 <section class="card">
 	<h2>Conversations</h2>
 	{#if data.conversations.length === 0}
@@ -755,6 +784,44 @@
 		{/if}
 	{/if}
 </section>
+{/snippet}
+
+<!-- #619: the value input for a defined field's type. `required` on the add row: an empty pick adds nothing. -->
+{#snippet typedInput(f: FieldOption, value: string, id: string, required: boolean)}
+	{#if f.type === 'yes_no'}
+		<select {id} class="fd-input" name="field_value" value={value === YES_VALUE || value === NO_VALUE ? value : ''} {required}>
+			<option value="">—</option><option value={YES_VALUE}>Yes</option><option value={NO_VALUE}>No</option>
+		</select>
+	{:else if f.type === 'choice'}
+		<select {id} class="fd-input" name="field_value" {value} {required}>
+			<option value="">—</option>
+			{#each f.options as o (o)}<option value={o}>{o}</option>{/each}
+			{#if value && !f.options.includes(value)}<option {value}>{value}</option>{/if}
+		</select>
+	{:else}
+		<!-- svelte-ignore a11y_autofocus -->
+		<input {id} class="fd-input" name="field_value" {value} {required} autofocus={!required} type={f.type === 'number' ? 'number' : f.type === 'date' ? 'date' : 'text'} step={f.type === 'number' ? 'any' : undefined} />
+	{/if}
+{/snippet}
+
+{#each cardOrder as key (key)}
+	{#if key === 'company'}{@render card_company()}
+	{:else if key === 'details'}{@render card_details()}
+	{:else if key === 'groups'}{@render card_groups()}
+	{:else if key === 'fields'}{@render card_fields()}
+	{:else if key === 'summary'}{@render card_summary()}
+	{:else if key === 'automations'}{@render card_automations()}
+	{:else if key === 'pipeline'}{@render card_pipeline()}
+	{:else if key === 'unsubscribed'}{@render card_unsubscribed()}
+	{:else if key === 'engagement'}{@render card_engagement()}
+	{:else if key === 'scores'}{@render card_scores()}
+	{:else if key === 'ratings'}{@render card_ratings()}
+	{:else if key === 'forms'}{@render card_forms()}
+	{:else if key === 'site'}{@render card_site()}
+	{:else if key === 'activity'}{@render card_activity()}
+	{:else if key === 'conversations'}{@render card_conversations()}
+	{/if}
+{/each}
 
 <style>
 	.contact-header { display: flex; gap: var(--space-m); align-items: flex-start; }
@@ -781,11 +848,15 @@
 		white-space: nowrap;
 	}
 	.email-btn:hover { text-decoration: none; background: color-mix(in srgb, var(--accent) 10%, transparent); }
+	/* #776 Sales: "Add to pipeline" takes the right-aligned spot; Email this person follows it. */
+	.head-pipeline { margin: 0 0 0 auto; display: inline-flex; }
+	.head-pipeline button { padding: var(--space-xs) var(--space-m); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); white-space: nowrap; }
+	.email-btn.after-primary { margin-left: 0; }
 	.edit-btn { padding: var(--space-xs) var(--space-m); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	@media (max-width: 640px) {
 		.head { flex-wrap: wrap; gap: var(--space-s); }
 		h1 { flex: 1 1 100%; }
-		.email-btn { margin-left: 0; }
+		.email-btn, .head-pipeline { margin-left: 0; }
 		.email-btn, .edit-btn { padding: var(--space-xxs) var(--space-s); }
 	}
 	.company-card { margin-bottom: var(--space-l); }

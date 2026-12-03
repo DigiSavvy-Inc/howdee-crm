@@ -12,6 +12,7 @@
 	import { TIERS, type TierName } from '$lib/engagement-view';
 	import {
 		SEARCH_GROUPS,
+		searchGroupsFor,
 		highlightParts,
 		looksLikeEmail,
 		loadRecent,
@@ -23,8 +24,15 @@
 		type SearchGroupKey,
 		type SearchResponse
 	} from '$lib/site-search';
+	import { DEFAULT_WORKSPACE_MODE, type WorkspaceMode } from '$lib/workspace-mode';
 
-	let { open = $bindable(false), isAdmin = false }: { open?: boolean; isAdmin?: boolean } = $props();
+	let {
+		open = $bindable(false),
+		isAdmin = false,
+		mode = DEFAULT_WORKSPACE_MODE
+	}: { open?: boolean; isAdmin?: boolean; mode?: WorkspaceMode } = $props();
+	// #777: result groups in the workspace mode's order (Email = as before).
+	const orderedGroups = $derived(searchGroupsFor(mode));
 
 	const DEBOUNCE_MS = 150;
 
@@ -72,7 +80,7 @@
 			return out;
 		}
 		if (!results || results.q !== trimmed) return out;
-		for (const g of SEARCH_GROUPS) {
+		for (const g of orderedGroups) {
 			const res = results[g.key];
 			if (!res.items.length) continue;
 			const options: Option[] = [];

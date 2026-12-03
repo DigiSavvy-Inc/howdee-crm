@@ -29,6 +29,9 @@ export function formatValue(v: number | null | undefined): string {
 	return '$' + v.toLocaleString('en-US');
 }
 
+/** #775: an open deal in its stage longer than this many days counts as stalled (Sales Dashboard). */
+export const STALLED_DAYS = 30;
+
 /** Whole days between a UTC 'YYYY-MM-DD HH:MM:SS' timestamp and now (never negative). */
 export function daysSince(ts: string | null | undefined, now: Date = new Date()): number {
 	if (!ts) return 0;

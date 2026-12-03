@@ -17,6 +17,8 @@
 	import ContactsOverview from '$lib/components/ContactsOverview.svelte';
 	import GroupPicker from '$lib/components/GroupPicker.svelte';
 	import { chipOverrides } from '$lib/contact-filter-chips';
+	import { untrack } from 'svelte';
+	import { MODE_CONFIG, contactColumnsStorageKey, parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
 
 	let { data, form } = $props();
 
@@ -31,24 +33,33 @@
 		{ key: 'stage', label: 'Stage' }, // #207 — optional: off until picked
 		{ key: 'score', label: 'Score' } // #467 — optional: one named score, picked below
 	] as const;
-	const OPTIONAL_COLS: string[] = ['tier', 'stage', 'score'];
-	const DEFAULT_COLS: string[] = ALL_COLUMNS.filter((c) => !OPTIONAL_COLS.includes(c.key)).map((c) => c.key);
-	const COLS_LS_KEY = 'contacts.columns';
-	function loadCols(): string[] {
-		if (!browser) return DEFAULT_COLS;
+	// #776: the workspace mode picks the default columns and where the choice is saved
+	// (Email: `contacts.columns` as before; CRM / Sales: `contacts.columns.<mode>`).
+	const mode = $derived(parseWorkspaceMode(data.user?.workspaceMode));
+	function loadCols(m: WorkspaceMode): string[] {
+		const defaults = [...MODE_CONFIG[m].contactColumns];
+		if (!browser) return defaults;
 		try {
-			const saved = JSON.parse(localStorage.getItem(COLS_LS_KEY) ?? 'null');
+			const saved = JSON.parse(localStorage.getItem(contactColumnsStorageKey(m)) ?? 'null');
 			if (Array.isArray(saved)) return saved.filter((k) => ALL_COLUMNS.some((c) => c.key === k));
 		} catch {
 			/* fall through to default */
 		}
-		return DEFAULT_COLS;
+		return defaults;
 	}
-	let visibleCols = $state(loadCols());
+	let visibleCols = $state(untrack(() => loadCols(mode)));
+	// Switching mode loads that mode's columns; it never writes another mode's saved choice.
+	let colsMode = untrack(() => mode);
+	$effect(() => {
+		const m = mode;
+		if (m === colsMode) return;
+		colsMode = m;
+		visibleCols = loadCols(m);
+	});
 	let gearOpen = $state(false);
 	function toggleCol(key: string) {
 		visibleCols = visibleCols.includes(key) ? visibleCols.filter((k) => k !== key) : [...visibleCols, key];
-		if (browser) localStorage.setItem(COLS_LS_KEY, JSON.stringify(visibleCols));
+		if (browser) localStorage.setItem(contactColumnsStorageKey(colsMode), JSON.stringify(visibleCols));
 	}
 	const show = $derived(new Set(visibleCols));
 	// #467: which score the Score column shows — saved with the columns (`contacts.columns.score`).
@@ -456,6 +467,7 @@
 	clearHref={urlClearAll()}
 	onCreate={openCreate}
 	form={form && 'viewSaved' in form ? form : null}
+	{mode}
 />
 
 <Modal title="Import a CSV" bind:open={importOpen}>
@@ -752,6 +764,7 @@
 				toolbar
 				campaignLabel={data.campaignLabel}
 				billing={data.billing}
+				sectionOrder={MODE_CONFIG[mode].contactFilterSections}
 			/>
 
 			<span class="gear-wrap">

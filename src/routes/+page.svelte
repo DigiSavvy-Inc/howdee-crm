@@ -10,14 +10,18 @@
 	import TierTrend from '$lib/components/TierTrend.svelte';
 	import ScoresOverview from '$lib/components/ScoresOverview.svelte';
 	import EngagementHeatmap from '$lib/components/EngagementHeatmap.svelte';
-	import { formatValue } from '$lib/pipeline';
+	import { formatValue, STALLED_DAYS } from '$lib/pipeline';
 	import DeliverabilityAlerts from '$lib/components/DeliverabilityAlerts.svelte';
 	import StatGroup from '$lib/components/StatGroup.svelte';
 	import StatCell from '$lib/components/StatCell.svelte';
 	import { formatRate, LEVEL_LABELS, trendDirection } from '$lib/deliverability-alerts';
 	import { deltaText, deltaWarn, passText, plural, rateText, resendBadge, unsubWarn } from '$lib/last-campaign';
+	import StagePill from '$lib/components/StagePill.svelte';
+	import { DASHBOARD_ACTIONS, MODE_CONFIG, parseWorkspaceMode, type DashboardSectionKey, type DashboardTileKey } from '$lib/workspace-mode';
 
 	let { data, form } = $props();
+	// #775: header buttons, tiles and sections in the signed-in user's workspace mode's order.
+	const dash = $derived(MODE_CONFIG[parseWorkspaceMode(data.mode)].dashboard);
 	const tierLabel = (t: string) => (isTier(t) ? TIER_LABELS[t] : t);
 	// Going cold (#116): "new segment…" reveals the name field.
 	let coldSegment = $state('');
@@ -47,9 +51,10 @@
 <div class="head">
 	<h1>Dashboard</h1>
 	<div class="actions">
-		<a href="/compose"><button>Start a campaign</button></a>
-		<a href="/contacts"><button class="secondary">Add contacts</button></a>
-		<a href="/automations?new=1"><button class="secondary">New automation</button></a>
+		<!-- #775: the mode's main action first and the only primary button. -->
+		{#each dash.actions as key, i (key)}
+			<a href={DASHBOARD_ACTIONS[key].href}><button class={i === 0 ? undefined : 'secondary'}>{DASHBOARD_ACTIONS[key].label}</button></a>
+		{/each}
 	</div>
 </div>
 
@@ -145,49 +150,80 @@
 	{/if}
 </div>
 
-<StatGroup label="Overview">
-	<StatCell href="/contacts" label="Subscribers" value={data.tiles.subscribers} subTitle="Last 30 days: new subscribed contacts / unsubscribes">
-		<span class="up">+{data.tiles.new_subscribed_30d}</span>
-		<span class="down">−{data.tiles.unsubscribes_30d}</span>
-		<span>30d</span>
-	</StatCell>
-	<StatCell label="Sent 7d" value={data.tiles.sent_7d} sub="recipients accepted" />
-	<StatCell
-		label="Opens 7d"
-		value={data.tiles.opens_7d}
-		sub={data.tiles.open_rate_7d === null ? 'no sends' : `${data.tiles.open_rate_7d}% unique open rate`}
-	/>
-	<StatCell
-		href="/conversations?filter=awaiting"
-		label="Awaiting reply"
-		value={data.tiles.awaiting_reply}
-		sub="conversation{data.tiles.awaiting_reply === 1 ? '' : 's'} where they wrote last"
-	/>
-	<StatCell
-		href="/automations?status=active"
-		label="Automations active"
-		value={data.tiles.active_automations}
-		sub="{data.tiles.active_enrollments} contact{data.tiles.active_enrollments === 1 ? '' : 's'} in flow"
-	/>
-	<StatCell
-		href="/pipeline"
-		label="Pipeline"
-		value={data.pipeline.open_count}
-		subTitle="Open cards' total value; cards that reached a won stage this month"
-		sub="{formatValue(data.pipeline.open_value)} open · {data.pipeline.won_month_count} won this month{data.pipeline.won_month_value ? ` (${formatValue(data.pipeline.won_month_value)})` : ''}"
-	/>
-	{#if data.goingQuiet !== null}
+{#snippet tile(key: DashboardTileKey)}
+	{#if key === 'subscribers'}
+		<StatCell href="/contacts" label="Subscribers" value={data.tiles.subscribers} subTitle="Last 30 days: new subscribed contacts / unsubscribes">
+			<span class="up">+{data.tiles.new_subscribed_30d}</span>
+			<span class="down">−{data.tiles.unsubscribes_30d}</span>
+			<span>30d</span>
+		</StatCell>
+	{:else if key === 'sent_7d'}
+		<StatCell label="Sent 7d" value={data.tiles.sent_7d} sub="recipients accepted" />
+	{:else if key === 'opens_7d'}
 		<StatCell
-			href={data.goingQuietHref}
-			label="Going quiet"
-			value={data.goingQuiet}
-			sub="compan{data.goingQuiet === 1 ? 'y' : 'ies'} with hours in 90d, none in 30d"
+			label="Opens 7d"
+			value={data.tiles.opens_7d}
+			sub={data.tiles.open_rate_7d === null ? 'no sends' : `${data.tiles.open_rate_7d}% unique open rate`}
+		/>
+	{:else if key === 'awaiting_reply'}
+		<StatCell
+			href="/conversations?filter=awaiting"
+			label="Awaiting reply"
+			value={data.tiles.awaiting_reply}
+			sub="conversation{data.tiles.awaiting_reply === 1 ? '' : 's'} where they wrote last"
+		/>
+	{:else if key === 'automations'}
+		<StatCell
+			href="/automations?status=active"
+			label="Automations active"
+			value={data.tiles.active_automations}
+			sub="{data.tiles.active_enrollments} contact{data.tiles.active_enrollments === 1 ? '' : 's'} in flow"
+		/>
+	{:else if key === 'pipeline'}
+		<StatCell
+			href="/pipeline"
+			label="Pipeline"
+			value={data.pipeline.open_count}
+			subTitle="Open cards' total value; cards that reached a won stage this month"
+			sub="{formatValue(data.pipeline.open_value)} open · {data.pipeline.won_month_count} won this month{data.pipeline.won_month_value ? ` (${formatValue(data.pipeline.won_month_value)})` : ''}"
+		/>
+	{:else if key === 'going_quiet'}
+		{#if data.goingQuiet !== null}
+			<StatCell
+				href={data.goingQuietHref}
+				label="Going quiet"
+				value={data.goingQuiet}
+				sub="compan{data.goingQuiet === 1 ? 'y' : 'ies'} with hours in 90d, none in 30d"
+			/>
+		{/if}
+	{:else if key === 'open_deals'}
+		{@const p = data.sales?.summary ?? data.pipeline}
+		<!-- #777: the split tiles read the Sales summary (loadPipelineSummary), the same numbers as the Pipeline strip. -->
+		<StatCell href="/pipeline" label="Open deals" value={p.open_count} sub="cards in open stages" />
+	{:else if key === 'open_value'}
+		{@const p = data.sales?.summary ?? data.pipeline}
+		<StatCell href="/pipeline" label="Open value" value={formatValue(p.open_value)} sub="total of open cards" />
+	{:else if key === 'won_month'}
+		{@const p = data.sales?.summary ?? data.pipeline}
+		<StatCell
+			href="/pipeline"
+			label="Won this month"
+			value={p.won_month_count}
+			sub={p.won_month_value ? `${formatValue(p.won_month_value)} won` : 'cards that reached a won stage'}
+		/>
+	{:else if key === 'stalled_deals'}
+		{@const stalled = data.sales?.stalled ?? 0}
+		<StatCell
+			href="/pipeline"
+			label="Stalled deals"
+			value={stalled}
+			sub="open deal{stalled === 1 ? '' : 's'} in the same stage over {STALLED_DAYS} days"
+			tone={stalled > 0 ? 'warn' : undefined}
 		/>
 	{/if}
-</StatGroup>
+{/snippet}
 
-<!-- Engagement intelligence (#116): tiers now + trend, the day × hour heatmap, going cold. -->
-<div class="insights">
+{#snippet engagementTiers()}
 	<section class="card">
 		<div class="cardhead"><h2>Engagement tiers</h2></div>
 		<TierTrend tiers={data.tiers} trend={data.trend} />
@@ -198,12 +234,16 @@
 			</div>
 		{/if}
 	</section>
+{/snippet}
 
+{#snippet whenEngage()}
 	<section class="card">
 		<div class="cardhead"><h2>When people engage</h2></div>
 		<EngagementHeatmap heat={data.heatmap} />
 	</section>
+{/snippet}
 
+{#snippet goingCold()}
 	<section class="card cold">
 		<div class="cardhead">
 			<h2>Going cold this month</h2>
@@ -256,9 +296,9 @@
 			</p>
 		{/if}
 	</section>
-</div>
+{/snippet}
 
-<div class="grid">
+{#snippet lastCampaign()}
 	<!-- #451: how the newest sent broadcast did. A resend is the same campaign row, so every
 	     link goes to the primary campaign. Spans the full grid width;
 	     hidden until something was sent. -->
@@ -319,7 +359,9 @@
 			{/if}
 		</section>
 	{/if}
+{/snippet}
 
+{#snippet activity()}
 	<section class="card feed">
 		<div class="cardhead">
 			<h2>Activity</h2>
@@ -352,150 +394,244 @@
 			<ActivityFeed items={data.activity} {now} />
 		{/if}
 	</section>
+{/snippet}
 
-	<div class="side">
-		<!-- #388: top 5 companies by open items in their latest account brief. -->
-		{#if data.accounts.length}
-			<section class="card">
-				<div class="cardhead">
-					<h2>Accounts to look at</h2>
-					<a class="more" href="/companies">Companies →</a>
-				</div>
-				<ul class="items">
-					{#each data.accounts as a (a.company_id)}
-						<li class="item">
-							<span class="what">
-								<a href="/companies/{a.company_id}#brief">{a.name}</a>
-								{#if a.one_liner}<span class="muted detail">{a.one_liner}</span>{/if}
-							</span>
-							<span class="muted when">{a.open_items} open</span>
-						</li>
-					{/each}
-				</ul>
-			</section>
+{#snippet accounts()}
+	<!-- #388: top 5 companies by open items in their latest account brief. -->
+	{#if data.accounts.length}
+		<section class="card">
+			<div class="cardhead">
+				<h2>Accounts to look at</h2>
+				<a class="more" href="/companies">Companies →</a>
+			</div>
+			<ul class="items">
+				{#each data.accounts as a (a.company_id)}
+					<li class="item">
+						<span class="what">
+							<a href="/companies/{a.company_id}#brief">{a.name}</a>
+							{#if a.one_liner}<span class="muted detail">{a.one_liner}</span>{/if}
+						</span>
+						<span class="muted when">{a.open_items} open</span>
+					</li>
+				{/each}
+			</ul>
+		</section>
+	{/if}
+{/snippet}
+
+{#snippet deliverability()}
+	<!-- #305: last 7 days against the 7 before; arrows point at the rate's direction. -->
+	<section class="card digest">
+		<div class="cardhead">
+			<h2>Deliverability this week</h2>
+			<a class="more" href="/deliverability">Details →</a>
+		</div>
+		{#if data.digest.current.sent === 0}
+			<p class="muted">Nothing delivered or bounced in the last 7 days.</p>
+		{:else}
+			{@const d = data.digest}
+			<ul class="items">
+				<li class="item">
+					<span class="what">Sends</span>
+					<span class="when"><strong>{d.current.sent}</strong> <span class="muted">({d.previous.sent} last week)</span></span>
+				</li>
+				<li class="item">
+					<span class="what">
+						Hard bounces
+						<span class="badge lvl-{d.hardLevel}">{LEVEL_LABELS[d.hardLevel]}</span>
+					</span>
+					<span class="when" title="Warning {formatRate(d.thresholds.hardWarn)}, critical {formatRate(d.thresholds.hardCrit)}">
+						<strong>{formatRate(d.current.hardRate)}</strong>
+						<span class="trend t-{trendDirection(d.current.hardRate, d.previous.hardRate)}"><Icon name="arrow-up" size={16} /></span>
+						<span class="muted">{trendText(d.current.hardRate, d.previous.hardRate)}</span>
+					</span>
+				</li>
+				<li class="item">
+					<span class="what">All bounces</span>
+					<span class="when"><strong>{formatRate(d.current.bounceRate)}</strong> <span class="muted">({d.current.bounces})</span></span>
+				</li>
+				<li class="item">
+					<span class="what">
+						Complaints
+						<span class="badge lvl-{d.complaintLevel}">{LEVEL_LABELS[d.complaintLevel]}</span>
+					</span>
+					<span class="when" title="Warning {formatRate(d.thresholds.complaintWarn)}, critical {formatRate(d.thresholds.complaintCrit)}">
+						<strong>{formatRate(d.current.complaintRate)}</strong>
+						<span class="trend t-{trendDirection(d.current.complaintRate, d.previous.complaintRate)}"><Icon name="arrow-up" size={16} /></span>
+						<span class="muted">{trendText(d.current.complaintRate, d.previous.complaintRate)}</span>
+					</span>
+				</li>
+			</ul>
+			<p class="muted more-note">
+				Thresholds: hard bounces {formatRate(d.thresholds.hardWarn)} / {formatRate(d.thresholds.hardCrit)},
+				complaints {formatRate(d.thresholds.complaintWarn)} / {formatRate(d.thresholds.complaintCrit)} (warning / critical).
+			</p>
 		{/if}
+	</section>
+{/snippet}
 
-		<!-- #305: last 7 days against the 7 before; arrows point at the rate's direction. -->
-		<section class="card digest">
-			<div class="cardhead">
-				<h2>Deliverability this week</h2>
-				<a class="more" href="/deliverability">Details →</a>
+{#snippet recentCampaigns()}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Recent campaigns</h2>
+			<a class="more" href="/campaigns">View all →</a>
+		</div>
+		{#if data.recent.length === 0}
+			<p class="muted">Nothing sent yet. <a href="/compose">Start a campaign →</a></p>
+		{:else}
+			<div class="table-wrap">
+				<table class="mini">
+					<thead><tr><th>Subject</th><th>Sent</th><th>Open</th><th>Click</th></tr></thead>
+					<tbody>
+						{#each data.recent as c (c.id)}
+							<tr>
+								<td class="subj">
+									<a href="/campaign/{c.id}" title={c.subject}>{c.subject}</a>
+									{#if c.direct}<span class="badge type">direct</span>{/if}
+								</td>
+								<td>{c.recipient_count}</td>
+								<td>{c.open_pct === null ? '—' : `${c.open_pct}%`}</td>
+								<td>{c.click_pct === null ? '—' : `${c.click_pct}%`}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
 			</div>
-			{#if data.digest.current.sent === 0}
-				<p class="muted">Nothing delivered or bounced in the last 7 days.</p>
-			{:else}
-				{@const d = data.digest}
-				<ul class="items">
-					<li class="item">
-						<span class="what">Sends</span>
-						<span class="when"><strong>{d.current.sent}</strong> <span class="muted">({d.previous.sent} last week)</span></span>
-					</li>
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet upcoming()}
+	<section class="card">
+		<div class="cardhead"><h2>Upcoming</h2></div>
+		{#if data.upcoming.length === 0}
+			<p class="muted">Nothing scheduled.</p>
+		{:else}
+			<ul class="items">
+				{#each data.upcoming as u (u.kind + u.id)}
 					<li class="item">
 						<span class="what">
-							Hard bounces
-							<span class="badge lvl-{d.hardLevel}">{LEVEL_LABELS[d.hardLevel]}</span>
+							<a href="/campaign/{u.id}">{u.subject}</a>
+							{#if u.kind === 'resend'}<span class="badge type resent">resend</span>{/if}
 						</span>
-						<span class="when" title="Warning {formatRate(d.thresholds.hardWarn)}, critical {formatRate(d.thresholds.hardCrit)}">
-							<strong>{formatRate(d.current.hardRate)}</strong>
-							<span class="trend t-{trendDirection(d.current.hardRate, d.previous.hardRate)}"><Icon name="arrow-up" size={16} /></span>
-							<span class="muted">{trendText(d.current.hardRate, d.previous.hardRate)}</span>
-						</span>
+						<time class="muted when" title="{u.at} UTC">
+							<Icon name="schedule" size={16} /> {u.at.slice(0, 16)} UTC{#if u.weekday_only}&nbsp;· weekdays only{/if}
+						</time>
 					</li>
-					<li class="item">
-						<span class="what">All bounces</span>
-						<span class="when"><strong>{formatRate(d.current.bounceRate)}</strong> <span class="muted">({d.current.bounces})</span></span>
-					</li>
-					<li class="item">
+				{/each}
+			</ul>
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet unsubscribes()}
+	<section class="card">
+		<div class="cardhead"><h2>Recent unsubscribes</h2></div>
+		{#if data.unsubscribes.length === 0}
+			<p class="muted">No unsubscribes yet.</p>
+		{:else}
+			<ul class="items">
+				{#each data.unsubscribes as u (u.id)}
+					<li class="item unsub">
 						<span class="what">
-							Complaints
-							<span class="badge lvl-{d.complaintLevel}">{LEVEL_LABELS[d.complaintLevel]}</span>
+							{#if u.contact_id}<a href="/contacts/{u.contact_id}">{u.email}</a>{:else}<span>{u.email}</span>{/if}
+							<span class="muted detail">
+								{u.reason || 'no reason given'}{#if u.campaign_id}&nbsp;· <a href={viewEmailHref(u.campaign_id, { contactId: u.contact_id })}>{u.subject ?? 'campaign'}</a>{/if}
+							</span>
 						</span>
-						<span class="when" title="Warning {formatRate(d.thresholds.complaintWarn)}, critical {formatRate(d.thresholds.complaintCrit)}">
-							<strong>{formatRate(d.current.complaintRate)}</strong>
-							<span class="trend t-{trendDirection(d.current.complaintRate, d.previous.complaintRate)}"><Icon name="arrow-up" size={16} /></span>
-							<span class="muted">{trendText(d.current.complaintRate, d.previous.complaintRate)}</span>
-						</span>
+						<time class="muted when" title="{u.created_at} UTC">{relTime(u.created_at, now)}</time>
 					</li>
-				</ul>
-				<p class="muted more-note">
-					Thresholds: hard bounces {formatRate(d.thresholds.hardWarn)} / {formatRate(d.thresholds.hardCrit)},
-					complaints {formatRate(d.thresholds.complaintWarn)} / {formatRate(d.thresholds.complaintCrit)} (warning / critical).
-				</p>
-			{/if}
-		</section>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+{/snippet}
 
-		<section class="card">
-			<div class="cardhead">
-				<h2>Recent campaigns</h2>
-				<a class="more" href="/campaigns">View all →</a>
+{#snippet pipelineStages()}
+	<!-- #775 (Sales): open stages with their active cards' count, value and a bar by count. -->
+	{@const stages = data.sales?.stages ?? []}
+	{@const maxCount = Math.max(1, ...stages.map((st) => st.count))}
+	<section class="card stages">
+		<div class="cardhead">
+			<h2>Pipeline by stage</h2>
+			<a class="more" href="/pipeline">Pipeline →</a>
+		</div>
+		{#if stages.length === 0}
+			<p class="muted">No open stages.</p>
+		{:else}
+			<ul class="items">
+				{#each stages as st (st.id)}
+					<li class="item stage-row">
+						<a class="what" href="/pipeline"><StagePill name={st.name} color={st.color} /></a>
+						<span class="when">{plural(st.count, 'deal')} · {formatValue(st.total)}</span>
+						<span class="bar" aria-hidden="true"><span style="width: {(st.count / maxCount) * 100}%"></span></span>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet dealsAttention()}
+	<!-- #775 (Sales): up to 5 open deals longest in their stage. -->
+	{@const deals = data.sales?.attention ?? []}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Deals needing attention</h2>
+			<a class="more" href="/pipeline">Pipeline →</a>
+		</div>
+		{#if deals.length === 0}
+			<p class="muted">No open deals.</p>
+		{:else}
+			<ul class="items">
+				{#each deals as d (d.contact_id)}
+					<li class="item">
+						<span class="what"><a href="/contacts/{d.contact_id}#pipeline">{d.name || d.email}</a></span>
+						<StagePill name={d.stage_name} color={d.stage_color} />
+						<span class="muted when">{formatValue(d.value)} · {plural(d.days, 'day')} in stage</span>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet section(key: DashboardSectionKey)}
+	{#if key === 'engagement_tiers'}{@render engagementTiers()}
+	{:else if key === 'when_engage'}{@render whenEngage()}
+	{:else if key === 'going_cold'}{@render goingCold()}
+	{:else if key === 'last_campaign'}{@render lastCampaign()}
+	{:else if key === 'activity'}{@render activity()}
+	{:else if key === 'accounts'}{@render accounts()}
+	{:else if key === 'deliverability'}{@render deliverability()}
+	{:else if key === 'recent_campaigns'}{@render recentCampaigns()}
+	{:else if key === 'upcoming'}{@render upcoming()}
+	{:else if key === 'unsubscribes'}{@render unsubscribes()}
+	{:else if key === 'pipeline_stages'}{@render pipelineStages()}
+	{:else if key === 'deals_attention'}{@render dealsAttention()}
+	{/if}
+{/snippet}
+
+<StatGroup label="Overview">
+	{#each dash.tiles as key (key)}{@render tile(key)}{/each}
+</StatGroup>
+
+<!-- #775: the sections in the mode's order; `row` = auto-fit cards, `grid` = main + side columns. -->
+{#each dash.layout as block, bi (bi)}
+	{#if block.kind === 'row'}
+		<div class="insights">
+			{#each block.sections as key (key)}{@render section(key)}{/each}
+		</div>
+	{:else}
+		<div class="grid">
+			{#each block.wide as key (key)}{@render section(key)}{/each}
+			{@render section(block.main)}
+			<div class="side">
+				{#each block.side as key (key)}{@render section(key)}{/each}
 			</div>
-			{#if data.recent.length === 0}
-				<p class="muted">Nothing sent yet. <a href="/compose">Start a campaign →</a></p>
-			{:else}
-				<div class="table-wrap">
-					<table class="mini">
-						<thead><tr><th>Subject</th><th>Sent</th><th>Open</th><th>Click</th></tr></thead>
-						<tbody>
-							{#each data.recent as c (c.id)}
-								<tr>
-									<td class="subj">
-										<a href="/campaign/{c.id}" title={c.subject}>{c.subject}</a>
-										{#if c.direct}<span class="badge type">direct</span>{/if}
-									</td>
-									<td>{c.recipient_count}</td>
-									<td>{c.open_pct === null ? '—' : `${c.open_pct}%`}</td>
-									<td>{c.click_pct === null ? '—' : `${c.click_pct}%`}</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			{/if}
-		</section>
-
-		<section class="card">
-			<div class="cardhead"><h2>Upcoming</h2></div>
-			{#if data.upcoming.length === 0}
-				<p class="muted">Nothing scheduled.</p>
-			{:else}
-				<ul class="items">
-					{#each data.upcoming as u (u.kind + u.id)}
-						<li class="item">
-							<span class="what">
-								<a href="/campaign/{u.id}">{u.subject}</a>
-								{#if u.kind === 'resend'}<span class="badge type resent">resend</span>{/if}
-							</span>
-							<time class="muted when" title="{u.at} UTC">
-								<Icon name="schedule" size={16} /> {u.at.slice(0, 16)} UTC{#if u.weekday_only}&nbsp;· weekdays only{/if}
-							</time>
-						</li>
-					{/each}
-				</ul>
-			{/if}
-		</section>
-
-		<section class="card">
-			<div class="cardhead"><h2>Recent unsubscribes</h2></div>
-			{#if data.unsubscribes.length === 0}
-				<p class="muted">No unsubscribes yet.</p>
-			{:else}
-				<ul class="items">
-					{#each data.unsubscribes as u (u.id)}
-						<li class="item unsub">
-							<span class="what">
-								{#if u.contact_id}<a href="/contacts/{u.contact_id}">{u.email}</a>{:else}<span>{u.email}</span>{/if}
-								<span class="muted detail">
-									{u.reason || 'no reason given'}{#if u.campaign_id}&nbsp;· <a href={viewEmailHref(u.campaign_id, { contactId: u.contact_id })}>{u.subject ?? 'campaign'}</a>{/if}
-								</span>
-							</span>
-							<time class="muted when" title="{u.created_at} UTC">{relTime(u.created_at, now)}</time>
-						</li>
-					{/each}
-				</ul>
-			{/if}
-		</section>
-	</div>
-</div>
+		</div>
+	{/if}
+{/each}
 
 <style>
 	.held-list {
@@ -807,6 +943,29 @@
 		font-size: var(--size-s);
 		line-height: var(--line-s);
 		letter-spacing: var(--letter-spacing-s);
+	}
+	/* #775 (Sales): Pipeline by stage — one bar per open stage, length by card count (one hue;
+	   the count and value are in the text beside it). */
+	.stage-row {
+		flex-wrap: wrap;
+		row-gap: var(--space-xxs);
+	}
+	.stage-row a.what:hover {
+		text-decoration: none;
+	}
+	.bar {
+		display: block;
+		flex-basis: 100%;
+		height: 6px;
+		border-radius: var(--radius-full);
+		background: var(--neutral-3);
+		overflow: hidden;
+	}
+	.bar > span {
+		display: block;
+		height: 100%;
+		border-radius: var(--radius-full);
+		background: var(--viz-1);
 	}
 	.badge.type.resent {
 		color: var(--text);

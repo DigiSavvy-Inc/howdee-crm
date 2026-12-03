@@ -4,7 +4,9 @@ import { isLocalPath } from '$lib/local-path';
 import { getDB, env, FINISH_SETUP_FROM, FINISH_SETUP_SENDING, mailToken, sendingUnconfigured } from '$lib/server/db';
 import { mailSetup } from '$lib/server/mail';
 import { publicBaseUrlFor } from '$lib/server/public-url';
-import { findConversation, parseConvFilter, recentConversations } from '$lib/server/conversations';
+import { findConversation, recentConversations } from '$lib/server/conversations';
+import { convFilterFor } from '$lib/conversation-view';
+import { MODE_CONFIG, modeOfUser } from '$lib/workspace-mode';
 import { getSettings, fromAllowed } from '$lib/server/settings';
 import { bareAddress, sendConversationReply } from '$lib/server/conversation-reply';
 import { archiveThreads, deleteThreads, parseThreadKeys, unarchiveThreads } from '$lib/server/conversation-state';
@@ -18,7 +20,11 @@ const PER = 25;
 export const load: PageServerLoad = async (event) => {
 	const db = getDB(event);
 	const sp = event.url.searchParams;
-	const filter = parseConvFilter(sp.get('filter'));
+	// #777: without ?filter= the tab is the workspace mode's default (Email: All; CRM, Sales:
+	// Awaiting my reply). An explicit ?filter= (including ?filter=all) always wins.
+	event.depends?.('app:user');
+	const defaultFilter = MODE_CONFIG[modeOfUser(event.locals?.user)].conversationsFilter;
+	const filter = convFilterFor(sp.get('filter'), defaultFilter);
 	const q = (sp.get('q') ?? '').trim().slice(0, 200);
 	let page = Math.floor(Number(sp.get('page')) || 1);
 	if (page < 1) page = 1;
@@ -36,11 +42,12 @@ export const load: PageServerLoad = async (event) => {
 		counts: res.counts,
 		gmail: res.gmail,
 		filter,
+		defaultFilter,
 		q,
 		page,
 		per: PER,
 		pageCount,
-		isAdmin: event.locals.user?.role === 'admin'
+		isAdmin: event.locals?.user?.role === 'admin'
 	};
 };
 
