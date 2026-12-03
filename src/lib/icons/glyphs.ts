@@ -121,6 +121,9 @@ export const GLYPHS = {
 	'thumbs-down': "<path d=\"M7 13.5V4H4.5a1 1 0 0 0-1 1v7.5a1 1 0 0 0 1 1z\"/><path d=\"M7 13.5l3.5 7a2 2 0 0 0 2.5-2.2l-.6-3.8h5.7a2 2 0 0 0 2-2.4l-1.3-6.5a2 2 0 0 0-2-1.6H7\"/>",
 	'clear-format': "<path d=\"M6 5h12M12 5l-3.5 14\"/><path d=\"M14.5 14.5l5 5M19.5 14.5l-5 5\"/>",
 	'write-mode': "<path d=\"M8 3H5a2 2 0 0 0-2 2v3\"/><path d=\"M21 8V5a2 2 0 0 0-2-2h-3\"/><path d=\"M3 16v3a2 2 0 0 0 2 2h3\"/><path d=\"M16 21h3a2 2 0 0 0 2-2v-3\"/>",
+	'mode-email': "<rect x=\"3\" y=\"6\" width=\"13\" height=\"11\" rx=\"1.5\"/><path d=\"M3.5 7l6 4.5 6-4.5\"/><path d=\"M18.5 9.5l2.5 2.5-2.5 2.5\"/><path d=\"M16 12h5\"/>",
+	'mode-crm': "<rect x=\"2.5\" y=\"5\" width=\"19\" height=\"14\" rx=\"2\"/><circle cx=\"8\" cy=\"10.5\" r=\"2\"/><path d=\"M5 16a3 3 0 0 1 6 0\"/><path d=\"M14 10h4.5M14 13h4.5M14 16h3\"/>",
+	'mode-sales': "<path d=\"M4 20V15\"/><path d=\"M9.5 20v-7\"/><path d=\"M15 20v-9.5\"/><path d=\"M20.5 20V7\"/><path d=\"M3.5 10.5l5-4 4 2.5 7-5\"/><path d=\"M16.5 4h3v3\"/>",
 } as const;
 export type IconName = keyof typeof GLYPHS;
 export const ICON_NAMES = Object.keys(GLYPHS) as IconName[];

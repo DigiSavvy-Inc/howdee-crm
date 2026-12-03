@@ -26,6 +26,10 @@
 				var n = localStorage.getItem('nav');
 				if (!document.documentElement.hasAttribute('data-nav') && (n === 'left' || n === 'top'))
 					document.documentElement.setAttribute('data-nav', n);
+				// Workspace mode (#774): same rule — the server stamps data-mode when signed in.
+				var m = localStorage.getItem('mode');
+				if (!document.documentElement.hasAttribute('data-mode') && (m === 'email' || m === 'crm' || m === 'sales'))
+					document.documentElement.setAttribute('data-mode', m);
 			} catch (e) {}
 		</script>
 		%sveltekit.head%

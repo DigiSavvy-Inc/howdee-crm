@@ -41,6 +41,7 @@ function makeRow(overrides: Partial<UserRow> & { id: number }): UserRow {
 		disabled_at: null,
 		tour_dismissed_at: null,
 		nav_layout: 'top',
+		workspace_mode: 'email',
 		has_password: 0,
 		password_set_at: null,
 		must_change_password: 0,

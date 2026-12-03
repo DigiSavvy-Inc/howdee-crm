@@ -125,7 +125,8 @@
 	}
 	@media (min-width: 900px) {
 		.shell { flex-direction: row; align-items: flex-start; gap: var(--space-xl); }
-		.sections { flex: 0 0 200px; position: sticky; top: var(--space-m); }
+		/* #774: clear the app header and the workspace-mode strip (--header-h covers both). */
+		.sections { flex: 0 0 200px; position: sticky; top: calc(var(--header-h, 0px) + var(--space-m)); }
 		ul { flex-direction: column; overflow: visible; }
 	}
 </style>

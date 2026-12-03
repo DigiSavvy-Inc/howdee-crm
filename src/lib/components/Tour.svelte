@@ -10,11 +10,20 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { tour, closeTour, startTour } from '$lib/tour.svelte';
-	import { STEPS } from '$lib/tour-steps';
+	import { tourStepsFor } from '$lib/tour-steps';
 	import { SETUP_DISMISSED_KEY, tourShouldAutoStart } from '$lib/tour-start';
 	import { DEFAULT_APP_NAME } from '$lib/branding';
+	import { DEFAULT_WORKSPACE_MODE, type WorkspaceMode } from '$lib/workspace-mode';
 
-	let { tourSeen, isAdmin, appName = DEFAULT_APP_NAME }: { tourSeen: boolean; isAdmin: boolean; appName?: string } = $props();
+	let {
+		tourSeen,
+		isAdmin,
+		appName = DEFAULT_APP_NAME,
+		mode = DEFAULT_WORKSPACE_MODE
+	}: { tourSeen: boolean; isAdmin: boolean; appName?: string; mode?: WorkspaceMode } = $props();
+
+	// #774: nav steps follow the current workspace mode's nav order.
+	const STEPS = $derived(tourStepsFor(mode));
 
 	let cardEl = $state<HTMLElement | null>(null);
 	let centered = $state(true);

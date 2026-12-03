@@ -17,10 +17,11 @@ import {
 	ENGAGEMENT_CONFIG_KEY,
 	type TunableKey
 } from '$lib/server/engagement';
-import { setNavLayout } from '$lib/server/users';
+import { setNavLayout, setWorkspaceMode } from '$lib/server/users';
 import { modelKeyProblem } from '$lib/server/ai/config';
 import { resendSubjectModel } from '$lib/server/ai-subject';
 import { isNavLayout } from '$lib/nav-layout';
+import { isWorkspaceMode } from '$lib/workspace-mode';
 import { forwardSenderAddress } from '$lib/server/reply-forward';
 import { validateBrandingText, validateLogoFile, unsafeSvg, saveBrandingText, saveLogo, removeLogo } from '$lib/server/branding';
 import { getPresendPolicy, savePresendPolicy } from '$lib/server/presend-policy';
@@ -159,6 +160,17 @@ export const actions: Actions = {
 		if (!isNavLayout(layout)) return fail(400, { navError: 'Pick top or left.' });
 		await setNavLayout(getDB(event), user.id, layout);
 		return { navLayout: layout };
+	},
+
+	// #774: per-user workspace mode — also posted by the header's mode switch. Any signed-in role.
+	setWorkspaceMode: async (event) => {
+		const user = event.locals?.user ?? null;
+		if (!user) return fail(401, { modeError: 'Not signed in.' });
+		const data = await event.request.formData();
+		const mode = String(data.get('workspace_mode') ?? '');
+		if (!isWorkspaceMode(mode)) return fail(400, { modeError: 'Pick Email, CRM or Sales.' });
+		await setWorkspaceMode(getDB(event), user.id, mode);
+		return { workspaceMode: mode };
 	},
 
 	// Operator "Recompute now" (#111/#113): mark everyone dirty and drain a larger

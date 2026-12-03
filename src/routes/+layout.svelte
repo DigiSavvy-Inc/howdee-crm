@@ -24,6 +24,14 @@
 	import { beforeNavigate, afterNavigate, invalidate } from '$app/navigation';
 	import { pwa, initPwa, promptInstall } from '$lib/pwa.svelte';
 	import { DEFAULT_NAV_LAYOUT, NAV_STORAGE_KEY, type NavLayout } from '$lib/nav-layout';
+	import ModeSwitch from '$lib/components/ModeSwitch.svelte';
+	import {
+		DEFAULT_WORKSPACE_MODE,
+		MODE_STORAGE_KEY,
+		navForMode,
+		parseWorkspaceMode,
+		type WorkspaceMode
+	} from '$lib/workspace-mode';
 	import { startTour } from '$lib/tour.svelte';
 	import { nextMenuIndex, userChipLabel } from '$lib/user-menu';
 	import { BRAND_HREF, DEFAULT_BRANDING, brandLinkLabel } from '$lib/branding';
@@ -35,6 +43,8 @@
 	// `sub` (#166): a child of the item above it — indented in the sidebar/drawer.
 	type NavItem = { href: string; label: string; icon: IconName; sub?: boolean };
 
+	// #774: this list is the Email-mode (pre-#774) order; the rendered order comes from
+	// MODE_CONFIG[mode].navOrder via navForMode (same items, labels, hrefs, data-tour).
 	const nav: NavItem[] = [
 		{ href: '/', label: 'Dashboard', icon: 'dashboard' },
 		{ href: '/campaigns', label: 'Campaigns', icon: 'campaigns' },
@@ -57,6 +67,9 @@
 	// #270: the sticky top bar's height, so sticky page UI (the editor's Design panel) can
 	// sit just under it. The left-nav layout zeroes it in CSS (its header is a side column).
 	let headerH = $state(0);
+	// #774: the sidebar layout's mode strip (sticky atop the page area) — its height becomes
+	// --header-h there, so sticky page UI clears it. 0 while hidden (top layout, phones).
+	let pageStripH = $state(0);
 	const creativeActive = $derived(
 		page.url.pathname.startsWith('/templates') ||
 			page.url.pathname.startsWith('/pages') ||
@@ -188,6 +201,56 @@
 		await invalidate('app:user');
 	}
 
+	// Workspace mode (#774): Email / CRM / Sales, per user. Stamped as <html data-mode> by
+	// hooks.server.ts, mirrored to localStorage for app.html. A pick applies at once
+	// (optimistic), saves in the background without navigating, and reverts on failure.
+	let workspaceMode = $derived<WorkspaceMode>(parseWorkspaceMode(data.user?.workspaceMode ?? DEFAULT_WORKSPACE_MODE));
+	let modeError = $state('');
+	let modeSaving = 0;
+	function applyMode(m: WorkspaceMode) {
+		workspaceMode = m;
+		if (!browser) return;
+		document.documentElement.setAttribute('data-mode', m);
+		try {
+			localStorage.setItem(MODE_STORAGE_KEY, m);
+		} catch {
+			// best-effort mirror only
+		}
+	}
+	$effect(() => {
+		if (data.user) applyMode(parseWorkspaceMode(data.user.workspaceMode ?? DEFAULT_WORKSPACE_MODE));
+	});
+	const orderedNav = $derived(navForMode(nav, workspaceMode));
+	async function pickMode(next: WorkspaceMode) {
+		const previous = workspaceMode;
+		if (next === previous) return;
+		modeError = '';
+		applyMode(next);
+		const ticket = ++modeSaving;
+		const body = new FormData();
+		body.set('workspace_mode', next);
+		let ok = false;
+		try {
+			const res = await fetch('/settings?/setWorkspaceMode', {
+				method: 'POST',
+				body,
+				headers: { accept: 'application/json', 'x-sveltekit-action': 'true' }
+			});
+			const result = res.ok ? ((await res.json()) as { type?: string }) : null;
+			ok = result?.type === 'success';
+		} catch {
+			ok = false;
+		}
+		// A later pick supersedes this one; only the newest save decides.
+		if (ticket !== modeSaving) return;
+		if (!ok) {
+			applyMode(previous);
+			modeError = 'Couldn’t save the mode. Try again.';
+			return;
+		}
+		await invalidate('app:user');
+	}
+
 	// ≤ 768px, either layout (#144): the nav becomes an off-canvas drawer behind a hamburger.
 	let drawerOpen = $state(false);
 	let drawerEl = $state<HTMLElement | null>(null);
@@ -302,7 +365,12 @@
 </svelte:head>
 
 {#if data.authed && !bare}
-	<div class="shell" class:drawer-open={drawerOpen} style:--header-bar-h="{headerH}px">
+	<div
+		class="shell"
+		class:drawer-open={drawerOpen}
+		style:--header-bar-h="{headerH}px"
+		style:--mode-strip-h="{pageStripH}px"
+	>
 		{#snippet toggles()}
 			<!-- #573: one switch; a native button, so Space and Enter flip it. -->
 			<button
@@ -469,7 +537,7 @@
 						<span>{branding.appName}</span>
 					</a>
 					<nav aria-label="Primary">
-						{#each nav as item (item.href)}
+						{#each orderedNav as item (item.href)}
 							<a href={item.href} data-tour={'nav-' + item.href} class:active={active(item.href)} class:sub={item.sub} title={item.label}>{@render icon(item.icon)}<span class="label">{item.label}</span></a>
 						{/each}
 						<span class="navdrop" role="presentation">
@@ -508,7 +576,23 @@
 					</nav>
 				</div>
 			</div>
+			<!-- #774: the workspace-mode strip under the nav tabs (top layout, and the phone bar). -->
+			{#if data.user}
+				<div class="mode-strip header-strip">
+					<div class="mode-strip-inner">
+						<ModeSwitch mode={workspaceMode} error={modeError} onpick={pickMode} />
+					</div>
+				</div>
+			{/if}
 		</header>
+		{#if data.user}
+			<!-- #774: sidebar layout (≥ 769px) — the same switch atop the page area. -->
+			<div class="mode-strip page-strip" class:wide={page.data.wideLayout === true} bind:clientHeight={pageStripH}>
+				<div class="mode-strip-inner">
+					<ModeSwitch mode={workspaceMode} error={modeError} onpick={pickMode} />
+				</div>
+			</div>
+		{/if}
 		<main class:wide={page.data.wideLayout === true}>
 			{@render children()}
 		</main>
@@ -520,7 +604,7 @@
 	{#if data.suggestions && data.user}<SuggestionsPanel summary={data.suggestions} userId={data.user.id} aboveFab={data.showAssistant} />{/if}
 	<!-- #679: Ask AI in the editors' selection bubble (setting on + assistant access). -->
 	{#if data.editorAsk}<AskAiPopover />{/if}
-	<Tour tourSeen={data.user?.tourSeen ?? true} isAdmin={data.user?.role === 'admin'} appName={branding.appName} />
+	<Tour tourSeen={data.user?.tourSeen ?? true} isAdmin={data.user?.role === 'admin'} appName={branding.appName} mode={workspaceMode} />
 {:else}
 	{@render children()}
 {/if}
@@ -943,6 +1027,29 @@
 			transform: translateY(var(--space-s));
 		}
 	}
+	/* #774: the workspace-mode strip. Top layout + phones: a slim row inside the sticky header,
+	   under the nav tabs, right-aligned to the nav's max width. Sidebar layout (≥ 769px): the
+	   page-area copy below, sticky at the top, and its height is --header-h. */
+	.mode-strip {
+		background: var(--header-bg);
+		box-shadow: inset 0 calc(-1 * var(--border-s)) 0 var(--border);
+	}
+	.mode-strip-inner {
+		width: 100%;
+		max-width: 1000px;
+		margin: 0 auto;
+		display: flex;
+		justify-content: flex-end;
+		padding: var(--space-xxs) var(--space-l);
+	}
+	.page-strip {
+		display: none;
+	}
+	@media (max-width: 768px) {
+		.mode-strip-inner {
+			padding: var(--space-xxs) var(--space-s);
+		}
+	}
 	main {
 		max-width: 1000px;
 		margin: 0 auto;
@@ -979,7 +1086,21 @@
 	@media (min-width: 769px) {
 		:global(html[data-nav='left']) .shell {
 			padding-left: 220px;
-			--header-h: 0px;
+			/* #774: only the page-area mode strip sits above the content here. */
+			--header-h: var(--mode-strip-h, 0px);
+		}
+		:global(html[data-nav='left']) .header-strip {
+			display: none;
+		}
+		:global(html[data-nav='left']) .page-strip {
+			display: block;
+			position: sticky;
+			top: 0;
+			z-index: 10;
+			background: var(--bg);
+		}
+		:global(html[data-nav='left']) .page-strip.wide .mode-strip-inner {
+			max-width: 1320px;
 		}
 		:global(html[data-nav='left']) header {
 			position: fixed;
@@ -1336,6 +1457,10 @@
 	   the top edge (--header-h: 0), and an editor page may grow wider. Kept last so it wins
 	   over the #134 sidebar rules of the same specificity. */
 	:global(html[data-write-mode]) #app-nav {
+		display: none;
+	}
+	/* #774: the sidebar layout's page-area mode strip goes with the rest of the header. */
+	:global(html[data-write-mode]) .page-strip {
 		display: none;
 	}
 	:global(html[data-write-mode]) .shell {

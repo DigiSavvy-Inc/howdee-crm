@@ -96,6 +96,7 @@ const API_USER: SessionUser = {
 	role: 'member',
 	tourSeen: true,
 	navLayout: 'top',
+	workspaceMode: 'email',
 	passwordSetAt: null,
 	mustChangePassword: false
 };

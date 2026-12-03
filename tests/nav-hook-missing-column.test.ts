@@ -25,6 +25,7 @@ describe('hooks.server.ts when nav_layout is missing (#195)', () => {
 
 		const session = await findActiveUserById(db, id);
 		expect(session?.navLayout).toBe('top');
+		expect(session?.workspaceMode).toBe('email');
 
 		const token = await createSession(SECRET, id);
 		const response = await handle({
@@ -65,6 +66,13 @@ describe('hooks.server.ts when nav_layout is missing (#195)', () => {
 
 		expect(response.status).toBe(200);
 		const html = await response.text();
-		expect(html).toContain('<html data-nav="top" lang="en">');
+		const htmlTag = html.match(/<html[^>]*>/)?.[0] ?? '';
+		expect(htmlTag).toContain('data-nav="top"');
+		expect(htmlTag).toContain('lang="en"');
+		// #774: the full optional-column fallback also defaults workspace_mode, so the hook
+		// still stamps data-mode="email".
+		expect(htmlTag).toContain('data-mode="email"');
+		expect(html.match(/data-nav=/g)?.length).toBe(1);
+		expect(html.match(/data-mode=/g)?.length).toBe(1);
 	});
 });

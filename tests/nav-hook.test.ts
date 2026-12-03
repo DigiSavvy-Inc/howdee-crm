@@ -87,8 +87,12 @@ describe('hooks.server.ts data-nav (#195)', () => {
 			const { status, html, transformed } = await render('/', token);
 			expect(status).toBe(200);
 			expect(transformed).toBe(true);
-			expect(html).toContain(`<html data-nav="${layout}" lang="en">`);
+			const htmlTag = html.match(/<html[^>]*>/)?.[0] ?? '';
+			expect(htmlTag).toContain(`data-nav="${layout}"`);
+			expect(htmlTag).toContain('lang="en"');
+			expect(htmlTag).toContain('data-mode="email"');
 			expect(html.match(/data-nav=/g)?.length).toBe(1);
+			expect(html.match(/data-mode=/g)?.length).toBe(1);
 			expect(html).toContain(LATER);
 			expect(html.endsWith(LATER)).toBe(true);
 		}
@@ -109,7 +113,12 @@ describe('hooks.server.ts data-nav (#195)', () => {
 		const token = await createSession(SECRET, id);
 		const { html, transformed } = await render('/login', token);
 		expect(transformed).toBe(true);
-		expect(html).toContain('<html data-nav="left" lang="en">');
+		const htmlTag = html.match(/<html[^>]*>/)?.[0] ?? '';
+		expect(htmlTag).toContain('data-nav="left"');
+		expect(htmlTag).toContain('lang="en"');
+		expect(htmlTag).toContain('data-mode="email"');
+		expect(html.match(/data-nav=/g)?.length).toBe(1);
+		expect(html.match(/data-mode=/g)?.length).toBe(1);
 	});
 
 	it('redirects a signed-out private page instead of rewriting it', async () => {

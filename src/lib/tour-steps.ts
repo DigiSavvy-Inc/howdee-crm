@@ -1,6 +1,14 @@
 // #104: static content for the first-run product tour. Kept out of Tour.svelte so it's
 // importable from tests without pulling in Svelte component machinery.
 
+import {
+	DEFAULT_WORKSPACE_MODE,
+	MODE_CONFIG,
+	orderByKeys,
+	parseWorkspaceMode,
+	type WorkspaceMode
+} from './workspace-mode';
+
 export type TourStep = {
 	id: string;
 	/** CSS selector for a `data-tour` attribute, or null for a centered (no-target) step. */
@@ -90,3 +98,23 @@ export const STEPS: TourStep[] = [
 		placement: 'top'
 	}
 ];
+
+/** The nav href a step points at (`[data-tour="nav-/contacts"]` → '/contacts'), else null. */
+function navHrefOf(step: TourStep): string | null {
+	const m = step.target?.match(/^\[data-tour="nav-(\/[^"]*)"\]$/);
+	return m ? m[1] : null;
+}
+
+/**
+ * #774: the tour for a workspace mode. The steps that point at primary nav items visit them in
+ * that mode's nav order (they swap among their own slots; every other step keeps its place).
+ * Email mode returns the tour exactly as it was before workspace modes.
+ */
+export function tourStepsFor(mode: WorkspaceMode, steps: readonly TourStep[] = STEPS): TourStep[] {
+	const m = parseWorkspaceMode(mode);
+	if (m === DEFAULT_WORKSPACE_MODE) return [...steps];
+	const navSteps = steps.filter((s) => navHrefOf(s) !== null);
+	const ordered = orderByKeys(navSteps, (s) => navHrefOf(s) ?? '', MODE_CONFIG[m].navOrder);
+	let next = 0;
+	return steps.map((s) => (navHrefOf(s) !== null ? ordered[next++] : s));
+}

@@ -2,6 +2,7 @@
 // fallback (break-glass, only while APP_PASSWORD is set) signs in as the first active admin.
 
 import { parseNavLayout, type NavLayout } from '$lib/nav-layout';
+import { parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
 import { credentialStamp } from './password';
 
 export type UserRole = 'admin' | 'member';
@@ -18,6 +19,8 @@ export type UserRow = {
 	disabled_at: string | null;
 	tour_dismissed_at: string | null;
 	nav_layout: NavLayout;
+	/** #774: the user's workspace mode (migration 0141; 'email' before it). */
+	workspace_mode: WorkspaceMode;
 	/** #211: 1 when a password hash is stored (the hash itself never leaves this module). */
 	has_password: number;
 	/** #211: last credential change ('YYYY-MM-DD HH:MM:SS.SSS' UTC); older sessions are rejected. */
@@ -32,6 +35,11 @@ export type UserRow = {
 export type SessionUser = Pick<UserRow, 'id' | 'github_login' | 'name' | 'avatar_url' | 'role'> & {
 	tourSeen: boolean;
 	navLayout: NavLayout;
+	/**
+	 * #774: Email / CRM / Sales lens. Always set by the session lookup; optional so hand-built
+	 * users (fakes, the API user) may leave it out — readers treat a missing value as 'email'.
+	 */
+	workspaceMode?: WorkspaceMode;
 	/** #211: see UserRow.password_set_at. */
 	passwordSetAt: string | null;
 	/** #211: every route but /account/password is blocked until this clears. */
@@ -44,16 +52,27 @@ export type SessionUser = Pick<UserRow, 'id' | 'github_login' | 'name' | 'avatar
 	sessionsValidAfter?: string | null;
 };
 
-// Columns added by later migrations (0046 nav_layout, 0064 passwords). A Worker that ships
-// before its migration retries without them and uses the defaults below instead of 500ing.
+// Columns added by later migrations (0046 nav_layout, 0064 passwords, 0141 workspace_mode). A
+// Worker that ships before its migration retries without them and uses the defaults below
+// instead of 500ing. #774: a missing `workspace_mode` alone first retries without just that
+// column (WORKSPACE_MODE_COLUMN), so the other columns keep their real values.
+const WORKSPACE_MODE_COLUMN = ', workspace_mode';
 const OPTIONAL_USER_COLUMNS =
-	', nav_layout, (password_hash IS NOT NULL) AS has_password, password_set_at, must_change_password, email, email_verified_at';
+	', nav_layout, (password_hash IS NOT NULL) AS has_password, password_set_at, must_change_password, email, email_verified_at' +
+	WORKSPACE_MODE_COLUMN;
 type OptionalCols = Pick<
 	UserRow,
-	'nav_layout' | 'has_password' | 'password_set_at' | 'must_change_password' | 'email' | 'email_verified_at'
+	| 'nav_layout'
+	| 'has_password'
+	| 'password_set_at'
+	| 'must_change_password'
+	| 'email'
+	| 'email_verified_at'
+	| 'workspace_mode'
 >;
 const OPTIONAL_DEFAULTS: OptionalCols = {
 	nav_layout: 'top',
+	workspace_mode: 'email',
 	has_password: 0,
 	password_set_at: null,
 	must_change_password: 0,
@@ -80,8 +99,23 @@ type SessionRow = Pick<
  * missing column, stays a failure.
  */
 function isMissingOptionalColumn(err: unknown): boolean {
-	const pattern =
-		/no such column:\s*(?:[\w"]+\.)?(?:nav_layout|password_hash|password_set_at|must_change_password|email_verified_at)\b/i;
+	return errorMatches(
+		err,
+		/no such column:\s*(?:[\w"]+\.)?(?:nav_layout|password_hash|password_set_at|must_change_password|email_verified_at|workspace_mode)\b/i
+	);
+}
+
+/** #774: SQLite's missing-column error for `workspace_mode` (migration 0141). */
+function isMissingWorkspaceMode(err: unknown): boolean {
+	return errorMatches(err, /no such column:\s*(?:[\w"]+\.)?workspace_mode\b/i);
+}
+
+/** Drop the workspace_mode column from a column list (the pre-0141 retry). */
+function withoutWorkspaceMode(columns: string): string {
+	return columns.split(WORKSPACE_MODE_COLUMN).join('');
+}
+
+function errorMatches(err: unknown, pattern: RegExp): boolean {
 	const seen = new Set<unknown>();
 	let current: unknown = err;
 	while (current != null && !seen.has(current)) {
@@ -108,8 +142,12 @@ async function firstUserRow<T extends object>(
 			.prepare(`SELECT ${columns} FROM users ${tail}`)
 			.bind(...bindings)
 			.first<T & OptionalCols>();
-		return row ?? null;
+		if (!row) return null;
+		return { ...row, workspace_mode: row.workspace_mode ?? OPTIONAL_DEFAULTS.workspace_mode };
 	} catch (err) {
+		if (isMissingWorkspaceMode(err) && columns.includes(WORKSPACE_MODE_COLUMN)) {
+			return firstUserRow<T>(db, withoutWorkspaceMode(columns), fallbackColumns, tail, bindings);
+		}
 		if (!isMissingOptionalColumn(err)) throw err;
 		const row = await db
 			.prepare(`SELECT ${fallbackColumns} FROM users ${tail}`)
@@ -120,14 +158,25 @@ async function firstUserRow<T extends object>(
 	}
 }
 
-async function allUserRows(db: D1Database, tail: string, bindings: SqlBind[]): Promise<UserRow[]> {
+async function allUserRows(
+	db: D1Database,
+	tail: string,
+	bindings: SqlBind[],
+	columns: string = USER_COLUMNS
+): Promise<UserRow[]> {
 	try {
 		const res = await db
-			.prepare(`SELECT ${USER_COLUMNS} FROM users ${tail}`)
+			.prepare(`SELECT ${columns} FROM users ${tail}`)
 			.bind(...bindings)
 			.all<UserRow>();
-		return res.results ?? [];
+		return (res.results ?? []).map((row) => ({
+			...row,
+			workspace_mode: row.workspace_mode ?? OPTIONAL_DEFAULTS.workspace_mode
+		}));
 	} catch (err) {
+		if (isMissingWorkspaceMode(err) && columns.includes(WORKSPACE_MODE_COLUMN)) {
+			return allUserRows(db, tail, bindings, withoutWorkspaceMode(columns));
+		}
 		if (!isMissingOptionalColumn(err)) throw err;
 		const res = await db
 			.prepare(`SELECT ${USER_COLUMNS_WITHOUT_NAV} FROM users ${tail}`)
@@ -184,7 +233,7 @@ async function sessionLookupRow(
 export async function findActiveUserById(db: D1Database, id: number): Promise<SessionUser | null> {
 	const row: (SessionRow & OptionalCols & SessionValidCol) | null = await sessionLookupRow(db, id);
 	if (!row) return null;
-	const { tour_dismissed_at, nav_layout, password_set_at, must_change_password } = row;
+	const { tour_dismissed_at, nav_layout, workspace_mode, password_set_at, must_change_password } = row;
 	return {
 		id: row.id,
 		github_login: row.github_login,
@@ -193,6 +242,7 @@ export async function findActiveUserById(db: D1Database, id: number): Promise<Se
 		role: row.role,
 		tourSeen: !!tour_dismissed_at,
 		navLayout: parseNavLayout(nav_layout),
+		workspaceMode: parseWorkspaceMode(workspace_mode),
 		passwordSetAt: password_set_at ?? null,
 		mustChangePassword: !!must_change_password,
 		sessionsValidAfter: row.sessions_valid_after ?? null
@@ -421,6 +471,14 @@ export async function setNavLayout(db: D1Database, userId: number, layout: NavLa
 	await db
 		.prepare(`UPDATE users SET nav_layout = ? WHERE id = ?`)
 		.bind(parseNavLayout(layout), userId)
+		.run();
+}
+
+/** #774: save this user's workspace mode ('email' | 'crm' | 'sales'). */
+export async function setWorkspaceMode(db: D1Database, userId: number, mode: WorkspaceMode): Promise<void> {
+	await db
+		.prepare(`UPDATE users SET workspace_mode = ? WHERE id = ?`)
+		.bind(parseWorkspaceMode(mode), userId)
 		.run();
 }
 

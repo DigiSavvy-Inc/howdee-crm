@@ -4,6 +4,7 @@
 	import { APP_NAME_MAX, SHORT_NAME_MAX, DEFAULT_APP_NAME, DEFAULT_SHORT_NAME } from '$lib/branding';
 	import { convertFileInput } from '$lib/image-convert';
 	import { CHECK_CATALOG, ENFORCEMENTS, RETRY_CHOICES } from '$lib/presend-policy';
+	import { DEFAULT_WORKSPACE_MODE, MODE_CONFIG, WORKSPACE_MODES } from '$lib/workspace-mode';
 	let { data, form } = $props();
 	let logoConvertError = $state('');
 </script>
@@ -330,6 +331,37 @@
 	</form>
 </section>
 
+<section class="card navlayout" id="workspace-mode">
+	<h2>Workspace mode</h2>
+	<p class="muted">
+		How the app is arranged for the way you work — just for you. It changes order and emphasis,
+		never what you can do. Also switchable from the Email · CRM · Sales buttons under the navigation.
+	</p>
+	<form
+		method="POST"
+		action="?/setWorkspaceMode"
+		use:enhance={() => async ({ update }) => update({ reset: false })}
+	>
+		<fieldset class="navchoices modechoices">
+			<legend class="sr-only">Workspace mode</legend>
+			{#each WORKSPACE_MODES as m (m)}
+				<label class="choice">
+					<input
+						type="radio"
+						name="workspace_mode"
+						value={m}
+						checked={(data.me?.workspaceMode ?? DEFAULT_WORKSPACE_MODE) === m}
+					/>
+					<span><strong>{MODE_CONFIG[m].label}</strong> <span class="muted">{MODE_CONFIG[m].summary}</span></span>
+				</label>
+			{/each}
+		</fieldset>
+		{#if form?.modeError}<p class="err">{form.modeError}</p>{/if}
+		{#if form?.workspaceMode}<p class="ok">Saved.</p>{/if}
+		<button type="submit" class="secondary">Save mode</button>
+	</form>
+</section>
+
 {#if data.isAdmin}
 <section class="card engagement" id="engagement">
 	<h2>Engagement</h2>
@@ -441,6 +473,8 @@
 	.navchoices { display: flex; gap: var(--space-l); border: 0; padding: 0; margin: 0 0 var(--space-s); }
 	.choice { flex-direction: row; align-items: center; gap: var(--space-xs); margin: 0; }
 	.choice input { width: auto; margin: 0; }
+	/* #774: one row per mode, each with its one-sentence summary. */
+	.modechoices { flex-direction: column; gap: var(--space-xs); }
 	.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 	.engagement-line { font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); overflow-wrap: anywhere; }
 	.weights { margin: 0 0 var(--space-s); }

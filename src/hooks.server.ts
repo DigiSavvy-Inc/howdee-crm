@@ -5,6 +5,7 @@ import { verifySession, sessionPredates, SESSION_COOKIE } from '$lib/server/auth
 import { parseStamp } from '$lib/server/password';
 import { findActiveUserById } from '$lib/server/users';
 import { withNavLayoutAttr } from '$lib/nav-layout';
+import { withWorkspaceModeAttr, DEFAULT_WORKSPACE_MODE } from '$lib/workspace-mode';
 import { domainConfig, publicBaseUrl, redirectTarget } from '$lib/server/public-url';
 import {
 	archivePublicConfig,
@@ -170,8 +171,10 @@ const appHandle: Handle = async ({ event, resolve }) => {
 	}
 
 	// #134: render the signed-in user's nav layout on <html> so the first paint is right.
+	// #774: the workspace mode (data-mode) goes on in the same pass.
 	if (user) {
 		const layout = user.navLayout;
+		const mode = user.workspaceMode ?? DEFAULT_WORKSPACE_MODE;
 		// Only the first chunk holds the document's <html> tag — never touch page content.
 		let stamped = false;
 		return formFrameHeaders(
@@ -180,7 +183,7 @@ const appHandle: Handle = async ({ event, resolve }) => {
 				transformPageChunk: ({ html }) => {
 					if (stamped) return html;
 					stamped = true;
-					return withNavLayoutAttr(html, layout);
+					return withWorkspaceModeAttr(withNavLayoutAttr(html, layout), mode);
 				}
 			})
 		);

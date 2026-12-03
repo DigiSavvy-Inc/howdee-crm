@@ -353,6 +353,14 @@ Enjoy the newsletter.
 <p>The sun / moon switch in the header flips between light and dark. Until you flip it the app follows your device; <strong>Match device theme</strong> goes back to that.</p>`
 		},
 		{
+			id: 'workspace-modes',
+			title: 'Workspace modes',
+			routes: ['/settings'],
+			body: `<p>Three workspace modes arrange the app for the way you work: <strong>Email</strong> (campaigns and automations first: the app as it has always looked), <strong>CRM</strong> (contacts, companies and conversations first) and <strong>Sales</strong> (the pipeline and the people in your deals first).</p>
+<p>Switch with the <strong>Email · CRM · Sales</strong> buttons at the upper right, just under the navigation (on a phone they show icons only), or in Settings → General → <strong>Workspace mode</strong>. Use the Left and Right arrow keys to move between them. The page changes at once and your choice follows you to every device.</p>
+<p>A mode only changes order and emphasis, starting with the order of the navigation and of the welcome tour. It never hides a feature and never changes your data, who can do what, sending or automations.</p>`
+		},
+		{
 			id: 'passwords',
 			title: 'Passwords & signing in',
 			routes: ['/account', '/settings/users'],
