@@ -11,7 +11,7 @@
 	import { page } from '$app/state';
 	import { tour, closeTour, startTour } from '$lib/tour.svelte';
 	import { STEPS } from '$lib/tour-steps';
-	import { tourShouldAutoStart } from '$lib/tour-start';
+	import { SETUP_DISMISSED_KEY, tourShouldAutoStart } from '$lib/tour-start';
 	import { DEFAULT_APP_NAME } from '$lib/branding';
 
 	let { tourSeen, isAdmin, appName = DEFAULT_APP_NAME }: { tourSeen: boolean; isAdmin: boolean; appName?: string } = $props();
@@ -123,20 +123,24 @@
 		}
 	});
 
-	// #731: auto-open once, but never over the first-run setup wizard. The layout stays mounted
-	// across client-side navigation, so this re-checks on every URL change and opens on the
-	// first other page the person reaches.
+	// #731 / #769: auto-open once, only on the Dashboard, never on a setup page and not while a
+	// required setup check needs attention (the Dashboard's `setupAttention`) unless setup was
+	// skipped. The layout stays mounted across client-side navigation, so this re-checks on every
+	// URL change.
 	let autoStarted = false;
 	$effect(() => {
 		const url = page.url;
+		const setupAttention = Number((page.data as { setupAttention?: unknown }).setupAttention ?? 0) || 0;
 		if (autoStarted || tourSeen) return;
 		let seenLocal = false;
+		let setupDismissed = false;
 		try {
 			seenLocal = !!localStorage.getItem('tour:v1');
+			setupDismissed = !!localStorage.getItem(SETUP_DISMISSED_KEY);
 		} catch {
-			// localStorage unavailable (private mode, etc.) — fall back to auto-opening.
+			// localStorage unavailable (private mode, etc.) — fall back to the server's data alone.
 		}
-		if (!tourShouldAutoStart({ tourSeen, seenLocal, url: new URL(url.href) })) return;
+		if (!tourShouldAutoStart({ tourSeen, seenLocal, url: new URL(url.href), setupAttention, setupDismissed })) return;
 		const timer = setTimeout(() => {
 			autoStarted = true;
 			if (!tour.open) startTour(); // already opened from "Take the tour": leave it where it is

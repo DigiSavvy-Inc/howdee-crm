@@ -8,9 +8,33 @@ declare global {
 		/** Worker secret. Name only — never log the value. */
 	}
 
+	/**
+	 * #768: the optional vars wrangler.example.jsonc leaves commented out. A public install sets none
+	 * of them, so every reader must handle a missing one (`?? ''`). The generated `Env` declares the
+	 * vars a config sets as required string literals, so they are taken out of it (`AppEnv` below)
+	 * and put back optional: an unguarded `.trim()` on one fails to type-check.
+	 */
+	type TemplateVars = {
+		POSTMARK_FROM?: string;
+		POSTMARK_STREAM?: string;
+		POSTMARK_STREAM_TX?: string;
+		PUBLIC_BASE_URL?: string;
+		POSTMARK_INBOUND_ADDRESS?: string;
+		INBOUND_FORWARD_TO?: string;
+		REVIEW_FROM?: string;
+		REVIEW_TO?: string;
+		DEFAULT_LIST_NAME?: string;
+		CF_ACCOUNT_ID?: string;
+		WORKER_NAME?: string;
+		ARCHIVE_ROUTE_HOSTS?: string;
+	};
+
+	/** The Worker env as the app sees it: the generated `Env` with the template vars optional. */
+	type AppEnv = Omit<Env, keyof TemplateVars> & TemplateVars;
+
 	namespace App {
 		interface Platform {
-			env: Env;
+			env: AppEnv;
 			ctx: ExecutionContext;
 			caches: CacheStorage;
 			cf?: IncomingRequestCfProperties

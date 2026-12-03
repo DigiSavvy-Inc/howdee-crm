@@ -37,10 +37,10 @@ function requiredSecrets(src: string): string[] {
 	return out;
 }
 
-/** The var names under "vars" in the app template. */
+/** The var names under "vars" in the app template, set or commented out (#768: all are commented out). */
 function templateVars(src: string): string[] {
 	const vars = src.slice(src.indexOf('"vars"'));
-	return [...vars.matchAll(/^\s*"([A-Z_]+)":/gm)].map((m) => m[1]);
+	return [...vars.matchAll(/^\s*(?:\/\/\s*)?"([A-Z_]+)":/gm)].map((m) => m[1]);
 }
 
 describe('README and self-hosting guide (#610)', () => {
@@ -68,6 +68,7 @@ describe('README and self-hosting guide (#610)', () => {
 		const names = (text: string) => new Set([...text.matchAll(/\b[A-Z][A-Z_]{3,}\b/g)].map((m) => m[0]));
 		const named = names(guide);
 		for (const name of required) expect(named.has(name), `guide should name ${name}`).toBe(true);
+		expect(templateVars(exampleApp).length).toBeGreaterThan(10);
 		for (const name of templateVars(exampleApp)) expect(named.has(name), `guide should name ${name}`).toBe(true);
 	});
 

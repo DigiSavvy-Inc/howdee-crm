@@ -490,7 +490,7 @@ export async function resendCheckRows(
 
 	if (!cfg.apiKey) {
 		return [
-			{ ...keyRow, state: 'attention', detail: 'RESEND_API_KEY is not set.', fix: 'Paste it in Settings → Sending, or run `npx wrangler secret put RESEND_API_KEY`.' },
+			{ ...keyRow, state: 'attention', detail: 'RESEND_API_KEY is not set.', fix: 'Paste it in Settings → Sending. Or in Cloudflare: Workers & Pages, this Worker, Settings, Variables and Secrets, add RESEND_API_KEY (from a terminal: `npx wrangler secret put RESEND_API_KEY`).' },
 			{ ...domainsRow, state: 'attention', detail: 'Not checked: no API key.' },
 			webhook
 		];

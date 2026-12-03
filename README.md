@@ -21,14 +21,26 @@ custom domain, and a newsletter archive served from your own site.
 
 ## Install
 
+To install with the button you need:
+
+- a Cloudflare account, with R2 turned on in it;
+- a GitHub or GitLab account (Cloudflare puts a copy of the code there);
+- a setup phrase of 20 or more characters, kept somewhere safe.
+
+No terminal, no custom domain, no ids or keys. Before your first real send you also need a sending
+provider account (Postmark) and a verified sending domain; the app's Settings → Setup page walks you
+through that.
+
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/DigiSavvy-Inc/howdee-crm)
 
-**With the button:** click **Deploy to Cloudflare**, sign in, type a setup phrase in the one field
-(`SETUP_TOKEN`), and wait for the build. Then open the app and create the first admin at `/setup`
-with that phrase. The build is designed to create the database and bucket, apply the migrations and
-generate every other secret. The button is new and still being tested on a fresh account; the
-terminal path below (`npm run deploy`) is the tested one. Cloudflare can take up to 15 minutes to start the app's once-a-minute clock on a
-new install; Settings → Setup shows when it has.
+**With the button:** click **Deploy to Cloudflare** and sign in. The page asks for your Git account
+(tick **Create private Git repository**), a project name, the database name, the bucket name and a
+setup phrase (`SETUP_TOKEN`, the one secret field). Click deploy and wait for the build. Then open the
+app and create the first admin at `/setup` with that phrase. The build applies the migrations and
+generates every other secret; if it can't set them, the build fails and its log names the missing
+keys. The app may already be live until the build is run again. The button was first proven on a fresh account on 2026-11-28, with fixes that
+followed. Cloudflare can take up to 15 minutes to start the app's once-a-minute clock on a new
+install; Settings → Setup shows when it has.
 
 **From a terminal:**
 

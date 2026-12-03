@@ -38,7 +38,7 @@ A new install takes one click or one command, then a few pages in the app:
   deleted afterwards. They are never printed, logged or committed. The one value an
   installer ever sees is the one-time setup link (terminal path).
 
-## Path 1: the Deploy to Cloudflare button (files built, #732; account test pending)
+## Path 1: the Deploy to Cloudflare button (built, #732; first account test 2026-11-28, fixes #768)
 
 | Step | What the installer does | Logins |
 | --- | --- | --- |
@@ -54,13 +54,34 @@ A new install takes one click or one command, then a few pages in the app:
 **Logins: 1 (Cloudflare), plus 1 for GitHub or GitLab if none is connected yet.** The Postmark sign-in
 needed to copy a server token comes later, in the wizard, and isn't part of the deploy.
 
-The button is new and still being tested on a fresh account. The terminal path (`npm run deploy`,
-Path 2) is the tested one.
+The button was first proven on a fresh account on 2026-11-28, with fixes that followed (#768).
 
-This is what the build is designed to do: Cloudflare creates the D1 database and R2 bucket from the
-config, and Workers Builds runs `npm run deploy` as the deploy command. That script does the rest
-([what the deploy does](#what-the-deploy-does)). The phrase from step 5 is meant to be the only secret
-the button page sets. The script generates the others on the first build.
+What the build does: Cloudflare creates the D1 database and R2 bucket from the config, and Workers
+Builds runs `npm run deploy` as the deploy command. That script does the rest
+([what the deploy does](#what-the-deploy-does)). The phrase from step 5 is the only secret the button
+page sets. The script generates the others on the first build.
+
+**What the first account test found (#768, 2026-11-28).** The build went green and the app was
+live, but `/setup` said the server was missing `SESSION_SECRET` and nobody could sign in. Two causes,
+and what the installer does now:
+
+- **Cloudflare writes the `database_id` into the repository copy before the build.** It creates the
+  database and bucket, then commits the real id into its copy of `wrangler.jsonc`. The deploy saw a
+  real id and picked classic mode, which never generates secrets; the Worker ended up with
+  `SETUP_TOKEN` only. Now Workers Builds (`WORKERS_CI`) never takes the classic path: every build there
+  runs install mode (the mode line says "Workers Builds"), which is safe to repeat. After the upload
+  it lists the secret names again (see step 7 below): a name this run uploaded that the list doesn't
+  show is looked for once more, then sent again with the same value (`wrangler secret bulk`, same
+  temporary secrets file; never a new value), and a name still missing fails the build with the
+  names (never a value) in the log. A name set before the run is never written. The app may already
+  be live until the build is run again. `/setup` itself now says "The install didn't finish" and how
+  to retry, with the secret's name as small text.
+- **Every entry under `vars` becomes a required field on the Deploy page.** The template had twelve
+  optional vars, so the page asked for twelve values, and a var that is set wins over the in-app
+  setting. Now the template's `vars` block sets nothing: each var is a commented-out line with its
+  explanation (remove the `//` to turn one on from a terminal). Every reader treats a missing var as
+  "not set". Install mode adds `WORKER_NAME` (from `name`, corrected when it differs) before the
+  build and `PUBLIC_BASE_URL` (the workers.dev address) after the upload when they are absent.
 
 **What the button reads (#732):**
 
@@ -130,8 +151,9 @@ and why.
 
 ### Classic mode: an existing install is never probed or changed
 
-When `wrangler.jsonc` exists, has a real D1 `database_id`, there's no pending-install marker and no
-`--setup` / `--new-setup-token` flag, the deploy is exactly the one before #730:
+When `wrangler.jsonc` exists, has a real D1 `database_id`, there's no pending-install marker, no
+`--setup` / `--new-setup-token` flag and the run is not inside Workers Builds (#768), the deploy is
+exactly the one before #730:
 
 1. `wrangler d1 migrations apply <database_name> --remote` (the name from the `DB` binding, as
    before). A failed migration builds and uploads nothing.
@@ -150,7 +172,10 @@ Install mode runs when any of these is true:
   once it exists);
 - its D1 `database_id` is missing, empty or the template's all-zero one;
 - the pending-install marker `.wrangler/howdee-install.json` exists (below);
-- `--setup` or `--new-setup-token` was passed (`npm run deploy -- --setup`).
+- `--setup` or `--new-setup-token` was passed (`npm run deploy -- --setup`);
+- it runs inside Workers Builds (`WORKERS_CI`, #768): Cloudflare already wrote the database id, so the
+  id says nothing about whether the install finished. Workers Builds counts as CI, so no
+  `SETUP_TOKEN` is ever generated or printed there.
 
 Steps, in order. A failing step stops the run, and nothing after it runs. Each step says what it did
 in one plain line ("Created database howdee-crm.", "Bucket howdee-crm-media found.", "Set 5
@@ -171,16 +196,35 @@ secrets: …", "Secrets: nothing to set.").
 2. **Bucket.** `wrangler r2 bucket list` (text only; it has no JSON option, and it reads a single
    page from the API, so an account with very many buckets may not list them all). A listed bucket
    is used, except that a run creating its database never takes over a bucket it didn't make (stop:
-   change `bucket_name`). Missing → `wrangler r2 bucket create <name>`. A create that fails with
-   "already exists" stops: the name is taken or wasn't listed; pick another name. It's never taken
-   as found.
+   change `bucket_name`; in Workers Builds the bucket picked on Cloudflare's setup page is always
+   used). Missing → `wrangler r2 bucket create <name>`. A create that fails with
+   "already exists" (code 10004) is taken as found (one log line) when the install already owns its
+   resources (the database was kept or adopted) or in any Workers Builds run, because the one-page
+   list can miss the install's own bucket. A new terminal install (the database is being created)
+   still stops there: the name is taken or wasn't listed; pick another name.
+   Then **WORKER_NAME** (#768): when the var is missing or differs from the Worker's `name`, it's set
+   to `name` in `wrangler.jsonc` (one log line), before the build, so the upload carries it.
 3. **Migrations:** `wrangler d1 migrations apply <database_name> --remote`, interactive. A failed
    migration uploads nothing.
 4. **Look up what's set.** `SELECT COUNT(*) FROM users` through `wrangler d1 execute <database_name>
    --remote --json` (read-only; a failure means "unknown", and no `SETUP_TOKEN` is generated), and
    `wrangler secret list --format json` for the names already set (names only, never values). Only
    wrangler's own `Worker "<name>" not found.` means a Worker that doesn't exist yet (no secrets);
-   any other failure stops.
+   any other failure stops. Because a wrong list would make the upload replace a real key (#768):
+   whenever the first list says "not found" or misses a generated secret, the deploy waits about 2
+   seconds and lists again (an install with users, or an unreadable user count, takes a third look
+   after about 6 more seconds, but only when a generated name is still missing after the second
+   look), and only names missing from every look are generated; a look that fails stops the run
+   before the build. "Not found" on both looks while the database has users (or its count can't be
+   read) stops too: run the deploy again, and if it stops there every time, this Worker really is new
+   (renamed, deleted, or a database adopted with `--adopt-database`): set `SESSION_SECRET`,
+   `WEBHOOK_KEY`, `CRON_KEY`, `INGEST_KEY` and `MAIL_TOKEN_KEY` on it with
+   `npx wrangler secret put <NAME>` (use the original `MAIL_TOKEN_KEY` if integration tokens are
+   saved), then run the deploy again. `SETUP_TOKEN` is decided after the first look, by design: a
+   wrong guess only prints a new setup link, and it is not one of the five long-lived keys. `MAIL_TOKEN_KEY` is never generated while
+   `integration_secrets` has rows (or that count can't be read on an install with users), because a
+   new key would make the saved tokens unreadable. Only after every check passes does one line name
+   what will be generated on an install with users.
 5. **Build:** `npm run build`.
 6. **Upload with the missing secrets.** Each name in the table below that's missing gets a fresh
    value from `crypto.randomBytes`, written to a temporary JSON file (mode 0600, in a new folder in
@@ -193,12 +237,26 @@ secrets: …", "Secrets: nothing to set.").
    immediately after the upload, before any later step, so it can't be lost to a later failure.
    The token sits in the URL fragment, so it's never sent to the server or written to a log;
    `/setup` fills the field from it and removes it from the address bar.
-8. **Fill in the address.** When `PUBLIC_BASE_URL` is empty (or still the template's
+   **Check the secrets (#768).** `wrangler secret list` again. No value is ever written for a name
+   other than the value this same run uploaded, and a name set before the run is never written:
+   - A `GENERATED_SECRETS` name that was set before the run but isn't listed now: one log line (the
+     name only) says the list didn't show it and nothing was changed; the run carries on (a listing
+     delay, not a failure).
+   - A name this run uploaded that isn't listed: the list is read once more. Still missing → the same
+     value this run uploaded is sent again with `wrangler secret bulk <file>` (the same temporary
+     secrets file helper), and the list is read again. Still missing → the names are logged ("These
+     secrets could not be set on the Worker: …") and the run exits non-zero.
+   - A list that fails, or says the Worker isn't found, exits non-zero and says the upload did run.
+   On a failure here the address step doesn't run. A first install from a terminal keeps its marker
+   for the next run; a Workers Builds run on a config that already has its database id never writes
+   one.
+8. **Fill in the address.** When `PUBLIC_BASE_URL` is missing, empty (or still the template's
    `https://crm.example.com`), the workers.dev URL from the upload's output is written into
    `wrangler.jsonc` (the key is added if it's missing) and the Worker is uploaded once more
    (`wrangler deploy`, no build), so the built-in clock has an address (#729). A set
-   `PUBLIC_BASE_URL` is never changed. A failure here only warns: the app is live, the marker stays
-   and the next run finishes it.
+   `PUBLIC_BASE_URL` is never changed. A failure here only warns: the app is live and the next run
+   finishes it (a first install from a terminal keeps its marker; a Workers Builds run leaves none,
+   and its next build runs install mode anyway).
 9. **Closing line.**
    - This run generated the token: "Open the setup link above".
    - No admin, `SETUP_TOKEN` set but not by this run: open `/setup` and use the phrase you chose
@@ -331,11 +389,14 @@ calls required today get a stand-in:
 | `POSTMARK_STREAM` | Settings → Sending stream name, else `broadcast`. |
 | `POSTMARK_STREAM_TX` | Settings → Sending stream name, else `outbound`. |
 | `PUBLIC_BASE_URL` | Settings → Domain, else the origin of the first admin's `/setup` request, stored in `app_state` (`public_base_url_seen`), else the current request's origin. Background jobs (the tick) use the stored value, so links in automation emails are right before a custom domain exists. Only the request's own URL is stored, never a header; the internal tick origin, `.invalid` hosts, loopback hosts and plain `http` are refused. No page load ever writes it. An install with no stored value (set up before #731, or on `localhost`) keeps following the request origin until an admin chooses **Use this address for links** in the wizard's first step. |
-| `WORKER_NAME` | The script fills it in from `name` (planned, #727). Empty = Settings → Domain "Attach" reports "Not configured", as today. `CF_ACCOUNT_ID` is the same: only "Attach" needs it. |
+| `WORKER_NAME` | Install mode fills it in from `name` when it's missing or different (#768). Missing = Settings → Domain "Attach" reports "Not configured", as today. `CF_ACCOUNT_ID` is the same: only "Attach" needs it. |
 | Provider token | Settings → Sending or the wizard (sealed with `MAIL_TOKEN_KEY`), else `POSTMARK_TOKEN`. Until one is set, a send is refused with "Finish setup: sending isn’t set up yet. Paste the sending provider’s token in Settings → Sending (or follow Settings → Setup)." instead of a 500: as the form's own error line in Compose (send, schedule, 1:1, test), a campaign's resend, an automation step's test and the conversation / contact page reply box, and as a 409 JSON answer from an API route. A tick skips its sends (above). |
 
 The other vars (`DEFAULT_LIST_NAME`, `REVIEW_FROM`, `REVIEW_TO`, `POSTMARK_INBOUND_ADDRESS`,
-`INBOUND_FORWARD_TO`, `CF_ACCOUNT_ID`, `ARCHIVE_ROUTE_HOSTS`) are optional already. A var that's set
+`INBOUND_FORWARD_TO`, `CF_ACCOUNT_ID`, `ARCHIVE_ROUTE_HOSTS`) are optional already. Since #768 the
+template sets none of the twelve (each is a commented-out line), so a missing key is the normal case
+and every reader treats it as "not set"; `TemplateVars` in `src/app.d.ts` keeps them typed when
+`wrangler types` doesn't declare them. A var that's set
 always wins over its stand-in, so a filled-in `wrangler.jsonc` behaves as before. One deliberate
 change for existing installs: a new automation step's default From is now the Default From, then
 `POSTMARK_FROM` (it was `POSTMARK_FROM` only), matching the builder.

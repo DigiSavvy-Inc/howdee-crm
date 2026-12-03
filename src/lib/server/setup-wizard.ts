@@ -41,7 +41,7 @@ export function nextStep(step: WizardStep): WizardStep {
 }
 
 type By = { id: number; github_login?: string | null } | null;
-type AnyEnv = Record<string, unknown> | Partial<Env> | null | undefined;
+type AnyEnv = Record<string, unknown> | Partial<AppEnv> | null | undefined;
 
 /** Save the Default From (step "Your address"). Same rule as Settings → General. */
 export async function saveWizardFrom(db: D1Database, raw: string): Promise<{ ok: true; from: string } | { ok: false; error: string }> {

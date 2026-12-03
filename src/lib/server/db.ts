@@ -15,12 +15,12 @@ export function getDB(event: { platform?: App.Platform }): D1Database {
 }
 
 /** Read a required config/secret value from the platform env. */
-export function env<K extends keyof Env>(event: RequestEvent, key: K): Env[K] {
+export function env<K extends keyof App.Platform['env']>(event: RequestEvent, key: K): NonNullable<App.Platform['env'][K]> {
 	const val = event.platform?.env?.[key];
 	if (val === undefined || val === null || val === '') {
 		throw error(500, `Missing required env: ${String(key)}`);
 	}
-	return val as Env[K];
+	return val as NonNullable<App.Platform['env'][K]>;
 }
 
 // #731: the shared "Finish setup" messages (one constant each, universal module).

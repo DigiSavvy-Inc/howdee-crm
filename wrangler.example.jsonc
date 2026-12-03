@@ -3,8 +3,8 @@
 	// Keep it in step with wrangler.jsonc: every binding and var there is here too, apart from
 	// the private-only keys listed in tests/wrangler-example-607.test.ts.
 	"$schema": "./node_modules/wrangler/config-schema.json",
-	// Your Worker's name. Keep WORKER_NAME (below) equal to it, and the heartbeat's service binding
-	// too if you deploy the optional heartbeat Worker.
+	// Your Worker's name. `npm run deploy` keeps WORKER_NAME (below) equal to it; keep the heartbeat's service binding
+	// equal to it too if you deploy the optional heartbeat Worker.
 	"name": "your-crm-worker",
 	"compatibility_date": "2026-06-04",
 	"compatibility_flags": [
@@ -51,40 +51,47 @@
 	"vars": {
 		// Non-secret config. Secrets are listed in .dev.vars.reference; set them in .dev.vars
 		// locally and with `wrangler secret put <NAME>` in production.
+		//
+		// Every var is optional and none is set here (#768): the Deploy to Cloudflare page shows
+		// each var in this block as a required field, and a var that is set wins over the in-app
+		// setting. To turn one on from a terminal, remove the leading // and fill in the value.
+		// A missing var means "not set". `npm run deploy` adds WORKER_NAME (from "name") and
+		// PUBLIC_BASE_URL (the workers.dev address) itself.
 
-		// Optional. The default From address; its domain must be verified in Postmark.
-		// Empty = Settings → General → Default From (the setup wizard asks for it).
-		"POSTMARK_FROM": "",
-		// Optional. Postmark broadcast message stream used for campaigns and automations.
-		// Empty = Settings → Sending, else "broadcast".
-		"POSTMARK_STREAM": "broadcast",
-		// Optional. Postmark transactional stream used for 1:1 sends, replies and operator mail.
-		// Empty = Settings → Sending, else "outbound".
-		"POSTMARK_STREAM_TX": "outbound",
-		// Optional. Public origin of the app, no trailing slash. Settings → Domain overrides it.
-		// Empty = the address the first admin was created on at /setup.
-		"PUBLIC_BASE_URL": "",
-		// Optional. An address on your Postmark inbound domain; when set, sends get a
-		// per-recipient Reply-To there so replies reach /api/inbound. Empty = no reply capture.
-		"POSTMARK_INBOUND_ADDRESS": "",
-		// Optional. Where captured replies are forwarded so they also reach your inbox.
-		// Empty = replies are stored, not forwarded.
-		"INBOUND_FORWARD_TO": "",
-		// Optional. From address for scheduled assistant job emails (on the POSTMARK_FROM
-		// domain). Empty = Settings → Default From.
-		"REVIEW_FROM": "",
-		// Optional. Extra recipient for assistant job emails. Empty = Settings → Default From.
-		"REVIEW_TO": "",
-		// Optional. List a contact joins when /api/ingest or /api/luma names none.
-		// Empty = such requests are rejected with "No list configured".
-		"DEFAULT_LIST_NAME": "",
-		// Optional. Your Cloudflare account id, for Settings → Domain "Attach to this Worker".
-		// Empty = attaching reports "Not configured".
-		"CF_ACCOUNT_ID": "",
-		// Optional. This Worker's name ("name" above), for Settings → Domain "Attach to this Worker".
-		"WORKER_NAME": "your-crm-worker",
-		// Optional. Comma-separated hosts whose "routes" send /newsletter* here (newsletter
-		// archive public host). Keep in step with "routes". Empty = none.
-		"ARCHIVE_ROUTE_HOSTS": ""
+		// The default From address; its domain must be verified in Postmark.
+		// Not set = Settings → General → Default From (the setup wizard asks for it).
+		// "POSTMARK_FROM": "you@example.com",
+		// Postmark broadcast message stream used for campaigns and automations.
+		// Not set = Settings → Sending, else "broadcast".
+		// "POSTMARK_STREAM": "broadcast",
+		// Postmark transactional stream used for 1:1 sends, replies and operator mail.
+		// Not set = Settings → Sending, else "outbound".
+		// "POSTMARK_STREAM_TX": "outbound",
+		// Public origin of the app, no trailing slash. Settings → Domain overrides it.
+		// Not set = the address the first admin was created on at /setup.
+		// "PUBLIC_BASE_URL": "https://crm.example.com",
+		// An address on your Postmark inbound domain; when set, sends get a per-recipient
+		// Reply-To there so replies reach /api/inbound. Not set = no reply capture.
+		// "POSTMARK_INBOUND_ADDRESS": "inbound@reply.example.com",
+		// Where captured replies are forwarded so they also reach your inbox.
+		// Not set = replies are stored, not forwarded.
+		// "INBOUND_FORWARD_TO": "you@example.com",
+		// From address for scheduled assistant job emails (on the POSTMARK_FROM domain).
+		// Not set = Settings → Default From.
+		// "REVIEW_FROM": "assistant@example.com",
+		// Extra recipient for assistant job emails. Not set = Settings → Default From.
+		// "REVIEW_TO": "you@example.com",
+		// List a contact joins when /api/ingest or /api/luma names none.
+		// Not set = such requests are rejected with "No list configured".
+		// "DEFAULT_LIST_NAME": "Newsletter",
+		// Your Cloudflare account id, for Settings → Domain "Attach to this Worker".
+		// Not set = attaching reports "Not configured".
+		// "CF_ACCOUNT_ID": "",
+		// This Worker's name ("name" above), for Settings → Domain "Attach to this Worker".
+		// `npm run deploy` sets it to "name".
+		// "WORKER_NAME": "the-name-above",
+		// Comma-separated hosts whose "routes" send /newsletter* here (newsletter archive
+		// public host). Keep in step with "routes". Not set = none.
+		// "ARCHIVE_ROUTE_HOSTS": "example.com"
 	}
 }

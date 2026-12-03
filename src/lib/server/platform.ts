@@ -25,7 +25,7 @@ export function ensurePlatform(event: WithPlatform): void {
 	// RequestEvent.platform is typed readonly; SvelteKit itself assigns it lazily on the same
 	// plain object (runtime/server/respond.js), so writing it here is safe.
 	(event as { platform?: App.Platform }).platform = {
-		env: env as unknown as Env,
+		env: env as unknown as App.Platform['env'],
 		ctx,
 		caches: globalThis.caches as unknown as CacheStorage,
 		cf: (event.request as unknown as { cf?: IncomingRequestCfProperties }).cf

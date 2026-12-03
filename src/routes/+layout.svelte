@@ -25,7 +25,7 @@
 	import { pwa, initPwa, promptInstall } from '$lib/pwa.svelte';
 	import { DEFAULT_NAV_LAYOUT, NAV_STORAGE_KEY, type NavLayout } from '$lib/nav-layout';
 	import { startTour } from '$lib/tour.svelte';
-	import { nextMenuIndex } from '$lib/user-menu';
+	import { nextMenuIndex, userChipLabel } from '$lib/user-menu';
 	import { BRAND_HREF, DEFAULT_BRANDING, brandLinkLabel } from '$lib/branding';
 
 	let { children, data } = $props();
@@ -389,12 +389,12 @@
 									{:else}
 										<span class="whoami-avatar whoami-fallback">{userInitial}</span>
 									{/if}
-									<span class="whoami-login">@{data.user.github_login}</span>
+									<span class="whoami-login">{userChipLabel(data.user)}</span>
 								</button>
 								{#if userMenuOpen}
 									<div class="usermenu-pop">
 										<div class="usermenu-head">
-											<strong>@{data.user.github_login}</strong>
+											<strong>{userChipLabel(data.user)}</strong>
 											<span class="usermenu-role">{data.user.role}</span>
 										</div>
 										<!-- Phones (#144): the top-bar toggles live here. -->

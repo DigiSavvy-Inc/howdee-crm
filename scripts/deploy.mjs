@@ -70,6 +70,17 @@ function withSecretsFile(secrets, fn) {
 }
 
 /**
+ * Block for `ms` milliseconds (#768: the deploy flow is synchronous; used before a second look at
+ * the secret list).
+ * @param {number} ms
+ * @returns {void}
+ */
+function sleepSync(ms) {
+	if (!(ms > 0)) return;
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
  * `npm run deploy`: the I/O around scripts/deploy-plan.mjs (#730). An existing install deploys
  * exactly as before (classic mode); a new one gets its config, D1 database, R2 bucket and secrets
  * (install mode). The migration step is `--remote`, so run this against production only after review.
@@ -113,7 +124,8 @@ function main() {
 		remove: (file) => rmSync(path.join(ROOT, file), { force: true }),
 		randomBytes: (n) => new Uint8Array(randomBytes(n)),
 		withSecretsFile,
-		log: (line) => console.log(line)
+		log: (line) => console.log(line),
+		sleep: sleepSync
 	});
 	process.exit(code);
 }

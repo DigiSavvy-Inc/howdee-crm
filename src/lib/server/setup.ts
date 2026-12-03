@@ -68,6 +68,14 @@ export const SETUP_TOKEN_TOO_SHORT_PARTS = {
 export const SETUP_TOKEN_TOO_SHORT_MESSAGE =
 	SETUP_TOKEN_TOO_SHORT_PARTS.before + SETUP_TOKEN_TOO_SHORT_PARTS.command + SETUP_TOKEN_TOO_SHORT_PARTS.after;
 
+/**
+ * #768: /setup when the Worker has no SESSION_SECRET (the install stopped before its internal keys
+ * were set). Plain words first; the secret's name only as small secondary text; never a value.
+ */
+export const INSTALL_UNFINISHED_MESSAGE =
+	"The install didn't finish: the app is missing an internal key, so nobody can sign in yet. Installed with the Deploy to Cloudflare button: open this Worker in the Cloudflare dashboard and run its build again. An install made before this fix has the old installer in its own repository copy, so first update that copy to the current release of the project, then run the build again. From a terminal: run npm run deploy -- --setup (it forces the install steps and is safe to repeat).";
+export const INSTALL_UNFINISHED_KEY = 'SESSION_SECRET';
+
 export type SetupTokenCheck = { ok: true } | { ok: false; status: 401 } | { ok: false; status: 429; minutes: number };
 
 /**

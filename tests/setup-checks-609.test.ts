@@ -4,6 +4,7 @@ import { isHttpError } from '@sveltejs/kit';
 import {
 	expectedMigration,
 	localRequiredAttention,
+	localRequiredChecks,
 	migrationsCheck,
 	optionalChecks,
 	postmarkChecks,
@@ -112,7 +113,8 @@ describe('required checks', () => {
 	it.each([
 		['media', { MEDIA: undefined }],
 		['session_secret', { SESSION_SECRET: '' }],
-		['postmark_token', { POSTMARK_TOKEN: undefined }],
+		// #770: with no provider connected the section asks for one instead of listing Postmark rows.
+		['sending_provider', { POSTMARK_TOKEN: undefined }],
 		['cron_key', { CRON_KEY: '  ' }],
 		['default_from', { POSTMARK_FROM: 'you@example.com' }]
 	])('%s not set → needs attention', async (id, over) => {
@@ -123,10 +125,12 @@ describe('required checks', () => {
 
 	it('#731: token and From fixes lead with the in-app path, the command line second', async () => {
 		const rows = (await runSetupChecks(db, goodEnv({ POSTMARK_TOKEN: undefined, POSTMARK_FROM: 'you@example.com' }), fakePostmark(GOOD_PM).fn)).checks;
-		// The brand-new install: no env token, no stored token, MAIL_TOKEN_KEY set. The row shown is
-		// the provider's (postmarkCheckRows), which replaces the local one in runSetupChecks.
-		expect(byId(rows, 'postmark_token').state).toBe('attention');
-		const token = byId(rows, 'postmark_token').fix!;
+		// The brand-new install: no env token, no stored token, MAIL_TOKEN_KEY set. #770: the page shows
+		// one "Connect a sending provider" row; the local token row (dashboard count) keeps its fix.
+		expect(rows.some((r) => r.id === 'postmark_token')).toBe(false);
+		expect(byId(rows, 'sending_provider').fix!.startsWith('Open the setup wizard')).toBe(true);
+		const local = await localRequiredChecks(db, goodEnv({ POSTMARK_TOKEN: undefined }));
+		const token = byId(local, 'postmark_token').fix!;
 		expect(token.startsWith('Paste it in the setup wizard (step 2) or Settings → Sending.')).toBe(true);
 		expect(token.indexOf('wrangler secret put')).toBeGreaterThan(token.indexOf('Settings → Sending'));
 		const from = byId(rows, 'default_from').fix!;
@@ -219,10 +223,10 @@ describe('optional checks', () => {
 		expect(bare.every((r) => r.group === 'optional')).toBe(true);
 	});
 
-	it('#747: the setup token row is ready when unset and needs attention while still set', async () => {
+	it('#747 / #770: the setup token row is ready when unset and housekeeping (cleanup) while still set', async () => {
 		expect(byId(await optionalChecks(db, { DB: db }), 'setup_token').state).toBe('ready');
 		const left = byId(await optionalChecks(db, goodEnv({ SETUP_TOKEN: 'leftover-setup-token-609' })), 'setup_token'); // gitleaks:allow
-		expect(left.state).toBe('attention');
+		expect(left.state).toBe('cleanup');
 		expect(left.detail).toMatch(/can be deleted/);
 	});
 });

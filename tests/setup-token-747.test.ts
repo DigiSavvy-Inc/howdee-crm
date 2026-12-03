@@ -243,7 +243,8 @@ describe('Settings → Setup row for SETUP_TOKEN', () => {
 	it('says the secret can be deleted while it is still set', () => {
 		const row = setupTokenCheck({ SETUP_TOKEN: LONG_TOKEN });
 		expect(row.id).toBe('setup_token');
-		expect(row.state).toBe('attention');
+		// #770: housekeeping, not a problem ("Can be removed").
+		expect(row.state).toBe('cleanup');
 		expect(row.group).toBe('optional');
 		expect(row.detail).toMatch(/first admin exists.*can be deleted/);
 		expect(row.fix).toContain('npx wrangler secret delete SETUP_TOKEN');

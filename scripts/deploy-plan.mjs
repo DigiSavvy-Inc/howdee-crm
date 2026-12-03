@@ -6,13 +6,17 @@
  * Two modes, picked from local files and flags before any network call:
  *
  * - **classic** — an existing install (wrangler.jsonc has a real D1 database_id, no unfinished
- *   install, no flag). Exactly the pre-#730 deploy: `wrangler d1 migrations apply <database_name>
+ *   install, no flag, not Workers Builds). Exactly the pre-#730 deploy: `wrangler d1 migrations apply <database_name>
  *   --remote`, `npm run build`, `wrangler deploy`, interactive, nothing listed, created, written or
  *   generated. (#741: the upload is refused unless the build is the wrapped one, and the build's
  *   deploy redirect is deleted after it; both apply to install mode too.)
  * - **install** — a new install (config just written from the template, no or all-zero database_id,
- *   a pending-install marker, or `--setup` / `--new-setup-token`). Order: database → bucket →
- *   migrations → build → upload (with any missing secrets) → setup link → address. A failing step
+ *   a pending-install marker, `--setup` / `--new-setup-token`, or any Workers Builds run — #768:
+ *   Cloudflare writes the real database_id before the build). Order: database → bucket →
+ *   WORKER_NAME → migrations → build → upload (with any missing secrets) → setup link → secrets
+ *   check (a name this run uploaded and the list doesn't show, after one more look, gets the same
+ *   value again with `wrangler secret bulk`; still missing = exit 1; a name set before the run is
+ *   never written) → address. A failing step
  *   stops the run; a failed migration uploads nothing. A secret value is never logged: generated
  *   secrets reach wrangler only through the temporary secrets file the context creates and deletes
  *   (`wrangler deploy --secrets-file`). The one value ever printed is a SETUP_TOKEN this run
@@ -25,6 +29,7 @@ import {
 	needsPublicUrl,
 	readConfig,
 	readDatabaseBinding,
+	readVar,
 	setDatabaseId,
 	setVar,
 	stripJsonc
@@ -79,6 +84,26 @@ const PERMISSIONS = [
 ];
 
 const NEW_TOKEN_HINT = '`npm run deploy -- --new-setup-token`';
+
+/** #768: the short wait before a second look at the secret list (`ctx.sleep`, a no-op when absent). */
+export const RELIST_WAIT_MS = 2000;
+/**
+ * #768: guard 1's way out when the Worker really is new (names only, never a value).
+ */
+const WORKER_REALLY_NEW_HINT = `Run the deploy again. If it stops here every time, this Worker really is new (renamed, deleted, or a database adopted with --adopt-database): set ${GENERATED_SECRETS.map((s) => s.name).join(', ')} on it with \`npx wrangler secret put <NAME>\` (use the original MAIL_TOKEN_KEY if integration tokens are saved), then run the deploy again.`;
+
+/** #768: the longer wait before a third look, on an install that already has users. */
+export const RELIST_WAIT_LONG_MS = 6000;
+
+/**
+ * Wait `ms` through the context (scripts/deploy.mjs blocks; tests record it). No-op without one.
+ * @param {{ sleep?: (ms: number) => void }} ctx
+ * @param {number} ms
+ * @returns {void}
+ */
+function pause(ctx, ms) {
+	if (typeof ctx.sleep === 'function') ctx.sleep(ms);
+}
 /**
  * #747: /setup refuses a SETUP_TOKEN shorter than this (after trimming); keep in step with
  * SETUP_TOKEN_MIN_LENGTH in src/lib/server/setup.ts. A generated token (24 bytes, base64url) is 32.
@@ -97,6 +122,7 @@ const SETUP_TOKEN_MIN_TEXT = `at least ${SETUP_TOKEN_MIN_LENGTH} characters`;
  *   randomBytes(n: number): Uint8Array,
  *   withSecretsFile<T>(secrets: Record<string, string>, fn: (path: string) => T): T,
  *   log(line: string): void,
+ *   sleep?(ms: number): void,
  *   argv?: string[],
  *   ci?: boolean,
  *   workersBuilds?: boolean
@@ -158,8 +184,11 @@ export function parseArgs(argv) {
 }
 
 /**
- * Pick the mode from local facts only.
- * @param {{ configExisted: boolean, databaseId: string | null, markerExists: boolean, flags: DeployFlags }} facts
+ * Pick the mode from local facts only. #768: Workers Builds never takes the classic path:
+ * Cloudflare writes the real database_id into its copy of wrangler.jsonc before the build, so the
+ * id says nothing about whether this install finished. The install flow is safe to repeat
+ * (database kept, bucket found, only missing secrets set).
+ * @param {{ configExisted: boolean, databaseId: string | null, markerExists: boolean, flags: DeployFlags, workersBuilds?: boolean }} facts
  * @returns {{ mode: 'classic' | 'install', reason: string }}
  */
 export function chooseMode(facts) {
@@ -168,6 +197,7 @@ export function chooseMode(facts) {
 	if (facts.flags.newSetupToken) return { mode: 'install', reason: '--new-setup-token was passed' };
 	if (facts.markerExists) return { mode: 'install', reason: `an earlier install run didn't finish (${MARKER_FILE})` };
 	if (isPlaceholderDatabaseId(facts.databaseId)) return { mode: 'install', reason: `${CONFIG_FILE} has no D1 database_id` };
+	if (facts.workersBuilds) return { mode: 'install', reason: 'Workers Builds: every build checks the database, bucket and secrets' };
 	return { mode: 'classic', reason: `${CONFIG_FILE} has a D1 database_id` };
 }
 
@@ -534,6 +564,151 @@ function dropRedirect(ctx) {
 	}
 }
 
+/**
+ * Names of the secrets set on the Worker (never values). Only wrangler's "Worker … not found" means
+ * a Worker that doesn't exist yet (none set); any other failure is reported and returns its code.
+ * @param {DeployContext} ctx
+ * @param {string} workerName
+ * @returns {{ names: string[], workerIsNew: boolean } | { code: number }}
+ */
+function listSecretNames(ctx, workerName) {
+	const step = ['wrangler', 'secret', 'list', '--format', 'json'];
+	const r = capture(ctx, step);
+	if (r.code !== 0) {
+		if (!multiAccountLine(r) && !refusalLine(step, r) && isWorkerNotFound(r, workerName)) return { names: [], workerIsNew: true };
+		return { code: fail(ctx, step, r) };
+	}
+	const names = parseSecretNames(r.stdout);
+	if (!names) {
+		ctx.log(`Couldn't read the secret names from "${stepText(step)}".`);
+		return { code: 1 };
+	}
+	return { names, workerIsNew: false };
+}
+
+/**
+ * GENERATED_SECRETS names missing from `names`.
+ * @param {string[]} names
+ * @returns {string[]}
+ */
+export function missingGeneratedSecrets(names) {
+	const have = new Set(names);
+	return GENERATED_SECRETS.map((s) => s.name).filter((n) => !have.has(n));
+}
+
+/**
+ * Report a step that failed after the upload ran (never says "nothing after it ran": the app is
+ * already uploaded). Returns its exit code (at least 1).
+ * @param {DeployContext} ctx
+ * @param {string[]} step
+ * @param {RunResult} result
+ * @param {string} what what this means for the install, one sentence
+ * @returns {number}
+ */
+function failAfterUpload(ctx, step, result, what) {
+	const line = multiAccountLine(result) ?? refusalLine(step, result);
+	if (line) {
+		ctx.log(line);
+	} else {
+		const detail = stripAnsi(result.stderr || result.stdout || '').trim();
+		if (detail) ctx.log(detail);
+	}
+	ctx.log(`"${stepText(step)}" failed after the upload. The upload did run; ${what}`);
+	return result.code || 1;
+}
+
+/**
+ * #768: the secret names after the upload. Unlike `listSecretNames`, "Worker … not found" is a
+ * failure here (the Worker was just uploaded), never "no secrets set".
+ * @param {DeployContext} ctx
+ * @param {string} workerName
+ * @returns {{ names: string[] } | { code: number }}
+ */
+function listSecretNamesAfterUpload(ctx, workerName) {
+	const step = ['wrangler', 'secret', 'list', '--format', 'json'];
+	const unchecked = 'its secrets could not be checked. Run the build (or npm run deploy) again.';
+	const r = capture(ctx, step);
+	if (r.code !== 0) {
+		if (!multiAccountLine(r) && !refusalLine(step, r) && isWorkerNotFound(r, workerName)) {
+			ctx.log(`"${stepText(step)}" says Worker "${workerName}" was not found, right after the upload. The upload did run; ${unchecked}`);
+			return { code: r.code || 1 };
+		}
+		return { code: failAfterUpload(ctx, step, r, unchecked) };
+	}
+	const names = parseSecretNames(r.stdout);
+	if (!names) {
+		ctx.log(`Couldn't read the secret names from "${stepText(step)}" after the upload. The upload did run; ${unchecked}`);
+		return { code: 1 };
+	}
+	return { names };
+}
+
+/**
+ * #768: after the upload, check every GENERATED_SECRETS name is on the Worker. Existing secrets are
+ * never written: a value is only ever sent for a name this run generated and uploaded, and only the
+ * value it uploaded.
+ *
+ * - A name in `before` (set before this run) that the list doesn't show is a listing delay: one log
+ *   line (name only), nothing written, not a failure.
+ * - A name this run uploaded that the list doesn't show: list once more; still missing → resend the
+ *   same value from `uploaded` with `wrangler secret bulk` (temporary secrets file), list again; still
+ *   missing → the names (never a value) are logged and the run fails.
+ * - A list that fails, or says the Worker isn't found, fails the run.
+ * @param {DeployContext} ctx
+ * @param {string} workerName
+ * @param {string[]} before secret names listed before the upload
+ * @param {Record<string, string>} uploaded the secrets this run uploaded with the Worker
+ * @returns {number} 0 when every generated secret is set (or was set before this run)
+ */
+function ensureGeneratedSecrets(ctx, workerName, before, uploaded) {
+	const existed = new Set(before);
+	const first = listSecretNamesAfterUpload(ctx, workerName);
+	if ('code' in first) return first.code;
+	const missing = missingGeneratedSecrets(first.names);
+	const delayed = missing.filter((n) => existed.has(n));
+	if (delayed.length) {
+		ctx.log(
+			`The secret list after the upload did not show ${delayed.join(', ')}, which ${delayed.length === 1 ? 'was' : 'were'} set before this run. Nothing was changed for ${delayed.length === 1 ? 'it' : 'them'} (most likely a listing delay).`
+		);
+	}
+	let ours = missing.filter((n) => !existed.has(n));
+	if (!ours.length) return 0;
+	pause(ctx, RELIST_WAIT_MS);
+	const relist = listSecretNamesAfterUpload(ctx, workerName);
+	if ('code' in relist) return relist.code;
+	const shown = new Set(relist.names);
+	ours = ours.filter((n) => !shown.has(n));
+	if (!ours.length) return 0;
+	// Every generated name missing before the run was uploaded with a value; one without a value
+	// can't be resent (a new value is never generated here).
+	const noValue = ours.filter((n) => typeof uploaded[n] !== 'string');
+	if (noValue.length) {
+		ctx.log(`These secrets are missing on the Worker and this run has no value for them: ${noValue.join(', ')}. Nothing was changed. Run the build again.`);
+		return 1;
+	}
+	ctx.log(`After the upload the Worker is still missing ${ours.join(', ')}. Sending the same ${ours.length === 1 ? 'value' : 'values'} again.`);
+	/** @type {Record<string, string>} */
+	const resend = {};
+	for (const name of ours) resend[name] = uploaded[name];
+	const bulkStep = ['wrangler', 'secret', 'bulk'];
+	const bulk = ctx.withSecretsFile(resend, (path) => capture(ctx, [...bulkStep, path]));
+	if (bulk.code !== 0) {
+		failAfterUpload(ctx, bulkStep, bulk, 'the missing keys could not be sent again.');
+		ctx.log(`The app is missing internal keys: ${ours.join(', ')}. Run the build again.`);
+		return bulk.code || 1;
+	}
+	const last = listSecretNamesAfterUpload(ctx, workerName);
+	if ('code' in last) return last.code;
+	const lastShown = new Set(last.names);
+	const still = ours.filter((n) => !lastShown.has(n));
+	if (still.length) {
+		ctx.log(`These secrets could not be set on the Worker: ${still.join(', ')}. The app can't sign anyone in without them. Run the build again.`);
+		return 1;
+	}
+	ctx.log(`Set ${ours.length} missing secret${ours.length === 1 ? '' : 's'} again: ${ours.join(', ')}.`);
+	return 0;
+}
+
 // ---------------------------------------------------------------------------------------------
 
 /**
@@ -568,7 +743,8 @@ export function runDeploy(ctx) {
 		configExisted,
 		databaseId: readDatabaseBinding(text).id,
 		markerExists: ctx.exists(MARKER_FILE),
-		flags
+		flags,
+		workersBuilds: ctx.workersBuilds
 	});
 
 	if (mode === 'classic') {
@@ -614,7 +790,9 @@ function runInstall(ctx, text, flags, configExisted) {
 		ctx.log(e instanceof Error ? e.message : String(e));
 		return 1;
 	}
-	if (flags.newSetupToken && ctx.ci) {
+	// Workers Builds is always CI: no SETUP_TOKEN is generated or printed there (it would land in a build log).
+	const inCi = Boolean(ctx.ci || ctx.workersBuilds);
+	if (flags.newSetupToken && inCi) {
 		ctx.log('--new-setup-token prints a token, so it doesn\'t run in CI. Run it from a terminal.');
 		return 1;
 	}
@@ -667,7 +845,11 @@ function runInstall(ctx, text, flags, configExisted) {
 	r = capture(ctx, listR2);
 	if (r.code !== 0) return fail(ctx, listR2, r);
 	const bucketExists = parseBuckets(r.stdout).includes(cfg.bucket);
-	if (bucketExists && dbPlan.action === 'create' && previous.createdBucket !== cfg.bucket) {
+	// An install that already owns its resources (database kept or adopted), or any Workers Builds
+	// run (the bucket was picked on Cloudflare's setup page), uses a same-named bucket. A new
+	// terminal install never takes over one it didn't make.
+	const ownsResources = dbPlan.action === 'keep' || dbPlan.action === 'adopt' || Boolean(ctx.workersBuilds);
+	if (bucketExists && !ownsResources && previous.createdBucket !== cfg.bucket) {
 		ctx.log(`A bucket named "${cfg.bucket}" already exists on this account. Change bucket_name in ${CONFIG_FILE} and run npm run deploy again.`);
 		return 1;
 	}
@@ -708,19 +890,39 @@ function runInstall(ctx, text, flags, configExisted) {
 	} else {
 		const create = ['wrangler', 'r2', 'bucket', 'create', cfg.bucket];
 		r = capture(ctx, create);
-		if (r.code !== 0) {
-			if (!multiAccountLine(r) && !refusalLine(create, r) && /already exists|10004/i.test(output(r))) {
+		const alreadyExists = r.code !== 0 && !multiAccountLine(r) && !refusalLine(create, r) && /already exists|10004/i.test(output(r));
+		// The bucket list is one page, so on a busy account this install's own bucket can be missing
+		// from it: with `ownsResources` (above) "already exists" counts as found. A new terminal
+		// install never does: it must not take over someone else's bucket.
+		if (alreadyExists && ownsResources) {
+			ctx.log(`Bucket ${cfg.bucket} found (not in the bucket list, which is one page; create says it already exists).`);
+		} else if (r.code !== 0) {
+			if (alreadyExists) {
 				ctx.log(
 					`Couldn't create bucket "${cfg.bucket}": the name is taken or wasn't in the bucket list. Pick another bucket_name in ${CONFIG_FILE} and run npm run deploy again.`
 				);
 				return r.code || 1;
 			}
 			return fail(ctx, create, r);
+		} else {
+			marker.createdBucket = cfg.bucket;
+			ctx.log(`Created bucket ${cfg.bucket}.`);
 		}
-		marker.createdBucket = cfg.bucket;
-		ctx.log(`Created bucket ${cfg.bucket}.`);
 	}
 	done('bucket');
+
+	// #768: WORKER_NAME follows the Worker's "name" (Settings → Domain attaches to it). Written before
+	// the build, so the upload carries it. The template no longer sets it.
+	const workerVar = readVar(text2, 'WORKER_NAME');
+	if (workerVar !== cfg.name) {
+		text2 = setVar(text2, 'WORKER_NAME', cfg.name);
+		ctx.write(CONFIG_FILE, text2);
+		ctx.log(
+			workerVar === null
+				? `Set WORKER_NAME to ${cfg.name} in ${CONFIG_FILE}.`
+				: `WORKER_NAME was "${workerVar}", not the Worker's name; set it to ${cfg.name} in ${CONFIG_FILE}.`
+		);
+	}
 
 	// 3. Migrations. A failure stops here: nothing is uploaded.
 	const migrate = ['wrangler', 'd1', 'migrations', 'apply', cfg.database.name, '--remote'];
@@ -735,20 +937,10 @@ function runInstall(ctx, text, flags, configExisted) {
 
 	// Names of the secrets already set (never values). Only wrangler's "Worker … not found" means
 	// a Worker that doesn't exist yet (none set); any other failure stops.
-	const listSecrets = ['wrangler', 'secret', 'list', '--format', 'json'];
-	r = capture(ctx, listSecrets);
-	/** @type {string[] | null} */
-	let setNames;
-	let workerIsNew = false;
-	if (r.code === 0) setNames = parseSecretNames(r.stdout);
-	else if (!multiAccountLine(r) && !refusalLine(listSecrets, r) && isWorkerNotFound(r, cfg.name)) {
-		setNames = [];
-		workerIsNew = true;
-	} else return fail(ctx, listSecrets, r);
-	if (!setNames) {
-		ctx.log(`Couldn't read the secret names from "${stepText(listSecrets)}".`);
-		return 1;
-	}
+	const listed = listSecretNames(ctx, cfg.name);
+	if ('code' in listed) return listed.code;
+	let workerIsNew = listed.workerIsNew;
+	let setNames = listed.names;
 
 	if (flags.newSetupToken && users !== 0) {
 		ctx.log(
@@ -758,8 +950,70 @@ function runInstall(ctx, text, flags, configExisted) {
 		);
 		return 1;
 	}
-	const { secrets, setupToken } = planSecrets(setNames, { users, ci: ctx.ci, newSetupToken: flags.newSetupToken }, ctx.randomBytes);
+
+	// #768 guards: a wrong pre-upload secret list must never make the upload replace a real key.
+	// A second look (after a short wait) whenever the first list said "not found" or misses a
+	// generated name; only names missing from every look are generated. An install with users (or an
+	// unreadable count) takes a third, longer look. A look that fails stops the run before the build.
+	/**
+	 * One more look at the secret names, merged into `setNames`.
+	 * @param {number} wait
+	 * @returns {number | null} an exit code, or null to carry on
+	 */
+	const lookAgain = (wait) => {
+		pause(ctx, wait);
+		const again = listSecretNames(ctx, cfg.name);
+		if ('code' in again) return again.code;
+		if (again.workerIsNew) {
+			if (workerIsNew) return null; // still not found: decided below
+			ctx.log(`Cloudflare listed Worker "${cfg.name}", then on another look did not, so no keys were generated and nothing was built or uploaded. Run the deploy again.`);
+			return 1;
+		}
+		setNames = workerIsNew ? again.names : [...new Set([...setNames, ...again.names])];
+		workerIsNew = false;
+		return null;
+	};
+	if (workerIsNew || missingGeneratedSecrets(setNames).length) {
+		const code = lookAgain(RELIST_WAIT_MS);
+		if (code !== null) return code;
+	}
+	// (1) "Worker not found" twice with users in the database (or an unreadable count) is not a new
+	// install: a new one has just been migrated and has 0 users.
+	if (workerIsNew && users !== 0) {
+		ctx.log(
+			`${
+				users === null
+					? "The number of users couldn't be read and Cloudflare did not list this Worker"
+					: 'The database already has users but Cloudflare did not list this Worker'
+			}, so no keys were generated and nothing was built or uploaded. ${WORKER_REALLY_NEW_HINT}`
+		);
+		return 1;
+	}
+	// (2) An install with users still missing a name after two looks: a third, longer one.
+	if (users !== 0 && missingGeneratedSecrets(setNames).length) {
+		const code = lookAgain(RELIST_WAIT_LONG_MS);
+		if (code !== null) return code;
+	}
+	// (3) Never a new MAIL_TOKEN_KEY while saved encrypted tokens exist: they would be unreadable.
+	if (missingGeneratedSecrets(setNames).includes('MAIL_TOKEN_KEY')) {
+		const countTokens = ['wrangler', 'd1', 'execute', cfg.database.name, '--remote', '--json', '--command', 'SELECT COUNT(*) AS n FROM integration_secrets'];
+		r = capture(ctx, countTokens);
+		const tokens = r.code === 0 ? parseUserCount(r.stdout) : null;
+		if ((tokens !== null && tokens > 0) || (tokens === null && users !== 0)) {
+			ctx.log(
+				`${tokens === null ? "The saved encrypted tokens couldn't be counted" : 'Saved encrypted tokens exist'}, but the key that encrypts them (MAIL_TOKEN_KEY) was not listed on the Worker, so no new key was made (a new one would make them unreadable). Nothing was built or uploaded. Run it again; if this repeats, set the original MAIL_TOKEN_KEY back on the Worker by hand.`
+			);
+			return 1;
+		}
+	}
+	const { secrets, setupToken } = planSecrets(setNames, { users, ci: inCi, newSetupToken: flags.newSetupToken }, ctx.randomBytes);
 	const newNames = Object.keys(secrets);
+	// Every guard passed: say what will be generated on an install that already has data (names only).
+	if (users !== 0 && newNames.length) {
+		ctx.log(
+			`This install already has users (or the number couldn't be read), and every secret list missed ${newNames.join(', ')}: generating ${newNames.length === 1 ? 'it' : 'them'}.`
+		);
+	}
 
 	// 4. Build.
 	const build = ['npm', 'run', 'build'];
@@ -789,6 +1043,15 @@ function runInstall(ctx, text, flags, configExisted) {
 	let base = configured ?? workerUrl;
 	echo(ctx, upload);
 	if (setupToken) ctx.log(`Open ${base ?? "your Worker's workers.dev address"}/setup#token=${setupToken} to create the first admin.`);
+
+	// #768: check the internal keys really are on the Worker. Only a name this run uploaded is ever
+	// sent again, with the same value; a name set before the run is never written. A build that
+	// can't set them fails (its log names the missing keys, never a value).
+	const keysCode = ensureGeneratedSecrets(ctx, cfg.name, setNames, secrets);
+	if (keysCode !== 0) {
+		dropRedirect(ctx);
+		return keysCode;
+	}
 
 	let finished = true;
 	try {

@@ -69,7 +69,11 @@ const EXISTING = `{
 }`;
 
 /** The shipped config after a finished first install (id and address written). */
-const INSTALLED = setVar(setDatabaseId(configFromTemplate(template), DB_ID), 'PUBLIC_BASE_URL', 'https://howdee-crm.someone.workers.dev');
+const INSTALLED = setVar(
+	setVar(setDatabaseId(configFromTemplate(template), DB_ID), 'WORKER_NAME', DEFAULT_NAMES.worker),
+	'PUBLIC_BASE_URL',
+	'https://howdee-crm.someone.workers.dev'
+);
 
 const ALL_SECRETS = [...GENERATED_SECRETS.map((s) => s.name), 'SETUP_TOKEN', 'POSTMARK_TOKEN'];
 
@@ -86,6 +90,8 @@ function fakeContext(opts: {
 	write?: (f: string, t: string) => void;
 	/** #741: what a successful `npm run build` leaves behind (default: a wrapped build). */
 	build?: Record<string, string> | false;
+	/** #768: false = uploaded secrets never appear in a later `wrangler secret list`. */
+	secretsStick?: boolean;
 }) {
 	const files: Record<string, string> = { 'wrangler.example.jsonc': template, ...(opts.files ?? {}) };
 	const answers = opts.answers ?? {};
@@ -95,6 +101,7 @@ function fakeContext(opts: {
 	const secretFiles: Record<string, string>[] = [];
 	let removed = 0;
 	let counter = 0;
+	const uploaded = new Set<string>();
 	const ctx = {
 		ci: opts.ci,
 		workersBuilds: opts.workersBuilds,
@@ -107,9 +114,19 @@ function fakeContext(opts: {
 				.filter((k) => text === k || text.startsWith(`${k} `))
 				.sort((a, b) => b.length - a.length)[0];
 			const a = key ? answers[key] : undefined;
-			const result = !a ? { code: 0, stdout: '' } : typeof a === 'function' ? a(step) : a;
+			let result = !a ? { code: 0, stdout: '' } : typeof a === 'function' ? a(step) : a;
 			if (text === 'npm run build' && result.code === 0 && opts.build !== false) {
 				Object.assign(files, opts.build ?? BUILD_OUTPUT);
+			}
+			// #768: secrets a successful upload or bulk set sent show up in later secret lists, as on
+			// a real account (unless the test turns that off).
+			const sendsSecrets = text.startsWith('wrangler deploy --secrets-file') || text.startsWith('wrangler secret bulk');
+			if (sendsSecrets && result.code === 0 && opts.secretsStick !== false) {
+				for (const name of Object.keys(secretFiles.at(-1) ?? {})) uploaded.add(name);
+			}
+			if (text.startsWith('wrangler secret list') && uploaded.size) {
+				const before = result.code === 0 ? (parseSecretNames(result.stdout) ?? []) : [];
+				result = secretList([...new Set([...before, ...uploaded])]);
 			}
 			return result;
 		},
@@ -467,7 +484,16 @@ describe('install mode (#730)', () => {
 	});
 
 	it("a user count that can't be read on a fresh install says to open /setup", () => {
-		const t = fakeContext({ answers: { ...FRESH_ANSWERS, 'wrangler d1 execute': { code: 1, stderr: 'boom' } } });
+		// #768: with an unknown count, "Worker not found" stops (see button-install-768), so the Worker
+		// exists here with nothing set; the token count reads 0.
+		const t = fakeContext({
+			answers: {
+				...FRESH_ANSWERS,
+				'wrangler secret list': secretList([]),
+				'wrangler d1 execute': (step) =>
+					step.join(' ').includes('FROM integration_secrets') ? json([{ results: [{ n: 0 }] }]) : { code: 1, stderr: 'boom' }
+			}
+		});
 		expect(runDeploy(t.ctx)).toBe(0);
 		expect(Object.keys(t.secretFiles[0])).not.toContain('SETUP_TOKEN');
 		expect(t.logs.at(-1)).toMatch(/^Couldn't read the number of users\. Open https:\/\/howdee-crm\.someone\.workers\.dev\/setup/);
@@ -621,7 +647,7 @@ describe('install mode stops (#730)', () => {
 		expect(t.calls).toEqual(['wrangler d1 list --json', 'wrangler r2 bucket list']);
 	});
 
-	it('a bucket create that says "already exists" stops; it is never taken as found', () => {
+	it('a new terminal install: a bucket create that says "already exists" stops; it is not taken as found', () => {
 		const t = fakeContext({
 			answers: {
 				...FRESH_ANSWERS,
@@ -724,7 +750,9 @@ describe('config from the template (#730)', () => {
 		const db = parsed.d1_databases.find((d: { binding: string }) => d.binding === 'DB');
 		expect(db.database_id ?? '').toBe('');
 		expect(readDatabaseBinding(text)).toEqual({ name: DEFAULT_NAMES.database, id: null });
-		expect(parsed.vars.WORKER_NAME).toBe(DEFAULT_NAMES.worker);
+		// #768: no var is set (the Deploy to Cloudflare page would ask for each); the deploy adds
+		// WORKER_NAME and PUBLIC_BASE_URL itself.
+		expect(parsed.vars).toEqual({});
 		expect(parsed.triggers).toEqual(original.triggers);
 		expect(Object.keys(parsed.vars)).toEqual(Object.keys(original.vars));
 		expect(Object.keys(parsed)).toEqual(Object.keys(original));

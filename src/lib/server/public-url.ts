@@ -30,7 +30,7 @@ export const SEEN_BASE_URL_KEY = 'public_base_url_seen';
 
 type EnvLike =
 	| { PUBLIC_BASE_URL?: string; CF_API_TOKEN?: string; CF_ACCOUNT_ID?: string; WORKER_NAME?: string }
-	| Partial<Env>
+	| Partial<AppEnv>
 	| null
 	| undefined;
 

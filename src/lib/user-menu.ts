@@ -21,3 +21,15 @@ export function nextMenuIndex(current: number, key: string, count: number): numb
 			return null;
 	}
 }
+
+/**
+ * #769: the user chip's label. A real GitHub login shows as `@login`; a user without one (their
+ * username is their email address, see `/setup` and invites) shows their name, else the plain
+ * address — never `@` in front of an email.
+ */
+export function userChipLabel(user: { github_login?: string | null; name?: string | null }): string {
+	const login = (user.github_login ?? '').trim();
+	const name = (user.name ?? '').trim();
+	if (login && !login.includes('@')) return `@${login}`;
+	return name || login;
+}

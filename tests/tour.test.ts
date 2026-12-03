@@ -98,11 +98,11 @@ describe('tour auto-start (#731)', () => {
 		expect(tourShouldAutoStart({ ...fresh, url: u('/settings/setup?wizard=test') })).toBe(false);
 	});
 
-	it('opens for a new user on any other page, including the plain checklist', () => {
+	it('#769: opens for a new user on the Dashboard only, never on the plain checklist', () => {
 		expect(tourShouldAutoStart({ ...fresh, url: u('/') })).toBe(true);
-		expect(tourShouldAutoStart({ ...fresh, url: u('/contacts?wizard=address') })).toBe(true);
-		expect(tourShouldAutoStart({ ...fresh, url: u('/settings/setup') })).toBe(true);
-		expect(tourShouldAutoStart({ ...fresh, url: u('/settings/setup?first=0') })).toBe(true);
+		expect(tourShouldAutoStart({ ...fresh, url: u('/contacts?wizard=address') })).toBe(false);
+		expect(tourShouldAutoStart({ ...fresh, url: u('/settings/setup') })).toBe(false);
+		expect(tourShouldAutoStart({ ...fresh, url: u('/settings/setup?first=0') })).toBe(false);
 	});
 
 	it('keeps the first-time rule: never once seen in the DB or this browser', () => {

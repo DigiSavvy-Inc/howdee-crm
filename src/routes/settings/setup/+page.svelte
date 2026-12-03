@@ -1,15 +1,31 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { splitInlineCode } from '$lib/inline-code';
+	import { SETUP_DISMISSED_KEY } from '$lib/tour-start';
 	let { data, form } = $props();
+
+	// #769: finishing or skipping the wizard lets the welcome tour open on the Dashboard.
+	function dismissSetup() {
+		try {
+			localStorage.setItem(SETUP_DISMISSED_KEY, '1');
+		} catch {
+			// best-effort only
+		}
+	}
+	$effect(() => {
+		if (data.wizard?.step === 'done') dismissSetup();
+	});
 
 	const GROUPS = [
 		{ id: 'required', title: 'Required', intro: 'The app needs every one of these to send and track email.' },
-		{ id: 'postmark', title: 'Sending provider', intro: 'Set up in the provider itself (Postmark or Resend); tracking and unsubscribes depend on them.' },
+		{ id: 'postmark', title: 'Sending provider', intro: 'How the app sends email. Tracking and unsubscribes depend on these too.' },
 		{ id: 'optional', title: 'Optional integrations', intro: 'Each one stays off until you set it up.' }
 	] as const;
 
-	const STATE_LABEL = { ready: 'Ready', attention: 'Needs attention', optional: 'Optional, not set' } as const;
-	const STATE_CLASS = { ready: 'sent', attention: 'failed', optional: 'draft' } as const;
+	// #770: `cleanup` is housekeeping (a leftover that can be removed), neutral and never counted.
+	const STATE_LABEL = { ready: 'Ready', attention: 'Needs attention', optional: 'Optional, not set', cleanup: 'Can be removed' } as const;
+	const STATE_CLASS = { ready: 'sent', attention: 'failed', optional: 'draft', cleanup: 'draft' } as const;
+	const linkText = (href: string) => (href.includes('wizard=') ? 'Open the setup wizard' : 'Open settings');
 
 	// #731: the first-run wizard. Every step links to the next, so any of them can be skipped.
 	const wiz = $derived(data.wizard);
@@ -75,6 +91,9 @@
 	}
 </script>
 
+<!-- #769: backticks in check text become code elements, as text nodes (never raw HTML). -->
+{#snippet inline(text: string)}{#each splitInlineCode(text) as part, i (i)}{#if part.code}<code>{part.text}</code>{:else}{part.text}{/if}{/each}{/snippet}
+
 <svelte:head><title>Setup</title></svelte:head>
 
 <h1>Setup</h1>
@@ -85,6 +104,7 @@
 {#if wiz}
 	<section class="card wizard" aria-labelledby="wizard-title">
 		<h2 id="wizard-title">Setup wizard</h2>
+		<p class="small"><a href="/" onclick={dismissSetup}>Skip setup for now</a></p>
 		<ol class="steps">
 			{#each wiz.steps as s, i (s.id)}
 				<li>
@@ -257,7 +277,7 @@
 			{#if optionalRows.length}
 				<ul class="rows small">
 					{#each optionalRows as c (c.id)}
-						<li>{#if c.href}<a href={c.href}>{c.label}</a>{:else}{c.label}{/if}: {c.detail}</li>
+						<li>{#if c.href}<a href={c.href}>{c.label}</a>{:else}{c.label}{/if}: {@render inline(c.detail)}</li>
 					{/each}
 				</ul>
 			{/if}
@@ -271,11 +291,27 @@
 <p class="muted intro">
 	What this install needs to work, checked each time you open the page. Secrets show only as set or not set.
 </p>
+<!-- #770: the count is required and sending-provider rows only; optional and housekeeping rows never add to it. -->
 {#if data.attention > 0}
-	<p class="notice warn" role="alert">{data.attention} {data.attention === 1 ? 'check needs' : 'checks need'} attention.</p>
+	<p class="notice warn" role="alert">{data.attention} required {data.attention === 1 ? 'step is' : 'steps are'} still open.</p>
 {:else}
-	<p class="notice ok" role="status">Every required and Postmark check is ready.</p>
+	<p class="notice ok" role="status">Setup is complete: every required check is ready.</p>
 {/if}
+
+{#snippet row(c: (typeof data.checks)[number])}
+	<li id={`check-${c.id}`}>
+		<div class="head">
+			<span>
+				<strong>{c.label}</strong>
+				{#if c.name}<span class="muted small name">{c.name}</span>{/if}
+			</span>
+			<span class="badge {STATE_CLASS[c.state]}">{STATE_LABEL[c.state]}</span>
+		</div>
+		<p class="small">{@render inline(c.detail)}</p>
+		{#if c.fix}<p class="small muted">Fix: {@render inline(c.fix)}</p>{/if}
+		{#if c.href}<p class="small"><a href={c.href}>{linkText(c.href)}</a></p>{/if}
+	</li>
+{/snippet}
 
 {#each GROUPS as g (g.id)}
 	{@const rows = data.checks.filter((c) => c.group === g.id)}
@@ -283,19 +319,28 @@
 		<section class="card">
 			<h2>{g.title}</h2>
 			<p class="muted small">{g.intro}</p>
-			<ul class="checks">
-				{#each rows as c (c.id)}
-					<li id={`check-${c.id}`}>
-						<div class="head">
-							<strong>{c.label}</strong>
-							<span class="badge {STATE_CLASS[c.state]}">{STATE_LABEL[c.state]}</span>
-						</div>
-						<p class="small">{c.detail}</p>
-						{#if c.fix}<p class="small muted">Fix: {c.fix}</p>{/if}
-						{#if c.href}<p class="small"><a href={c.href}>Open settings</a></p>{/if}
-					</li>
-				{/each}
-			</ul>
+			{#if g.id === 'required'}
+				<!-- #770: what is still to do first; rows already set up behind a closed disclosure. -->
+				{@const todo = rows.filter((c) => c.state !== 'ready')}
+				{@const done = rows.filter((c) => c.state === 'ready')}
+				{#if todo.length}
+					<ul class="checks">
+						{#each todo as c (c.id)}{@render row(c)}{/each}
+					</ul>
+				{/if}
+				{#if done.length}
+					<details class="done">
+						<summary class="small">Already set up ({done.length})</summary>
+						<ul class="checks">
+							{#each done as c (c.id)}{@render row(c)}{/each}
+						</ul>
+					</details>
+				{/if}
+			{:else}
+				<ul class="checks">
+					{#each rows as c (c.id)}{@render row(c)}{/each}
+				</ul>
+			{/if}
 		</section>
 	{/if}
 {/each}
@@ -307,6 +352,9 @@
 	.checks li:first-child { border-top: 0; }
 	.head { display: flex; gap: var(--space-s); align-items: center; justify-content: space-between; flex-wrap: wrap; }
 	.checks p { margin: var(--space-3xs, 2px) 0 0; }
+	.name { margin-left: var(--space-xs, 8px); }
+	.done { margin-top: var(--space-s); }
+	.done summary { cursor: pointer; }
 	.small { font-size: var(--size-s, 0.875rem); }
 	.wizard { margin-bottom: var(--space-m); }
 	.steps { list-style: none; margin: 0 0 var(--space-s); padding: 0; display: flex; flex-wrap: wrap; gap: var(--space-xs, 8px) var(--space-m); }

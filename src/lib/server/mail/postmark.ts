@@ -223,7 +223,7 @@ export async function postmarkCheckRows(
 	if (!token) {
 		const skipped = 'Not checked: POSTMARK_TOKEN is not set.';
 		return [
-			{ ...tokenRow, state: 'attention', detail: 'POSTMARK_TOKEN is not set.', fix: 'Paste it in the setup wizard (step 2) or Settings → Sending. Or run `npx wrangler secret put POSTMARK_TOKEN`.' },
+			{ ...tokenRow, state: 'attention', detail: 'POSTMARK_TOKEN is not set.', fix: 'Paste it in the setup wizard (step 2) or Settings → Sending. Or in Cloudflare: Workers & Pages, this Worker, Settings, Variables and Secrets, add POSTMARK_TOKEN (from a terminal: `npx wrangler secret put POSTMARK_TOKEN`).' },
 			{ ...streamsRow, state: 'attention', detail: skipped },
 			{ ...webhookRow, state: 'attention', detail: skipped },
 			{ ...unsubRow, state: 'attention', detail: skipped }
@@ -279,7 +279,7 @@ export async function postmarkCheckRows(
 	// Webhook on the broadcast stream, pointing at /api/webhook with our WEBHOOK_KEY.
 	const webhookFix = 'In Postmark → Servers → your server → the broadcast stream → Webhooks, add <this app>/api/webhook?key=<WEBHOOK_KEY> with every trigger on.';
 	let webhook: ProviderCheckRow;
-	if (!key) webhook = { ...webhookRow, state: 'attention', detail: 'WEBHOOK_KEY is not set, so the webhook answers 401.', fix: 'Run `npx wrangler secret put WEBHOOK_KEY`, then point the Postmark webhook at /api/webhook?key=<WEBHOOK_KEY>.' };
+	if (!key) webhook = { ...webhookRow, state: 'attention', detail: 'WEBHOOK_KEY is not set, so the webhook answers 401.', fix: 'The deploy sets it on a new install. Otherwise in Cloudflare: Workers & Pages, this Worker, Settings, Variables and Secrets, add WEBHOOK_KEY (from a terminal: `npx wrangler secret put WEBHOOK_KEY`), then use the setup wizard’s webhook step to point Postmark at /api/webhook?key=<WEBHOOK_KEY>.' };
 	else if (!tokenOk) webhook = { ...webhookRow, state: 'attention', detail: 'Not checked: the token check failed.' };
 	else if (hooks.status !== 200) webhook = { ...webhookRow, state: 'attention', detail: `Couldn't list webhooks (${hooks.status === 0 ? 'no answer' : `HTTP ${hooks.status}`}).`, fix: 'Reload this page to check again.' };
 	else {

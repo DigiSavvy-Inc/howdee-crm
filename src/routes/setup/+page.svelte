@@ -38,7 +38,11 @@
 		<img class="logo" src={logoSrc} alt="" width="40" height="40" />
 		<h1>Set up {data.branding?.appName ?? DEFAULT_APP_NAME}</h1>
 
-		{#if !data.tokenSet}
+		{#if data.unfinished}
+			<!-- #768: the install stopped before the app's internal keys were set. -->
+			<p class="err" role="alert">{data.unfinished.message}</p>
+			<p class="muted">Missing secret: <code>{data.unfinished.key}</code></p>
+		{:else if !data.tokenSet}
 			<p class="sub">
 				No users exist yet. To create the first admin, set a <code>SETUP_TOKEN</code> secret on this
 				Worker, then reload this page.
@@ -57,6 +61,7 @@
 			<p class="sub">Create the first admin account. This page goes away once it exists.</p>
 
 			{#if form && 'error' in form && form.error}<p class="err" role="alert">{form.error}</p>{/if}
+			{#if form && 'missingKey' in form && form.missingKey}<p class="muted">Missing secret: <code>{form.missingKey}</code></p>{/if}
 
 			<form method="POST" use:enhance class="pwform">
 				<label>

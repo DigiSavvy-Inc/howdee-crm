@@ -17,7 +17,7 @@ export const STEPS: TourStep[] = [
 		id: 'welcome',
 		target: null,
 		title: 'Welcome to DS Email Marketing',
-		body: 'This app sends campaigns, runs automations, and tracks opens and clicks — all on your own Postmark account. Takes about a minute to show you around.'
+		body: 'This app sends campaigns, runs automations, and tracks opens and clicks — all on your own sending provider. Takes about a minute to show you around.'
 	},
 	{
 		id: 'dashboard',

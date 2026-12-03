@@ -6,6 +6,8 @@ import {
 	checkSetupToken,
 	createFirstAdmin,
 	hasAnyUser,
+	INSTALL_UNFINISHED_KEY,
+	INSTALL_UNFINISHED_MESSAGE,
 	setupToken,
 	setupTokenTooShort,
 	SETUP_TOKEN_TOO_SHORT_MESSAGE,
@@ -37,7 +39,14 @@ export const load: ServerLoad = async (event) => {
 	if (await hasAnyUser(db)) throw error(404, 'Not found');
 	const token = setupToken(event.platform?.env);
 	// #747: a SETUP_TOKEN under the minimum length is refused; the page says how to set a longer one.
-	return { tokenSet: !!token, tokenTooShort: setupTokenTooShort(token), tooShort: SETUP_TOKEN_TOO_SHORT_PARTS };
+	// #768: no SESSION_SECRET = the install didn't finish; say so before asking for anything.
+	const unfinished = !event.platform?.env?.SESSION_SECRET;
+	return {
+		tokenSet: !!token,
+		tokenTooShort: setupTokenTooShort(token),
+		tooShort: SETUP_TOKEN_TOO_SHORT_PARTS,
+		unfinished: unfinished ? { message: INSTALL_UNFINISHED_MESSAGE, key: INSTALL_UNFINISHED_KEY } : null
+	};
 };
 
 export const actions: Actions = {
@@ -50,7 +59,7 @@ export const actions: Actions = {
 		// #747: fail closed before the token is even compared; nothing is created or recorded.
 		if (setupTokenTooShort(expected)) return fail(400, { error: SETUP_TOKEN_TOO_SHORT_MESSAGE });
 		const secret = platform?.env?.SESSION_SECRET ?? '';
-		if (!secret) return fail(500, { error: 'Server is missing SESSION_SECRET.' });
+		if (!secret) return fail(500, { error: INSTALL_UNFINISHED_MESSAGE, missingKey: INSTALL_UNFINISHED_KEY });
 
 		const data = await request.formData();
 		const input: FirstAdminInput = {

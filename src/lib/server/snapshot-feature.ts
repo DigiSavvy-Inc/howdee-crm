@@ -9,7 +9,7 @@
 // Every hook here is safe to call while the feature is off: core still checks `enabled(env)`
 // first where #604 says the surface must do nothing.
 
-type Env_ = Partial<Env> | null | undefined;
+type Env_ = Partial<AppEnv> | null | undefined;
 
 /** Called after a tag lands on a contact (contact-write's `afterTag`). */
 export type SnapshotTagHook = (contactId: number, tagName: string) => Promise<void>;

@@ -12,39 +12,65 @@ Names in this guide are placeholders. Replace `crm.example.com`, `howdee-crm`, `
 
 ## 1. Before you start
 
+**To install:**
+
 - A Cloudflare account (the free plan is enough to start).
-- A Postmark account and a sending domain you control. Verify the domain in Postmark (DKIM and
-  Return-Path) before the first real send. Postmark is the default sending provider. Resend,
-  Amazon SES or your own SMTP server work instead: see [sending-providers.md](sending-providers.md).
-  This guide uses Postmark throughout. With another provider, skip the Postmark-only steps and
-  follow that provider's section there.
+- For the button path: a GitHub or GitLab account. Cloudflare puts a copy of the code there and
+  builds from it.
+- R2 turned on in that Cloudflare account (the dashboard asks once; the free tier is enough).
+- A setup phrase of 20 or more characters, kept somewhere safe. You type it once on the Deploy page
+  (or the terminal deploy makes one) and once more at `/setup`.
 - For the terminal path and the install by hand: Node.js 20 or newer and git on the machine you
   deploy from.
 
+**Before your first real send:**
+
+- A sending provider account. Postmark is the default; Resend, Amazon SES or your own SMTP server
+  work instead: see [sending-providers.md](sending-providers.md). This guide uses Postmark
+  throughout. With another provider, skip the Postmark-only steps and follow that provider's
+  section there.
+- A sending domain you control, verified with that provider (DKIM and Return-Path for Postmark).
+
+What you don't need to start: no terminal for the button path, no custom domain, and no ids or keys
+to copy. The app runs on its `workers.dev` address until you add a domain.
+
 ## 2. Install
 
-Choose one path. Both are designed to create the database and media bucket, apply the migrations,
-upload the app and generate its secrets. Neither asks you to copy an id or a secret. The terminal
-path is the tested one.
+Choose one path. Both create the database and media bucket, apply the migrations, upload the app
+and generate its secrets. Neither asks you to copy an id or a secret.
 
 ### The Deploy to Cloudflare button (#732)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/DigiSavvy-Inc/howdee-crm)
 
-The button is new and still being tested on a fresh account. The terminal path (`npm run deploy`,
-next section) is the tested one.
+The button was first proven on a fresh account on 2026-11-28, with fixes that followed (#768: the
+build now always sets the app's internal keys, and the page no longer asks for a dozen optional
+settings). If anything on the page differs from the steps below, the terminal path
+(`npm run deploy`, next section) does the same work.
 
 1. Click **Deploy to Cloudflare** (above, or in the README).
-2. Sign in to Cloudflare. If no GitHub or GitLab account is connected yet, connect one: Cloudflare
-   puts a copy of the repository there and builds from it.
-3. Keep the suggested names for the Worker, the D1 database (`DB`) and the R2 bucket (`MEDIA`), or
-   change them.
-4. In the one field, `SETUP_TOKEN`, type a phrase only you know, at least 20 characters. You need
-   it once, in the next section. It's the only value the page asks for: the build generates every
-   other secret. `/setup` refuses a shorter one and says how to change it (in the Cloudflare
-   dashboard: Workers & Pages, the Worker, Settings).
-5. Click **Deploy** and wait for the build to finish (a few minutes). Workers Builds runs
-   `npm run deploy`, which is designed to apply the migrations and set the generated secrets.
+2. Sign in to Cloudflare.
+3. **Git account:** pick your GitHub or GitLab account (connect one if none is listed) and tick
+   **Create private Git repository**. Cloudflare puts a copy of the code there and builds from it.
+4. **Project name:** the Worker's name. Keep the suggestion or change it.
+5. **Database:** the D1 database name (`DB`). **Bucket:** the R2 bucket name (`MEDIA`). Keep the
+   suggestions or change them. Cloudflare creates both.
+6. **Setup phrase:** in the one secret field, `SETUP_TOKEN`, type a phrase only you know, at least 20
+   characters. You need it once, in the next section. It's the only value the page asks for: the
+   build generates every other secret. `/setup` refuses a shorter one and says how to change it (in
+   the Cloudflare dashboard: Workers & Pages, the Worker, Settings).
+7. Click **Deploy** and wait for the build to finish (a few minutes). Workers Builds runs
+   `npm run deploy`, which applies the migrations, sets the generated secrets and then checks they
+   are on the Worker. If a key still can't be set, the build fails and its log names the missing
+   keys (never a value). The app may already be live until the build is run again: open this Worker
+   in the Cloudflare dashboard and run its build again.
+
+If `/setup` says "The install didn't finish: the app is missing an internal key", the build stopped
+before the keys were set: open this Worker in the Cloudflare dashboard and run its build again. An
+install made before this fix has the old installer in its own repository copy, so first update that
+copy to the current release of the project, then run the build again. From a terminal, run
+`npm run deploy -- --setup` (it forces install mode and is safe to repeat; a plain `npm run deploy`
+on a config that already has its database id runs classic mode and sets no secrets).
 
 If the build stops with a D1 permission error, the build token lacks D1 access. Add "D1: Edit" to
 the build's API token in the Cloudflare dashboard (Workers & Pages, the Worker, Settings, Builds)
@@ -78,8 +104,10 @@ which account to use, and `account_id` in `wrangler.jsonc` alone isn't enough, b
 
 - **Install mode** on a new install: `wrangler.jsonc` was missing (it's written from the template),
   it has no D1 `database_id` (the repository ships one with default names and no ids), an earlier
-  install run didn't finish, or you passed `--setup`.
-- **Classic mode** on an install that already has its `database_id`: migrations, build and upload,
+  install run didn't finish, you passed `--setup`, or it runs inside Workers Builds (the button's
+  build: Cloudflare writes the database id into its copy of the config before the build, so every
+  build there checks the database, bucket and secrets).
+- **Classic mode** on an install that already has its `database_id`, outside Workers Builds: migrations, build and upload,
   exactly as before the easy install. Nothing on your account is listed, created or changed, no
   secret is generated and no file is written.
 
@@ -88,10 +116,17 @@ In install mode it asks no questions and does the following, in order:
 1. Creates the D1 database and R2 bucket, if they don't exist, and writes the database id into
    `wrangler.jsonc`. It never overwrites your `wrangler.jsonc` with the template, and never
    replaces a database id that's already there.
+   It also sets `WORKER_NAME` to the Worker's `name` when it's missing or different.
 2. Applies the migrations. If they fail, nothing is uploaded.
 3. Builds the Worker and uploads it together with the secrets that aren't set yet.
 4. Prints the one-time setup link right away.
-5. Writes the Worker's `workers.dev` address into `PUBLIC_BASE_URL` (when it's empty) and uploads
+5. Lists the secret names on the Worker again. A secret that was set before this run is never
+   written, even when the list doesn't show it yet (it says so and carries on). A secret this run
+   uploaded that the list doesn't show is looked for once more; still missing, the same value is
+   sent again (`wrangler secret bulk`, never a new value), and if it is still missing after that the
+   run names it (never its value) and exits with an error. A list that fails, or says the Worker
+   isn't found, also exits with an error.
+6. Writes the Worker's `workers.dev` address into `PUBLIC_BASE_URL` (when it's missing or empty) and uploads
    once more, so the built-in clock has an address. If this step fails, the app is still live and
    the link above still works; run `npm run deploy` again to finish.
 
@@ -176,8 +211,20 @@ npx wrangler secret delete SETUP_TOKEN
 
 **Settings → Setup** lists every check for the install: migrations, the media bucket, the secrets,
 the sending provider's credentials and streams, the default From address, the tick, the webhook,
-the unsubscribe setting and each optional integration. Each row that needs attention says what to
-do.
+the unsubscribe setting and each optional integration. Each row is titled by what it does ("Sign-in
+sessions", "Background clock key", "Encryption key for saved tokens"), with the secret or variable
+name in small text beside it. Each row that needs attention says what to do, in one order: where to
+do it in the app first, then the Cloudflare dashboard clicks (Workers & Pages, this Worker,
+Settings, Variables and Secrets), then the terminal command last. Rows only Cloudflare can change
+say "Set in Cloudflare, not in this app".
+
+The banner at the top counts only the required and sending-provider rows still open; optional rows
+never add to it, and when none is open it says setup is complete. In the Required section the open
+rows come first and the ones already done sit under a closed **Already set up (N)**. Until a
+sending provider is connected, the Sending provider section shows one row, **Connect a sending
+provider**, linking to the wizard; once one is connected it shows that provider's rows only. A
+`SETUP_TOKEN` still set after the first admin exists shows as **Can be removed**: housekeeping, not
+a problem, and never counted.
 
 Right after `/setup`, this page opens as a step-by-step wizard:
 
@@ -380,6 +427,7 @@ git keeps your change and merges the release around it; a conflict stops the pul
 | `npm run deploy` stops at "A database named … already exists" | A D1 database with that name exists on the account and this install didn't create it. Change `database_name` in `wrangler.jsonc`, or run `npm run deploy -- --adopt-database` if it is yours to use. |
 | `npm run deploy` stops at "A bucket named … already exists" or "Couldn't create bucket …" | An R2 bucket with that name exists on the account, or the name is taken. The bucket check reads a single page of `wrangler r2 bucket list`, so on an account with very many buckets an existing one may not be listed. Change `bucket_name` in `wrangler.jsonc` and run it again. |
 | `npm run deploy` stops at "this database id is not on the logged-in Cloudflare account" | `wrangler.jsonc` has a database id from another account, or wrangler is logged in to the wrong one. Check `npx wrangler whoami` and `CLOUDFLARE_ACCOUNT_ID`. The script never creates a replacement. |
+| `npm run deploy` stops at "… Cloudflare did not list this Worker, so no keys were generated" | The database has users (or its user count couldn't be read) but the Worker wasn't listed. Run it again. If it stops there every time, the Worker really is new (renamed, deleted, or a database adopted with `--adopt-database`): set `SESSION_SECRET`, `WEBHOOK_KEY`, `CRON_KEY`, `INGEST_KEY` and `MAIL_TOKEN_KEY` on it with `npx wrangler secret put <NAME>` (use the original `MAIL_TOKEN_KEY` if integration tokens are saved), then run the deploy again. |
 | `npm run deploy` stops at "more than one account" | Set `CLOUDFLARE_ACCOUNT_ID` to the account to install into and run it again. |
 | `npm run deploy` stops at "Cloudflare refused …" | You're not logged in, or the API token lacks the permission the line names. Run `npx wrangler login`, or add that permission to the token, and run it again. |
 | `/setup` is a 404 | A user already exists. Sign in instead, or reset the database if this is a fresh install. |
@@ -442,7 +490,9 @@ copy the template:
 cp wrangler.example.jsonc wrangler.jsonc
 ```
 
-In `wrangler.jsonc`:
+In `wrangler.jsonc`. Every var in the template is a commented-out line (#768: the Deploy to Cloudflare
+page turns each var that is set into a required field). To set one, remove its leading `//` and fill
+in the value; a missing var means "not set".
 
 | Key | Value |
 | --- | --- |
@@ -453,7 +503,7 @@ In `wrangler.jsonc`:
 | `vars.POSTMARK_STREAM` | Your broadcast message stream id, usually `broadcast` |
 | `vars.POSTMARK_STREAM_TX` | Your transactional stream id, usually `outbound` |
 | `vars.PUBLIC_BASE_URL` | The public origin of the app, no trailing slash. Start with the `workers.dev` URL (`https://your-crm-worker.<your subdomain>.workers.dev`) and change it when you add a custom domain. |
-| `vars.WORKER_NAME` | The same value as `name` |
+| `vars.WORKER_NAME` | The same value as `name` (`npm run deploy` in install mode sets it for you) |
 | `triggers.crons` | Keep the template's `["* * * * *"]`. It runs the app's built-in clock ([the cron](#the-cron)). |
 
 All four `vars` above (and `WORKER_NAME`) are optional. Each has a stand-in in the app

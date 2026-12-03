@@ -190,24 +190,218 @@ function firstCodeIndex(text, ch) {
 }
 
 /**
- * Set a string var under "vars": replace its value, or add the key when it's missing (and the
- * "vars" block too, when there is none). Never throws for a missing key.
+ * The same text with every comment replaced by spaces (newlines kept), so positions still match.
+ * Strings are kept as they are. #768: lets `setVar` skip commented-out vars such as
+ * `// "PUBLIC_BASE_URL": ""` in the template.
+ * @param {string} text
+ * @returns {string}
+ */
+export function maskComments(text) {
+	let out = '';
+	let i = 0;
+	while (i < text.length) {
+		const c = text[i];
+		if (c === '"') {
+			let j = i + 1;
+			while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+			out += text.slice(i, j + 1);
+			i = j + 1;
+		} else if (c === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+			let end = 0;
+			if (text[i + 1] === '/') {
+				end = text.indexOf('\n', i);
+				if (end < 0) end = text.length;
+			} else {
+				end = text.indexOf('*/', i + 2);
+				end = end < 0 ? text.length : end + 2;
+			}
+			out += text.slice(i, end).replace(/[^\n]/g, ' ');
+			i = end;
+		} else {
+			out += c;
+			i++;
+		}
+	}
+	return out;
+}
+
+/**
+ * Index just past the string that starts at `i` (a `"`), in text whose comments are masked.
+ * @param {string} masked
+ * @param {number} i
+ * @returns {number}
+ */
+function stringEnd(masked, i) {
+	let j = i + 1;
+	while (j < masked.length && masked[j] !== '"') j += masked[j] === '\\' ? 2 : 1;
+	return Math.min(j + 1, masked.length);
+}
+
+/**
+ * Index of the `}` / `]` that closes the object or array opening at `open`, by brace depth (strings
+ * skipped; comments must already be masked), or -1.
+ * @param {string} masked
+ * @param {number} open
+ * @returns {number}
+ */
+function closingIndex(masked, open) {
+	let depth = 0;
+	let i = open;
+	while (i < masked.length) {
+		const c = masked[i];
+		if (c === '"') {
+			i = stringEnd(masked, i);
+			continue;
+		}
+		if (c === '{' || c === '[') depth++;
+		else if (c === '}' || c === ']') {
+			depth--;
+			if (depth === 0) return i;
+		}
+		i++;
+	}
+	return -1;
+}
+
+/**
+ * Index just past the JSON value that starts at `at` (string, object, array, or a bare literal
+ * such as `null`, `true` or a number), in masked text.
+ * @param {string} masked
+ * @param {number} at
+ * @returns {number}
+ */
+function valueEnd(masked, at) {
+	const c = masked[at];
+	if (c === '"') return stringEnd(masked, at);
+	if (c === '{' || c === '[') {
+		const close = closingIndex(masked, at);
+		return close < 0 ? masked.length : close + 1;
+	}
+	let i = at;
+	while (i < masked.length && !/[\s,}\]]/.test(masked[i])) i++;
+	return i;
+}
+
+/**
+ * A key at the top level of the object body [start, end) (nested objects and arrays are skipped):
+ * where its value starts and ends, or null. A key written twice gives the LAST one, the one a JSON
+ * parser keeps (and so what `readVar` reads). Comments must already be masked.
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} end
+ * @param {string} key
+ * @returns {{ keyStart: number, valueStart: number, valueEnd: number } | null}
+ */
+function findKey(masked, start, end, key) {
+	/** @type {{ keyStart: number, valueStart: number, valueEnd: number } | null} */
+	let found = null;
+	let depth = 0;
+	let i = start;
+	while (i < end) {
+		const c = masked[i];
+		if (c === '"') {
+			const close = stringEnd(masked, i);
+			if (depth === 0) {
+				let k = close;
+				while (k < end && /\s/.test(masked[k])) k++;
+				if (masked[k] === ':') {
+					/** @type {unknown} */
+					let name = null;
+					try {
+						name = JSON.parse(masked.slice(i, close));
+					} catch {
+						name = null;
+					}
+					let v = k + 1;
+					while (v < end && /\s/.test(masked[v])) v++;
+					if (name === key) found = { keyStart: i, valueStart: v, valueEnd: valueEnd(masked, v) };
+				}
+			}
+			i = close;
+			continue;
+		}
+		if (c === '{' || c === '[') depth++;
+		else if (c === '}' || c === ']') depth--;
+		i++;
+	}
+	return found;
+}
+
+/**
+ * The top-level "vars" key in masked text (never one inside "env"), whatever its value, or null.
+ * @param {string} masked the file with its comments masked (`maskComments`)
+ * @returns {{ keyStart: number, valueStart: number, valueEnd: number } | null}
+ */
+function topLevelVars(masked) {
+	const open = masked.indexOf('{');
+	if (open < 0) return null;
+	const close = closingIndex(masked, open);
+	return findKey(masked, open + 1, close < 0 ? masked.length : close, 'vars');
+}
+
+/**
+ * The range of the top-level "vars" object's body: from just after its `{` to its closing `}`;
+ * null when there is none (a commented-out one, or one inside "env", doesn't count).
+ * @param {string} text
+ * @returns {{ start: number, end: number } | null}
+ */
+function varsBody(text) {
+	const masked = maskComments(text);
+	const found = topLevelVars(masked);
+	if (!found || masked[found.valueStart] !== '{') return null;
+	const end = closingIndex(masked, found.valueStart);
+	if (end < 0) return null;
+	return { start: found.valueStart + 1, end };
+}
+
+/**
+ * The string value of a var under the top-level "vars" (never one under "env"), or null when the
+ * key is absent (a commented-out line counts as absent), not a string (e.g. `null`), or the file
+ * isn't valid JSONC.
+ * @param {string} text
+ * @param {string} key
+ * @returns {string | null}
+ */
+export function readVar(text, key) {
+	try {
+		const v = JSON.parse(stripJsonc(text))?.vars?.[key];
+		return typeof v === 'string' ? v : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Set a string var under the top-level "vars" (a "vars" inside "env" is never touched): replace
+ * its current value, whatever it is (a string, `null`, a number, an object), or add the key when
+ * it's missing (and the "vars" block too, when there is none; a top-level "vars" that isn't an
+ * object is replaced by one). A key written twice is edited where it is last. The block's end is found by brace
+ * depth, so a nested object value doesn't end it early. Comments are never edited (#768): a
+ * commented-out line for the same key stays as it is and the key is added as code. Never throws for
+ * a missing key.
  * @param {string} text
  * @param {string} key
  * @param {string} value
+ * @returns {string}
  */
 export function setVar(text, key, value) {
-	const varsMatch = text.match(/"vars"\s*:\s*\{/);
-	if (varsMatch && varsMatch.index !== undefined) {
-		const varsAt = varsMatch.index;
-		const out = setString(text, key, value, { start: varsAt, end: text.length });
-		if (out !== null) return out;
-		const openEnd = varsAt + varsMatch[0].length;
-		const rest = text.slice(openEnd);
-		const empty = rest.match(/^\s*\}/);
-		if (empty) return `${text.slice(0, openEnd)} ${quote(key)}: ${quote(value)} ${rest.slice(empty[0].length - 1)}`;
-		return `${text.slice(0, openEnd)}\n\t\t${quote(key)}: ${quote(value)},${rest}`;
+	const body = varsBody(text);
+	if (body) {
+		const raw = text.slice(body.start, body.end);
+		const maskedAll = maskComments(text);
+		const masked = maskedAll.slice(body.start, body.end);
+		// Any current value (a string, null, a number, a nested object) is replaced in place.
+		const found = findKey(maskedAll, body.start, body.end, key);
+		if (found) return `${text.slice(0, found.valueStart)}${quote(value)}${text.slice(found.valueEnd)}`;
+		if (raw.trim() === '') return `${text.slice(0, body.start)} ${quote(key)}: ${quote(value)} ${text.slice(body.end)}`;
+		// A comma only when other keys follow (the body has code, not just comments).
+		const comma = masked.trim() === '' ? '' : ',';
+		return `${text.slice(0, body.start)}\n\t\t${quote(key)}: ${quote(value)}${comma}${raw}${text.slice(body.end)}`;
 	}
+	// A top-level "vars" that isn't an object (null, [], a string): replace that value.
+	const maskedText = maskComments(text);
+	const notObject = topLevelVars(maskedText);
+	if (notObject && maskedText[notObject.valueStart] !== '{') return `${text.slice(0, notObject.valueStart)}{ ${quote(key)}: ${quote(value)} }${text.slice(notObject.valueEnd)}`;
 	// No "vars" at all: add it as the first top-level key (the object always has "name" after it).
 	const open = firstCodeIndex(text, '{');
 	if (open < 0) throw new Error('wrangler.jsonc has no top-level object');
@@ -270,7 +464,7 @@ export function configFromTemplate(template, names = DEFAULT_NAMES) {
 		/Create with\s*\n([ \t]*)\/\/ `npx wrangler r2 bucket create <name>`\./,
 		'`npm run deploy`\n$1// creates the bucket when it is missing.'
 	);
-	text = setVar(text, 'WORKER_NAME', names.worker);
-	text = setVar(text, 'PUBLIC_BASE_URL', '');
+	// #768: no vars are written here (the template has none set). `npm run deploy` adds
+	// WORKER_NAME before the build and PUBLIC_BASE_URL after the first upload.
 	return text;
 }
