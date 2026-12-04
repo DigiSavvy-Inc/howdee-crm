@@ -32,6 +32,41 @@ export function formatValue(v: number | null | undefined): string {
 /** #775: an open deal in its stage longer than this many days counts as stalled (Sales Dashboard). */
 export const STALLED_DAYS = 30;
 
+// ---- #788: deal fields + stage settings (docs/pipeline.md) ----
+
+/** Longest next step / lost reason, in characters. */
+export const DEAL_TEXT_MAX = 200;
+/** Stage "Stale after N days" range (NULL = STALLED_DAYS). */
+export const STALE_DAYS_MIN = 1;
+export const STALE_DAYS_MAX = 365;
+
+/** The lost-reason picker's presets (all optional, plus free text). */
+export const LOST_REASONS = ['Price', 'Timing', 'Chose a competitor', 'No response', 'Not a fit', 'Other'] as const;
+
+/** A real calendar date 'YYYY-MM-DD' (2026-02-30 is not). */
+export function isCalendarDate(v: unknown): v is string {
+	if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+	const [y, m, d] = v.split('-').map(Number) as [number, number, number];
+	const t = new Date(Date.UTC(y, m - 1, d));
+	return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;
+}
+
+/** The stored lost reason from the picker: "Price: went with a cheaper plan", "Price", the free
+ *  text alone, or null when both are empty. Unknown presets are dropped. */
+export function lostReasonText(preset: unknown, detail: unknown): string | null {
+	const p = (LOST_REASONS as readonly string[]).includes(String(preset ?? '')) ? String(preset) : '';
+	const d = String(detail ?? '').trim();
+	const s = p && d ? `${p}: ${d}` : p || d;
+	return s || null;
+}
+
+/** The probability a stage counts with: won 100, lost 0, open = its own (null = none). */
+export function effectiveProbability(kind: StageKind | string, probability: number | null | undefined): number | null {
+	if (kind === 'won') return 100;
+	if (kind === 'lost') return 0;
+	return probability ?? null;
+}
+
 /** #782: what the Sales Dashboard's "Pipeline by stage" bars measure: the stage's open value, or
  *  its deal count when every value is 0 (nothing has a value yet). */
 export type StageBarBasis = 'value' | 'count';
@@ -51,6 +86,58 @@ export function daysSince(ts: string | null | undefined, now: Date = new Date())
 	const t = new Date(ts.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(ts) ? '' : 'Z')).getTime();
 	if (Number.isNaN(t)) return 0;
 	return Math.max(0, Math.floor((now.getTime() - t) / 86_400_000));
+}
+
+/** #789: after this many days without an email either way, a card says "No contact in Nd". */
+export const NO_CONTACT_DAYS = 14;
+
+/** #789: which way the newest email went: `in` = they wrote (a reply or a Gmail message from
+ *  them), `out` = we wrote (an accepted send or a Gmail message from us). */
+export type ContactDirection = 'in' | 'out';
+
+/**
+ * #789: a card's last-contact line. "Replied 2d ago" / "Emailed 5d ago" ("today" under a day),
+ * "No contact in 21d" once the newest email is more than NO_CONTACT_DAYS days old, and
+ * "No contact yet" when there is none.
+ */
+export function lastContactText(at: string | null | undefined, dir: ContactDirection | null | undefined, now: Date = new Date()): string {
+	if (!at) return 'No contact yet';
+	const d = daysSince(at, now);
+	if (d > NO_CONTACT_DAYS) return `No contact in ${d}d`;
+	const ago = d === 0 ? 'today' : `${d}d ago`;
+	return dir === 'in' ? `Replied ${ago}` : `Emailed ${ago}`;
+}
+
+/** #789: the Pipeline page's quick filters (URL `?quick=`); `over` reads `?over=<value>`. */
+export const QUICK_FILTERS = ['all', 'mine', 'over'] as const;
+export type QuickFilter = (typeof QUICK_FILTERS)[number];
+
+/** `?quick=` → a quick filter; unknown or missing → all. */
+export function parseQuick(v: string | null | undefined): QuickFilter {
+	return (QUICK_FILTERS as readonly string[]).includes(v ?? '') ? (v as QuickFilter) : 'all';
+}
+
+/** #789: the URL params the "Over a value" form carries along (everything but `quick` / `over`),
+ *  each with a key unique even when a name repeats (`tag=a&tag=b`). */
+export function keptQuickParams(sp: Pick<URLSearchParams, 'entries'>): { key: string; name: string; value: string }[] {
+	return [...sp.entries()]
+		.filter(([k]) => k !== 'quick' && k !== 'over')
+		.map(([name, value], i) => ({ key: `${i}:${name}`, name, value }));
+}
+
+/** #789: the stage delete confirmation. Deleting a won or lost stage moves its history to the
+ *  destination stage, so the insights re-read those past deals under the destination's kind. */
+export function stageDeleteConfirm(name: string, kind: StageKind): string {
+	const ask = `Delete the “${name}” stage?`;
+	if (kind === 'open') return ask;
+	return `${ask} Its past ${kind} deals will then count under the stage you move its cards to (an open stage drops them from Win rate, a ${kind === 'won' ? 'lost' : 'won'} stage turns them into ${kind === 'won' ? 'losses' : 'wins'}), or drop out of Win rate if it has no cards.`;
+}
+
+/** `?over=` → a whole amount ≥ 0, else null (the "Over a value" chip then filters nothing). */
+export function parseOver(v: string | null | undefined): number | null {
+	const s = String(v ?? '').replace(/[$,\s]/g, '');
+	if (!/^\d{1,12}$/.test(s)) return null;
+	return Number(s);
 }
 
 export function initials(s: string | null | undefined): string {

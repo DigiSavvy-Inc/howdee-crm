@@ -15,9 +15,10 @@
 	import { TIERS, TIER_LABELS, bestTimeText } from '$lib/engagement-view';
 	import { TIER_OVERRIDE_DAYS_MAX, tierSourceText, untilDate } from '$lib/tier-override';
 	import StagePill from '$lib/components/StagePill.svelte';
+	import LostReasonFields from '$lib/components/LostReasonFields.svelte';
 	import StatGroup from '$lib/components/StatGroup.svelte';
 	import StatCell from '$lib/components/StatCell.svelte';
-	import { daysSince, formatValue, historyByText, historyMoveText } from '$lib/pipeline';
+	import { DEAL_TEXT_MAX, daysSince, formatValue, historyByText, historyMoveText } from '$lib/pipeline';
 	import { completedReasonText, timelineText } from '$lib/automation-flow';
 	import SubscriptionControl from '$lib/components/SubscriptionControl.svelte';
 	import { NO_VALUE, YES_VALUE, displayValue, labelFromKey, type FieldOption } from '$lib/custom-fields';
@@ -87,6 +88,19 @@
 	// History wording (incl. a stage deletion's from = to "Moved to …" row) is shared with the
 	// Activity timeline and the dashboard feed (#207) — see $lib/pipeline.
 	const pipelineEnhance = () => async ({ update }: { update: (o?: { reset?: boolean }) => Promise<void> }) => update({ reset: false });
+	// #788: the Move picker shows the lost-reason fields when the chosen stage is a lost one.
+	let plMoveTo = $state('');
+	const plMoveLost = $derived(data.pipelineStages.find((s) => String(s.id) === plMoveTo)?.kind === 'lost');
+	// After a successful move the picker goes back to "Move to…", so the reason fields close.
+	const pipelineMoveEnhance =
+		() =>
+		async ({ result, update }: { result: { type: string }; update: (o?: { reset?: boolean }) => Promise<void> }) => {
+			await update({ reset: false });
+			if (result.type === 'success') plMoveTo = '';
+		};
+	// #788: the deal details block shows only when it has a row (weighted counts for open stages only).
+	const plShowWeighted = $derived(!!pc && pc.weighted != null && pc.stage_kind === 'open');
+	const plHasDeal = $derived(!!pc && (plShowWeighted || !!pc.expected_close_on || !!pc.next_step || !!pc.lost_reason));
 
 	// #776: the workspace mode orders the cards below the header (Email = as before) and, in
 	// Sales, puts "Add to pipeline" in the header (first open stage, the card's own action).
@@ -536,13 +550,23 @@
 			{#if pc.owner_login}<span class="muted">· @{pc.owner_login}</span>{/if}
 			<span class="muted" title="{pc.entered_stage_at} UTC">· entered {daysSince(pc.entered_stage_at)} day{daysSince(pc.entered_stage_at) === 1 ? '' : 's'} ago</span>
 		</div>
+		<!-- #788: deal fields (dates are calendar dates in Settings → Timezone). -->
+		{#if plHasDeal}
+			<dl class="pl-deal">
+				{#if plShowWeighted}<div><dt>Weighted</dt><dd>{formatValue(pc.weighted)}</dd></div>{/if}
+				{#if pc.expected_close_on}<div><dt>Expected close</dt><dd>{pc.expected_close_on}</dd></div>{/if}
+				{#if pc.next_step}<div><dt>Next step</dt><dd>{pc.next_step}{#if pc.next_step_due_on}<span class="muted"> · due {pc.next_step_due_on}</span>{/if}</dd></div>{/if}
+				{#if pc.lost_reason}<div><dt>Lost reason</dt><dd>{pc.lost_reason}</dd></div>{/if}
+			</dl>
+		{/if}
 		{#if pc.note}<p class="pl-note">{pc.note}</p>{/if}
 		<div class="pl-actions">
-			<form method="POST" action="?/pipelineMove" use:enhance={pipelineEnhance} class="enroll-inline">
-				<select name="stage_id" required aria-label="Move to stage">
+			<form method="POST" action="?/pipelineMove" use:enhance={pipelineMoveEnhance} class="enroll-inline pl-move">
+				<select name="stage_id" required aria-label="Move to stage" bind:value={plMoveTo}>
 					<option value="">Move to…</option>
-					{#each data.pipelineStages.filter((s) => s.id !== pc.stage_id) as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+					{#each data.pipelineStages.filter((s) => s.id !== pc.stage_id) as s (s.id)}<option value={String(s.id)}>{s.name}</option>{/each}
 				</select>
+				{#if plMoveLost}<LostReasonFields idPrefix="pl-move-lost" />{/if}
 				<button type="submit" class="secondary">Move</button>
 			</form>
 			{#if pc.stage_kind !== 'won'}
@@ -550,15 +574,31 @@
 					<input type="hidden" name="kind" value="won" /><button type="submit" class="secondary">Mark won</button>
 				</form>
 			{/if}
-			{#if pc.stage_kind !== 'lost'}
-				<form method="POST" action="?/pipelineMark" use:enhance={pipelineEnhance}>
-					<input type="hidden" name="kind" value="lost" /><button type="submit" class="secondary">Mark lost</button>
-				</form>
-			{/if}
 			<form method="POST" action="?/pipelineRemove" use:enhance={pipelineEnhance}>
 				<button type="submit" class="secondary pl-remove">Remove</button>
 			</form>
 		</div>
+		{#if pc.stage_kind !== 'lost'}
+			<details class="pl-more">
+				<summary>Mark lost…</summary>
+				<form method="POST" action="?/pipelineMark" use:enhance={pipelineEnhance} class="pl-form">
+					<input type="hidden" name="kind" value="lost" />
+					<LostReasonFields idPrefix="pl-mark-lost" />
+					<button type="submit" class="secondary">Mark lost</button>
+				</form>
+			</details>
+		{/if}
+		<details class="pl-more">
+			<summary>Edit deal…</summary>
+			<form method="POST" action="?/pipelineEdit" use:enhance={pipelineEnhance} class="pl-form">
+				<label>Value <input name="value" inputmode="numeric" value={pc.value ?? ''} placeholder="1200" autocomplete="off" /></label>
+				<label>Expected close <input type="date" name="expected_close_on" value={pc.expected_close_on ?? ''} /></label>
+				<label>Next step <input name="next_step" maxlength={DEAL_TEXT_MAX} value={pc.next_step ?? ''} placeholder="e.g. Send the revised proposal" autocomplete="off" /></label>
+				<label>Next step due <span class="muted">(needs a next step; clearing the step clears it)</span> <input type="date" name="next_step_due_on" value={pc.next_step_due_on ?? ''} /></label>
+				<label>Note <textarea name="note" rows="3" maxlength="2000">{pc.note ?? ''}</textarea></label>
+				<button type="submit" class="secondary">Save</button>
+			</form>
+		</details>
 	{:else}
 		<form method="POST" action="?/pipelineAdd" use:enhance={pipelineEnhance} class="enroll-inline">
 			<select name="stage_id" required aria-label="Stage">
@@ -959,6 +999,16 @@
 	.pl-actions form { margin: 0; }
 	.pl-actions .enroll-inline { margin: 0; }
 	.pl-remove { color: var(--danger); }
+	.pl-deal { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-xxs); margin: 0 0 var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
+	.pl-deal div { display: flex; gap: var(--space-xs); flex-wrap: wrap; }
+	.pl-deal dt { color: var(--muted); }
+	.pl-deal dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
+	.pl-move { flex-wrap: wrap; }
+	.pl-more { margin-top: var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
+	.pl-form { display: flex; flex-direction: column; gap: var(--space-xs); margin: var(--space-xs) 0 0; max-width: 28rem; }
+	.pl-form label { display: flex; flex-direction: column; gap: var(--space-xxs); }
+	.pl-form input, .pl-form textarea { max-width: 100%; min-width: 0; }
+	.pl-form button { align-self: flex-start; }
 	.pl-value { width: 9rem; }
 	.pl-history { list-style: none; margin: var(--space-s) 0 0; padding: 0; }
 	.pl-history li { display: flex; justify-content: space-between; gap: var(--space-s); flex-wrap: wrap; padding: var(--space-xs) 0; box-shadow: inset 0 calc(-1 * var(--border-s)) 0 var(--border); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }

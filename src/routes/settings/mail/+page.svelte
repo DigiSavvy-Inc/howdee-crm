@@ -225,7 +225,6 @@
 	.actions { display: flex; gap: var(--space-xs); flex-wrap: wrap; }
 	.actions form { margin: 0; }
 	button.sm { padding: 0 var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); box-shadow: none; }
-	button.danger { color: var(--danger); }
 	.steps { margin: 0; padding-left: var(--space-l); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); display: flex; flex-direction: column; gap: var(--space-xxs); }
 	.small { font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); margin: 0; }
 	.card > form { margin: 0; }

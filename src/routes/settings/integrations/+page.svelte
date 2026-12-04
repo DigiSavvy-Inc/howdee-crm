@@ -57,7 +57,11 @@
 	// The action error for one card (test/sync failures carry the provider id).
 	const errorFor = (id: string) =>
 		form && 'error' in form && 'provider' in form && form.provider === id ? form.error : null;
-	const labelFor = (id: string) => data.providers.find((p) => p.provider === id)?.label ?? id;
+	const syncLabel = (id: string): string => {
+		const labels: Record<string, string> | undefined = data.syncLabels;
+		return labels && Object.hasOwn(labels, id) ? labels[id] : id;
+	};
+	const labelFor = (id: string) => data.providers.find((p) => p.provider === id)?.label ?? syncLabel(id);
 	const noticeFor = (id: string) => {
 		if (!form || !('provider' in form) || form.provider !== id) return null;
 		if ('tokenSaved' in form) return 'Token saved and tested.';

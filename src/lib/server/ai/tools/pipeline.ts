@@ -36,7 +36,7 @@ export const pipelineTools: Tool[] = [
 	{
 		name: 'get_pipeline_card',
 		tier: 'read',
-		description: "One contact's pipeline card (stage, value, note, owner) and its stage history, newest first. card is null when the contact isn't on the board.",
+		description: "One contact's pipeline card (stage, value, weighted value, note, owner, expected_close_on, next_step, next_step_due_on, lost_reason) and its stage history, newest first. card is null when the contact isn't on the board.",
 		input_schema: { type: 'object', properties: { contact_id: { type: 'integer' } }, required: ['contact_id'] },
 		summarize: (input) => `contact #${input.contact_id}`,
 		handler: async (ctx, input) => {

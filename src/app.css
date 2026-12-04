@@ -492,9 +492,33 @@ button.danger {
 	background: var(--error);
 	color: var(--neutral-1);
 }
+/* Secondary danger (#794): a destructive action that isn't the page's main one (Delete,
+   Revoke, Cancel schedule). The outline control's clear background with danger text; the
+   label carries the meaning, the colour only backs it up. No colour-1 tint: danger text on
+   it falls under 4.5:1. Contrast (AA): light #b34846 on #fff 5.3:1, on --neutral-3 hover
+   4.7:1; dark #ee9991 on #191919 8.1:1, on #282828 6.8:1. `.danger-text` is the older class
+   name for the same button. */
+button.secondary.danger,
+button.secondary.danger-text {
+	background: var(--btn-bg);
+	color: var(--danger);
+}
+button.secondary.danger:hover,
+button.secondary.danger:active,
+button.secondary.danger-text:hover,
+button.secondary.danger-text:active {
+	background: var(--btn-hover);
+	color: var(--danger);
+}
+button.secondary.danger:focus-visible,
+button.secondary.danger-text:focus-visible {
+	box-shadow: var(--focus-halo);
+}
 button:disabled,
 button:disabled:hover,
-button:disabled:active {
+button:disabled:active,
+button.secondary.danger:disabled,
+button.secondary.danger-text:disabled {
 	background: var(--neutral-3);
 	color: var(--neutral-6);
 	box-shadow: none;

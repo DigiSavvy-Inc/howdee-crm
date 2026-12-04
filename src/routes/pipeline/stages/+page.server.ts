@@ -19,6 +19,14 @@ function kind(v: FormDataEntryValue | null): StageKind | undefined {
 	return k === 'open' || k === 'won' || k === 'lost' ? k : undefined;
 }
 
+/** #788: Probability % and Stale after N days, key-present ('' clears); validated by pipeline.ts. */
+function settings(data: FormData): { probability?: string; stale_days?: string } {
+	return {
+		...(data.has('probability') ? { probability: String(data.get('probability') ?? '') } : {}),
+		...(data.has('stale_days') ? { stale_days: String(data.get('stale_days') ?? '') } : {})
+	};
+}
+
 export const load: PageServerLoad = async (event) => {
 	requireAdmin(event.locals);
 	const db = getDB(event);
@@ -37,7 +45,8 @@ export const actions: Actions = {
 		const r = await createStage(getDB(event), {
 			name: String(data.get('name') ?? ''),
 			color: String(data.get('color') ?? ''),
-			kind: kind(data.get('kind'))
+			kind: kind(data.get('kind')),
+			...settings(data)
 		});
 		return r.ok ? { ok: 'Stage added.' } : fail(400, { error: r.error });
 	},
@@ -50,7 +59,8 @@ export const actions: Actions = {
 		const r = await updateStage(getDB(event), sid, {
 			name: data.has('name') ? String(data.get('name')) : undefined,
 			color: data.has('color') ? String(data.get('color')) : undefined,
-			kind: kind(data.get('kind'))
+			kind: kind(data.get('kind')),
+			...settings(data)
 		});
 		return r.ok ? { ok: 'Saved.' } : fail(400, { error: r.error, errorId: sid });
 	},

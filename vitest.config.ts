@@ -28,6 +28,10 @@ export default defineConfig(async () => {
 		],
 		test: {
 			include: ['tests/**/*.test.ts'],
+			// #794: Vitest blanks every .css module, `?raw` included, so `app.css?raw` read as ''.
+			// Let only that raw import through (its text, never a stylesheet); plain CSS imports
+			// stay blanked.
+			css: { include: [/\/src\/app\.css\?raw$/] },
 			setupFiles: ['./tests/apply-migrations.ts', './tests/fixture-admin.ts', './tests/stub-doh.ts', './tests/report-host.ts'],
 			// #193: under load, unrelated files hit the 5s default and fail the suite.
 			testTimeout: 30_000,

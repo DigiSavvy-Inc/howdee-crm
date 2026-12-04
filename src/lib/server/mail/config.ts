@@ -14,6 +14,7 @@
 
 import { isValidKey, open } from '../crypto-box';
 import { deleteSecret, secretRow, storeSecret, type SecretRow } from '../integrations/secrets';
+import { resolveAppSecret } from '../app-secrets';
 import { DEFAULT_MAIL_PROVIDER, isMailProviderId, isTrackingMode, mailProviderAvailable, type MailProviderId, type TrackingMode } from './provider';
 
 export const MAIL_SETTINGS_KEY = 'mail_settings';
@@ -161,13 +162,15 @@ export async function resolveMailCredentials(db: D1Database | null | undefined, 
 	const settings = await readMailSettings(db);
 	const active = activeProviderId(settings, env);
 	const none: StoredSecret = { state: 'none' };
-	const [stored, resendKey, resendHook] = db
+	const [stored, resendKey, resendHook, accountToken] = db
 		? await Promise.all([
 				readStoredSecret(db, env, POSTMARK_SECRET),
 				readStoredSecret(db, env, RESEND_KEY_SECRET),
-				readStoredSecret(db, env, RESEND_WEBHOOK_SECRET_ROW)
+				readStoredSecret(db, env, RESEND_WEBHOOK_SECRET_ROW),
+				// #785: the POSTMARK_ACCOUNT_TOKEN Worker secret, else the one saved in Settings → Sending.
+				resolveAppSecret(db, env, 'postmark_account')
 			])
-		: [none, none, none];
+		: ([none, none, none, str(env, 'POSTMARK_ACCOUNT_TOKEN')] as [StoredSecret, StoredSecret, StoredSecret, string]);
 	if (resendKey.state === 'unreadable' && active.id === 'resend') {
 		console.error('mail: the Resend API key saved in Settings → Sending could not be read (MAIL_TOKEN_KEY missing, invalid or changed); sending is off until it is fixed');
 	}
@@ -195,7 +198,7 @@ export async function resolveMailCredentials(db: D1Database | null | undefined, 
 			stream: settings.postmark?.stream || str(env, 'POSTMARK_STREAM') || 'broadcast',
 			txStream: settings.postmark?.txStream || str(env, 'POSTMARK_STREAM_TX') || 'outbound',
 			webhookKey: str(env, 'WEBHOOK_KEY'),
-			accountToken: str(env, 'POSTMARK_ACCOUNT_TOKEN')
+			accountToken
 		},
 		resend: (() => {
 			const key = secretFields(resendKey, str(env, 'RESEND_API_KEY'), UNREADABLE_RESEND_KEY_ERROR);

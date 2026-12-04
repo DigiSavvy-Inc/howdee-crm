@@ -103,8 +103,10 @@ describe('Dashboard key lists per mode', () => {
 		const expectedTiles = [...BEFORE_TILES.filter((t) => t !== 'pipeline'), ...PIPELINE_SPLIT_TILES, 'stalled_deals'];
 		expect([...d.tiles].sort()).toEqual(expectedTiles.sort());
 		expect(d.tiles.slice(0, 4)).toEqual(['open_deals', 'open_value', 'won_month', 'stalled_deals']);
-		expect(dashboardSections(d.layout).sort()).toEqual([...BEFORE_SECTIONS, 'pipeline_stages', 'deals_attention'].sort());
-		expect(dashboardSections(d.layout).slice(0, 5)).toEqual(['pipeline_stages', 'deals_attention', 'accounts', 'activity', 'going_cold']);
+		// #789 added six insight cards right after Deals needing attention.
+		const insights = ['win_rate', 'stage_conversion', 'hot_not_on_board', 'replies_open_deals', 'new_deals', 'recently_closed'];
+		expect(dashboardSections(d.layout).sort()).toEqual([...BEFORE_SECTIONS, 'pipeline_stages', 'deals_attention', ...insights].sort());
+		expect(dashboardSections(d.layout).slice(0, 11)).toEqual(['pipeline_stages', 'deals_attention', ...insights, 'accounts', 'activity', 'going_cold']);
 	});
 
 	it('no mode repeats a key, and every key is known', () => {

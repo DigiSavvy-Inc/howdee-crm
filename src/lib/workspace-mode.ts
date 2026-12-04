@@ -113,7 +113,8 @@ export type DashboardTileKey = (typeof DASHBOARD_TILES)[number];
 /** The tiles the Sales mode shows instead of the one `pipeline` tile (same data, split up). */
 export const PIPELINE_SPLIT_TILES: readonly DashboardTileKey[] = ['open_deals', 'open_value', 'won_month'];
 
-/** Dashboard cards. `pipeline_stages` and `deals_attention` are Sales-only additions. */
+/** Dashboard cards. `pipeline_stages`, `deals_attention` and the six #789 insight cards after
+ *  them (`win_rate` … `recently_closed`) are Sales-only additions. */
 export const DASHBOARD_SECTIONS = [
 	'engagement_tiers',
 	'when_engage',
@@ -126,7 +127,13 @@ export const DASHBOARD_SECTIONS = [
 	'upcoming',
 	'unsubscribes',
 	'pipeline_stages',
-	'deals_attention'
+	'deals_attention',
+	'win_rate',
+	'stage_conversion',
+	'hot_not_on_board',
+	'replies_open_deals',
+	'new_deals',
+	'recently_closed'
 ] as const;
 export type DashboardSectionKey = (typeof DASHBOARD_SECTIONS)[number];
 
@@ -190,7 +197,21 @@ const SALES_DASHBOARD: DashboardOrder = {
 		'automations'
 	],
 	layout: [
-		{ kind: 'row', sections: ['pipeline_stages', 'deals_attention', 'accounts'] },
+		// #789: the six insight cards follow Deals needing attention.
+		{
+			kind: 'row',
+			sections: [
+				'pipeline_stages',
+				'deals_attention',
+				'win_rate',
+				'stage_conversion',
+				'hot_not_on_board',
+				'replies_open_deals',
+				'new_deals',
+				'recently_closed',
+				'accounts'
+			]
+		},
 		{ kind: 'grid', wide: [], main: 'activity', side: ['going_cold'] },
 		{
 			kind: 'row',

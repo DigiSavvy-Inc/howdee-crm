@@ -332,7 +332,7 @@ export const load: PageServerLoad = async (event) => {
 const SUB_NOTE_MAX = 200;
 
 const pipelineAct =
-	(action: 'add' | 'move' | 'mark' | 'remove'): NonNullable<Actions[string]> =>
+	(action: 'add' | 'move' | 'mark' | 'edit' | 'remove'): NonNullable<Actions[string]> =>
 	async (event) =>
 		runPipelineAction(getDB(event), event.locals, action, await event.request.formData(), Number(event.params.id) || null);
 
@@ -341,6 +341,7 @@ export const actions: Actions = {
 	pipelineAdd: pipelineAct('add'),
 	pipelineMove: pipelineAct('move'),
 	pipelineMark: pipelineAct('mark'),
+	pipelineEdit: pipelineAct('edit'), // #788: value, owner, note and the deal fields
 	pipelineRemove: pipelineAct('remove'),
 
 	// Edit core contact details (#44). Email is the identity key (UNIQUE, joined on by

@@ -33,6 +33,7 @@ import {
 	ZOHO_DCS,
 	ZOHO_SCOPES
 } from '$lib/server/integrations/zoho';
+import { appSecretProviderLabels } from '$lib/server/app-secrets';
 
 // Settings → Integrations (#167). Admin-only, like Users. Tokens are entered here and stored
 // encrypted with MAIL_TOKEN_KEY (#175), or set as Worker secrets (the fallback). Neither the
@@ -58,6 +59,8 @@ export const load: PageServerLoad = async (event) => {
 	return {
 		providers: await integrationsStatus(db, env),
 		syncs: await recentSyncs(db, 20),
+		// #785: the sync log also lists set / remove of in-app settings (provider `app:<id>`); their names.
+		syncLabels: appSecretProviderLabels(),
 		tokenKeyReady: tokenKeyReady(env),
 		// Zoho Books (#353): never the client secret or refresh token — the data center, the
 		// org choice and the cached org list only (client id last 4 is on the provider's token row).

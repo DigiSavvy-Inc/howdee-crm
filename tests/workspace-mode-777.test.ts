@@ -186,7 +186,8 @@ describe('Pipeline summary', () => {
 		await card('won-last', won, '2030-02-28 23:59:59', 400); // last month
 		await card('arch-won', won, '2030-03-01 00:10:00', 900, true); // archived
 		const s = await loadPipelineSummary(db, now);
-		expect(s).toEqual({ open_count: 2, open_value: 120, won_month_count: 1, won_month_value: 300, stalled_count: 1 });
+		// #788 added weighted_value / weighted_excluded (tests/pipeline-deal-fields-788.test.ts).
+		expect(s).toMatchObject({ open_count: 2, open_value: 120, won_month_count: 1, won_month_value: 300, stalled_count: 1 });
 		const sales = await salesDashboardFor(db, 'sales', now);
 		expect(sales?.summary).toEqual(s);
 		expect(sales?.stalled).toBe(s.stalled_count);

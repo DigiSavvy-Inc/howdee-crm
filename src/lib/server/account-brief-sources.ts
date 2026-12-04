@@ -7,13 +7,13 @@
 import type { BriefSource } from '$lib/account-brief';
 import { companyConversations } from './company-conversations';
 import { getCompany } from './company-read';
+import { stalledCardSql } from './pipeline-dashboard';
 import { snapshot } from './snapshot';
 
 export const BRIEF_CONTACTS_MAX = 25;
 export const BRIEF_CONVERSATION_DAYS = 90;
 export const BRIEF_CONVERSATION_CONTACTS = 10;
 export const BRIEF_CONVERSATIONS_MAX = 10;
-export const STALE_DEAL_DAYS = 30;
 const EXCERPT_MAX = 300;
 
 export type BriefInput = {
@@ -190,17 +190,20 @@ export async function collectBriefSources(
 	}
 
 	// ---- pipeline ----
-	const staleBefore = sqliteDay(new Date(now.getTime() - STALE_DEAL_DAYS * 86_400_000));
+	// #788: stale = the pipeline's one stalled rule (`stalledCardSql`: the stage's `stale_days`,
+	// else 30 days, compared to the second), the same test the Sales Dashboard and suggestions use.
 	const cards = await db
 		.prepare(
 			`SELECT pc.contact_id, pc.value, pc.note, pc.entered_stage_at, s.name AS stage, s.kind AS stage_kind,
+			        ${stalledCardSql('pc', 's', '?2')} AS stale,
 			        c.email, c.name, c.first_name, c.last_name
 			 FROM pipeline_cards pc JOIN contacts c ON c.id = pc.contact_id JOIN pipeline_stages s ON s.id = pc.stage_id
-			 WHERE c.company_id = ? ORDER BY s.position, pc.position LIMIT 25`
+			 WHERE c.company_id = ?1 ORDER BY s.position, pc.position LIMIT 25`
 		)
-		.bind(companyId)
+		.bind(companyId, now.toISOString().slice(0, 19).replace('T', ' '))
 		.all<{
 			contact_id: number;
+			stale: number;
 			value: number | null;
 			note: string | null;
 			entered_stage_at: string;
@@ -228,7 +231,7 @@ export async function collectBriefSources(
 		pipeline = {
 			source: tag,
 			cards: cards.results.map((c) => {
-				const stale = c.stage_kind === 'open' && c.entered_stage_at.slice(0, 10) < staleBefore;
+				const stale = !!c.stale;
 				if (stale) staleDeals++;
 				return {
 					contact: displayName(c),

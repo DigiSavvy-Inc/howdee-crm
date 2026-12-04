@@ -68,6 +68,10 @@ export type ContactsOverview = {
 
 type Params = Record<string, string>;
 
+/** "Hot, no pipeline card": the filter params of that Overview tile (#423). #789: the Sales
+ *  Dashboard's "Hot, not on the board" reads the same definition. */
+export const HOT_NO_PIPELINE_EXTRA: Readonly<Params> = { tier: 'hot', pipeline: 'none' };
+
 /** The page filter with `extra` params laid over it (a key set to '' is dropped). */
 export function mergedFilter(base: ContactsFilter, extra: Params): ContactsFilter {
 	const p = new URLSearchParams(contactsFilterParams(base));
@@ -103,7 +107,7 @@ function tileDefs(period: PeriodKey, start: string): TileDef[] {
 		{ key: 'going_cold', label: 'Going cold', extra: { cooled_days: days }, sub: 'dropped to cool / cold', sort: 'sort=score&dir=asc' },
 		{ key: 'awaiting', label: 'Awaiting our reply', extra: { awaiting: '1' }, sub: 'they wrote last' },
 		{ key: 'in_pipeline', label: 'In pipeline', extra: { pipeline: 'any' }, sub: 'on the board' },
-		{ key: 'hot_no_pipeline', label: 'Hot, no pipeline card', extra: { tier: 'hot', pipeline: 'none' }, sub: 'worth a deal?' }
+		{ key: 'hot_no_pipeline', label: 'Hot, no pipeline card', extra: { ...HOT_NO_PIPELINE_EXTRA }, sub: 'worth a deal?' }
 	];
 }
 

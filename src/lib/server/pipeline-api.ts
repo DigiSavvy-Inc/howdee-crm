@@ -3,6 +3,7 @@
 // $lib/server/pipeline (addToPipeline / moveCard / updateCard / removeFromPipeline) —
 // this module only reads and resolves request parameters.
 import type { Stage } from '$lib/server/pipeline';
+import { weightedValueSql } from '$lib/server/pipeline-dashboard';
 
 // ---- stages ----
 
@@ -12,6 +13,10 @@ export type ApiStage = {
 	color: string | null;
 	position: number;
 	kind: string;
+	/** #788: 0–100 (open stages; won counts as 100, lost as 0). null = none. */
+	probability: number | null;
+	/** #788: stalled after this many days; null = the default 30. */
+	stale_days: number | null;
 	card_count: number;
 	total_value: number;
 };
@@ -20,7 +25,7 @@ export type ApiStage = {
 export async function apiStages(db: D1Database): Promise<ApiStage[]> {
 	const rows = await db
 		.prepare(
-			`SELECT s.id, s.name, s.color, s.position, s.kind,
+			`SELECT s.id, s.name, s.color, s.position, s.kind, s.probability, s.stale_days,
 			        COUNT(pc.id) AS card_count, COALESCE(SUM(pc.value), 0) AS total_value
 			 FROM pipeline_stages s
 			 LEFT JOIN pipeline_cards pc ON pc.stage_id = s.id
@@ -83,7 +88,13 @@ export type ApiCard = {
 	stage_id: number;
 	stage_name: string;
 	value: number | null;
+	/** #788: value × stage probability ÷ 100, rounded; null = no value or no probability. */
+	weighted: number | null;
 	note: string | null;
+	expected_close_on: string | null;
+	next_step: string | null;
+	next_step_due_on: string | null;
+	lost_reason: string | null;
 	owner_user_id: number | null;
 	owner_login: string | null;
 	position: number;
@@ -101,7 +112,8 @@ const API_CARD_FROM = `
 const API_CARD_SELECT = `
 	SELECT pc.id, pc.contact_id, c.email,
 	       COALESCE(NULLIF(TRIM(c.name), ''), NULLIF(TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')), ''), c.email) AS name,
-	       c.company, pc.stage_id, s.name AS stage_name, pc.value, pc.note,
+	       c.company, pc.stage_id, s.name AS stage_name, pc.value, ${weightedValueSql('pc', 's')} AS weighted, pc.note,
+	       pc.expected_close_on, pc.next_step, pc.next_step_due_on, pc.lost_reason,
 	       pc.owner_user_id, u.github_login AS owner_login,
 	       pc.position, pc.entered_stage_at, pc.created_at, pc.updated_at
 	${API_CARD_FROM}`;

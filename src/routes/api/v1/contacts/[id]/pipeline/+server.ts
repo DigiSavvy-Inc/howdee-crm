@@ -4,7 +4,7 @@ import { getDB } from '$lib/server/db';
 import { requireKey, apiError } from '$lib/server/api-v1';
 import {
 	addToPipeline,
-	moveCard,
+	cleanDealFields,
 	parseValue,
 	removeFromPipeline,
 	updateCard,
@@ -38,9 +38,12 @@ export const GET: RequestHandler = async (event) => {
 };
 
 // POST /api/v1/contacts/:id/pipeline — add or update the contact's card (#207, read_write).
-// Body { stage_id | stage_name, value?, note?, owner? }. No card yet → added (stage required,
-// 201); otherwise a stage moves it and value/note/owner are edited with key-present
-// semantics (omitted = untouched, null clears) → 200. Stage/history writes go through
+// Body { stage_id | stage_name, value?, note?, owner?, expected_close_on?, next_step?,
+// next_step_due_on?, lost_reason? } (#788: the deal fields, same validation as the app; a
+// lost_reason goes with a move into a lost stage, or onto a card already in one; next_step null
+// or blank clears next_step_due_on too). No card yet → added (stage required, 201); otherwise a
+// stage moves it and the fields are edited with key-present semantics (omitted = untouched, null
+// clears) → 200. Nothing is written when any rule refuses. Stage/history writes go through
 // $lib/server/pipeline with actor { kind: 'api', id: <api key id> }.
 export const POST: RequestHandler = async (event) => {
 	const gate = await requireKey(event, 'read_write');
@@ -86,21 +89,30 @@ export const POST: RequestHandler = async (event) => {
 		if (owner === undefined) return apiError(400, 'Unknown owner.');
 		opts.owner = owner;
 	}
+	// #788 deal fields: strings (dates 'YYYY-MM-DD'), null clears. pipeline.ts validates.
+	for (const k of ['expected_close_on', 'next_step', 'next_step_due_on', 'lost_reason'] as const) {
+		if (!has(b, k)) continue;
+		if (b[k] !== null && typeof b[k] !== 'string') return apiError(400, `Invalid ${k} (a string, or null to clear).`);
+		opts[k] = b[k] as string | null;
+	}
+	const dealError = cleanDealFields({ ...opts });
+	if (dealError) return apiError(400, dealError);
 
 	const actor: Actor = { kind: 'api', id: gate.key.id };
 	const existing = await db.prepare('SELECT id FROM pipeline_cards WHERE contact_id = ?').bind(id).first<{ id: number }>();
 
 	let created = false;
-	if (!existing) {
-		if (stageId === undefined) return apiError(400, 'stage_id or stage_name is required to add a contact to the pipeline.');
+	if (!existing && stageId === undefined) {
+		return apiError(400, 'stage_id or stage_name is required to add a contact to the pipeline.');
+	}
+	if (stageId !== undefined) {
+		// New card → added; existing card → a move plus the edits. addToPipeline checks every rule
+		// (due date needs a next step, lost reason needs a lost stage) before it writes anything,
+		// and trims the text fields first, so a whitespace-only lost_reason is just empty.
 		const res = await addToPipeline(db, id, stageId, actor, opts);
 		if (!res.ok) return apiError(400, res.error);
 		created = res.created;
 	} else {
-		if (stageId !== undefined) {
-			const moved = await moveCard(db, id, stageId, actor);
-			if (!moved.ok) return apiError(400, moved.error);
-		}
 		const upd = await updateCard(db, id, opts);
 		if (!upd.ok) return apiError(400, upd.error);
 	}

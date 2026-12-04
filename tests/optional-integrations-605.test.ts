@@ -242,7 +242,7 @@ describe('#605 integration entry points with only the required configuration', (
 
 	it('Postmark account token: no Domains API request without it', async () => {
 		const r = await fetchPostmarkDomains(undefined, ['example.com']);
-		expect(r.error).toBe('POSTMARK_ACCOUNT_TOKEN is not set');
+		expect(r.error).toBe('No Postmark account token is set (in Settings → Sending, or as the POSTMARK_ACCOUNT_TOKEN Worker secret)');
 		const { result } = await runDomainAuthCheck(db, requiredEnv() as any, 'manual');
 		const dkim = result.domains[0]?.checks.find((c) => c.key === 'dkim');
 		expect(dkim?.status).toBe('unknown');

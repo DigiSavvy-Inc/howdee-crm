@@ -115,8 +115,8 @@ button; the rest keep their order.
   present), Subscribers, Sent 7d, Opens 7d, Automations active. The first three split the Pipeline
   tile; they and **Stalled deals** come from `loadPipelineSummary` (see "One pipeline summary"
   below), the same numbers as the Pipeline page's strip. Stalled deals = cards in an open stage
-  whose contact is not archived and whose `entered_stage_at` is more than 30 days old
-  (`STALLED_DAYS`); it links to `/pipeline`.
+  whose contact is not archived and whose `entered_stage_at` is older than the stage's limit
+  (#788: its Stale after days, else `STALLED_DAYS` 30; `stalledCardSql`); it links to `/pipeline`.
 
 **Sections** (`layout`, a list of blocks: `row` = cards in auto-fit columns, `grid` = full-width
 cards, then the main column beside a side column, one column at 900px and below):
@@ -127,7 +127,9 @@ cards, then the main column beside a side column, one column at 900px and below)
 - CRM: grid (Activity | Accounts to look at, Recent unsubscribes); row (Going cold this month,
   Engagement tiers, When people engage); row (Last campaign, Deliverability this week, Recent
   campaigns, Upcoming).
-- Sales: row (**Pipeline by stage**, **Deals needing attention**, Accounts to look at); grid
+- Sales: row (**Pipeline by stage**, **Deals needing attention**, **Win rate**, **Stage conversion**,
+  **Hot, not on the board**, **Replies on open deals**, **New deals this week**, **Recently won and
+  lost**, Accounts to look at); grid
   (Activity | Going cold this month); row (Last campaign, Recent campaigns, Upcoming, Deliverability
   this week, Engagement tiers, When people engage, Recent unsubscribes).
 
@@ -142,6 +144,27 @@ Sales-only cards (`src/lib/server/pipeline-dashboard.ts`, read-only, loaded only
 - **Deals needing attention**: up to 5 open cards longest in their stage: contact name (to the
   contact's Pipeline card), stage pill, value, days in stage.
 
+#789: six insight cards follow Deals needing attention (`src/lib/server/pipeline-insights.ts`,
+`loadPipelineInsights`, read in Sales mode only, in the same `Promise.all` as `salesDashboardFor`;
+definitions in [`pipeline.md`](pipeline.md) → Insights):
+
+- **Win rate**: the rate, won, lost and the average days to close, "last 90 days"; each deal
+  counted once by its final outcome (see pipeline.md).
+- **Stage conversion**: a row per open stage with "N% moved on · X of Y" and a bar of that share.
+- **Hot, not on the board**: the Contacts Overview's "Hot, no pipeline card" count (link "All N")
+  and the top 5 with their tier badge, each with **Add to pipeline** (posts the Pipeline page's
+  `?/add` with the first open stage and `only_new=1`: a contact already on the board is left as it
+  is and the card says "Already on the board").
+- **Replies on open deals**: open deals whose conversation awaits our reply, ranked by value then
+  wait; each links to the conversation.
+- **New deals this week**: count and value added in the last 7 days, and the direction against the
+  7 days before in words ("Up 2 from 3 the 7 days before", "Same as the 7 days before").
+- **Recently won and lost**: the last 5 deals won and the last 5 lost, each deal once under its
+  final outcome, with value and date.
+
+In Sales mode the load threads the conversations once (`listedThreads`) and passes them to both
+the awaiting-reply tile (`loadTiles`) and Replies on open deals.
+
 Both, and the Sales tiles, leave out cards whose contact is archived (`contacts.archived_at`);
 the two cards and the open / stalled numbers count open stages only. #782: the single Pipeline
 tile of Email and CRM mode (`loadPipelineTile`) now reads `loadPipelineSummary` too, so it also
@@ -154,7 +177,9 @@ the Email Dashboard changed.
 and Stalled deals are computed. Active contacts only; open = stages of kind `open`; Won this month
 = cards sitting in a `won` stage whose `entered_stage_at` is on or after the first of the current
 UTC month (the `loadPipelineTile` rule, with the month taken from `now`); Stalled = open-stage
-cards whose `entered_stage_at` is more than 30 days before `now` (UTC). The Sales Dashboard tiles
+cards whose `entered_stage_at` is more than the stage's limit before `now` (UTC; #788: `stale_days`,
+else 30 days, `stalledCardSql`). #788 also adds `weighted_value` / `weighted_excluded` (see
+[pipeline.md](pipeline.md)); no tile shows them yet. The Sales Dashboard tiles
 (`salesDashboardFor` → `summary`), the Email / CRM Pipeline tile (`loadPipelineTile`, #782) and
 the Pipeline page's strip all call it, so they always agree.
 
@@ -242,11 +267,15 @@ The company page is the same in every mode.
 ### Pipeline
 
 #777. In Sales mode (`MODE_CONFIG.sales.pipelineSummary`) a summary strip sits above the board:
-Open deals, Open value, Won this month and Stalled deals (open cards whose `entered_stage_at` is
-more than 30 days ago), the same numbers as the Sales Dashboard tiles. Loader: `loadPipelineSummary`
+Open deals, Open value, Won this month and Stalled deals (open cards longer in their stage than
+its limit, 30 days unless set, #788), the same numbers as the Sales Dashboard tiles. Loader: `loadPipelineSummary`
 in `src/lib/server/pipeline-dashboard.ts` (see Dashboard → "One pipeline summary"; contacts that are
 archived are left out); it covers the whole pipeline, not the owner / search filter. Other modes:
 no strip, nothing extra is read.
+
+#789 (every mode, so no mode difference): each card shows the contact's tier badge and a
+last-contact line, and quick filter chips (All, Mine, Over a value) sit under the owner / search
+filters. See [`pipeline.md`](pipeline.md).
 
 ### Conversations
 

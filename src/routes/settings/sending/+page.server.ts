@@ -23,6 +23,7 @@ import {
 	setTrackingMode
 } from '$lib/server/mail/config';
 import { isTrackingMode } from '$lib/server/mail/provider';
+import { appSecretInfo, removeAppSecret, setAppSecret } from '$lib/server/app-secrets';
 
 // Settings → Sending (#700, 1/5 of #699; docs/sending-providers.md). Admin-only (load + every
 // action): the sending provider, its credentials (the server token sealed with MAIL_TOKEN_KEY,
@@ -32,7 +33,7 @@ import { isTrackingMode } from '$lib/server/mail/provider';
 // checked before it is made active.
 
 function requireAdmin(event: { locals: App.Locals }) {
-	if (event.locals.user?.role !== 'admin') throw error(403, 'Admins only.');
+	if (event.locals?.user?.role !== 'admin') throw error(403, 'Admins only.');
 }
 
 /** #702: the provider picked in the form (`provider`), else the active one — so a provider can be
@@ -54,7 +55,7 @@ export const load: PageServerLoad = async (event) => {
 	requireAdmin(event);
 	const db = getDB(event);
 	const env = event.platform?.env;
-	const [{ provider, creds }, stored, token, resendKey, resendHook, events, sending, lastEvent, baseUrl] = await Promise.all([
+	const [{ provider, creds }, stored, token, resendKey, resendHook, events, sending, lastEvent, baseUrl, accountToken] = await Promise.all([
 		mailSetup(db, env),
 		readMailSettings(db),
 		postmarkTokenInfo(db, env),
@@ -63,7 +64,8 @@ export const load: PageServerLoad = async (event) => {
 		mailSettingsEvents(db),
 		campaignSending(db),
 		db.prepare(`SELECT recorded_at FROM events ORDER BY id DESC LIMIT 1`).first<{ recorded_at: string }>(),
-		publicBaseUrlFor(event)
+		publicBaseUrlFor(event),
+		appSecretInfo(db, env, 'postmark_account')
 	]);
 	const e = (env ?? {}) as unknown as Record<string, unknown>;
 	const envStr = (k: string) => (typeof e[k] === 'string' ? (e[k] as string).trim() : '');
@@ -89,7 +91,8 @@ export const load: PageServerLoad = async (event) => {
 			stream: { saved: stored.postmark?.stream ?? '', env: envStr('POSTMARK_STREAM'), effective: creds.postmark.stream },
 			txStream: { saved: stored.postmark?.txStream ?? '', env: envStr('POSTMARK_STREAM_TX'), effective: creds.postmark.txStream },
 			webhookKeySet: !!creds.postmark.webhookKey,
-			accountTokenSet: !!creds.postmark.accountToken
+			// #785: where the account token comes from (Worker secret, the app, none). Never the value.
+			accountToken
 		},
 		// #702: set / not set only — never a value.
 		resend: { apiKey: resendKey, webhookSecret: resendHook, configured: !!creds.resend.apiKey },
@@ -141,6 +144,30 @@ export const actions: Actions = {
 		requireAdmin(event);
 		const removed = await removePostmarkToken(getDB(event), by(event));
 		return { tokenRemoved: removed };
+	},
+
+	// #785: the Postmark account token (DKIM / Return-Path from the Domains API), sealed with
+	// MAIL_TOKEN_KEY. The POSTMARK_ACCOUNT_TOKEN Worker secret still wins when it is set, and while it
+	// is set nothing is stored here (setAppSecret refuses). Set and remove are one batch each.
+	setAccountToken: async (event) => {
+		requireAdmin(event);
+		const raw = String((await event.request.formData()).get('value') ?? '');
+		const res = await setAppSecret(getDB(event), event.platform?.env, 'postmark_account', raw, event.locals?.user ?? null);
+		if (!res.ok) return fail(400, { accountTokenError: res.error });
+		return { accountTokenSaved: true };
+	},
+
+	removeAccountToken: async (event) => {
+		requireAdmin(event);
+		const db = getDB(event);
+		let removed: boolean;
+		try {
+			removed = await removeAppSecret(db, 'postmark_account');
+		} catch {
+			// One batch (both rows or neither), but a lost response can hide a commit: don't claim either way.
+			return fail(500, { accountTokenError: 'The account token may not have been removed. Reload the page to check.' });
+		}
+		return { accountTokenRemoved: removed };
 	},
 
 	saveStreams: async (event) => {

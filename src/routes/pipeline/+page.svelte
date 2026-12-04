@@ -10,8 +10,21 @@
 	import StagePill from '$lib/components/StagePill.svelte';
 	import StatGroup from '$lib/components/StatGroup.svelte';
 	import StatCell from '$lib/components/StatCell.svelte';
+	import TierBadge from '$lib/components/TierBadge.svelte';
+	import LostReasonFields from '$lib/components/LostReasonFields.svelte';
+	import { isTier } from '$lib/engagement-view';
 	import { relTime } from '$lib/reltime';
-	import { formatValue, initials, sortCards, stageColorVar, type ListSort } from '$lib/pipeline';
+	import {
+		DEAL_TEXT_MAX,
+		formatValue,
+		initials,
+		keptQuickParams,
+		lastContactText,
+		parseOver,
+		sortCards,
+		stageColorVar,
+		type ListSort
+	} from '$lib/pipeline';
 
 	let { data, form } = $props();
 
@@ -55,6 +68,22 @@
 		goto(urlWith({ owner: (e.currentTarget as HTMLSelectElement).value || null }), { reset: false });
 	}
 
+	// #789 quick filters: chips in the URL (`quick`, `over`), combined with owner and search.
+	// The amount box follows the URL: every navigation (All, Mine, back) re-reads `over`.
+	let overInput = $state<number | null>(null);
+	$effect.pre(() => {
+		overInput = parseOver(page.url.searchParams.get('over'));
+	});
+	function applyOver(e: SubmitEvent) {
+		e.preventDefault();
+		const v = String(overInput ?? '').trim();
+		goto(urlWith({ quick: v ? 'over' : null, over: v || null }), { reset: false });
+	}
+	const keptParams = $derived(keptQuickParams(page.url.searchParams));
+	// One clock per load for every card's last-contact line: the server's, so the server render
+	// and the browser agree.
+	const now = $derived(new Date(data.now));
+
 	let error = $state<string | null>(null);
 	$effect(() => {
 		if (form?.pipelineError) error = form.pipelineError;
@@ -89,6 +118,16 @@
 		closeMenus();
 		editing = c;
 		editOpen = true;
+	}
+
+	// ---- #788: lost-reason picker (Mark lost, Move to a lost stage, a drag or list pick into one) ----
+	let lostOpen = $state(false);
+	let lostFor = $state<{ card: Card; stageId: number | null; position?: number; mark: boolean } | null>(null);
+	const isLost = (stageId: number) => stages.find((s) => s.id === stageId)?.kind === 'lost';
+	function openLost(card: Card, stageId: number | null, position?: number) {
+		closeMenus();
+		lostFor = { card, stageId, position, mark: stageId == null };
+		lostOpen = true;
 	}
 
 	// ---- add modal (contact typeahead → stage + value) ----
@@ -158,6 +197,12 @@
 		const at = dropAt?.stageId === s.id ? dropAt.index : s.cards.length;
 		onDragEnd();
 		if (id == null) return;
+		// #788: a drag into a lost stage asks for a reason first (confirming without one is fine).
+		const card = allCards.find((c) => c.contact_id === id);
+		if (card && s.kind === 'lost' && card.stage_id !== s.id) {
+			openLost(card, s.id, at);
+			return;
+		}
 		await moveTo(id, s.id, at);
 	}
 
@@ -232,13 +277,19 @@
 				{#if moveOpenFor === c.contact_id}
 					<div class="submenu">
 						{#each stages as s (s.id)}
-							<form method="POST" action="?/move" use:enhance={closeAfter}>
-								<input type="hidden" name="contact_id" value={c.contact_id} />
-								<input type="hidden" name="stage_id" value={s.id} />
-								<button type="submit" role="menuitem" disabled={s.id === c.stage_id}>
-									<span class="dot" style="background: {stageColorVar(s.color)}"></span>{s.name}
+							{#if s.kind === 'lost'}
+								<button type="button" role="menuitem" disabled={s.id === c.stage_id} onclick={() => openLost(c, s.id)}>
+									<span class="dot" style="background: {stageColorVar(s.color)}"></span>{s.name}…
 								</button>
-							</form>
+							{:else}
+								<form method="POST" action="?/move" use:enhance={closeAfter}>
+									<input type="hidden" name="contact_id" value={c.contact_id} />
+									<input type="hidden" name="stage_id" value={s.id} />
+									<button type="submit" role="menuitem" disabled={s.id === c.stage_id}>
+										<span class="dot" style="background: {stageColorVar(s.color)}"></span>{s.name}
+									</button>
+								</form>
+							{/if}
 						{/each}
 					</div>
 				{/if}
@@ -247,11 +298,7 @@
 					<input type="hidden" name="kind" value="won" />
 					<button type="submit" role="menuitem"><Icon name="stage-won" size={16} />Mark won</button>
 				</form>
-				<form method="POST" action="?/mark" use:enhance={closeAfter}>
-					<input type="hidden" name="contact_id" value={c.contact_id} />
-					<input type="hidden" name="kind" value="lost" />
-					<button type="submit" role="menuitem"><Icon name="stage-lost" size={16} />Mark lost</button>
-				</form>
+				<button type="button" role="menuitem" onclick={() => openLost(c, null)}><Icon name="stage-lost" size={16} />Mark lost…</button>
 				<button type="button" role="menuitem" onclick={() => openEdit(c)}><Icon name="edit" size={16} />Edit…</button>
 				<a role="menuitem" href="/contacts/{c.contact_id}"><Icon name="contacts" size={16} />Open contact</a>
 				<form method="POST" action="?/remove" use:enhance={closeAfter}>
@@ -309,6 +356,13 @@
 							{@render cardMenu(c)}
 						</div>
 						{#if c.company}<div class="muted kco">{c.company}</div>{/if}
+						{#if c.next_step}<div class="knext"><span class="muted">Next:</span> {c.next_step}{#if c.next_step_due_on}<span class="muted"> · due {c.next_step_due_on}</span>{/if}</div>{/if}
+						{#if c.lost_reason}<div class="muted knext">Lost: {c.lost_reason}</div>{/if}
+						<!-- #789: engagement tier and the newest email either way. -->
+						<div class="kcontact">
+							<TierBadge tier={isTier(c.tier) ? c.tier : 'new'} />
+							<span class="muted klast" title={c.last_contact_at ? `${c.last_contact_at} UTC` : undefined}>{lastContactText(c.last_contact_at, c.last_contact_dir, now)}</span>
+						</div>
 						<div class="kmeta">
 							<span class="kval">{c.value == null ? '' : formatValue(c.value)}</span>
 							<span class="muted" title="Entered {c.entered_stage_at} UTC">{c.days_in_stage}d</span>
@@ -344,7 +398,7 @@
 		<StatCell label="Won this month" value={data.summary.won_month_count}
 			sub={data.summary.won_month_value ? `${formatValue(data.summary.won_month_value)} won` : 'reached a won stage'} />
 		<StatCell label="Stalled deals" value={data.summary.stalled_count}
-			tone={data.summary.stalled_count > 0 ? 'warn' : undefined} sub="open over 30 days in their stage" />
+			tone={data.summary.stalled_count > 0 ? 'warn' : undefined} sub="open past their stage's limit (30 days unless set)" />
 	</StatGroup>
 {/if}
 
@@ -361,6 +415,25 @@
 		placeholder="Search name, email or company…" aria-label="Search the pipeline" autocomplete="off" spellcheck="false" />
 </div>
 
+<!-- #789: quick filters. They combine with the owner and search filters above. -->
+<div class="quick" role="group" aria-label="Quick filters">
+	<a class="qchip" class:on={data.filter.quick === 'all'} aria-current={data.filter.quick === 'all' ? 'true' : undefined}
+		href={urlWith({ quick: null, over: null })} data-sveltekit-reset="false">All</a>
+	{#if data.me}
+		<a class="qchip" class:on={data.filter.quick === 'mine'} aria-current={data.filter.quick === 'mine' ? 'true' : undefined}
+			href={urlWith({ quick: 'mine', over: null })} data-sveltekit-reset="false">Mine</a>
+	{/if}
+	<form method="GET" class="qchip qover" class:on={data.filter.quick === 'over'} onsubmit={applyOver}>
+		{#each keptParams as p (p.key)}<input type="hidden" name={p.name} value={p.value} />{/each}
+		<input type="hidden" name="quick" value="over" />
+		<label for="quick-over">Over a value</label>
+		<input id="quick-over" name="over" type="number" min="0" step="1" inputmode="numeric" placeholder="1000" bind:value={overInput}
+			aria-describedby={data.filter.overInvalid ? 'quick-over-hint' : undefined} />
+		<button type="submit" class="secondary">Apply</button>
+		{#if data.filter.overInvalid}<span id="quick-over-hint" class="muted qhint">Whole amounts only</span>{/if}
+	</form>
+</div>
+
 {#if error}<p class="err" role="alert">{error}</p>{/if}
 {#if form?.pipelineOk && !error}<p class="ok" role="status">{form.pipelineOk}</p>{/if}
 
@@ -372,7 +445,7 @@
 {:else}
 	<section class="card">
 		{#if listRows.length === 0}
-			<p class="muted">{data.filter.q || data.filter.owner ? 'No cards match.' : 'Nobody in the pipeline yet — add a contact.'}</p>
+			<p class="muted">{data.filter.q || data.filter.owner || data.filter.quick !== 'all' ? 'No cards match.' : 'Nobody in the pipeline yet — add a contact.'}</p>
 		{:else}
 			<div class="table-wrap" onscroll={closeMenus}>
 				<table>
@@ -397,6 +470,10 @@
 										<span>
 											<a href="/contacts/{c.contact_id}">{c.name}</a>
 											{#if c.company}<span class="muted lco">{c.company}</span>{/if}
+										<span class="lco lcontact">
+											<TierBadge tier={isTier(c.tier) ? c.tier : 'new'} />
+											<span class="muted">{lastContactText(c.last_contact_at, c.last_contact_dir, now)}</span>
+										</span>
 										</span>
 									</div>
 								</td>
@@ -405,7 +482,17 @@
 										<input type="hidden" name="contact_id" value={c.contact_id} />
 										<span class="dot" style="background: {stageColorVar(st?.color)}" aria-hidden="true"></span>
 										<select name="stage_id" value={String(c.stage_id)} aria-label="Stage for {c.name}"
-											onchange={(e) => (e.currentTarget as HTMLSelectElement).form?.requestSubmit()}>
+											onchange={(e) => {
+												const sel = e.currentTarget as HTMLSelectElement;
+												// #788: into a lost stage, the reason picker first; the select goes back until it's confirmed.
+												const target = Number(sel.value);
+												if (isLost(target) && target !== c.stage_id) {
+													sel.value = String(c.stage_id);
+													openLost(c, target);
+													return;
+												}
+												sel.form?.requestSubmit();
+											}}>
 											{#each stages as s (s.id)}<option value={String(s.id)}>{s.name}</option>{/each}
 										</select>
 										<noscript><button type="submit">Move</button></noscript>
@@ -499,12 +586,56 @@
 					{#each data.owners as u (u.id)}<option value={String(u.id)}>@{u.github_login}</option>{/each}
 				</select>
 			</label>
+			<!-- #788: deal fields. Dates are calendar dates in Settings → Timezone. -->
+			<label>
+				Expected close <span class="muted">(optional)</span>
+				<input type="date" name="expected_close_on" value={editing.expected_close_on ?? ''} />
+			</label>
+			<label>
+				Next step <span class="muted">(optional)</span>
+				<input name="next_step" maxlength={DEAL_TEXT_MAX} value={editing.next_step ?? ''} placeholder="e.g. Send the revised proposal" autocomplete="off" />
+			</label>
+			<label>
+				Next step due <span class="muted">(needs a next step; clearing the step clears it)</span>
+				<input type="date" name="next_step_due_on" value={editing.next_step_due_on ?? ''} />
+			</label>
 			<label>
 				Note
 				<textarea name="note" rows="3" maxlength="2000">{editing.note ?? ''}</textarea>
 			</label>
 			<button type="submit">Save</button>
 			{#if form?.pipelineError && editOpen}<p class="err">{form.pipelineError}</p>{/if}
+		</form>
+	{/if}
+</Modal>
+
+<Modal title={lostFor ? `${lostFor.mark ? 'Mark lost' : 'Move to a lost stage'} · ${lostFor.card.name}` : 'Mark lost'} bind:open={lostOpen}>
+	{#if lostFor}
+		<form
+			method="POST"
+			action={lostFor.mark ? '?/mark' : '?/move'}
+			class="mform"
+			use:enhance={() => async ({ result, update }) => {
+				if (result.type === 'success') {
+					lostOpen = false;
+					error = null;
+				}
+				await update();
+			}}
+		>
+			<input type="hidden" name="contact_id" value={lostFor.card.contact_id} />
+			{#if lostFor.mark}
+				<input type="hidden" name="kind" value="lost" />
+			{:else}
+				<input type="hidden" name="stage_id" value={lostFor.stageId} />
+				{#if lostFor.position !== undefined}<input type="hidden" name="position" value={lostFor.position} />{/if}
+			{/if}
+			<LostReasonFields idPrefix="board-lost" />
+			<div class="mactions">
+				<button type="submit">{lostFor.mark ? 'Mark lost' : 'Move'}</button>
+				<button type="button" class="secondary" onclick={() => (lostOpen = false)}>Cancel</button>
+			</div>
+			{#if form?.pipelineError && lostOpen}<p class="err">{form.pipelineError}</p>{/if}
 		</form>
 	{/if}
 </Modal>
@@ -523,6 +654,22 @@
 	.add-btn { padding: var(--space-xs) var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.filters { display: flex; gap: var(--space-xs); margin-bottom: var(--space-s); flex-wrap: wrap; }
 	.search { flex: 1; max-width: 340px; }
+	/* #789 quick filter chips (on = filled, heavier text and an accent edge, never colour alone). */
+	.quick { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); margin-bottom: var(--space-s); }
+	.qchip {
+		display: inline-flex; align-items: center; gap: var(--space-xs); padding: var(--space-xxs) var(--space-s);
+		border: 0; box-shadow: 0 0 0 var(--border-s) var(--border); border-radius: var(--radius-full);
+		font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); color: var(--text); text-decoration: none;
+	}
+	a.qchip:hover { text-decoration: none; background: var(--neutral-muted); }
+	.qchip.on { background: var(--neutral-muted); font-weight: var(--weight-ui-heavy); box-shadow: 0 0 0 var(--border-l) var(--accent); }
+	.qover { margin: 0; flex-wrap: wrap; max-width: 100%; }
+	.qover input[type='number'] { width: 7rem; min-width: 0; padding: 0 var(--space-xs); font-size: var(--size-s); line-height: var(--line-s); }
+	.qover button { padding: 0 var(--space-xs); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
+	.qhint { font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
+	.kcontact { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-xs); margin-top: var(--space-xs); }
+	.klast { font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
+	.lco.lcontact { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-xs); margin-top: var(--space-xxs); }
 	.err { color: var(--danger); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin: 0 0 var(--space-s); }
 	.ok { color: var(--success); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin: 0 0 var(--space-s); }
 	.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -607,6 +754,8 @@
 	.mform { display: flex; flex-direction: column; gap: var(--space-s); margin: 0; }
 	.mform label { display: flex; flex-direction: column; gap: var(--space-xxs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.mform button[type='submit'] { align-self: flex-start; }
+	.mactions { display: flex; gap: var(--space-xs); flex-wrap: wrap; }
+	.knext { font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); margin-top: var(--space-xxs); overflow-wrap: anywhere; }
 	.typeahead { position: relative; }
 	.results {
 		list-style: none; margin: 0; padding: var(--space-xxs); border: 0; box-shadow: 0 0 0 var(--border-s) var(--border); border-radius: var(--radius);

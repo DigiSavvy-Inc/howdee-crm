@@ -810,8 +810,11 @@ export async function awaitingContactIds(
 	return awaitingIdsFrom(await listedThreads(db), opts.olderThanDays ?? 0, opts.now);
 }
 
-/** Dashboard tile: conversations whose last message is theirs (archived / deleted excluded). */
-export async function awaitingReplyCount(db: D1Database): Promise<number> {
+/** Dashboard tile: conversations whose last message is theirs (archived / deleted excluded).
+ *  #789: `threads` = a `listedThreads(db)` the caller already loaded (the Sales Dashboard shares
+ *  one load with Replies on open deals); same count as the Conversations "Awaiting" tab. */
+export async function awaitingReplyCount(db: D1Database, threads?: Conversation[] | Promise<Conversation[]>): Promise<number> {
+	if (threads) return (await threads).filter((t) => matchesFilter(t, 'awaiting')).length;
 	return (await recentConversations(db, { filter: 'awaiting', limit: 0 })).counts.awaiting;
 }
 

@@ -101,7 +101,8 @@ describe('GET /api/v1/pipeline/stages', () => {
 		expect(d[0]).toMatchObject({ name: 'Lead', color: 'muted', position: 0, kind: 'open', card_count: 2, total_value: 350 });
 		expect(d[1]).toMatchObject({ card_count: 0, total_value: 0 });
 		expect(d[4].kind).toBe('won');
-		expect(Object.keys(d[0]).sort()).toEqual(['card_count', 'color', 'id', 'kind', 'name', 'position', 'total_value']);
+		// #788 added probability + stale_days (responses are additive).
+		expect(Object.keys(d[0]).sort()).toEqual(['card_count', 'color', 'id', 'kind', 'name', 'position', 'probability', 'stale_days', 'total_value']);
 	});
 });
 

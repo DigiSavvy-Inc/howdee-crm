@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import type { SubmitFunction } from '$app/forms';
 	import { page } from '$app/state';
 	import Avatar from '$lib/components/Avatar.svelte';
 	import ActivityFeed from '$lib/components/ActivityFeed.svelte';
@@ -17,6 +18,7 @@
 	import { formatRate, LEVEL_LABELS, trendDirection } from '$lib/deliverability-alerts';
 	import { deltaText, deltaWarn, passText, plural, rateText, resendBadge, unsubWarn } from '$lib/last-campaign';
 	import StagePill from '$lib/components/StagePill.svelte';
+	import TierBadge from '$lib/components/TierBadge.svelte';
 	import { DASHBOARD_ACTIONS, MODE_CONFIG, parseWorkspaceMode, type DashboardSectionKey, type DashboardTileKey } from '$lib/workspace-mode';
 
 	let { data, form } = $props();
@@ -39,6 +41,26 @@
 		const q = p.toString();
 		return q ? `?${q}` : '/';
 	}
+	// #789: New deals this week — the direction in words, never by colour alone.
+	function dealsDirection(cur: number, prev: number): string {
+		if (cur === prev) return 'Same as the 7 days before';
+		const d = cur - prev;
+		return `${d > 0 ? 'Up' : 'Down'} ${Math.abs(d)} from ${prev} the 7 days before`;
+	}
+	// #789: "Add to pipeline" on a hot contact posts the Pipeline page's own `?/add` action with
+	// `only_new=1`: a contact already on the board (a stale tab) is left alone, with a note.
+	let hotMsg = $state<{ text: string; error: boolean } | null>(null);
+	const hotAddEnhance: SubmitFunction = () => async ({ result, update }) => {
+		if (result.type === 'failure') hotMsg = { text: String(result.data?.pipelineError ?? 'Could not add.'), error: true };
+		else if (result.type === 'success' && result.data?.pipelineAlready) hotMsg = { text: 'Already on the board.', error: false };
+		else hotMsg = null;
+		await update();
+	};
+	const pctWidth = (n: number | null) => `${Math.max(0, Math.min(100, n ?? 0))}%`;
+	const CLOSED_GROUPS = [
+		{ key: 'won', label: 'Won', icon: 'stage-won' },
+		{ key: 'lost', label: 'Lost', icon: 'stage-lost' }
+	] as const;
 	// One clock per load so every relative time on the page agrees.
 	const now = $derived.by(() => {
 		void data;
@@ -217,7 +239,7 @@
 			href="/pipeline"
 			label="Stalled deals"
 			value={stalled}
-			sub="open deal{stalled === 1 ? '' : 's'} in the same stage over {STALLED_DAYS} days"
+			sub="open deal{stalled === 1 ? '' : 's'} past the stage's limit ({STALLED_DAYS} days unless set)"
 			tone={stalled > 0 ? 'warn' : undefined}
 		/>
 	{/if}
@@ -575,7 +597,7 @@
 {/snippet}
 
 {#snippet dealsAttention()}
-	<!-- #775 (Sales): up to 5 open deals longest in their stage. -->
+	<!-- #775 (Sales): up to 5 open deals; #788: ranked by days in stage ÷ the stage's limit. -->
 	{@const deals = data.sales?.attention ?? []}
 	<section class="card">
 		<div class="cardhead">
@@ -590,10 +612,158 @@
 					<li class="item">
 						<span class="what"><a href="/contacts/{d.contact_id}#pipeline">{d.name || d.email}</a></span>
 						<StagePill name={d.stage_name} color={d.stage_color} />
-						<span class="muted when">{formatValue(d.value)} · {plural(d.days, 'day')} in stage</span>
+						<span class="muted when">{formatValue(d.value)} · {plural(d.days, 'day')} in stage (limit {d.limit})</span>
 					</li>
 				{/each}
 			</ul>
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet winRateCard()}
+	<!-- #789 (Sales): moves into a won vs a lost stage in the last 90 days. -->
+	{@const w = data.insights?.winRate}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Win rate</h2>
+			<span class="muted more">last {w?.days ?? 90} days</span>
+		</div>
+		{#if !w || w.rate == null}
+			<p class="muted">No deals won or lost in the last {w?.days ?? 90} days.</p>
+		{:else}
+			<p class="big"><span class="count">{w.rate}%</span> of closed deals won</p>
+			<p class="muted sub">
+				{w.won} won · {w.lost} lost{#if w.avg_days_to_close != null} · {w.avg_days_to_close} days to close on average{/if}
+			</p>
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet stageConversionCard()}
+	<!-- #789 (Sales): per open stage, cards that entered it in 90 days and how many moved further. -->
+	{@const rows = data.insights?.conversion ?? []}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Stage conversion</h2>
+			<span class="muted more">last 90 days</span>
+		</div>
+		{#if rows.length === 0}
+			<p class="muted">No open stages.</p>
+		{:else}
+			<p class="muted basis">Of the cards that entered each stage, the share that moved further along.</p>
+			<ul class="items">
+				{#each rows as r (r.id)}
+					<li class="item stage-row">
+						<span class="what"><StagePill name={r.name} color={r.color} /></span>
+						<span class="when">{r.rate == null ? 'none entered' : `${r.rate}% moved on · ${r.moved_on} of ${r.entered}`}</span>
+						<span class="bar" aria-hidden="true"><span style="width: {pctWidth(r.rate)}"></span></span>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet hotNotOnBoardCard()}
+	<!-- #789 (Sales): the Contacts Overview's "Hot, no pipeline card", each with an add button. -->
+	{@const h = data.insights?.hot}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Hot, not on the board</h2>
+			{#if h && h.count > 0}<a class="more" href={h.href}>All {h.count} →</a>{/if}
+		</div>
+		{#if !h || h.count === 0}
+			<p class="muted">No hot contacts without a pipeline card.</p>
+		{:else}
+			<ul class="items">
+				{#each h.top as c (c.contact_id)}
+					<li class="item">
+						<span class="what"><a href="/contacts/{c.contact_id}">{c.name || c.email}</a></span>
+						{#if c.tier && isTier(c.tier)}<TierBadge tier={c.tier} score={c.score} />{/if}
+						{#if h.stage}
+							<form method="POST" action="/pipeline?/add" use:enhance={hotAddEnhance} class="hot-add">
+								<input type="hidden" name="contact_id" value={c.contact_id} />
+								<input type="hidden" name="stage_id" value={h.stage.id} />
+								<input type="hidden" name="only_new" value="1" />
+								<button type="submit" class="secondary" aria-label="Add {c.name || c.email} to the pipeline in {h.stage.name}">Add to pipeline</button>
+							</form>
+						{/if}
+					</li>
+				{/each}
+			</ul>
+			{#if hotMsg?.error}<p class="err-line" role="alert">{hotMsg.text}</p>
+			{:else if hotMsg}<p class="muted more-note" role="status">{hotMsg.text}</p>{/if}
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet repliesOpenDealsCard()}
+	<!-- #789 (Sales): open deals whose conversation is waiting on our reply. -->
+	{@const r = data.insights?.replies}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Replies on open deals</h2>
+			<a class="more" href="/conversations?filter=awaiting">Conversations →</a>
+		</div>
+		{#if !r || r.count === 0}
+			<p class="muted">No open deal is waiting on a reply.</p>
+		{:else}
+			<ul class="items">
+				{#each r.top as d (d.contact_id)}
+					<li class="item">
+						<span class="what"><a href="/conversations/{d.conv_key}">{d.name || d.email}</a></span>
+						<StagePill name={d.stage_name} color={d.stage_color} />
+						<span class="muted when">{formatValue(d.value)} · waiting {d.days === 0 ? 'since today' : plural(d.days, 'day')}</span>
+					</li>
+				{/each}
+			</ul>
+			{#if r.count > r.top.length}<p class="muted more-note">{r.count - r.top.length} more waiting.</p>{/if}
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet newDealsCard()}
+	<!-- #789 (Sales): cards added in the last 7 days vs the 7 before, the direction in words. -->
+	{@const n = data.insights?.newDeals}
+	<section class="card">
+		<div class="cardhead">
+			<h2>New deals this week</h2>
+			<a class="more" href="/pipeline">Pipeline →</a>
+		</div>
+		{#if n}
+			<p class="big"><span class="count">{n.current.count}</span> {n.current.count === 1 ? 'deal' : 'deals'} added · {formatValue(n.current.value)}</p>
+			<p class="muted sub">{dealsDirection(n.current.count, n.previous.count)} ({formatValue(n.previous.value)} then).</p>
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet recentlyClosedCard()}
+	<!-- #789 (Sales): the last wins and the last losses. -->
+	{@const c = data.insights?.closed}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Recently won and lost</h2>
+			<a class="more" href="/pipeline">Pipeline →</a>
+		</div>
+		{#if !c || (c.won.length === 0 && c.lost.length === 0)}
+			<p class="muted">No deals won or lost yet.</p>
+		{:else}
+			{#each CLOSED_GROUPS as g (g.key)}
+				{@const rows = g.key === 'won' ? c.won : c.lost}
+				<h3 class="closed-head"><Icon name={g.icon} size={16} /> {g.label}</h3>
+				{#if rows.length === 0}
+					<p class="muted sub">None yet.</p>
+				{:else}
+					<ul class="items">
+						{#each rows as d, i (i)}
+							<li class="item">
+								<span class="what"><a href="/contacts/{d.contact_id}#pipeline">{d.name || d.email}</a></span>
+								<span class="muted when">{d.value_known ? formatValue(d.value) : 'value not recorded'} · <time title="{d.at} UTC">{d.at.slice(0, 10)}</time></span>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			{/each}
 		{/if}
 	</section>
 {/snippet}
@@ -611,6 +781,12 @@
 	{:else if key === 'unsubscribes'}{@render unsubscribes()}
 	{:else if key === 'pipeline_stages'}{@render pipelineStages()}
 	{:else if key === 'deals_attention'}{@render dealsAttention()}
+	{:else if key === 'win_rate'}{@render winRateCard()}
+	{:else if key === 'stage_conversion'}{@render stageConversionCard()}
+	{:else if key === 'hot_not_on_board'}{@render hotNotOnBoardCard()}
+	{:else if key === 'replies_open_deals'}{@render repliesOpenDealsCard()}
+	{:else if key === 'new_deals'}{@render newDealsCard()}
+	{:else if key === 'recently_closed'}{@render recentlyClosedCard()}
 	{/if}
 {/snippet}
 
@@ -974,6 +1150,45 @@
 		height: 100%;
 		border-radius: var(--radius-full);
 		background: var(--viz-1);
+	}
+	/* #789 (Sales): insight cards. */
+	.big {
+		margin: 0;
+		font-size: var(--size-m);
+		line-height: var(--line-m);
+		letter-spacing: var(--letter-spacing-m);
+	}
+	.sub {
+		margin: var(--space-xxs) 0 0;
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		letter-spacing: var(--letter-spacing-s);
+	}
+	.hot-add {
+		margin: 0;
+		flex-shrink: 0;
+	}
+	.hot-add button {
+		padding: var(--space-xxs) var(--space-xs);
+		font-size: var(--size-xs);
+		line-height: var(--line-xs);
+		letter-spacing: var(--letter-spacing-xs);
+	}
+	.err-line {
+		color: var(--danger);
+		margin: var(--space-xs) 0 0;
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		letter-spacing: var(--letter-spacing-s);
+	}
+	.closed-head {
+		display: flex;
+		align-items: center;
+		gap: var(--space-xxs);
+		margin: var(--space-s) 0 0;
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		letter-spacing: var(--letter-spacing-s);
 	}
 	.badge.type.resent {
 		color: var(--text);

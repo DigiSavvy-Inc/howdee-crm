@@ -1,9 +1,20 @@
 // Pipeline (#206): stages, one card per contact, and a history row for every add / stage
 // move / remove. No SvelteKit imports on purpose — the automation engine and the Data API
 // (#205 part 2) call these directly with their own `Actor`.
-import { isStageColor, type StageColor, type StageKind } from '$lib/pipeline';
+import {
+	DEAL_TEXT_MAX,
+	STALE_DAYS_MAX,
+	STALE_DAYS_MIN,
+	isCalendarDate,
+	isStageColor,
+	type ContactDirection,
+	type StageColor,
+	type StageKind
+} from '$lib/pipeline';
 import { firePipelineStageTriggers } from './pipeline-trigger';
+import { weightedValueSql } from './pipeline-dashboard';
 import { containsSql } from './sql-match';
+import { visibleCampaignSql } from './system-mail';
 
 export type ActorKind = 'user' | 'automation' | 'api' | 'system';
 /** Who did it. `id` = users.id for 'user', automations.id for 'automation', api_keys.id for 'api'. */
@@ -16,6 +27,10 @@ export type Stage = {
 	color: string | null;
 	position: number;
 	kind: StageKind;
+	/** #788: 0–100, open stages only (won counts as 100, lost as 0). NULL = none. */
+	probability: number | null;
+	/** #788: stalled after this many days in the stage. NULL = STALLED_DAYS. */
+	stale_days: number | null;
 	created_at: string;
 };
 
@@ -46,21 +61,55 @@ function cleanName(name: unknown): string | null {
 	return n || null;
 }
 
+export const PROBABILITY_ERROR = 'Probability must be a whole number from 0 to 100.';
+export const STALE_DAYS_ERROR = `Stale after must be a whole number of days from ${STALE_DAYS_MIN} to ${STALE_DAYS_MAX}.`;
+
+/** #788: a whole number in [min, max]; '' / null → null (not set); anything else → undefined (invalid). */
+export function parseBoundedInt(v: unknown, min: number, max: number): number | null | undefined {
+	if (v === null || v === undefined) return null;
+	const s = typeof v === 'number' ? String(v) : String(v).trim().replace(/%$/, '').trim();
+	if (!s) return null;
+	if (!/^\d+$/.test(s)) return undefined;
+	const n = Number(s);
+	return n >= min && n <= max ? n : undefined;
+}
+
+/** #788: validate a stage's probability / stale_days input (undefined = not given). */
+function stageSettings(input: {
+	probability?: unknown;
+	stale_days?: unknown;
+}): { probability?: number | null; stale_days?: number | null } | string {
+	const out: { probability?: number | null; stale_days?: number | null } = {};
+	if (input.probability !== undefined) {
+		const p = parseBoundedInt(input.probability, 0, 100);
+		if (p === undefined) return PROBABILITY_ERROR;
+		out.probability = p;
+	}
+	if (input.stale_days !== undefined) {
+		const d = parseBoundedInt(input.stale_days, STALE_DAYS_MIN, STALE_DAYS_MAX);
+		if (d === undefined) return STALE_DAYS_ERROR;
+		out.stale_days = d;
+	}
+	return out;
+}
+
 export async function createStage(
 	db: D1Database,
-	input: { name: string; color?: string | null; kind?: StageKind }
+	input: { name: string; color?: string | null; kind?: StageKind; probability?: unknown; stale_days?: unknown }
 ): Promise<Result<{ id: number }>> {
 	const name = cleanName(input.name);
 	if (!name) return { ok: false, error: 'Stage name is required.' };
 	const color: StageColor = isStageColor(input.color) ? input.color : 'muted';
 	const kind: StageKind = input.kind === 'won' || input.kind === 'lost' ? input.kind : 'open';
+	const settings = stageSettings(input);
+	if (typeof settings === 'string') return { ok: false, error: settings };
 	const row = await db
 		.prepare(
-			`INSERT INTO pipeline_stages (name, color, kind, position)
-			 VALUES (?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM pipeline_stages))
+			`INSERT INTO pipeline_stages (name, color, kind, probability, stale_days, position)
+			 VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM pipeline_stages))
 			 RETURNING id`
 		)
-		.bind(name, color, kind)
+		.bind(name, color, kind, settings.probability ?? null, settings.stale_days ?? null)
 		.first<{ id: number }>();
 	return { ok: true, id: row!.id };
 }
@@ -73,7 +122,7 @@ async function openStageCount(db: D1Database): Promise<number> {
 export async function updateStage(
 	db: D1Database,
 	id: number,
-	input: { name?: string; color?: string | null; kind?: StageKind }
+	input: { name?: string; color?: string | null; kind?: StageKind; probability?: unknown; stale_days?: unknown }
 ): Promise<Result> {
 	const stage = await getStage(db, id);
 	if (!stage) return { ok: false, error: 'Stage not found.' };
@@ -88,10 +137,20 @@ export async function updateStage(
 	if (stage.kind === 'open' && kind !== 'open' && (await openStageCount(db)) <= 1) {
 		return { ok: false, error: 'The pipeline needs at least one open stage.' };
 	}
-	await db
-		.prepare('UPDATE pipeline_stages SET name = ?, color = ?, kind = ? WHERE id = ?')
-		.bind(name, color, kind, id)
-		.run();
+	const settings = stageSettings(input);
+	if (typeof settings === 'string') return { ok: false, error: settings };
+	const probability = settings.probability === undefined ? stage.probability : settings.probability;
+	const staleDays = settings.stale_days === undefined ? stage.stale_days : settings.stale_days;
+	const stmts: D1PreparedStatement[] = [
+		db
+			.prepare('UPDATE pipeline_stages SET name = ?, color = ?, kind = ?, probability = ?, stale_days = ? WHERE id = ?')
+			.bind(name, color, kind, probability ?? null, staleDays ?? null, id)
+	];
+	// #788: a lost reason never outlives the lost stage — a stage that stops being lost clears its cards' reasons.
+	if (stage.kind === 'lost' && kind !== 'lost') {
+		stmts.push(db.prepare('UPDATE pipeline_cards SET lost_reason = NULL WHERE stage_id = ? AND lost_reason IS NOT NULL').bind(id));
+	}
+	await db.batch(stmts);
 	return { ok: true };
 }
 
@@ -131,7 +190,8 @@ export async function deleteStage(db: D1Database, id: number, moveTo: number | n
 		.first<{ n: number }>();
 	const n = cards?.n ?? 0;
 	if (moveTo === id) return { ok: false, error: 'Pick a different stage to move cards to.' };
-	if (moveTo != null && !(await getStage(db, moveTo))) return { ok: false, error: 'Destination stage not found.' };
+	const dest = moveTo != null ? await getStage(db, moveTo) : null;
+	if (moveTo != null && !dest) return { ok: false, error: 'Destination stage not found.' };
 	if (n > 0 && moveTo == null) return { ok: false, error: 'This stage has cards — pick a stage to move them to.' };
 
 	const stmts: D1PreparedStatement[] = [];
@@ -153,10 +213,12 @@ export async function deleteStage(db: D1Database, id: number, moveTo: number | n
 					`UPDATE pipeline_cards
 					 SET stage_id = ?1,
 					     position = position + 1 + (SELECT COALESCE(MAX(position), -1) FROM pipeline_cards WHERE stage_id = ?1),
+					     lost_reason = CASE WHEN ?3 = 1 THEN lost_reason ELSE NULL END,
 					     updated_at = datetime('now')
 					 WHERE stage_id = ?2`
 				)
-				.bind(moveTo, id),
+				// #788: only a lost destination keeps the cards' lost reasons.
+				.bind(moveTo, id, dest?.kind === 'lost' ? 1 : 0),
 			db.prepare('UPDATE pipeline_history SET from_stage_id = ? WHERE from_stage_id = ?').bind(moveTo, id),
 			db.prepare('UPDATE pipeline_history SET to_stage_id = ? WHERE to_stage_id = ?').bind(moveTo, id)
 		);
@@ -172,7 +234,65 @@ export type CardOpts = {
 	value?: number | null;
 	note?: string | null;
 	owner?: number | null;
+	/** #788: 'YYYY-MM-DD' calendar date (Settings → Timezone), null clears. */
+	expected_close_on?: string | null;
+	/** #788: ≤ DEAL_TEXT_MAX; null clears it and its due date. */
+	next_step?: string | null;
+	/** #788: only together with a next step. */
+	next_step_due_on?: string | null;
+	/** #788: ≤ DEAL_TEXT_MAX; only while the card is in a lost stage. */
+	lost_reason?: string | null;
 };
+
+/** #788: check the deal fields of `opts` (real calendar dates, lengths); trims text, '' → null.
+ *  Mutates `opts` to the cleaned values. Returns the error message, or null when fine. */
+export function cleanDealFields(opts: CardOpts): string | null {
+	for (const k of ['expected_close_on', 'next_step_due_on'] as const) {
+		const v = opts[k];
+		if (v === undefined) continue;
+		const s = v === null ? '' : String(v).trim();
+		if (s && !isCalendarDate(s)) {
+			return `${k === 'expected_close_on' ? 'Expected close' : 'Next step due'} must be a real date like 2026-03-31.`;
+		}
+		opts[k] = s || null;
+	}
+	for (const k of ['next_step', 'lost_reason'] as const) {
+		const v = opts[k];
+		if (v === undefined) continue;
+		const s = v === null ? '' : String(v).trim();
+		if (s.length > DEAL_TEXT_MAX) {
+			return `${k === 'next_step' ? 'Next step' : 'Lost reason'} can be at most ${DEAL_TEXT_MAX} characters.`;
+		}
+		opts[k] = s || null;
+	}
+	return null;
+}
+
+export const DUE_NEEDS_STEP_ERROR = 'A due date needs a next step.';
+export const LOST_REASON_STAGE_ERROR = 'A lost reason can only be set while the card is in a lost stage.';
+
+/** #788: the cross-field rules for cleaned deal fields (`cleanDealFields` first) on a card that
+ *  will sit in a `kind` stage with `storedNextStep` stored. An explicit `next_step: null` clears
+ *  the due date whatever was given (`normalizeNextStep`), so it is never refused for that; a due
+ *  date while the card ends up with no next step is; a lost reason needs a lost stage. */
+export function dealRuleProblem(opts: CardOpts, storedNextStep: string | null, kind: StageKind | string): string | null {
+	const step = opts.next_step !== undefined ? opts.next_step : storedNextStep;
+	if (opts.next_step !== null && opts.next_step_due_on && !step) return DUE_NEEDS_STEP_ERROR;
+	if (opts.lost_reason && kind !== 'lost') return LOST_REASON_STAGE_ERROR;
+	return null;
+}
+
+/** #788: clearing the next step clears its due date — every path (form, API, assistant). */
+function normalizeNextStep(opts: CardOpts): void {
+	if (opts.next_step === null) opts.next_step_due_on = null;
+}
+
+/** History note for a move into a lost stage: the operator's note exactly as given (as before
+ *  #788), then "Lost reason: …" on its own line when there is a reason. */
+function lostNote(note: string | null | undefined, reason: string | null): string | null {
+	if (!reason) return note ?? null;
+	return note ? `${note}\nLost reason: ${reason}` : `Lost reason: ${reason}`;
+}
 
 /** Parse a form/API value field: '' → null, '1,200' / '$1200' → 1200, junk → undefined. */
 export function parseValue(v: unknown): number | null | undefined {
@@ -194,7 +314,7 @@ function historyStmt(db: D1Database, contactId: number, from: number | null, to:
 		.bind(contactId, from, to, actor.kind, actor.id ?? null, note ? String(note).slice(0, NOTE_MAX) : null);
 }
 
-type CardRow = { id: number; contact_id: number; stage_id: number; position: number };
+type CardRow = { id: number; contact_id: number; stage_id: number; position: number; next_step: string | null };
 
 /** #207: a card entered `stageId` (added, or moved from another stage) — fire the
  *  "Enters a pipeline stage" automation trigger. Best-effort: never fails the move. A stage
@@ -209,7 +329,7 @@ async function stageEntered(db: D1Database, contactId: number, stageId: number, 
 
 async function getCard(db: D1Database, contactId: number): Promise<CardRow | null> {
 	return db
-		.prepare('SELECT id, contact_id, stage_id, position FROM pipeline_cards WHERE contact_id = ?')
+		.prepare('SELECT id, contact_id, stage_id, position, next_step FROM pipeline_cards WHERE contact_id = ?')
 		.bind(contactId)
 		.first<CardRow>();
 }
@@ -222,30 +342,67 @@ export async function addToPipeline(
 	stageId: number,
 	actor: Actor,
 	opts: CardOpts = {},
-	flags: { triggers?: boolean } = {} // false: don't fire stage-entered automations (the assistant, #301)
+	// triggers false: don't fire stage-entered automations (the assistant, #301). #789 onlyNew: a
+	// contact already on the board is left exactly as it is (no move, no edit, no history).
+	flags: { triggers?: boolean; onlyNew?: boolean } = {}
 ): Promise<Result<{ created: boolean }>> {
-	if (!(await getStage(db, stageId))) return { ok: false, error: 'Stage not found.' };
+	const stage = await getStage(db, stageId);
+	if (!stage) return { ok: false, error: 'Stage not found.' };
 	const contact = await db.prepare('SELECT id FROM contacts WHERE id = ?').bind(contactId).first();
 	if (!contact) return { ok: false, error: 'Contact not found.' };
+	const existing = await getCard(db, contactId);
+	// #789 onlyNew: an existing card is left exactly as it is, before any check, move or write.
+	if (existing && flags.onlyNew) return { ok: true, created: false };
+	const fields: CardOpts = { ...opts };
+	const bad = cleanDealFields(fields);
+	if (bad) return { ok: false, error: bad };
+	normalizeNextStep(fields);
+	// Every rule is checked here, before any write: a refusal never leaves a half-applied move
+	// (history written, triggers fired). The card ends up in `stage`; an existing card keeps its
+	// stored next step unless one is given.
+	const rule = dealRuleProblem(fields, existing?.next_step ?? null, stage.kind);
+	if (rule) return { ok: false, error: rule };
+	if (fields.owner != null && !(await db.prepare('SELECT id FROM users WHERE id = ?').bind(fields.owner).first())) {
+		return { ok: false, error: 'Owner not found.' };
+	}
 
 	const ins = await db
 		.prepare(
-			`INSERT INTO pipeline_cards (contact_id, stage_id, value, note, owner_user_id, position, entered_stage_at)
-			 VALUES (?1, ?2, ?3, ?4, ?5,
+			`INSERT INTO pipeline_cards (contact_id, stage_id, value, note, owner_user_id,
+			                             expected_close_on, next_step, next_step_due_on, lost_reason,
+			                             position, entered_stage_at)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
 			         (SELECT COALESCE(MAX(position), -1) + 1 FROM pipeline_cards WHERE stage_id = ?2),
 			         datetime('now'))
 			 ON CONFLICT(contact_id) DO NOTHING`
 		)
-		.bind(contactId, stageId, opts.value ?? null, opts.note ? opts.note.slice(0, NOTE_MAX) : null, opts.owner ?? null)
+		.bind(
+			contactId,
+			stageId,
+			fields.value ?? null,
+			fields.note ? fields.note.slice(0, NOTE_MAX) : null,
+			fields.owner ?? null,
+			fields.expected_close_on ?? null,
+			fields.next_step ?? null,
+			fields.next_step ? (fields.next_step_due_on ?? null) : null,
+			stage.kind === 'lost' ? (fields.lost_reason ?? null) : null
+		)
 		.run();
 	if (ins.meta.changes) {
-		await historyStmt(db, contactId, null, stageId, actor).run();
+		const note = stage.kind === 'lost' ? lostNote(null, fields.lost_reason ?? null) : null;
+		await historyStmt(db, contactId, null, stageId, actor, note).run();
 		if (flags.triggers ?? true) await stageEntered(db, contactId, stageId, actor);
 		return { ok: true, created: true };
 	}
-	const moved = await moveCard(db, contactId, stageId, actor, { triggers: flags.triggers });
+	// Added by someone else between the read above and the insert: onlyNew still leaves it alone.
+	if (flags.onlyNew) return { ok: true, created: false };
+	// Already on the board: a move (a lost reason travels with a stage change), then the other
+	// fields (the lost reason too when the card was already in that lost stage).
+	const { lost_reason: lostReason, ...rest } = fields;
+	const changing = !!existing && existing.stage_id !== stageId;
+	const moved = await moveCard(db, contactId, stageId, actor, { triggers: flags.triggers, lostReason: changing ? lostReason : undefined });
 	if (!moved.ok) return moved;
-	const upd = await updateCard(db, contactId, opts);
+	const upd = await updateCard(db, contactId, changing || lostReason === undefined ? rest : { ...rest, lost_reason: lostReason });
 	if (!upd.ok) return upd;
 	return { ok: true, created: false };
 }
@@ -257,11 +414,21 @@ export async function moveCard(
 	contactId: number,
 	stageId: number,
 	actor: Actor,
-	opts: { position?: number; note?: string | null; triggers?: boolean } = {}
+	// #788: `lostReason` is stored (and added to the history note) on a move INTO a lost stage;
+	// a move to a stage that isn't lost clears the card's lost reason. Ignored otherwise.
+	opts: { position?: number; note?: string | null; triggers?: boolean; lostReason?: string | null } = {}
 ): Promise<Result<{ changed: boolean }>> {
 	const card = await getCard(db, contactId);
 	if (!card) return { ok: false, error: 'Contact is not in the pipeline.' };
-	if (!(await getStage(db, stageId))) return { ok: false, error: 'Stage not found.' };
+	const target = await getStage(db, stageId);
+	if (!target) return { ok: false, error: 'Stage not found.' };
+	let lostReason: string | null = null;
+	if (opts.lostReason !== undefined && opts.lostReason !== null) {
+		const f: CardOpts = { lost_reason: opts.lostReason };
+		const bad = cleanDealFields(f);
+		if (bad) return { ok: false, error: bad };
+		lostReason = f.lost_reason ?? null;
+	}
 	const stageChanged = card.stage_id !== stageId;
 	if (!stageChanged && opts.position === undefined) return { ok: true, changed: false };
 
@@ -276,18 +443,23 @@ export async function moveCard(
 			: Math.max(0, Math.min(order.length, Math.floor(opts.position)));
 	order.splice(at, 0, card.id);
 
+	// Into a lost stage: the given reason (or none). Any stage that isn't lost: no reason.
+	const intoLost = stageChanged && target.kind === 'lost';
 	const stmts: D1PreparedStatement[] = [
 		db
 			.prepare(
 				`UPDATE pipeline_cards
 				 SET stage_id = ?1, updated_at = datetime('now'),
-				     entered_stage_at = CASE WHEN stage_id = ?1 THEN entered_stage_at ELSE datetime('now') END
+				     entered_stage_at = CASE WHEN stage_id = ?1 THEN entered_stage_at ELSE datetime('now') END,
+				     lost_reason = CASE WHEN ?3 = 1 THEN ?4 WHEN ?5 = 1 THEN NULL ELSE lost_reason END
 				 WHERE id = ?2`
 			)
-			.bind(stageId, card.id),
+			.bind(stageId, card.id, intoLost ? 1 : 0, lostReason, target.kind !== 'lost' ? 1 : 0),
 		...order.map((id, i) => db.prepare('UPDATE pipeline_cards SET position = ? WHERE id = ?').bind(i, id))
 	];
-	if (stageChanged) stmts.push(historyStmt(db, contactId, card.stage_id, stageId, actor, opts.note));
+	if (stageChanged) {
+		stmts.push(historyStmt(db, contactId, card.stage_id, stageId, actor, intoLost ? lostNote(opts.note, lostReason) : opts.note));
+	}
 	await db.batch(stmts);
 	if (stageChanged && (opts.triggers ?? true)) await stageEntered(db, contactId, stageId, actor);
 	return { ok: true, changed: stageChanged };
@@ -308,10 +480,49 @@ export async function removeFromPipeline(
 	return { ok: true, removed: true };
 }
 
-/** Edit value / note / owner. Key-present semantics: an omitted key is left alone, null clears. */
-export async function updateCard(db: D1Database, contactId: number, opts: CardOpts): Promise<Result> {
+/** Edit value / note / owner and the #788 deal fields. Key-present semantics: an omitted key is
+ *  left alone, null clears. Clearing the next step (null or blank) clears its due date whatever
+ *  was given; a due date on a card left with no next step is refused; a lost reason needs a lost
+ *  stage. */
+export async function updateCard(db: D1Database, contactId: number, input: CardOpts): Promise<Result> {
+	const opts: CardOpts = { ...input };
+	const bad = cleanDealFields(opts);
+	if (bad) return { ok: false, error: bad };
+	normalizeNextStep(opts);
 	const sets: string[] = [];
 	const binds: (string | number | null)[] = [];
+	const dealKeys = ['expected_close_on', 'next_step', 'next_step_due_on', 'lost_reason'] as const;
+	if (dealKeys.some((k) => opts[k] !== undefined)) {
+		const cur = await db
+			.prepare(
+				`SELECT pc.next_step, s.kind FROM pipeline_cards pc JOIN pipeline_stages s ON s.id = pc.stage_id
+				 WHERE pc.contact_id = ?`
+			)
+			.bind(contactId)
+			.first<{ next_step: string | null; kind: StageKind }>();
+		if (!cur) return { ok: false, error: 'Contact is not in the pipeline.' };
+		const rule = dealRuleProblem(opts, cur.next_step, cur.kind);
+		if (rule) return { ok: false, error: rule };
+		const nextStep = opts.next_step !== undefined ? opts.next_step : cur.next_step;
+		if (opts.expected_close_on !== undefined) {
+			sets.push('expected_close_on = ?');
+			binds.push(opts.expected_close_on);
+		}
+		if (opts.next_step !== undefined) {
+			sets.push('next_step = ?');
+			binds.push(opts.next_step);
+		}
+		if (!nextStep) {
+			sets.push('next_step_due_on = NULL'); // no next step, no due date
+		} else if (opts.next_step_due_on !== undefined) {
+			sets.push('next_step_due_on = ?');
+			binds.push(opts.next_step_due_on);
+		}
+		if (opts.lost_reason !== undefined) {
+			sets.push('lost_reason = ?');
+			binds.push(opts.lost_reason);
+		}
+	}
 	if (opts.value !== undefined) {
 		sets.push('value = ?');
 		binds.push(opts.value);
@@ -348,7 +559,13 @@ export type BoardCard = {
 	email: string;
 	company: string | null;
 	value: number | null;
+	/** #788: value × stage probability ÷ 100, rounded; null = no value or no probability. */
+	weighted: number | null;
 	note: string | null;
+	expected_close_on: string | null;
+	next_step: string | null;
+	next_step_due_on: string | null;
+	lost_reason: string | null;
 	owner_user_id: number | null;
 	owner_login: string | null;
 	owner_name: string | null;
@@ -356,6 +573,11 @@ export type BoardCard = {
 	entered_stage_at: string;
 	days_in_stage: number;
 	last_activity_at: string | null;
+	/** #789: the contact's engagement tier (no rollup row → null; the page shows "New"). */
+	tier: string | null;
+	/** #789: the newest email either way (boardData only; null elsewhere or when there is none). */
+	last_contact_at?: string | null;
+	last_contact_dir?: ContactDirection | null;
 };
 
 export type BoardStage = Stage & { cards: BoardCard[]; count: number; total: number };
@@ -363,19 +585,70 @@ export type BoardStage = Stage & { cards: BoardCard[]; count: number; total: num
 const CARD_SELECT = `
 	SELECT pc.id, pc.contact_id, pc.stage_id, s.position AS stage_position,
 	       COALESCE(NULLIF(TRIM(c.name), ''), NULLIF(TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')), ''), c.email) AS name,
-	       c.email, c.company, pc.value, pc.note, pc.owner_user_id,
+	       c.email, c.company, pc.value, ${weightedValueSql('pc', 's')} AS weighted, pc.note,
+	       pc.expected_close_on, pc.next_step, pc.next_step_due_on, pc.lost_reason, pc.owner_user_id,
 	       u.github_login AS owner_login, u.name AS owner_name,
 	       pc.position, pc.entered_stage_at,
 	       CAST(MAX(0, julianday('now') - julianday(pc.entered_stage_at)) AS INTEGER) AS days_in_stage,
 	       MAX(COALESCE((SELECT MAX(e.recorded_at) FROM events e WHERE e.contact_id = c.id), ''),
-	           COALESCE((SELECT MAX(r.received_at) FROM replies r WHERE r.contact_id = c.id), '')) AS last_activity_at
+	           COALESCE((SELECT MAX(r.received_at) FROM replies r WHERE r.contact_id = c.id), '')) AS last_activity_at,
+	       ce.tier AS tier
 	FROM pipeline_cards pc
 	JOIN contacts c ON c.id = pc.contact_id
 	JOIN pipeline_stages s ON s.id = pc.stage_id
-	LEFT JOIN users u ON u.id = pc.owner_user_id`;
+	LEFT JOIN users u ON u.id = pc.owner_user_id
+	LEFT JOIN contact_engagement ce ON ce.contact_id = c.id`;
 
-/** Board filter: `owner` = a user id, or 'none' for unassigned. `q` matches name/email/company. */
-export type BoardFilter = { owner?: number | 'none' | null; q?: string | null };
+/** Board filter: `owner` = a user id, or 'none' for unassigned. `q` matches name/email/company.
+ *  #789 quick filters, ANDed with the rest: `mine` = cards owned by that user id, `over` = cards
+ *  whose value is above that amount (a card without a value never matches). */
+export type BoardFilter = { owner?: number | 'none' | null; q?: string | null; mine?: number | null; over?: number | null };
+
+/**
+ * #789: the newest email either way for each contact, in one query for all of them: a send they
+ * would recognise as us emailing them (an accepted `recipients` row on a campaign that passes
+ * `visibleCampaignSql`, the rule Conversations uses, so account mail is left out), a reply they
+ * sent, or a Gmail message either way. A send is dated by that recipient's own send time where
+ * one is kept (the best-time `send_after`, restamped when the send is claimed; else the first
+ * delivery event for that recipient), else the campaign's sent time. Timestamps are compared as
+ * UTC 'YYYY-MM-DD HH:MM:SS'.
+ */
+export async function lastContacts(
+	db: D1Database,
+	contactIds: number[]
+): Promise<Map<number, { at: string; dir: ContactDirection }>> {
+	const out = new Map<number, { at: string; dir: ContactDirection }>();
+	if (contactIds.length === 0) return out;
+	const norm = (col: string) => `replace(substr(${col}, 1, 19), 'T', ' ')`;
+	const rows = await db
+		.prepare(
+			`WITH ids(id) AS (SELECT value FROM json_each(?1)),
+			 t(cid, at, dir) AS (
+			   SELECT r.contact_id,
+			          ${norm(`COALESCE(r.send_after,
+			            (SELECT MIN(d.recorded_at) FROM events d WHERE d.recipient_id = r.id AND d.type = 'delivery'),
+			            cp.sent_at, cp.created_at)`)}, 'out'
+			   FROM recipients r JOIN campaigns cp ON cp.id = r.campaign_id
+			   WHERE r.status = 'accepted' AND ${visibleCampaignSql('cp')} AND r.contact_id IN (SELECT id FROM ids)
+			   UNION ALL
+			   SELECT rp.contact_id, ${norm('rp.received_at')}, 'in'
+			   FROM replies rp WHERE rp.contact_id IN (SELECT id FROM ids)
+			   UNION ALL
+			   SELECT mmc.contact_id, ${norm('mm.sent_at')}, mm.direction
+			   FROM mail_message_contacts mmc JOIN mail_messages mm ON mm.id = mmc.message_id
+			   WHERE mmc.contact_id IN (SELECT id FROM ids)
+			 )
+			 SELECT cid, dir, MAX(at) AS at FROM t WHERE at IS NOT NULL GROUP BY cid, dir`
+		)
+		.bind(JSON.stringify(contactIds))
+		.all<{ cid: number; dir: ContactDirection; at: string }>();
+	for (const r of rows.results) {
+		const prev = out.get(r.cid);
+		// The newer one wins; on an exact tie their reply counts (they wrote last).
+		if (!prev || r.at > prev.at || (r.at === prev.at && r.dir === 'in')) out.set(r.cid, { at: r.at, dir: r.dir });
+	}
+	return out;
+}
 
 export async function boardData(db: D1Database, filter: BoardFilter = {}): Promise<{ stages: BoardStage[]; count: number; total: number }> {
 	const where: string[] = [];
@@ -384,6 +657,14 @@ export async function boardData(db: D1Database, filter: BoardFilter = {}): Promi
 	else if (typeof filter.owner === 'number') {
 		where.push('pc.owner_user_id = ?');
 		binds.push(filter.owner);
+	}
+	if (typeof filter.mine === 'number') {
+		where.push('pc.owner_user_id = ?');
+		binds.push(filter.mine);
+	}
+	if (typeof filter.over === 'number' && Number.isFinite(filter.over)) {
+		where.push('pc.value > ?');
+		binds.push(filter.over);
 	}
 	const q = (filter.q ?? '').trim().slice(0, 100);
 	if (q) {
@@ -399,9 +680,14 @@ export async function boardData(db: D1Database, filter: BoardFilter = {}): Promi
 			.bind(...binds)
 			.all<BoardCard>()
 	]);
+	// #789: one query for every card's last contact, never one per card.
+	const contact = await lastContacts(db, cards.results.map((c) => c.contact_id));
 	const byStage = new Map<number, BoardCard[]>();
 	for (const card of cards.results) {
 		if (!card.last_activity_at) card.last_activity_at = null;
+		const lc = contact.get(card.contact_id);
+		card.last_contact_at = lc?.at ?? null;
+		card.last_contact_dir = lc?.dir ?? null;
 		const list = byStage.get(card.stage_id) ?? [];
 		list.push(card);
 		byStage.set(card.stage_id, list);

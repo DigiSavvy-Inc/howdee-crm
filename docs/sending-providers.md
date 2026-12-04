@@ -85,10 +85,13 @@ handling.
 | Server API token | `POSTMARK_TOKEN` | Not the account token. Settings → Sending or the Worker secret. |
 | Broadcast stream | `POSTMARK_STREAM` | Usually `broadcast`. Settings → Sending or the var. |
 | Transactional stream | `POSTMARK_STREAM_TX` | Usually `outbound`. Settings → Sending or the var. |
-| Account token (optional) | `POSTMARK_ACCOUNT_TOKEN` | DKIM and Return-Path status. Worker secret only. |
+| Account token (optional) | `POSTMARK_ACCOUNT_TOKEN` | DKIM and Return-Path status. Settings → Sending → Account token or the Worker secret; unlike the server token, the Worker secret wins when both are set (#785, [in-app-settings.md](in-app-settings.md)). |
 | Webhook key | `WEBHOOK_KEY` | Goes in the webhook URL. Worker secret only. |
 
-Settings → Sending shows whether the account token and the webhook key are set, never their values.
+Settings → Sending shows whether the webhook key is set, never its value. For the account token it
+shows where the value in effect comes from (the Worker secret, the app, or not set) and, for a value
+saved in the app, its last 4 characters, who saved it and when. Never the whole token. While the
+`POSTMARK_ACCOUNT_TOKEN` Worker secret is set, the app refuses to save another one.
 
 The Postmark webhook keeps its current URL:
 

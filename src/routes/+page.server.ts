@@ -17,6 +17,8 @@ import { BAND_MOVE_DAYS, scoresOverview } from '$lib/server/scoring/reports';
 import { localRequiredAttention } from '$lib/server/setup-checks';
 import { autoEnroll, enrollContactsInAutomation, listActiveAutomations } from '$lib/server/automations';
 import { salesDashboardFor } from '$lib/server/pipeline-dashboard';
+import { loadPipelineInsights } from '$lib/server/pipeline-insights';
+import { listedThreads } from '$lib/server/conversations';
 import { parseWorkspaceMode } from '$lib/workspace-mode';
 
 // The send log + campaign tiles moved to /campaigns (#132); the dashboard revamp is a
@@ -35,8 +37,11 @@ export const load: PageServerLoad = async (event) => {
 	const mode = parseWorkspaceMode(event.locals?.user?.workspaceMode);
 	// #782: one clock for every pipeline number on the page (tile, Sales tiles, cards).
 	const now = new Date();
+	// #789: Sales mode threads every conversation once, for the awaiting-reply tile and Replies on
+	// open deals; other modes let the tile load its own as before.
+	const threads = mode === 'sales' ? listedThreads(db) : undefined;
 	const [tiles, activity, recent, upcoming, unsubscribes, engagement, goingQuiet, trend, heatmap, cold, segments, automations, pipeline, alerts, digest, last, scores, stuck] = await Promise.all([
-		loadTiles(db),
+		loadTiles(db, threads),
 		recentActivity(db, { limit: feedSize, types: feedTypes(feed) }),
 		recentCampaigns(db),
 		upcomingSends(db),
@@ -61,7 +66,10 @@ export const load: PageServerLoad = async (event) => {
 		stuckSends(db) // #536
 	]);
 	// #775: Pipeline by stage, Deals needing attention, Stalled deals — read in Sales mode only.
-	const sales = await salesDashboardFor(db, mode, now);
+	// #789: the six insight cards (Win rate … Recently won and lost), Sales mode only, read
+	// together with the Sales cards; nothing is read for them in Email or CRM mode.
+	const [sales, insights] =
+		mode === 'sales' ? await Promise.all([salesDashboardFor(db, mode, now), loadPipelineInsights(db, now, threads)]) : [null, null];
 
 	// Automation health (#26). The heartbeat crons every minute (#92); a tick older than ~10
 	// intervals (or never, with active automations) means the heartbeat is down. Overdue =
@@ -100,6 +108,7 @@ export const load: PageServerLoad = async (event) => {
 	return {
 		mode,
 		sales,
+		insights,
 		tiles,
 		pipeline,
 		activity,

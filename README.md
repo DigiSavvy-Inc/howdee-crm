@@ -159,6 +159,10 @@ Pull requests run `npm run check` and `npm test` in CI. Schema changes are new n
   for new UI.
 - [Connect an AI assistant](docs/connect-an-assistant.md): MCP and Data API access with scoped
   keys.
+- [Pipeline](docs/pipeline.md): deal fields (close date, next step, lost reason), stage
+  probability, weighted value and the stalled rule.
+- [Pipeline: more than one deal per contact](docs/pipeline-deals.md): design for deals with
+  their own title, several per contact (not built yet).
 - [Third-party notices](THIRD_PARTY_NOTICES.md): the bundled font and the icon set, with their
   licences.
 

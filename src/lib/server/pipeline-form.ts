@@ -1,6 +1,7 @@
 // Pipeline (#206) form actions shared by /pipeline and the contact page. Members and admins
 // alike can add / move / edit / remove cards; only stage editing is admin-only.
 import { fail } from '@sveltejs/kit';
+import { lostReasonText } from '$lib/pipeline';
 import {
 	addToPipeline,
 	moveCard,
@@ -42,7 +43,20 @@ function cardOpts(data: FormData): CardOpts | string {
 		if (o === undefined) return 'Unknown owner.';
 		opts.owner = o;
 	}
+	// #788 deal fields — key-present like the rest ('' clears). Validated by pipeline.ts.
+	for (const k of ['expected_close_on', 'next_step', 'next_step_due_on'] as const) {
+		if (data.has(k)) opts[k] = String(data.get(k) ?? '').trim() || null;
+	}
 	return opts;
+}
+
+/** #788: the lost-reason picker's fields → the stored reason. `lost_preset` (one of
+ *  LOST_REASONS) + `lost_detail` (free text), or a ready `lost_reason`; all optional.
+ *  undefined when the form carries none of them. */
+function lostReasonFrom(data: FormData): string | null | undefined {
+	if (data.has('lost_reason')) return String(data.get('lost_reason') ?? '').trim() || null;
+	if (!data.has('lost_preset') && !data.has('lost_detail')) return undefined;
+	return lostReasonText(data.get('lost_preset'), data.get('lost_detail'));
 }
 
 /** Runs one pipeline form action. `contactId` comes from the route (contact page) or the form. */
@@ -61,8 +75,13 @@ export async function runPipelineAction(
 		if (!stageId) return fail(400, { pipelineError: 'Pick a stage.' });
 		const opts = cardOpts(data);
 		if (typeof opts === 'string') return fail(400, { pipelineError: opts });
-		const r = await addToPipeline(db, contactId, stageId, actor, opts);
-		return r.ok ? { pipelineOk: r.created ? 'Added to the pipeline.' : 'Already in the pipeline — moved.' } : fail(400, { pipelineError: r.error });
+		// #789: `only_new=1` (the Dashboard's "Hot, not on the board" buttons, which can be stale):
+		// a contact already on the board is left alone, never moved.
+		const onlyNew = data.get('only_new') === '1';
+		const r = await addToPipeline(db, contactId, stageId, actor, opts, { onlyNew });
+		if (!r.ok) return fail(400, { pipelineError: r.error });
+		if (onlyNew && !r.created) return { pipelineOk: 'Already on the board.', pipelineAlready: true };
+		return { pipelineOk: r.created ? 'Added to the pipeline.' : 'Already in the pipeline — moved.' };
 	}
 	if (action === 'move' || action === 'mark') {
 		let stageId: number | null;
@@ -78,7 +97,8 @@ export async function runPipelineAction(
 		if (!stageId) return fail(400, { pipelineError: 'Pick a stage.' });
 		const posRaw = data.get('position');
 		const position = posRaw === null || posRaw === '' ? undefined : Number(posRaw);
-		const r = await moveCard(db, contactId, stageId, actor, { position });
+		// #788: a move into a lost stage carries the picker's reason (moveCard ignores it otherwise).
+		const r = await moveCard(db, contactId, stageId, actor, { position, lostReason: lostReasonFrom(data) });
 		return r.ok ? { pipelineOk: 'Moved.' } : fail(400, { pipelineError: r.error });
 	}
 	if (action === 'edit') {

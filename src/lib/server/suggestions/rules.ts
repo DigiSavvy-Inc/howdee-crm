@@ -25,6 +25,7 @@ import { activeContactSql, segmentAudienceSql } from '../active-audience';
 import { compileSegment, parseRules } from '../segment-query';
 import { listedThreads, matchesFilter, type Conversation } from '../conversations';
 import { activeMemberCount } from '../segments';
+import { stalledCardSql } from '../pipeline-dashboard'; // #788: the one stalled test
 
 export type Candidate = {
 	rule: RuleKey;
@@ -390,7 +391,9 @@ export async function formNoFollowup(ctx: RuleContext): Promise<Candidate[]> {
 
 // ---- deals ------------------------------------------------------------------------------------
 
-/** `stalled_deal`: an open deal in the same stage longer than N days — assigned to its owner. */
+/** `stalled_deal`: an open deal in the same stage longer than its limit — the stage's
+ *  `stale_days` when set (#788), else the rule's N days — assigned to its owner. The test is the
+ *  pipeline's one stalled helper (`stalledCardSql`) with the rule's days as the fallback. */
 export async function stalledDeal(ctx: RuleContext): Promise<Candidate[]> {
 	const days = Number(ctx.cfg.rules.stalled_deal.days);
 	const rows = await ctx.db
@@ -401,10 +404,10 @@ export async function stalledDeal(ctx: RuleContext): Promise<Candidate[]> {
 			   JOIN pipeline_stages ps ON ps.id = pc.stage_id AND ps.kind = 'open'
 			   JOIN contacts c ON c.id = pc.contact_id
 			   LEFT JOIN users u ON u.id = pc.owner_user_id AND u.disabled_at IS NULL
-			  WHERE ${activeContactSql('c')} AND datetime(pc.entered_stage_at) <= datetime(?)
+			  WHERE ${activeContactSql('c')} AND ${stalledCardSql('pc', 'ps', '?', days)}
 			  ORDER BY datetime(pc.entered_stage_at)`
 		)
-		.bind(sqlStamp(ctx.now, days * DAY))
+		.bind(sqlStamp(ctx.now))
 		.all<{ id: number; contact_id: number; at: string; stage_id: number; stage: string; owner: number | null; label: string }>();
 	return rows.results.map((d) => ({
 		...base('stalled_deal'),

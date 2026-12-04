@@ -11,6 +11,7 @@
 import { isEmail } from '$lib/csv';
 import { secretRow, ZOHO_ORG_KEY, ZOHO_PROVIDER } from './integrations/secrets';
 import { ANTHROPIC_PROVIDER, OPENAI_SECRET_PROVIDER } from './ai/key';
+import { appSecretInfo, type AppSecretInfo } from './app-secrets';
 import { mailSetup, postmarkCheckRows, resendCheckRows, webhookMatches } from './mail';
 import { resolveMailCredentials } from './mail/config';
 import { CLOCK_KEY, SENDS_SKIPPED_KEY, SKIP_KEY, TICK_SKIPPED_NO_PUBLIC_URL, TICK_SKIPPED_NO_SENDING } from './internal-tick';
@@ -442,17 +443,32 @@ export function setupTokenCheck(env: AnyEnv): SetupCheck {
 }
 
 /** #770: the rows that only Cloudflare can set today. Each fix starts with CLOUDFLARE_ONLY. */
-export const CLOUDFLARE_ONLY_ROWS = ['github_oauth', 'google', 'postmark_account', 'inbound', 'cf_api', 'default_list', 'archive_routes', 'app_password'] as const;
+// #785: the Postmark account token can be saved in Settings → Sending, so it is no longer one of them.
+export const CLOUDFLARE_ONLY_ROWS = ['github_oauth', 'google', 'inbound', 'cf_api', 'default_list', 'archive_routes', 'app_password'] as const;
+
+/** #785: Settings → Sending first, then Cloudflare, then the terminal. */
+export const POSTMARK_ACCOUNT_FIX = `Paste it in Settings → Sending → Account token (Postmark → Account → API Tokens). Or in Cloudflare: ${CF_VARIABLES}, add POSTMARK_ACCOUNT_TOKEN as a secret (from a terminal: \`npx wrangler secret put POSTMARK_ACCOUNT_TOKEN\`).`;
+
+const NO_APP_SECRET: AppSecretInfo = { source: 'none', last4: null, setByLogin: null, setAt: null, keyReady: false, stored: false, unreadable: false };
+
+async function safeAppSecretInfo(db: D1Database, env: AnyEnv): Promise<AppSecretInfo> {
+	try {
+		return await appSecretInfo(db, env, 'postmark_account');
+	} catch {
+		return NO_APP_SECRET;
+	}
+}
 
 export async function optionalChecks(db: D1Database, env: AnyEnv): Promise<SetupCheck[]> {
-	const [timingRow, githubRow, zohoRow, zohoOrg, anthropicRow, luma, openaiRow] = await Promise.all([
+	const [timingRow, githubRow, zohoRow, zohoOrg, anthropicRow, luma, openaiRow, pmAccount] = await Promise.all([
 		hasSecretRow(db, 'timing'),
 		hasSecretRow(db, 'github'),
 		hasSecretRow(db, ZOHO_PROVIDER),
 		appState(db, ZOHO_ORG_KEY),
 		hasSecretRow(db, ANTHROPIC_PROVIDER),
 		appState(db, 'luma_webhook_secret'),
-		hasSecretRow(db, OPENAI_SECRET_PROVIDER)
+		hasSecretRow(db, OPENAI_SECRET_PROVIDER),
+		safeAppSecretInfo(db, env)
 	]);
 	const both = (a: string, b: string) => isSet(env, a) && isSet(env, b);
 	return [
@@ -535,11 +551,13 @@ export async function optionalChecks(db: D1Database, env: AnyEnv): Promise<Setup
 		optional('postmark_account', {
 			label: 'Postmark account token',
 			name: 'POSTMARK_ACCOUNT_TOKEN',
-			set: isSet(env, 'POSTMARK_ACCOUNT_TOKEN'),
-			setText: 'POSTMARK_ACCOUNT_TOKEN is set.',
-			notSetText: 'Not set: DKIM / Return-Path read from DNS only.',
-			href: '/deliverability',
-			fix: cloudflareOnlyFix('POSTMARK_ACCOUNT_TOKEN as a secret (Postmark → Account → API Tokens)', '`npx wrangler secret put POSTMARK_ACCOUNT_TOKEN`')
+			set: pmAccount.source !== 'none',
+			setText: pmAccount.source === 'worker' ? 'Set as the POSTMARK_ACCOUNT_TOKEN Worker secret.' : 'Set in the app (Settings → Sending).',
+			notSetText: pmAccount.unreadable
+				? "Saved in the app but it can't be read (check MAIL_TOKEN_KEY): DKIM / Return-Path read from DNS only."
+				: 'Not set: DKIM / Return-Path read from DNS only.',
+			href: '/settings/sending',
+			fix: POSTMARK_ACCOUNT_FIX
 		}),
 		optional('inbound', {
 			label: 'Reply capture',

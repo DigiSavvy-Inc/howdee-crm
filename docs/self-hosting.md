@@ -259,8 +259,9 @@ Sending** and follow its section in [sending-providers.md](sending-providers.md)
 the account token). Paste it in **Settings → Sending**, or set it as the `POSTMARK_TOKEN` secret.
 
 **Sending domain.** In Postmark → Sender Signatures, add your domain and complete DKIM and
-Return-Path verification. The Deliverability page in the app reports both once
-`POSTMARK_ACCOUNT_TOKEN` is set.
+Return-Path verification. The Deliverability page in the app reports both once an account API
+token (Postmark → Account → API Tokens) is pasted in **Settings → Sending → Account token**, or
+set as the `POSTMARK_ACCOUNT_TOKEN` secret.
 
 **Message streams.** The server needs a broadcast stream (campaigns and automations) and a
 transactional stream (replies, confirmations and operator mail). A new Postmark server already has
@@ -556,7 +557,7 @@ Optional, set later when you turn the feature on:
 | `CRON_KEY` | The HTTP tick endpoint `/api/automations/tick`: needed only with the separate heartbeat Worker ([below](#optional-the-heartbeat-worker)) or to run a tick by hand. The app's built-in clock doesn't use it. `/api/health` (uptime monitors) still requires it: it is that endpoint's only key. Random string. |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | "Sign in with GitHub" (a GitHub OAuth App whose callback is `<PUBLIC_BASE_URL>/auth/github/callback`). Without them, users sign in with a password. |
 | `APP_PASSWORD` | A break-glass password that signs in as the first active admin. Leave it unset unless you need it. |
-| `POSTMARK_ACCOUNT_TOKEN` | DKIM and Return-Path status on the Deliverability page, read from Postmark's Domains API. |
+| `POSTMARK_ACCOUNT_TOKEN` | DKIM and Return-Path status on the Deliverability page, read from Postmark's Domains API. Can also be pasted in Settings → Sending (needs `MAIL_TOKEN_KEY`); the secret wins when both are set. |
 | `INBOUND_KEY` | Reply capture through Postmark Inbound (section 5). |
 | `MAIL_TOKEN_KEY` | Encrypts tokens entered in Settings (integrations, Gmail, an in-app Anthropic key, the Postmark token). 32 random bytes, base64url. Without it, those fields are disabled. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Gmail sync in Settings → Mail. |

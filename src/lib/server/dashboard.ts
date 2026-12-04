@@ -2,7 +2,7 @@
 // that turns raw counts into what the tiles show lives in `tileMath` so it's testable
 // without a database.
 
-import { awaitingReplyCount } from './conversations';
+import { awaitingReplyCount, type Conversation } from './conversations';
 import { visibleCampaignSql } from './system-mail';
 import { resendPassBreakdown, type PassBreakdown } from './resend-read'; // not './resend' — that reaches send/postmark (MCP graph)
 import { multiGroupLabels } from './campaign-audience';
@@ -46,7 +46,9 @@ export function tileMath(c: TileCounts): Tiles {
 // later sends don't land in the window — the tile is a broadcast/direct count in practice.
 const SENT_AT = `COALESCE(cp.sent_at, cp.created_at)`;
 
-export async function loadTiles(db: D1Database): Promise<Tiles> {
+/** `threads`: #789, a `listedThreads(db)` the caller already loaded (Sales mode shares it with
+ *  Replies on open deals), so the awaiting-reply count does not thread every conversation again. */
+export async function loadTiles(db: D1Database, threads?: Conversation[] | Promise<Conversation[]>): Promise<Tiles> {
 	const row = await db
 		.prepare(
 			`SELECT
@@ -64,7 +66,7 @@ export async function loadTiles(db: D1Database): Promise<Tiles> {
 		)
 		.first<Omit<TileCounts, 'awaiting_reply'>>();
 	// Threading is done in JS (conversations.ts), not SQL, so this count is its own call.
-	const awaiting_reply = await awaitingReplyCount(db);
+	const awaiting_reply = await awaitingReplyCount(db, threads);
 	return tileMath({
 		...(row ?? {
 			subscribers: 0,

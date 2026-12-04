@@ -26,13 +26,14 @@ import { dohQuery } from './spam';
 import { getSettings } from './settings';
 import { resolveMailCredentials } from './mail/config';
 import { casAppState } from './app-state-claim';
+import { resolveAppSecret } from './app-secrets';
 
 export type CheckStatus = 'pass' | 'warn' | 'fail' | 'unknown';
 export type CheckKey = 'dmarc' | 'spf' | 'dkim' | 'google_dkim' | 'return_path' | 'unsubscribe_handling';
 
 /** #363: the one place the account-token hint is shown (the DKIM row's fix). */
 export const POSTMARK_TOKEN_FIX =
-	'Reading DKIM from Postmark needs an account API token: copy one from Postmark → Account → API Tokens, then set it as POSTMARK_ACCOUNT_TOKEN with: npx wrangler secret put POSTMARK_ACCOUNT_TOKEN';
+	'Reading DKIM from Postmark needs an account API token: copy one from Postmark → Account → API Tokens, then paste it in Settings → Sending → Account token. Or set it as the POSTMARK_ACCOUNT_TOKEN Worker secret with: npx wrangler secret put POSTMARK_ACCOUNT_TOKEN';
 
 export type DnsRecord = { type: 'TXT' | 'CNAME'; host: string; value: string };
 
@@ -432,13 +433,16 @@ async function pmGet(token: string, path: string): Promise<{ ok: true; body: unk
 	}
 }
 
+/** #785: no account token from either source (the app or the Worker secret), so no Domains request. */
+export const NO_ACCOUNT_TOKEN_ERROR = 'No Postmark account token is set (in Settings → Sending, or as the POSTMARK_ACCOUNT_TOKEN Worker secret)';
+
 /** Postmark's record for each wanted domain (missing = not set up there). Never throws. */
 export async function fetchPostmarkDomains(
 	token: string | undefined,
 	names: string[]
 ): Promise<{ domains: Map<string, PostmarkDomain>; error: string | null }> {
 	const domains = new Map<string, PostmarkDomain>();
-	if (!token) return { domains, error: 'POSTMARK_ACCOUNT_TOKEN is not set' };
+	if (!token) return { domains, error: NO_ACCOUNT_TOKEN_ERROR };
 	const list = await pmGet(token, '/domains?count=500&offset=0');
 	if (!list.ok) return { domains, error: list.error };
 	const wanted = new Set(names.map((n) => n.toLowerCase()));
@@ -645,11 +649,11 @@ export type DomainAuthEnv = {
 
 /**
  * The token for the Domains API: the account token only. #605: the server token is refused
- * there, so without POSTMARK_ACCOUNT_TOKEN no Domains request is made and the DKIM row says
- * what to set.
+ * there, so without an account token no Domains request is made and the DKIM row says what to
+ * set. #785: the POSTMARK_ACCOUNT_TOKEN Worker secret, else the one saved in Settings → Sending.
  */
-function postmarkDomainsToken(env: DomainAuthEnv): string | undefined {
-	return (env.POSTMARK_ACCOUNT_TOKEN || '').trim() || undefined;
+async function postmarkDomainsToken(db: D1Database, env: DomainAuthEnv): Promise<string | undefined> {
+	return (await resolveAppSecret(db, env, 'postmark_account')) || undefined;
 }
 
 async function getJson<T>(db: D1Database, key: string): Promise<T | null> {
@@ -739,7 +743,7 @@ export async function runDomainAuthCheck(
 	now = new Date()
 ): Promise<{ result: DomainAuthResult; raised: DomainAuthEvent[] }> {
 	const names = await senderDomains(db, env);
-	const { domains: pm, error } = names.length ? await fetchPostmarkDomains(postmarkDomainsToken(env), names) : { domains: new Map(), error: null };
+	const { domains: pm, error } = names.length ? await fetchPostmarkDomains(await postmarkDomainsToken(db, env), names) : { domains: new Map(), error: null };
 	const reports: DomainReport[] = [];
 	for (const name of names) reports.push(await checkDomain(name, pm.get(name) ?? null, error));
 	const stream = await checkStream(await withSendingCreds(db, env));

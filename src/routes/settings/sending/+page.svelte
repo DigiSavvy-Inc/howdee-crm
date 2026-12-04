@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import AppSecretField from '$lib/components/AppSecretField.svelte';
 	let { data, form } = $props();
 
 	let busy = $state(false);
@@ -151,8 +152,24 @@
 
 	<p class="small">
 		Webhook key: {data.postmark.webhookKeySet ? 'Using the Worker secret WEBHOOK_KEY.' : 'Not set (the webhook answers 401).'}
-		Account token: {data.postmark.accountTokenSet ? 'Using the Worker secret POSTMARK_ACCOUNT_TOKEN.' : 'Not set (optional; DKIM and Return-Path status).'}
 	</p>
+
+	<h3>Account token</h3>
+	<p class="muted small">
+		Optional. Lets Deliverability read DKIM and Return-Path status from Postmark's Domains API. This is the account API token
+		(Postmark → Account → API Tokens), not the server token above.
+	</p>
+	<AppSecretField
+		info={data.postmark.accountToken}
+		label="Account token"
+		envName="POSTMARK_ACCOUNT_TOKEN"
+		hint="Postmark → Account → API Tokens"
+		setAction="?/setAccountToken"
+		removeAction="?/removeAccountToken"
+		error={form && 'accountTokenError' in form ? String(form.accountTokenError ?? '') : ''}
+		saved={!!(form && 'accountTokenSaved' in form && form.accountTokenSaved)}
+		removed={form && 'accountTokenRemoved' in form ? !!form.accountTokenRemoved : null}
+	/>
 </section>
 
 <section class="card">
