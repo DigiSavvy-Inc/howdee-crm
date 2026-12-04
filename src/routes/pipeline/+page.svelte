@@ -725,11 +725,13 @@
 	.lco.lcontact { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-xs); margin-top: var(--space-xxs); }
 	.err { color: var(--danger); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin: 0 0 var(--space-s); }
 	.ok { color: var(--success); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin: 0 0 var(--space-s); }
-	.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+	.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 	.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 
 	/* Kanban */
-	.board { display: flex; gap: var(--space-s); overflow-x: auto; padding-bottom: var(--space-s); align-items: flex-start; }
+	/* #800: overflow-x: auto makes the board clip on both axes, so it pads every side by at least the focus
+	   ring (2px outline + 2px offset); the column ring, the drop-target ring and focus rings all show. */
+	.board { display: flex; gap: var(--space-s); overflow-x: auto; padding: var(--space-xxs) var(--space-xxs) var(--space-s); align-items: flex-start; }
 	.col {
 		flex: 0 0 260px; background: var(--surface-subtle); border: 0; box-shadow: 0 0 0 var(--border-s) var(--border);
 		border-radius: var(--radius); padding: var(--space-xs); min-height: 8rem;
@@ -808,6 +810,9 @@
 	.stage-form { display: inline-flex; align-items: center; gap: var(--space-xs); margin: 0; }
 	.stage-form select { font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); padding: var(--space-xxs) var(--space-xxs); }
 	td.act { width: 2.5rem; }
+	/* #799: the sr-only "Actions" header is absolutely positioned; without a positioned scroll box it was
+	   placed against the page, past the table's right edge, and widened the page on phones. */
+	.table-wrap { position: relative; }
 
 	/* Modals */
 	.mform { display: flex; flex-direction: column; gap: var(--space-s); margin: 0; }
@@ -828,6 +833,15 @@
 	}
 	.results button:hover { background: var(--neutral-muted); }
 
+	@media (max-width: 640px) {
+		/* #800: on phones a column takes most of the board's width (the next one peeks in), so names fit. */
+		.board { scroll-snap-type: x proximity; scroll-padding-inline: var(--space-xxs); }
+		.col { flex-basis: 85%; scroll-snap-align: start; }
+		.col.compact { flex-basis: 70%; }
+		/* #800: the list's Contact cell (avatar, name, company, tier, last contact) gets room on phones;
+		   the table scrolls sideways inside .table-wrap and long names still wrap. */
+		.lname { min-width: 14rem; }
+	}
 	@media (max-width: 768px) {
 		.search { max-width: none; }
 		.menu-btn { min-width: 40px; min-height: 40px; }
