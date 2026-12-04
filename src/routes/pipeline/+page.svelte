@@ -15,8 +15,13 @@
 	import { isTier } from '$lib/engagement-view';
 	import { relTime } from '$lib/reltime';
 	import {
+		ageMarker,
 		DEAL_TEXT_MAX,
+		columnWeighted,
+		dueStatus,
 		formatValue,
+		QUICK_CHIPS,
+		STALLED_DAYS,
 		initials,
 		keptQuickParams,
 		lastContactText,
@@ -38,6 +43,9 @@
 	const allCards = $derived(stages.flatMap((s) => s.cards));
 	const totalValue = $derived(allCards.reduce((a, c) => a + (c.value ?? 0), 0));
 	const stageTotal = (s: Stage) => s.cards.reduce((a, c) => a + (c.value ?? 0), 0);
+	// #790: an open column's weighted value and how many of its cards have none, active contacts
+	// only (`columnWeighted`, the loader's own numbers; re-run here so a drag updates them).
+	const limitOf = (s: Stage | undefined) => s?.stale_days ?? STALLED_DAYS;
 
 	// View: cookie/param choice wins; with none saved, phones (≤ 768px) default to the list.
 	const narrow = new MediaQuery('max-width: 768px', false);
@@ -80,6 +88,13 @@
 		goto(urlWith({ quick: v ? 'over' : null, over: v || null }), { reset: false });
 	}
 	const keptParams = $derived(keptQuickParams(page.url.searchParams));
+	// #790: the Sales strip's forecast cells, in order (FORECAST_BUCKETS on the server).
+	const FORECAST = [
+		{ key: 'this_month', label: 'This month' },
+		{ key: 'next_month', label: 'Next month' },
+		{ key: 'later', label: 'Later' },
+		{ key: 'no_date', label: 'No date' }
+	] as const;
 	// One clock per load for every card's last-contact line: the server's, so the server render
 	// and the browser agree.
 	const now = $derived(new Date(data.now));
@@ -216,7 +231,7 @@
 		if (noop) return;
 		const rest = to.cards.filter((c) => c.contact_id !== contactId);
 		const at = index === undefined ? rest.length : Math.min(index, rest.length);
-		const moved = from.id === to.id ? card : { ...card, stage_id: to.id, stage_position: to.position, days_in_stage: 0 };
+		const moved = from.id === to.id ? card : { ...card, stage_id: to.id, stage_position: to.position, days_in_stage: 0, entered_stage_at: data.now };
 		const toCards = [...rest.slice(0, at), moved, ...rest.slice(at)];
 		stages = stages.map((s) =>
 			s.id === to.id
@@ -332,6 +347,14 @@
 			<strong class="col-name">{s.name}</strong>
 			<span class="muted col-count">{s.cards.length}</span>
 			<span class="muted col-total">{formatValue(stageTotal(s))}</span>
+			{#if s.kind === 'open'}
+				<!-- #790: weighted value of the open column (value × the stage's probability). -->
+				{@const w = columnWeighted(s.cards)}
+				{@const missing = w.excluded}
+				<span class="muted col-weighted" title={s.probability == null ? 'This stage has no probability set' : `${s.probability}% probability`}>
+					{formatValue(w.weighted)} weighted{#if missing > 0} ({missing} not counted){/if}
+				</span>
+			{/if}
 			{#if compact}
 				<button type="button" class="link-btn" aria-expanded={!!expanded[s.id]}
 					onclick={() => (expanded[s.id] = !expanded[s.id])}>{expanded[s.id] ? 'Hide' : 'Show'}</button>
@@ -356,7 +379,13 @@
 							{@render cardMenu(c)}
 						</div>
 						{#if c.company}<div class="muted kco">{c.company}</div>{/if}
-						{#if c.next_step}<div class="knext"><span class="muted">Next:</span> {c.next_step}{#if c.next_step_due_on}<span class="muted"> · due {c.next_step_due_on}</span>{/if}</div>{/if}
+						<!-- #790: the next step with its due date (overdue = before today, in words), or "No next step" on an open card. -->
+						{#if c.next_step}
+							{@const due = dueStatus(c.next_step_due_on, data.dates.today, s.kind)}
+							<div class="knext"><span class="muted">Next:</span> {c.next_step}{#if c.next_step_due_on}<span class:due-over={due === 'overdue'} class:muted={due !== 'overdue'}> · {due === 'overdue' ? `overdue, was due ${c.next_step_due_on}` : due === 'today' ? `due today (${c.next_step_due_on})` : `due ${c.next_step_due_on}`}</span>{/if}</div>
+						{:else if s.kind === 'open'}
+							<div class="muted knext">No next step</div>
+						{/if}
 						{#if c.lost_reason}<div class="muted knext">Lost: {c.lost_reason}</div>{/if}
 						<!-- #789: engagement tier and the newest email either way. -->
 						<div class="kcontact">
@@ -365,7 +394,13 @@
 						</div>
 						<div class="kmeta">
 							<span class="kval">{c.value == null ? '' : formatValue(c.value)}</span>
-							<span class="muted" title="Entered {c.entered_stage_at} UTC">{c.days_in_stage}d</span>
+							{#if s.kind === 'open'}
+								<!-- #790: age against the stage's limit, in words and a style (not colour alone). -->
+								{@const age = ageMarker(c.entered_stage_at, limitOf(s), now)}
+								<span class="age age-{age.level}" class:muted={age.level === 'ok'} title="Entered {c.entered_stage_at} UTC · stage limit {limitOf(s)} days">{age.text}</span>
+							{:else}
+								<span class="muted" title="Entered {c.entered_stage_at} UTC">{c.days_in_stage}d</span>
+							{/if}
 							{#if c.owner_login}<span class="owner" title={ownerLabel(c)}>{initials(c.owner_name || c.owner_login)}</span>{/if}
 						</div>
 					</li>
@@ -394,7 +429,16 @@
 {#if data.summary}
 	<StatGroup label="Pipeline summary">
 		<StatCell label="Open deals" value={data.summary.open_count} sub="cards in an open stage" />
-		<StatCell label="Open value" value={formatValue(data.summary.open_value)} sub="total of open cards" />
+		{#if data.forecast}
+			<!-- #790: the open value as a forecast, by expected close date (display timezone). -->
+			{#each FORECAST as b (b.key)}
+				{@const f = data.forecast[b.key]}
+				<StatCell label={b.label} value={formatValue(f.value)}
+					sub="{formatValue(f.weighted)} weighted · {f.count} {f.count === 1 ? 'deal' : 'deals'}{f.weighted_excluded ? ` (${f.weighted_excluded} not weighted)` : ''}" />
+			{/each}
+		{:else}
+			<StatCell label="Open value" value={formatValue(data.summary.open_value)} sub="total of open cards" />
+		{/if}
 		<StatCell label="Won this month" value={data.summary.won_month_count}
 			sub={data.summary.won_month_value ? `${formatValue(data.summary.won_month_value)} won` : 'reached a won stage'} />
 		<StatCell label="Stalled deals" value={data.summary.stalled_count}
@@ -423,6 +467,10 @@
 		<a class="qchip" class:on={data.filter.quick === 'mine'} aria-current={data.filter.quick === 'mine' ? 'true' : undefined}
 			href={urlWith({ quick: 'mine', over: null })} data-sveltekit-reset="false">Mine</a>
 	{/if}
+	{#each QUICK_CHIPS as chip (chip.key)}
+		<a class="qchip" class:on={data.filter.quick === chip.key} aria-current={data.filter.quick === chip.key ? 'true' : undefined}
+			href={urlWith({ quick: chip.key, over: null })} data-sveltekit-reset="false">{chip.label}</a>
+	{/each}
 	<form method="GET" class="qchip qover" class:on={data.filter.quick === 'over'} onsubmit={applyOver}>
 		{#each keptParams as p (p.key)}<input type="hidden" name={p.name} value={p.value} />{/each}
 		<input type="hidden" name="quick" value="over" />
@@ -500,7 +548,12 @@
 								</td>
 								<td class="num">{formatValue(c.value)}</td>
 								<td>{#if c.owner_login}<span title={ownerLabel(c)}>@{c.owner_login}</span>{:else}<span class="muted">—</span>{/if}</td>
-								<td class="num">{c.days_in_stage}d</td>
+								{#if st?.kind === 'open'}
+									{@const age = ageMarker(c.entered_stage_at, limitOf(st), now)}
+									<td class="num"><span class="age age-{age.level}" class:muted={age.level === 'ok'}>{age.text}</span></td>
+								{:else}
+									<td class="num">{c.days_in_stage}d</td>
+								{/if}
 								<td class="muted">{c.last_activity_at ? relTime(c.last_activity_at) : '—'}</td>
 								<td class="act">{@render cardMenu(c)}</td>
 							</tr>
@@ -686,6 +739,12 @@
 	.col-head { display: flex; align-items: center; gap: var(--space-xs); padding: var(--space-xxs) var(--space-xxs) var(--space-xs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); flex-wrap: wrap; }
 	.col-name { overflow-wrap: anywhere; }
 	.col-total { margin-left: auto; font-variant-numeric: tabular-nums; }
+	.col-weighted { flex-basis: 100%; text-align: right; font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); font-variant-numeric: tabular-nums; }
+	/* #790 age markers: the words carry the state; near = heavier warn text, past = heavier danger text, underlined. */
+	.age { font-variant-numeric: tabular-nums; white-space: nowrap; }
+	.age-near { color: var(--warn); font-weight: var(--weight-ui-heavy); }
+	.age-past { color: var(--danger); font-weight: var(--weight-ui-heavy); text-decoration: underline; text-underline-offset: 2px; }
+	.due-over { color: var(--danger); font-weight: var(--weight-ui-heavy); }
 	.cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-xs); min-height: 2rem; }
 	.kcard {
 		background: var(--surface); border: 0; box-shadow: 0 0 0 var(--border-s) var(--border); border-radius: var(--radius);

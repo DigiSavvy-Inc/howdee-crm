@@ -5,6 +5,7 @@ import {
 	DEAL_TEXT_MAX,
 	STALE_DAYS_MAX,
 	STALE_DAYS_MIN,
+	columnWeighted,
 	isCalendarDate,
 	isStageColor,
 	type ContactDirection,
@@ -12,7 +13,7 @@ import {
 	type StageKind
 } from '$lib/pipeline';
 import { firePipelineStageTriggers } from './pipeline-trigger';
-import { weightedValueSql } from './pipeline-dashboard';
+import { closingThisMonthSql, noNextStepSql, stalledCardSql, weightedValueSql } from './pipeline-dashboard';
 import { containsSql } from './sql-match';
 import { visibleCampaignSql } from './system-mail';
 
@@ -575,12 +576,23 @@ export type BoardCard = {
 	last_activity_at: string | null;
 	/** #789: the contact's engagement tier (no rollup row → null; the page shows "New"). */
 	tier: string | null;
+	/** #790: 1 when the contact is archived. The board still shows the card (archived contacts are
+	 *  deliberately not filtered from it), but it counts in no total and matches no #790 chip. */
+	archived: number;
 	/** #789: the newest email either way (boardData only; null elsewhere or when there is none). */
 	last_contact_at?: string | null;
 	last_contact_dir?: ContactDirection | null;
 };
 
-export type BoardStage = Stage & { cards: BoardCard[]; count: number; total: number };
+/** `weighted` / `weighted_excluded` (#790): an open column's weighted value and how many of its
+ *  cards have none, active contacts only (`columnWeighted`); null for won and lost columns. */
+export type BoardStage = Stage & {
+	cards: BoardCard[];
+	count: number;
+	total: number;
+	weighted: number | null;
+	weighted_excluded: number | null;
+};
 
 const CARD_SELECT = `
 	SELECT pc.id, pc.contact_id, pc.stage_id, s.position AS stage_position,
@@ -592,7 +604,8 @@ const CARD_SELECT = `
 	       CAST(MAX(0, julianday('now') - julianday(pc.entered_stage_at)) AS INTEGER) AS days_in_stage,
 	       MAX(COALESCE((SELECT MAX(e.recorded_at) FROM events e WHERE e.contact_id = c.id), ''),
 	           COALESCE((SELECT MAX(r.received_at) FROM replies r WHERE r.contact_id = c.id), '')) AS last_activity_at,
-	       ce.tier AS tier
+	       ce.tier AS tier,
+	       CASE WHEN c.archived_at IS NULL THEN 0 ELSE 1 END AS archived
 	FROM pipeline_cards pc
 	JOIN contacts c ON c.id = pc.contact_id
 	JOIN pipeline_stages s ON s.id = pc.stage_id
@@ -601,8 +614,21 @@ const CARD_SELECT = `
 
 /** Board filter: `owner` = a user id, or 'none' for unassigned. `q` matches name/email/company.
  *  #789 quick filters, ANDed with the rest: `mine` = cards owned by that user id, `over` = cards
- *  whose value is above that amount (a card without a value never matches). */
-export type BoardFilter = { owner?: number | 'none' | null; q?: string | null; mine?: number | null; over?: number | null };
+ *  whose value is above that amount (a card without a value never matches). #790: `stalledAt` =
+ *  open cards stalled at that UTC 'YYYY-MM-DD HH:MM:SS' time (`stalledCardSql`); `closingBy` =
+ *  open cards expected to close on or before that date (`closingThisMonthSql`, the month's last
+ *  day); `noNextStep` = open cards without a next step. Those three match active contacts only
+ *  (like the Dashboard and the summary strip); without them the board shows archived contacts'
+ *  cards too, as it always has. */
+export type BoardFilter = {
+	owner?: number | 'none' | null;
+	q?: string | null;
+	mine?: number | null;
+	over?: number | null;
+	stalledAt?: string | null;
+	closingBy?: string | null;
+	noNextStep?: boolean;
+};
 
 /**
  * #789: the newest email either way for each contact, in one query for all of them: a send they
@@ -666,6 +692,15 @@ export async function boardData(db: D1Database, filter: BoardFilter = {}): Promi
 		where.push('pc.value > ?');
 		binds.push(filter.over);
 	}
+	if (filter.stalledAt) {
+		where.push(`c.archived_at IS NULL AND ${stalledCardSql('pc', 's', '?')}`);
+		binds.push(filter.stalledAt);
+	}
+	if (filter.closingBy) {
+		where.push(`c.archived_at IS NULL AND s.kind = 'open' AND ${closingThisMonthSql('pc', '?')}`);
+		binds.push(filter.closingBy);
+	}
+	if (filter.noNextStep) where.push(`c.archived_at IS NULL AND s.kind = 'open' AND ${noNextStepSql('pc')}`);
 	const q = (filter.q ?? '').trim().slice(0, 100);
 	if (q) {
 		// #485: instr, not LIKE (D1 caps LIKE patterns at 50 bytes).
@@ -694,7 +729,15 @@ export async function boardData(db: D1Database, filter: BoardFilter = {}): Promi
 	}
 	const out = stages.map((s) => {
 		const list = byStage.get(s.id) ?? [];
-		return { ...s, cards: list, count: list.length, total: list.reduce((a, c) => a + (c.value ?? 0), 0) };
+		const w = s.kind === 'open' ? columnWeighted(list) : null;
+		return {
+			...s,
+			cards: list,
+			count: list.length,
+			total: list.reduce((a, c) => a + (c.value ?? 0), 0),
+			weighted: w ? w.weighted : null,
+			weighted_excluded: w ? w.excluded : null
+		};
 	});
 	return {
 		stages: out,

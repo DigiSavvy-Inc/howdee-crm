@@ -4,7 +4,7 @@ import { getDB } from '$lib/server/db';
 import { boardData, ownerOptions } from '$lib/server/pipeline';
 import { runPipelineAction } from '$lib/server/pipeline-form';
 import { parseOver, parseQuick, parseView, VIEW_COOKIE } from '$lib/pipeline';
-import { loadPipelineSummary } from '$lib/server/pipeline-dashboard';
+import { loadDealDates, loadPipelineSummary, pipelineForecast } from '$lib/server/pipeline-dashboard';
 import { MODE_CONFIG, modeOfUser } from '$lib/workspace-mode';
 
 export const load: PageServerLoad = async (event) => {
@@ -36,22 +36,33 @@ export const load: PageServerLoad = async (event) => {
 	const over = parseOver(sp.get('over'));
 	const mine = asked === 'mine' && me ? me : null;
 	const overValue = asked === 'over' ? over : null;
-	const quick = mine != null ? 'mine' : overValue != null ? 'over' : 'all';
-	// One clock for every card's "Replied 2d ago" line, so server and browser render the same.
+	// One clock for every card's "Replied 2d ago" line, age marker and due date, so server and
+	// browser render the same.
 	const now = new Date();
+	// #790: today, the month's end, … in Settings → Timezone (overdue next steps, Closing this month).
+	const dates = await loadDealDates(db, now);
+	const stalledAt = asked === 'stalled' ? now.toISOString().slice(0, 19).replace('T', ' ') : null;
+	const closingBy = asked === 'closing' ? dates.month_end : null;
+	const noNextStep = asked === 'nonext';
+	const quick =
+		mine != null ? 'mine' : overValue != null ? 'over' : asked === 'stalled' || asked === 'closing' || asked === 'nonext' ? asked : 'all';
 
 	// #777: the summary strip only in a workspace mode that asks for it (Sales); else null and
-	// the page renders exactly as before. Same function as the Sales Dashboard tiles.
+	// the page renders exactly as before. Same function as the Sales Dashboard tiles. #790: the
+	// forecast buckets come with it.
 	event.depends?.('app:user');
 	const withSummary = MODE_CONFIG[modeOfUser(event.locals?.user)].pipelineSummary;
-	const [board, owners, summary] = await Promise.all([
-		boardData(db, { owner, q, mine, over: overValue }),
+	const [board, owners, summary, forecast] = await Promise.all([
+		boardData(db, { owner, q, mine, over: overValue, stalledAt, closingBy, noNextStep }),
 		ownerOptions(db),
-		withSummary ? loadPipelineSummary(db) : Promise.resolve(null)
+		withSummary ? loadPipelineSummary(db, now) : Promise.resolve(null),
+		withSummary ? pipelineForecast(db, dates) : Promise.resolve(null)
 	]);
 	return {
 		board,
 		summary,
+		forecast,
+		dates,
 		owners,
 		view,
 		filter: {

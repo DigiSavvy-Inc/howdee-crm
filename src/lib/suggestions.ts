@@ -23,6 +23,7 @@ export type RuleKey =
 	| 'hot_engagement'
 	| 'form_no_followup'
 	| 'stalled_deal'
+	| 'next_step_overdue'
 	| 'group_unmailed'
 	| 'cold_members';
 
@@ -33,6 +34,7 @@ export const RULE_KEYS: RuleKey[] = [
 	'hot_engagement',
 	'form_no_followup',
 	'stalled_deal',
+	'next_step_overdue',
 	'group_unmailed',
 	'cold_members'
 ];
@@ -43,6 +45,7 @@ export const RULE_KIND: Record<RuleKey, SuggestionKind> = {
 	hot_engagement: 'follow_up',
 	form_no_followup: 'follow_up',
 	stalled_deal: 'follow_up',
+	next_step_overdue: 'follow_up',
 	group_unmailed: 'campaign',
 	cold_members: 'marketing'
 };
@@ -53,6 +56,7 @@ export const RULE_LABELS: Record<RuleKey, string> = {
 	hot_engagement: 'Warming up',
 	form_no_followup: 'Form with no follow-up',
 	stalled_deal: 'Stalled deal',
+	next_step_overdue: 'Next step overdue',
 	group_unmailed: 'Group not mailed',
 	cold_members: 'Cold group'
 };
@@ -71,6 +75,8 @@ export const RULE_THRESHOLDS: Record<RuleKey, ThresholdSpec[]> = {
 	],
 	form_no_followup: [{ key: 'days', label: 'No personal email within (days)', default: 3, min: 1, max: 30 }],
 	stalled_deal: [{ key: 'days', label: 'Same stage longer than (days)', default: 21, min: 3, max: 365 }],
+	// #790: due before today minus N days; 0 = any next step due before today.
+	next_step_overdue: [{ key: 'days', label: 'Past due by at least (days)', default: 0, min: 0, max: 90 }],
 	group_unmailed: [
 		{ key: 'min_members', label: 'At least (active members)', default: 25, min: 1, max: 100_000 },
 		{ key: 'days', label: 'No campaign in (days)', default: 30, min: 7, max: 365 }

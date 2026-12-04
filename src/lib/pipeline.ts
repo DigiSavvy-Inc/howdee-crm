@@ -108,14 +108,107 @@ export function lastContactText(at: string | null | undefined, dir: ContactDirec
 	return dir === 'in' ? `Replied ${ago}` : `Emailed ${ago}`;
 }
 
-/** #789: the Pipeline page's quick filters (URL `?quick=`); `over` reads `?over=<value>`. */
-export const QUICK_FILTERS = ['all', 'mine', 'over'] as const;
+// ---- #790: forecast, next steps due, age markers (docs/pipeline.md → Forecast and next steps) ----
+
+/** The calendar dates a forecast / next-steps read compares against, all 'YYYY-MM-DD' in the
+ *  display timezone (Settings → Timezone). Weeks run Monday to Sunday. */
+export type DealDates = {
+	today: string;
+	month_start: string;
+	month_end: string;
+	next_month_start: string;
+	next_month_end: string;
+	/** The Sunday ending this week (today when today is a Sunday). */
+	week_end: string;
+};
+
+function ymd(y: number, m: number, d: number): string {
+	const t = new Date(Date.UTC(y, m - 1, d));
+	return t.toISOString().slice(0, 10);
+}
+
+/** The DealDates of a calendar day `today` ('YYYY-MM-DD'). Pure date maths, no clock. */
+export function dealDatesFor(today: string): DealDates {
+	const [y, m, d] = today.split('-').map(Number) as [number, number, number];
+	const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0 = Sunday
+	return {
+		today: ymd(y, m, d),
+		month_start: ymd(y, m, 1),
+		month_end: ymd(y, m + 1, 0),
+		next_month_start: ymd(y, m + 1, 1),
+		next_month_end: ymd(y, m + 2, 0),
+		week_end: ymd(y, m, d + (weekday === 0 ? 0 : 7 - weekday))
+	};
+}
+
+/** A card's age in its stage against the stage's limit: `ok` (neutral), `near` (from 75 % of the
+ *  limit) or `past` (more than the limit: the stalled test, `stalledCardSql`). */
+export type AgeLevel = 'ok' | 'near' | 'past';
+/** From this share of the limit a card is `near`. */
+export const AGE_NEAR_SHARE = 0.75;
+
+/** Age marker of a card that entered its stage at `enteredAt` (UTC 'YYYY-MM-DD HH:MM:SS'), in a
+ *  stage whose limit is `limitDays` (`stale_days`, else STALLED_DAYS), at `now`. `days` is whole
+ *  days in stage; `text` says it in words ("12d", "23d, near limit", "40d, past limit"). */
+export function ageMarker(
+	enteredAt: string | null | undefined,
+	limitDays: number | null | undefined,
+	now: Date
+): { days: number; level: AgeLevel; text: string } {
+	const days = daysSince(enteredAt, now);
+	const limit = Math.max(1, Math.floor(Number(limitDays) || STALLED_DAYS));
+	const t = enteredAt ? new Date(enteredAt.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(enteredAt) ? '' : 'Z')).getTime() : NaN;
+	const elapsed = Number.isNaN(t) ? 0 : now.getTime() - t;
+	const level: AgeLevel = elapsed > limit * 86_400_000 ? 'past' : elapsed >= AGE_NEAR_SHARE * limit * 86_400_000 ? 'near' : 'ok';
+	return { days, level, text: level === 'past' ? `${days}d, past limit` : level === 'near' ? `${days}d, near limit` : `${days}d` };
+}
+
+/** Where a next step's due date stands against today: before today, today, or later. Only a
+ *  card in an open stage can be overdue or due today (like Next steps due and the
+ *  `next_step_overdue` rule); on a won or lost card the date is just shown, `closed`. */
+export function dueStatus(
+	due: string | null | undefined,
+	today: string,
+	kind: StageKind | string = 'open'
+): 'overdue' | 'today' | 'later' | 'closed' | null {
+	if (!due) return null;
+	if (kind !== 'open') return 'closed';
+	return due < today ? 'overdue' : due === today ? 'today' : 'later';
+}
+
+/** #790: an open column's weighted value (the cards' own `weighted`, summed) and how many cards
+ *  have none (no value, or the stage has no probability). Active contacts only: an archived
+ *  contact's card stays on the board but counts in neither number, as in the forecast strip and
+ *  the Dashboard. The board's loader and the page (after a drag) both use this. */
+export function columnWeighted(
+	cards: readonly { weighted: number | null; archived?: number | boolean | null }[]
+): { weighted: number; excluded: number } {
+	let weighted = 0;
+	let excluded = 0;
+	for (const c of cards) {
+		if (c.archived) continue;
+		if (c.weighted == null) excluded++;
+		else weighted += c.weighted;
+	}
+	return { weighted, excluded };
+}
+
+/** #789 / #790: the Pipeline page's quick filters (URL `?quick=`); `over` reads `?over=<value>`.
+ *  #790 adds `stalled`, `closing` (closing this month) and `nonext` (no next step). */
+export const QUICK_FILTERS = ['all', 'mine', 'over', 'stalled', 'closing', 'nonext'] as const;
 export type QuickFilter = (typeof QUICK_FILTERS)[number];
 
 /** `?quick=` → a quick filter; unknown or missing → all. */
 export function parseQuick(v: string | null | undefined): QuickFilter {
 	return (QUICK_FILTERS as readonly string[]).includes(v ?? '') ? (v as QuickFilter) : 'all';
 }
+
+/** #790: the chips that need no extra input, in display order, with their labels. */
+export const QUICK_CHIPS: { key: Exclude<QuickFilter, 'all' | 'mine' | 'over'>; label: string }[] = [
+	{ key: 'stalled', label: 'Stalled' },
+	{ key: 'closing', label: 'Closing this month' },
+	{ key: 'nonext', label: 'No next step' }
+];
 
 /** #789: the URL params the "Over a value" form carries along (everything but `quick` / `over`),
  *  each with a key unique even when a name repeats (`tag=a&tag=b`). */

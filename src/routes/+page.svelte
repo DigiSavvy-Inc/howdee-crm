@@ -61,6 +61,15 @@
 		{ key: 'won', label: 'Won', icon: 'stage-won' },
 		{ key: 'lost', label: 'Lost', icon: 'stage-lost' }
 	] as const;
+	// #790: Next steps due's groups and its "Mine only" toggle (`?steps=mine`, other params kept).
+	const STEP_GROUP_LABELS = { overdue: 'Overdue', today: 'Today', week: 'This week' } as const;
+	function stepsUrl(mine: boolean): string {
+		const p = new URLSearchParams(page.url.searchParams.toString());
+		if (mine) p.set('steps', 'mine');
+		else p.delete('steps');
+		const s = p.toString();
+		return s ? `?${s}` : '?';
+	}
 	// One clock per load so every relative time on the page agrees.
 	const now = $derived.by(() => {
 		void data;
@@ -225,6 +234,17 @@
 	{:else if key === 'open_value'}
 		{@const p = data.sales?.summary ?? data.pipeline}
 		<StatCell href="/pipeline" label="Open value" value={formatValue(p.open_value)} sub="total of open cards" />
+	{:else if key === 'weighted_value'}
+		<!-- #790: loadPipelineSummary's weighted value; says how many open deals it left out. -->
+		{@const s = data.sales?.summary}
+		<StatCell
+			href="/pipeline"
+			label="Weighted pipeline"
+			value={formatValue(s?.weighted_value ?? 0)}
+			sub={s?.weighted_excluded
+				? `value × stage probability · ${plural(s.weighted_excluded, 'deal')} not counted (no value or probability)`
+				: 'value × stage probability'}
+		/>
 	{:else if key === 'won_month'}
 		{@const p = data.sales?.summary ?? data.pipeline}
 		<StatCell
@@ -758,10 +778,72 @@
 						{#each rows as d, i (i)}
 							<li class="item">
 								<span class="what"><a href="/contacts/{d.contact_id}#pipeline">{d.name || d.email}</a></span>
-								<span class="muted when">{d.value_known ? formatValue(d.value) : 'value not recorded'} · <time title="{d.at} UTC">{d.at.slice(0, 10)}</time></span>
+								<span class="muted when">{d.value_known ? formatValue(d.value) : 'value not recorded'} · <time title="{d.at} UTC">{d.at.slice(0, 10)}</time>{#if d.lost_reason} · {d.lost_reason}{/if}</span>
 							</li>
 						{/each}
 					</ul>
+				{/if}
+			{/each}
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet closingMonthCard()}
+	<!-- #790 (Sales): open deals expected to close by the end of this month (display timezone);
+	     a close date already past still counts and is listed first, saying "was due". -->
+	{@const c = data.sales?.closing}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Closing this month</h2>
+			<a class="more" href="/pipeline?quick=closing">Pipeline →</a>
+		</div>
+		{#if !c || c.count === 0}
+			<p class="muted">No open deal is expected to close this month.</p>
+		{:else}
+			<p class="big"><span class="count">{c.count}</span> {c.count === 1 ? 'deal' : 'deals'} · {formatValue(c.value)}</p>
+			<p class="muted sub">
+				{formatValue(c.weighted)} weighted{#if c.weighted_excluded} ({plural(c.weighted_excluded, 'deal')} not counted){/if}{#if c.overdue} · {c.overdue} past {c.overdue === 1 ? 'its' : 'their'} close date{/if}
+			</p>
+			<ul class="items">
+				{#each c.deals as d (d.contact_id)}
+					<li class="item">
+						<span class="what"><a href="/contacts/{d.contact_id}#pipeline">{d.name || d.email}</a></span>
+						<StagePill name={d.stage_name} color={d.stage_color} />
+						<span class="when" class:muted={!d.was_due} class:was-due={d.was_due}>{formatValue(d.value)} · {d.was_due ? 'was due' : 'closes'} {d.expected_close_on}</span>
+					</li>
+				{/each}
+			</ul>
+			{#if c.count > c.deals.length}<p class="muted more-note">{c.count - c.deals.length} more.</p>{/if}
+		{/if}
+	</section>
+{/snippet}
+
+{#snippet nextStepsDueCard()}
+	<!-- #790 (Sales): next steps due by the end of this week (Monday to Sunday, display timezone),
+	     grouped Overdue, Today, This week. "Mine only" = `?steps=mine`. -->
+	{@const n = data.sales?.nextSteps}
+	<section class="card">
+		<div class="cardhead">
+			<h2>Next steps due</h2>
+			{#if data.me}
+				<a class="more" href={stepsUrl(!data.stepsMine)} data-sveltekit-noscroll>{data.stepsMine ? 'Mine only · Show everyone' : 'Show mine only'}</a>
+			{/if}
+		</div>
+		{#if !n || n.total === 0}
+			<p class="muted">{data.stepsMine ? 'None of your deals has a next step due this week.' : 'No next step is due this week.'}</p>
+		{:else}
+			{#each n.groups as g (g.key)}
+				{#if g.count > 0}
+					<h3 class="closed-head">{STEP_GROUP_LABELS[g.key]} <span class="muted">({g.count})</span></h3>
+					<ul class="items">
+						{#each g.rows as r (r.contact_id)}
+							<li class="item">
+								<span class="what"><a href="/contacts/{r.contact_id}#pipeline">{r.name || r.email}</a></span>
+								<span class="when"><span class="step-text">{r.next_step}</span> <span class="muted">· {g.key === 'overdue' ? 'was due' : 'due'} {r.next_step_due_on}{#if r.owner_login} · @{r.owner_login}{:else} · unassigned{/if}</span></span>
+							</li>
+						{/each}
+					</ul>
+					{#if g.count > g.rows.length}<p class="muted more-note">{g.count - g.rows.length} more.</p>{/if}
 				{/if}
 			{/each}
 		{/if}
@@ -787,6 +869,8 @@
 	{:else if key === 'replies_open_deals'}{@render repliesOpenDealsCard()}
 	{:else if key === 'new_deals'}{@render newDealsCard()}
 	{:else if key === 'recently_closed'}{@render recentlyClosedCard()}
+	{:else if key === 'closing_month'}{@render closingMonthCard()}
+	{:else if key === 'next_steps_due'}{@render nextStepsDueCard()}
 	{/if}
 {/snippet}
 
@@ -1189,6 +1273,14 @@
 		font-size: var(--size-s);
 		line-height: var(--line-s);
 		letter-spacing: var(--letter-spacing-s);
+	}
+	/* #790: "was due" is in the words; the heavier danger text only adds to it. */
+	.was-due {
+		color: var(--danger);
+		font-weight: var(--weight-ui-heavy);
+	}
+	.step-text {
+		overflow-wrap: anywhere;
 	}
 	.badge.type.resent {
 		color: var(--text);

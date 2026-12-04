@@ -331,8 +331,24 @@ export type ClosedDeal = {
 	value_known: boolean;
 	stage_name: string;
 	at: string;
+	/** #790: a lost deal's reason. While this is the contact's current deal and its card is still in
+	 *  a lost stage, the card is the source of truth: its `lost_reason`, null when cleared (the
+	 *  history note's old reason never comes back). Otherwise the "Lost reason: …" line of that
+	 *  close's history note. Null when none was given, and for wins. */
+	lost_reason: string | null;
 };
 export type RecentlyClosed = { won: ClosedDeal[]; lost: ClosedDeal[] };
+
+/** #790: the reason a move into a lost stage wrote into its history note (`lostNote` in
+ *  pipeline.ts puts it on its own last line as "Lost reason: …"), else null. */
+export function noteLostReason(note: string | null | undefined): string | null {
+	const lines = String(note ?? '').split('\n');
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const m = /^Lost reason: (.+)$/.exec(lines[i]!.trim());
+		if (m) return m[1]!.trim() || null;
+	}
+	return null;
+}
 
 /** The last `limit` deals won and the last `limit` lost (up to `now`), newest first. Each deal
  *  once, by its final outcome (the Win rate rule, no window): a deal won then lost is only in
@@ -347,7 +363,9 @@ export async function recentlyClosed(db: D1Database, now: Date, limit = INSIGHT_
 			   SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.kind ORDER BY f.closed_at DESC, f.id DESC) AS rk
 			   FROM final f WHERE f.rn = 1
 			 )
-			 SELECT r.kind, c.id AS contact_id, c.name, c.email, r.stage_name, r.closed_at AS at, pc.value,
+			 SELECT r.kind, c.id AS contact_id, c.name, c.email, r.stage_name, r.closed_at AS at, pc.value, pc.lost_reason AS card_reason,
+			        (SELECT ps.kind FROM pipeline_stages ps WHERE ps.id = pc.stage_id) AS card_kind,
+			        (SELECT hn.note FROM pipeline_history hn WHERE hn.id = r.id) AS close_note,
 			        CASE WHEN pc.contact_id IS NOT NULL AND r.deal IS NOT NULL AND r.deal =
 			          (SELECT MAX(d.id) FROM pipeline_history d
 			            WHERE d.contact_id = r.contact_id AND d.from_stage_id IS NULL AND d.to_stage_id IS NOT NULL)
@@ -359,11 +377,21 @@ export async function recentlyClosed(db: D1Database, now: Date, limit = INSIGHT_
 			 ORDER BY r.kind, r.rk`
 		)
 		.bind(null, sqlTime(now), limit)
-		.all<Omit<ClosedDeal, 'value_known'> & { kind: 'won' | 'lost'; current_deal: number }>();
+		.all<
+			Omit<ClosedDeal, 'value_known' | 'lost_reason'> & {
+				kind: 'won' | 'lost';
+				current_deal: number;
+				card_reason: string | null;
+				card_kind: string | null;
+				close_note: string | null;
+			}
+		>();
 	const out: RecentlyClosed = { won: [], lost: [] };
-	for (const { kind, current_deal, value, ...r } of rows.results) {
+	for (const { kind, current_deal, value, card_reason, card_kind, close_note, ...r } of rows.results) {
 		const known = current_deal === 1;
-		out[kind].push({ ...r, value: known ? value : null, value_known: known });
+		// The card still lost = the card decides, even with its reason cleared; else the note.
+		const lost_reason = kind !== 'lost' ? null : known && card_kind === 'lost' ? card_reason || null : noteLostReason(close_note);
+		out[kind].push({ ...r, value: known ? value : null, value_known: known, lost_reason });
 	}
 	return out;
 }

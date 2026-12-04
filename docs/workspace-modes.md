@@ -111,12 +111,14 @@ button; the rest keep their order.
   (when present) — as before.
 - CRM: Subscribers, Awaiting reply, Going quiet (when present), Pipeline, Automations active, Sent 7d,
   Opens 7d.
-- Sales: Open deals, Open value, Won this month, Stalled deals, Awaiting reply, Going quiet (when
+- Sales: Open deals, Open value, Weighted pipeline (#790), Won this month, Stalled deals, Awaiting reply, Going quiet (when
   present), Subscribers, Sent 7d, Opens 7d, Automations active. The first three split the Pipeline
   tile; they and **Stalled deals** come from `loadPipelineSummary` (see "One pipeline summary"
   below), the same numbers as the Pipeline page's strip. Stalled deals = cards in an open stage
   whose contact is not archived and whose `entered_stage_at` is older than the stage's limit
   (#788: its Stale after days, else `STALLED_DAYS` 30; `stalledCardSql`); it links to `/pipeline`.
+  **Weighted pipeline** (#790) is `loadPipelineSummary`'s `weighted_value`; when some open deals
+  have no weighted value (no value, or a stage with no probability) it says how many.
 
 **Sections** (`layout`, a list of blocks: `row` = cards in auto-fit columns, `grid` = full-width
 cards, then the main column beside a side column, one column at 900px and below):
@@ -129,7 +131,7 @@ cards, then the main column beside a side column, one column at 900px and below)
   campaigns, Upcoming).
 - Sales: row (**Pipeline by stage**, **Deals needing attention**, **Win rate**, **Stage conversion**,
   **Hot, not on the board**, **Replies on open deals**, **New deals this week**, **Recently won and
-  lost**, Accounts to look at); grid
+  lost**, **Closing this month**, **Next steps due**, Accounts to look at); grid
   (Activity | Going cold this month); row (Last campaign, Recent campaigns, Upcoming, Deliverability
   this week, Engagement tiers, When people engage, Recent unsubscribes).
 
@@ -160,7 +162,19 @@ definitions in [`pipeline.md`](pipeline.md) → Insights):
 - **New deals this week**: count and value added in the last 7 days, and the direction against the
   7 days before in words ("Up 2 from 3 the 7 days before", "Same as the 7 days before").
 - **Recently won and lost**: the last 5 deals won and the last 5 lost, each deal once under its
-  final outcome, with value and date.
+  final outcome, with value and date; #790: a lost deal also shows its lost reason when there is one.
+
+#790: two more cards follow Recently won and lost (`closingThisMonth` and `nextStepsDue` in
+`src/lib/server/pipeline-dashboard.ts`, read by `salesDashboardFor`, Sales mode only; dates in
+Settings → Timezone; definitions in [`pipeline.md`](pipeline.md) → Forecast and next steps):
+
+- **Closing this month**: open deals expected to close by the end of this month: count, value and
+  weighted value, and up to 5 by close date, each with stage, value and date. A close date already
+  past is listed first and says "was due". Links to the Pipeline page's Closing this month chip.
+- **Next steps due**: open deals with a next step due by the end of this week (Monday to Sunday),
+  grouped Overdue, Today and This week; each row has the contact (linked to its pipeline card),
+  the step, the due date and the owner. **Show mine only** (`?steps=mine`) keeps the signed-in
+  user's cards.
 
 In Sales mode the load threads the conversations once (`listedThreads`) and passes them to both
 the awaiting-reply tile (`loadTiles`) and Replies on open deals.
@@ -271,7 +285,9 @@ Open deals, Open value, Won this month and Stalled deals (open cards longer in t
 its limit, 30 days unless set, #788), the same numbers as the Sales Dashboard tiles. Loader: `loadPipelineSummary`
 in `src/lib/server/pipeline-dashboard.ts` (see Dashboard → "One pipeline summary"; contacts that are
 archived are left out); it covers the whole pipeline, not the owner / search filter. Other modes:
-no strip, nothing extra is read.
+no strip, nothing extra is read. #790: in that strip Open value is replaced by the forecast
+(`pipelineForecast`): This month, Next month, Later and No date, each with value, weighted value and
+deal count; they add up to the open total.
 
 #789 (every mode, so no mode difference): each card shows the contact's tier badge and a
 last-contact line, and quick filter chips (All, Mine, Over a value) sit under the owner / search

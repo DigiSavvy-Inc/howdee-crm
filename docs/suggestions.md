@@ -51,6 +51,7 @@ A few words used below:
 | Warming up (`hot_engagement`) | Follow up | Someone showing interest who hasn't had a personal email lately. Any one of: score up by 10 or more in 7 days, 2 or more campaign clicks in 14 days, or site visits on 2 or more different days in 7 days. And no personal email to them in 30 days | Score +10 in 7 days; 2 clicks in 14 days; visits on 2 days in 7; no personal email in 30 days | Points 1 to 1,000; clicks 1 to 50; visit days 2 to 14; days 1 to 365 |
 | Form with no follow-up (`form_no_followup`) | Follow up | A form submission from the last 14 days with no personal email to that contact within N days of it | 3 days | 1 to 30 days |
 | Stalled deal (`stalled_deal`) | Follow up | An open deal (not Won or Lost) that has sat in the same stage longer than the limit: the stage's own **Stale after** days when an admin set one (Pipeline → Stages, #788), else this rule's days. Exactly the limit is not stalled. Assigned to the deal owner | 21 days | 3 to 365 days (used only for stages without their own limit) |
+| Next step overdue (`next_step_overdue`, #790) | Follow up | An open deal whose next step's due date is before today by at least N days, "today" in Settings → Timezone (due dates are calendar dates there): with 1, a step due yesterday fires and one due today does not. 0 and 1 both mean any due date before today; a step due today never fires. Assigned to the deal owner | 0 days | 0 to 90 days |
 | Group not mailed (`group_unmailed`) | Campaign | A list, tag or segment with at least N active members that hasn't been sent a campaign in N days | 25 members; 30 days | 1 to 100,000 members; 7 to 365 days |
 | Cold group (`cold_members`) | Try something else | A list, tag or segment where more than half of its active members opened none of the last N campaigns sent to it | 5 campaigns | 2 to 20 campaigns |
 
@@ -68,6 +69,12 @@ Notes on the rules:
   than half" counts the active members that were sent at least one of those campaigns. Apple Mail's
   automatic opens count as opens there, so the rule errs on the side of not flagging a group.
 - **Clicks** for Warming up are clicks on any campaign or automation email.
+- **Next step overdue** (#790) is on by default whenever Suggestions is on, like every rule, and
+  runs in the same pass with the same cooldown, daily cap and evidence rules. Its subject is the
+  deal; its evidence is the card and its next step with the due date (identity = card, step text
+  and due date). Rescheduling the step to another past date refreshes the card; moving it to today
+  or later, clearing the step, or the deal leaving an open stage closes it. A deal can have both a
+  Stalled deal and a Next step overdue card. The wording uses dates ("was due on Nov 20").
 - **Form submissions** are submissions of the app's own forms and of website forms sent to a
   webhook key, when the submission added or updated a contact. Spam and rejected submissions are
   ignored. Any personal email to the contact after the submission ends the suggestion, even one
@@ -225,8 +232,8 @@ with the allowed range next to the field, and nothing is saved. The score must b
 
 - **Who sees suggestions** decides who gets the panel. With "Admins only", members see no panel and
   the assistant and API still follow the same rule for them.
-- Suggestions are shared across the team. A stalled deal suggestion is assigned to the deal's
-  owner and shows only in their panel. A deal with no owner, and every other suggestion, belongs to
+- Suggestions are shared across the team. A stalled deal or next step overdue suggestion is
+  assigned to the deal's owner (when that user is active) and shows only in their panel. A deal with no owner, and every other suggestion, belongs to
   the team.
 - A person only sees a suggestion about something they can already see in the app.
 - **Billing data** (Zoho Books) is only ever evidence, shown only to people who may see billing

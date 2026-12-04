@@ -25,7 +25,8 @@ import { activeContactSql, segmentAudienceSql } from '../active-audience';
 import { compileSegment, parseRules } from '../segment-query';
 import { listedThreads, matchesFilter, type Conversation } from '../conversations';
 import { activeMemberCount } from '../segments';
-import { stalledCardSql } from '../pipeline-dashboard'; // #788: the one stalled test
+import { dealDates, noNextStepSql, stalledCardSql } from '../pipeline-dashboard'; // #788: the one stalled test
+import { getTimezone } from '../settings';
 
 export type Candidate = {
 	rule: RuleKey;
@@ -425,6 +426,61 @@ export async function stalledDeal(ctx: RuleContext): Promise<Candidate[]> {
 	}));
 }
 
+/** 'YYYY-MM-DD' → "Nov 20" (a calendar date, no timezone shift). */
+function shortDay(ymd: string): string {
+	return shortDate(`${ymd} 12:00:00`);
+}
+
+/**
+ * `next_step_overdue` (#790): an open deal whose next step's due date is before today by at least
+ * the rule's N days (due ≤ today − N, and always before today, so 0 and 1 both mean any due date
+ * before today), "today" in Settings → Timezone (due dates are calendar dates there). Assigned to the deal's owner when active. The evidence identity is the
+ * card, its step and its due date, so rescheduling to another past date refreshes the card, and
+ * clearing the step or moving it to today or later closes it (the rule no longer returns it).
+ */
+export async function nextStepOverdue(ctx: RuleContext): Promise<Candidate[]> {
+	const days = Number(ctx.cfg.rules.next_step_overdue.days) || 0;
+	const today = dealDates(ctx.now, await getTimezone(ctx.db)).today;
+	const [y, m, d] = today.split('-').map(Number) as [number, number, number];
+	// At least N days before today = due < today − (N − 1); N = 0 still needs a date before today.
+	const cutoff = new Date(Date.UTC(y, m - 1, d - Math.max(0, days - 1))).toISOString().slice(0, 10);
+	const rows = await ctx.db
+		.prepare(
+			`SELECT pc.id, pc.contact_id, pc.next_step AS step, pc.next_step_due_on AS due, ps.name AS stage,
+			        u.id AS owner, ${contactLabelSql('c')} AS label
+			   FROM pipeline_cards pc
+			   JOIN pipeline_stages ps ON ps.id = pc.stage_id AND ps.kind = 'open'
+			   JOIN contacts c ON c.id = pc.contact_id
+			   LEFT JOIN users u ON u.id = pc.owner_user_id AND u.disabled_at IS NULL
+			  WHERE ${activeContactSql('c')} AND NOT ${noNextStepSql('pc')}
+			    AND pc.next_step_due_on IS NOT NULL AND pc.next_step_due_on < ?
+			  ORDER BY pc.next_step_due_on, pc.id`
+		)
+		.bind(cutoff)
+		.all<{ id: number; contact_id: number; step: string; due: string; stage: string; owner: number | null; label: string }>();
+	return rows.results.map((r) => ({
+		...base('next_step_overdue'),
+		subject_type: 'deal' as const,
+		subject_id: r.id,
+		subject_label: r.label,
+		evidence: withIds([
+			{ type: 'deal', label: `Deal in ${r.stage}`, url: `${contactUrl(r.contact_id)}#pipeline`, at: null, ref: `deal:${r.id}` },
+			{
+				type: 'next_step',
+				label: `${r.step} (due ${shortDay(r.due)})`,
+				url: `${contactUrl(r.contact_id)}#pipeline`,
+				at: `${r.due} 00:00:00`,
+				ref: `step:${r.id}:${r.due}:${r.step}`
+			}
+		]),
+		title: `Do the next step with ${r.label}`,
+		why: `The next step on the deal with ${r.label}, “${r.step}”, was due on ${shortDay(r.due)}.`,
+		action: { type: 'open_deal', label: 'Open deal', url: `${contactUrl(r.contact_id)}#pipeline`, more: [emailThem(r.contact_id)] },
+		assigned_user_id: r.owner ?? null,
+		since_at: `${r.due} 00:00:00`
+	}));
+}
+
 // ---- groups -----------------------------------------------------------------------------------
 
 type GroupRow = { id: number; name: string; kind: string; rules: string | null };
@@ -613,6 +669,8 @@ export async function runRule(rule: RuleKey, ctx: RuleContext): Promise<Candidat
 			return formNoFollowup(ctx);
 		case 'stalled_deal':
 			return stalledDeal(ctx);
+		case 'next_step_overdue':
+			return nextStepOverdue(ctx);
 		case 'group_unmailed':
 			return groupUnmailed(ctx);
 		case 'cold_members':

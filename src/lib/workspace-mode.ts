@@ -107,7 +107,9 @@ export const DASHBOARD_TILES = [
 	'open_deals',
 	'open_value',
 	'won_month',
-	'stalled_deals'
+	'stalled_deals',
+	// #790: the Sales Weighted pipeline tile (loadPipelineSummary's weighted_value), beside Open value.
+	'weighted_value'
 ] as const;
 export type DashboardTileKey = (typeof DASHBOARD_TILES)[number];
 /** The tiles the Sales mode shows instead of the one `pipeline` tile (same data, split up). */
@@ -133,7 +135,10 @@ export const DASHBOARD_SECTIONS = [
 	'hot_not_on_board',
 	'replies_open_deals',
 	'new_deals',
-	'recently_closed'
+	'recently_closed',
+	// #790: Closing this month and Next steps due (Sales only).
+	'closing_month',
+	'next_steps_due'
 ] as const;
 export type DashboardSectionKey = (typeof DASHBOARD_SECTIONS)[number];
 
@@ -187,6 +192,7 @@ const SALES_DASHBOARD: DashboardOrder = {
 	tiles: [
 		'open_deals',
 		'open_value',
+		'weighted_value',
 		'won_month',
 		'stalled_deals',
 		'awaiting_reply',
@@ -209,6 +215,8 @@ const SALES_DASHBOARD: DashboardOrder = {
 				'replies_open_deals',
 				'new_deals',
 				'recently_closed',
+				'closing_month',
+				'next_steps_due',
 				'accounts'
 			]
 		},

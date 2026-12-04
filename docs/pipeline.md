@@ -5,8 +5,8 @@ stages are the board's columns; won and lost stages sit at the end. Every add, m
 is written to the card's history.
 
 This page describes the deal fields a card carries and the per-stage settings (#788) and the
-read-only insights built from the board's history (#789). Later parts add more widgets (#790) and
-more than one deal per contact (#791). Each section below stands on its own.
+read-only insights built from the board's history (#789), the forecast and next-step widgets
+(#790). A later part adds more than one deal per contact (#791). Each section below stands on its own.
 
 ## Deal fields
 
@@ -196,4 +196,85 @@ nothing for them.
   for the amount the load also returns `filter.overInvalid` and the page shows "Whole amounts
   only" next to the box.
   The amount box follows the URL, so All clears it.
-  Part #790 adds more chips.
+  #790 adds **Stalled**, **Closing this month** and **No next step** (see below).
+
+## Forecast and next steps
+
+#790, part 3 of the Sales pipeline. Read-only widgets over the deal fields (#788). Loaders in
+`src/lib/server/pipeline-dashboard.ts`, next to `loadPipelineSummary`; they reuse
+`weightedValueSql` and `stalledCardSql`, never a second copy. Only open deals of active contacts
+(`contacts.archived_at IS NULL`) count.
+
+### Dates
+
+Expected close and next step due are calendar dates in Settings → Timezone, so every comparison
+uses that zone's today, not UTC: `loadDealDates(db, now)` (one settings read) returns `today`, the
+current month's first and last day, next month's first and last day, and the end of this week.
+Weeks run Monday to Sunday (a Sunday ends its own week). The pure date maths is `dealDatesFor` in
+`$lib/pipeline`.
+
+### Closing this month
+
+`closingThisMonth(db, dates)`: open deals whose expected close is on or before the last day of the
+current month. A close date already past (an earlier day this month, or an earlier month) still
+counts: the deal is open, so it is still expected. Count, value, weighted value (with the number
+of deals left out of it), how many are past their date, and up to 5 deals by close date (earliest
+first, so the past dates come first and say "was due"), each with its stage, value and date. The
+same set is the Pipeline page's **Closing this month** chip (`closingThisMonthSql`).
+
+### Next steps due
+
+`nextStepsDue(db, dates, { mine })`: open deals with a next step due on or before the end of this
+week, grouped **Overdue** (before today), **Today** and **This week** (after today, up to Sunday),
+earliest first, up to 5 rows per group with each group's full count. Each row: the contact (linked
+to its pipeline card), the step, the due date and the owner. **Show mine only** on the Dashboard
+card (`?steps=mine`, any signed-in user) keeps the cards they own.
+
+### Forecast
+
+`pipelineForecast(db, dates)` puts every open deal in exactly one bucket by its expected close:
+**This month** (on or before the end of this month, the Closing this month set), **Next month**,
+**Later** and **No date**, each with count, value and weighted value. The buckets add up to
+`loadPipelineSummary`'s open deals, open value and weighted value.
+
+### Sales Dashboard
+
+In Sales mode only (see [`workspace-modes.md`](workspace-modes.md) → Dashboard): a **Weighted
+pipeline** tile beside Open value (`loadPipelineSummary`'s `weighted_value`; when some open deals
+have no weighted value it says how many), and the cards **Closing this month** and **Next steps
+due** after Recently won and lost. **Recently won and lost** shows a lost deal's reason when there
+is one: the card's `lost_reason` for the contact's current deal, else the `Lost reason: …` line of
+that close's history note (`noteLostReason`).
+
+### On the Pipeline page (every mode)
+
+- Each open column header shows its card count, value and weighted value (the cards' `weighted`
+  summed; "(N not counted)" when some cards have none). Won and lost columns show count and value.
+  The board still shows archived contacts' cards (it always has: archiving hides a contact from
+  day-to-day lists, not from the board), but the weighted value and "(N not counted)" leave them
+  out (`columnWeighted` in `$lib/pipeline`; the loader returns them per open stage as `weighted` /
+  `weighted_excluded`), so the open columns add up to the forecast strip and the Dashboard's
+  Weighted pipeline tile. The count and value beside them are the same as before #790 and still
+  include every card shown.
+- Each open card shows its age in the stage against the stage's limit (`stale_days`, else 30):
+  "12d" in the normal style, "23d, near limit" from 75 % of the limit, "40d, past limit" after
+  the limit (the stalled test: exactly the limit is not past). The words carry the state; the
+  heavier text and colour only add to it (`ageMarker` in `$lib/pipeline`). The list view's In
+  stage column shows the same.
+- The next step line shows its due date; on an open card a date before today reads "overdue, was
+  due …", today "due today". A won or lost card just shows the date, never overdue (as in Next
+  steps due and the suggestion rule). An open card without a next step says "No next step" in
+  muted text.
+- Quick filter chips **Stalled** (`stalledCardSql` at the load's clock), **Closing this month**
+  and **No next step** (open cards of active contacts only, the same sets the Dashboard and the
+  strip count), next to All, Mine and Over a value. One chip at a time
+  (`?quick=stalled|closing|nonext`); each combines with the owner and search filters.
+- Sales mode: the summary strip's Open value becomes the forecast: **This month**, **Next month**,
+  **Later** and **No date**, each with its value, weighted value and deal count, beside Open deals,
+  Won this month and Stalled deals.
+
+### Suggestion
+
+The rule `next_step_overdue` (see [Suggestions](suggestions.md)) suggests doing an open deal's
+next step once its due date is before today by at least the rule's days (default 0: any date
+before today; a step due today never fires), today in Settings → Timezone.

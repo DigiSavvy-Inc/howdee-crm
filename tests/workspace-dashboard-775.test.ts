@@ -100,13 +100,15 @@ describe('Dashboard key lists per mode', () => {
 
 	it('Sales = Email plus the documented additions (Pipeline split, Stalled deals, two cards)', () => {
 		const d = MODE_CONFIG.sales.dashboard;
-		const expectedTiles = [...BEFORE_TILES.filter((t) => t !== 'pipeline'), ...PIPELINE_SPLIT_TILES, 'stalled_deals'];
+		// #790 added the Weighted pipeline tile beside Open value.
+		const expectedTiles = [...BEFORE_TILES.filter((t) => t !== 'pipeline'), ...PIPELINE_SPLIT_TILES, 'stalled_deals', 'weighted_value'];
 		expect([...d.tiles].sort()).toEqual(expectedTiles.sort());
-		expect(d.tiles.slice(0, 4)).toEqual(['open_deals', 'open_value', 'won_month', 'stalled_deals']);
-		// #789 added six insight cards right after Deals needing attention.
+		expect(d.tiles.slice(0, 5)).toEqual(['open_deals', 'open_value', 'weighted_value', 'won_month', 'stalled_deals']);
+		// #789 added six insight cards right after Deals needing attention; #790 two more after them.
 		const insights = ['win_rate', 'stage_conversion', 'hot_not_on_board', 'replies_open_deals', 'new_deals', 'recently_closed'];
-		expect(dashboardSections(d.layout).sort()).toEqual([...BEFORE_SECTIONS, 'pipeline_stages', 'deals_attention', ...insights].sort());
-		expect(dashboardSections(d.layout).slice(0, 11)).toEqual(['pipeline_stages', 'deals_attention', ...insights, 'accounts', 'activity', 'going_cold']);
+		const forecast = ['closing_month', 'next_steps_due'];
+		expect(dashboardSections(d.layout).sort()).toEqual([...BEFORE_SECTIONS, 'pipeline_stages', 'deals_attention', ...insights, ...forecast].sort());
+		expect(dashboardSections(d.layout).slice(0, 13)).toEqual(['pipeline_stages', 'deals_attention', ...insights, ...forecast, 'accounts', 'activity', 'going_cold']);
 	});
 
 	it('no mode repeats a key, and every key is known', () => {

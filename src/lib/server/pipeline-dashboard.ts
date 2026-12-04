@@ -5,8 +5,10 @@
 // the Pipeline page's summary strip both read it, so they can never disagree. #782: the single
 // Pipeline tile of the other modes (`loadPipelineTile`) reads it too.
 
-import { daysSince, STALLED_DAYS } from '$lib/pipeline';
+import { daysSince, dealDatesFor, STALLED_DAYS, type DealDates } from '$lib/pipeline';
 import { parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
+import { localParts } from './businessdays';
+import { getTimezone } from './settings';
 
 export { STALLED_DAYS };
 /**
@@ -80,6 +82,10 @@ export type SalesDashboard = {
 	/** = `summary.stalled_count` (kept for the Stalled deals tile). */
 	stalled: number;
 	summary: PipelineSummary;
+	/** #790: Closing this month and Next steps due, and the dates they used. */
+	closing: ClosingThisMonth;
+	nextSteps: NextStepsDue;
+	dates: DealDates;
 };
 
 /** UTC 'YYYY-MM-DD HH:MM:SS', the format `entered_stage_at` is stored in. */
@@ -164,13 +170,200 @@ export async function stalledDealCount(db: D1Database, now: Date): Promise<numbe
 	return (await loadPipelineSummary(db, now)).stalled_count;
 }
 
-/** The Sales Dashboard data, or null in any other mode (nothing is read then). */
-export async function salesDashboardFor(db: D1Database, mode: WorkspaceMode | string | null | undefined, now: Date): Promise<SalesDashboard | null> {
+// ── #790: forecast and next steps (docs/pipeline.md → Forecast and next steps) ───────────────
+
+/** The DealDates of `now` in the IANA zone `tz` (Settings → Timezone). */
+export function dealDates(now: Date, tz: string): DealDates {
+	const p = localParts(now, tz);
+	return dealDatesFor(`${p.y}-${String(p.m).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`);
+}
+
+/** The DealDates of `now` in the app's display timezone (one settings read). */
+export async function loadDealDates(db: D1Database, now: Date): Promise<DealDates> {
+	return dealDates(now, await getTimezone(db));
+}
+
+/** "Closing this month" as SQL on the card alias: an open card whose expected close is on or
+ *  before the end of the current month, overdue dates from earlier months included (they are
+ *  still open, so still expected). The stage alias must be an open-stage check elsewhere. */
+export function closingThisMonthSql(cardAlias = 'pc', monthEndParam = '?'): string {
+	return `(${cardAlias}.expected_close_on IS NOT NULL AND ${cardAlias}.expected_close_on <= ${monthEndParam})`;
+}
+
+/** "No next step" as SQL on the card alias. */
+export function noNextStepSql(cardAlias = 'pc'): string {
+	return `(${cardAlias}.next_step IS NULL OR TRIM(${cardAlias}.next_step) = '')`;
+}
+
+/** Count, value and weighted value of a set of open deals; `weighted_excluded` = deals with no
+ *  weighted value (no value, or a stage with no probability). */
+export type DealTotals = { count: number; value: number; weighted: number; weighted_excluded: number };
+
+export type ClosingDeal = {
+	contact_id: number;
+	name: string | null;
+	email: string;
+	stage_name: string;
+	stage_color: string | null;
+	value: number | null;
+	weighted: number | null;
+	expected_close_on: string;
+	/** The close date is before today and the deal is still open: the card says "was due". */
+	was_due: boolean;
+};
+
+export type ClosingThisMonth = DealTotals & { overdue: number; deals: ClosingDeal[]; month_end: string };
+
+/** How many deals "Closing this month" lists. */
+export const CLOSING_LIMIT = 5;
+
+const ZERO_TOTALS: DealTotals = { count: 0, value: 0, weighted: 0, weighted_excluded: 0 };
+
+/**
+ * Open deals of active contacts expected to close by the end of the current month (display
+ * timezone): `closingThisMonthSql`, so a close date already past is still counted and listed
+ * (first, as it sorts earliest, with `was_due`). Count, value, weighted value, and up to `limit`
+ * deals by close date (then the larger value first).
+ */
+export async function closingThisMonth(db: D1Database, dates: DealDates, limit = CLOSING_LIMIT): Promise<ClosingThisMonth> {
+	const weighted = weightedValueSql('pc', 's');
+	const from = `FROM pipeline_cards pc
+		 JOIN pipeline_stages s ON s.id = pc.stage_id AND s.kind = 'open'
+		 JOIN contacts c ON c.id = pc.contact_id AND c.archived_at IS NULL
+		 WHERE ${closingThisMonthSql('pc', '?1')}`;
+	const [totals, rows] = await db.batch([
+		db
+			.prepare(
+				`SELECT COUNT(*) AS count, COALESCE(SUM(pc.value), 0) AS value,
+				        COALESCE(SUM(${weighted}), 0) AS weighted,
+				        COALESCE(SUM(${weighted} IS NULL), 0) AS weighted_excluded,
+				        COALESCE(SUM(pc.expected_close_on < ?2), 0) AS overdue
+				 ${from}`
+			)
+			.bind(dates.month_end, dates.today),
+		db
+			.prepare(
+				`SELECT c.id AS contact_id, c.name, c.email, s.name AS stage_name, s.color AS stage_color,
+				        pc.value, ${weighted} AS weighted, pc.expected_close_on
+				 ${from}
+				 ORDER BY pc.expected_close_on ASC, COALESCE(pc.value, -1) DESC, pc.id ASC
+				 LIMIT ?2`
+			)
+			.bind(dates.month_end, limit)
+	]);
+	const t = ((totals.results as (DealTotals & { overdue: number })[])[0] ?? { ...ZERO_TOTALS, overdue: 0 });
+	const deals = (rows.results as Omit<ClosingDeal, 'was_due'>[]).map((r) => ({ ...r, was_due: r.expected_close_on < dates.today }));
+	return { ...t, deals, month_end: dates.month_end };
+}
+
+export type NextStepRow = {
+	contact_id: number;
+	name: string | null;
+	email: string;
+	next_step: string;
+	next_step_due_on: string;
+	owner_user_id: number | null;
+	owner_login: string | null;
+	owner_name: string | null;
+};
+
+export type NextStepGroupKey = 'overdue' | 'today' | 'week';
+export type NextStepsDue = { groups: { key: NextStepGroupKey; count: number; rows: NextStepRow[] }[]; total: number; week_end: string };
+
+/** How many rows each "Next steps due" group lists. */
+export const NEXT_STEPS_LIMIT = 5;
+
+/**
+ * Open deals of active contacts with a next step due on or before the end of this week (display
+ * timezone, Monday to Sunday), grouped Overdue (before today), Today and This week (after today,
+ * up to Sunday). Earliest due first in each group; at most `limit` rows per group, with the full
+ * count. `mine` = only cards owned by that user.
+ */
+export async function nextStepsDue(
+	db: D1Database,
+	dates: DealDates,
+	opts: { mine?: number | null; limit?: number } = {}
+): Promise<NextStepsDue> {
+	const limit = opts.limit ?? NEXT_STEPS_LIMIT;
+	const mine = typeof opts.mine === 'number' ? opts.mine : null;
+	const rows = await db
+		.prepare(
+			`SELECT c.id AS contact_id, c.name, c.email, pc.next_step, pc.next_step_due_on, pc.owner_user_id,
+			        u.github_login AS owner_login, u.name AS owner_name
+			 FROM pipeline_cards pc
+			 JOIN pipeline_stages s ON s.id = pc.stage_id AND s.kind = 'open'
+			 JOIN contacts c ON c.id = pc.contact_id AND c.archived_at IS NULL
+			 LEFT JOIN users u ON u.id = pc.owner_user_id
+			 WHERE NOT ${noNextStepSql('pc')} AND pc.next_step_due_on IS NOT NULL AND pc.next_step_due_on <= ?
+			   ${mine != null ? 'AND pc.owner_user_id = ?' : ''}
+			 ORDER BY pc.next_step_due_on ASC, pc.id ASC`
+		)
+		.bind(...(mine != null ? [dates.week_end, mine] : [dates.week_end]))
+		.all<NextStepRow>();
+	const keyOf = (r: NextStepRow): NextStepGroupKey =>
+		r.next_step_due_on < dates.today ? 'overdue' : r.next_step_due_on === dates.today ? 'today' : 'week';
+	const groups = (['overdue', 'today', 'week'] as NextStepGroupKey[]).map((key) => {
+		const all = rows.results.filter((r) => keyOf(r) === key);
+		return { key, count: all.length, rows: all.slice(0, limit) };
+	});
+	return { groups, total: rows.results.length, week_end: dates.week_end };
+}
+
+export type ForecastBucketKey = 'this_month' | 'next_month' | 'later' | 'no_date';
+export const FORECAST_BUCKETS: { key: ForecastBucketKey; label: string }[] = [
+	{ key: 'this_month', label: 'This month' },
+	{ key: 'next_month', label: 'Next month' },
+	{ key: 'later', label: 'Later' },
+	{ key: 'no_date', label: 'No date' }
+];
+export type Forecast = Record<ForecastBucketKey, DealTotals>;
+
+/**
+ * Every open deal of an active contact in exactly one bucket by its expected close date (display
+ * timezone): This month = on or before the end of this month (an overdue date included, the
+ * "Closing this month" set), Next month, Later, No date. So the four counts and values add up to
+ * `loadPipelineSummary`'s open deals and open value, and the weighted values to its weighted value.
+ */
+export async function pipelineForecast(db: D1Database, dates: DealDates): Promise<Forecast> {
+	const weighted = weightedValueSql('pc', 's');
+	const rows = await db
+		.prepare(
+			`SELECT CASE WHEN pc.expected_close_on IS NULL THEN 'no_date'
+			             WHEN ${closingThisMonthSql('pc', '?1')} THEN 'this_month'
+			             WHEN pc.expected_close_on <= ?2 THEN 'next_month'
+			             ELSE 'later' END AS bucket,
+			        COUNT(*) AS count, COALESCE(SUM(pc.value), 0) AS value,
+			        COALESCE(SUM(${weighted}), 0) AS weighted,
+			        COALESCE(SUM(${weighted} IS NULL), 0) AS weighted_excluded
+			 FROM pipeline_cards pc
+			 JOIN pipeline_stages s ON s.id = pc.stage_id AND s.kind = 'open'
+			 JOIN contacts c ON c.id = pc.contact_id AND c.archived_at IS NULL
+			 GROUP BY bucket`
+		)
+		.bind(dates.month_end, dates.next_month_end)
+		.all<DealTotals & { bucket: ForecastBucketKey }>();
+	const out = {} as Forecast;
+	for (const b of FORECAST_BUCKETS) out[b.key] = { ...ZERO_TOTALS };
+	for (const { bucket, ...t } of rows.results) out[bucket] = t;
+	return out;
+}
+
+/** The Sales Dashboard data, or null in any other mode (nothing is read then). #790: `mine` =
+ *  the "Mine only" toggle of Next steps due (a user id, else everyone's). */
+export async function salesDashboardFor(
+	db: D1Database,
+	mode: WorkspaceMode | string | null | undefined,
+	now: Date,
+	opts: { mine?: number | null } = {}
+): Promise<SalesDashboard | null> {
 	if (parseWorkspaceMode(mode) !== 'sales') return null;
-	const [stages, attention, summary] = await Promise.all([
+	const dates = await loadDealDates(db, now);
+	const [stages, attention, summary, closing, nextSteps] = await Promise.all([
 		pipelineStageSummary(db),
 		dealsNeedingAttention(db, now),
-		loadPipelineSummary(db, now)
+		loadPipelineSummary(db, now),
+		closingThisMonth(db, dates),
+		nextStepsDue(db, dates, { mine: opts.mine })
 	]);
-	return { stages, attention, stalled: summary.stalled_count, summary };
+	return { stages, attention, stalled: summary.stalled_count, summary, closing, nextSteps, dates };
 }

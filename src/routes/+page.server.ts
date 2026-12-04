@@ -68,8 +68,13 @@ export const load: PageServerLoad = async (event) => {
 	// #775: Pipeline by stage, Deals needing attention, Stalled deals — read in Sales mode only.
 	// #789: the six insight cards (Win rate … Recently won and lost), Sales mode only, read
 	// together with the Sales cards; nothing is read for them in Email or CRM mode.
+	// #790: Next steps due's "Mine only" toggle (`?steps=mine`, signed-in user only).
+	const me = event.locals?.user?.id ?? null;
+	const stepsMine = event.url.searchParams.get('steps') === 'mine' && me != null;
 	const [sales, insights] =
-		mode === 'sales' ? await Promise.all([salesDashboardFor(db, mode, now), loadPipelineInsights(db, now, threads)]) : [null, null];
+		mode === 'sales'
+			? await Promise.all([salesDashboardFor(db, mode, now, { mine: stepsMine ? me : null }), loadPipelineInsights(db, now, threads)])
+			: [null, null];
 
 	// Automation health (#26). The heartbeat crons every minute (#92); a tick older than ~10
 	// intervals (or never, with active automations) means the heartbeat is down. Overdue =
@@ -109,6 +114,8 @@ export const load: PageServerLoad = async (event) => {
 		mode,
 		sales,
 		insights,
+		stepsMine,
+		me,
 		tiles,
 		pipeline,
 		activity,
