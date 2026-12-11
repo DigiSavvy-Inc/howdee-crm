@@ -16,11 +16,13 @@ export const MCP_RATE_PER_MINUTE = 60;
 
 /** #596: the server describes itself with Settings → Branding's app name. */
 export const mcpInstructions = (appName: string) =>
-	`${appName} (contacts, lists, campaigns, automations). Writes are drafts only — ` +
-	'nothing here sends, schedules, activates an automation or enrolls a contact; a human does that in the app ' +
-	'(open the returned compose_url / editor_url). The key decides the tools: read keys read, draft keys only ' +
-	'draft (no CRM reads), read_write keys both. To build an automation: get_automation_spec_format, ' +
-	'list_groups (for list ids, read keys), then build_automation with a spec.';
+	`${appName} (contacts, lists, campaigns, automations). Writes are drafts — nothing here sends now, ` +
+	'activates an automation or enrolls a contact; a human does that in the app (open the returned compose_url / ' +
+	'editor_url). The one exception: a campaigns:schedule key gets schedule_campaign, which schedules a checked ' +
+	'draft at least 15 minutes ahead (real email to real people at that time), and unschedule_campaign. The key ' +
+	'decides the tools: read keys read, draft keys only draft (no CRM reads), read_write keys both but never ' +
+	'schedule. To build an automation: get_automation_spec_format, list_groups (for list ids, read keys), then ' +
+	'build_automation with a spec.';
 
 // ---- rate limit (sliding minute per key, per isolate — like site tracking, approximate) ----
 
@@ -65,8 +67,21 @@ function toolList(key: ApiKeyRow) {
 		name: t.name,
 		description: t.description,
 		inputSchema: t.inputSchema,
-		annotations: { readOnlyHint: t.group === 'read', destructiveHint: t.name === 'delete_automation_step', openWorldHint: false }
+		annotations: toolAnnotations(t)
 	}));
+}
+
+/** #802: schedule_campaign queues real email to real people — destructive and open-world. */
+export function toolAnnotations(t: McpToolDef) {
+	const sends = t.name === 'schedule_campaign';
+	return { readOnlyHint: t.group === 'read', destructiveHint: sends || t.name === 'delete_automation_step', openWorldHint: sends };
+}
+
+/** The keys that may call `tool`, in words (#802: never "or read_write" for the scheduling tools). */
+export function neededKeys(tool: Pick<McpToolDef, 'group' | 'alsoFor'>): string {
+	const scopes = tool.group === 'campaigns:schedule' ? ['campaigns:schedule'] : [tool.group, ...(tool.alsoFor ?? []), 'read_write'];
+	const list = [...new Set(scopes)];
+	return list.length === 1 ? `a ${list[0]} key` : `a ${list.slice(0, -1).join(', ')} or ${list[list.length - 1]} key`;
 }
 
 function unknownArgs(tool: McpToolDef, args: Record<string, unknown>): string[] {
@@ -80,7 +95,7 @@ async function callTool(event: RequestEvent, key: ApiKeyRow, params: Record<stri
 	if (!tool) return { error: { code: -32602, message: `Unknown tool: ${name || '(none)'}` } };
 	if (!toolAllowed(key.scope, tool)) {
 		return {
-			result: textResult(`This key's scope (${key.scope}) does not allow ${name}. It needs a ${tool.group} or read_write key.`, true)
+			result: textResult(`This key's scope (${key.scope}) does not allow ${name}. It needs ${neededKeys(tool)}.`, true)
 		};
 	}
 	if (!takeMcpCall(key.id)) {

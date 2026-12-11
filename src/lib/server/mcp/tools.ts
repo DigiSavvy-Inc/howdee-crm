@@ -4,8 +4,10 @@
 //  - every write calls the /api/v1 draft handler itself (#238/#252 campaigns, #347
 //    automations) in-process, with the caller's own Authorization header — so the handler's
 //    scope check, validation, draft-only rule and usage counter apply unchanged.
-// There is no send, schedule, activate or enroll tool, and nothing here may import one:
-// tests/mcp.test.ts walks this module's import graph.
+// There is no send, activate or enroll tool, and nothing here may import one:
+// tests/mcp.test.ts walks this module's import graph. #802: schedule_campaign and
+// unschedule_campaign call the /api/v1 schedule handlers and are offered to a
+// campaigns:schedule key only (not even to read_write).
 
 import type { RequestEvent } from '@sveltejs/kit';
 import type { ApiScope } from '$lib/server/api-keys';
@@ -29,6 +31,8 @@ import { ToolInputError, type ReadTool, type Tool, type ToolContext } from '$lib
 
 import { POST as campaignsPOST } from '../../../routes/api/v1/campaigns/+server';
 import { PATCH as campaignPATCH } from '../../../routes/api/v1/campaigns/[id]/+server';
+import { POST as campaignSchedulePOST } from '../../../routes/api/v1/campaigns/[id]/schedule/+server';
+import { POST as campaignUnschedulePOST } from '../../../routes/api/v1/campaigns/[id]/unschedule/+server';
 import { POST as automationsPOST } from '../../../routes/api/v1/automations/+server';
 import { PATCH as automationPATCH } from '../../../routes/api/v1/automations/[id]/+server';
 import { PUT as specPUT } from '../../../routes/api/v1/automations/[id]/spec/+server';
@@ -40,14 +44,17 @@ import { POST as duplicatePOST } from '../../../routes/api/v1/automations/[id]/d
 /**
  * Which keys get a tool: `read` = read and read_write keys; a draft group = that draft scope or
  * read_write. A draft key gets only its own group (#538: like /api/v1, no reads), plus a tool
- * whose `alsoFor` names its scope (reference material that returns no CRM data).
+ * whose `alsoFor` names its scope (reference material that returns no CRM data, or #802 the
+ * campaign drafts and checks a campaigns:schedule key may use). The `campaigns:schedule` group
+ * is that scope alone: read_write doesn't get it.
  */
-export type ToolGroup = 'read' | 'campaigns:draft' | 'automations:draft';
+export type ToolGroup = 'read' | 'campaigns:draft' | 'automations:draft' | 'campaigns:schedule';
 
 export type McpToolDef = {
 	name: string;
 	group: ToolGroup;
-	/** Extra draft scopes that may use this tool — only for tools that return no CRM data. */
+	/** Extra draft scopes that may use this tool — tools that return no CRM data, or (#802) what
+	 *  the Data API also lets a campaigns:schedule key do. */
 	alsoFor?: ApiScope[];
 	description: string;
 	inputSchema: Record<string, unknown>;
@@ -67,6 +74,7 @@ export class McpToolError extends Error {
 }
 
 export function scopeAllows(scope: ApiScope, group: ToolGroup): boolean {
+	if (group === 'campaigns:schedule') return scope === 'campaigns:schedule';
 	if (scope === 'read_write') return true;
 	if (group === 'read') return scope === 'read';
 	return scope === group;
@@ -270,6 +278,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	{
 		name: 'run_campaign_checks',
 		group: 'read',
+		alsoFor: ['campaigns:schedule'],
 		description:
 			'The pre-send checks for a stored campaign (links, images, content, merge tags, audience): each check is block / warn / pass, with the Settings → General → Pre-send checks policy applied. Read-only; it never sends, schedules or releases a hold. The live link check (≤ 60 links) runs unless check_links is false.',
 		inputSchema: obj({ campaign_id: ID('Campaign'), check_links: { type: 'boolean' } }, ['campaign_id']),
@@ -422,6 +431,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	{
 		name: 'create_campaign_draft',
 		group: 'campaigns:draft',
+		alsoFor: ['campaigns:schedule'],
 		description:
 			'Create a Compose DRAFT from a subject and a markdown body (merge tags like {{first_name}} work). Never sends or schedules; no recipients. Returns the id and compose_url — a human reviews and sends it in the app.',
 		inputSchema: obj({ subject: { type: 'string' }, body: { type: 'string', description: 'Markdown.' } }, ['subject', 'body']),
@@ -430,8 +440,9 @@ export const MCP_TOOLS: McpToolDef[] = [
 	{
 		name: 'update_campaign_draft',
 		group: 'campaigns:draft',
+		alsoFor: ['campaigns:schedule'],
 		description:
-			'Edit a DRAFT campaign (key-present: a given field is written, null clears). Anything that is not a draft is refused. Never sends or schedules.',
+			'Edit a DRAFT campaign (key-present: a given field is written, null clears). Anything that is not a draft is refused (a scheduled one: unschedule_campaign first, if your key may). Never sends or schedules.',
 		inputSchema: obj(
 			{
 				campaign_id: ID('Campaign'),
@@ -449,6 +460,30 @@ export const MCP_TOOLS: McpToolDef[] = [
 			const id = intArg(call.args, 'campaign_id');
 			const body = pick(call.args, ['subject', 'preheader', 'body', 'list_id', 'template_id', 'from_email', 'resend_delay']);
 			return callApi(call, campaignPATCH, 'PATCH', `/api/v1/campaigns/${id}`, { id: String(id) }, body);
+		}
+	},
+
+	// -- scheduling (#802: campaigns:schedule keys only) --
+	{
+		name: 'schedule_campaign',
+		group: 'campaigns:schedule',
+		description:
+			'Schedule a DRAFT campaign to go out at scheduled_at (ISO 8601 with an upper-case T and Z or an offset like +01:00), at least 15 minutes and at most 90 days from now. Runs the same validation and pre-send checks as the app, and needs sending set up: any problem is refused with the list, and nothing changes; there is no override. Real email goes to real people at that time. There is no send-now. If the answer has held: true, the campaign is under a deliverability hold and will not go out until an admin releases it (see notice). Run run_campaign_checks first.',
+		inputSchema: obj({ campaign_id: ID('Campaign'), scheduled_at: { type: 'string', description: 'e.g. 2030-05-01T09:00:00Z' } }, ['campaign_id', 'scheduled_at']),
+		run: (call) => {
+			const id = intArg(call.args, 'campaign_id');
+			return callApi(call, campaignSchedulePOST, 'POST', `/api/v1/campaigns/${id}/schedule`, { id: String(id) }, pick(call.args, ['scheduled_at']));
+		}
+	},
+	{
+		name: 'unschedule_campaign',
+		group: 'campaigns:schedule',
+		description:
+			'Take a SCHEDULED campaign back to a draft (its time is kept as the intended time), so it can be edited with update_campaign_draft and scheduled again. Refused once it is sending or sent.',
+		inputSchema: obj({ campaign_id: ID('Campaign') }, ['campaign_id']),
+		run: (call) => {
+			const id = intArg(call.args, 'campaign_id');
+			return callApi(call, campaignUnschedulePOST, 'POST', `/api/v1/campaigns/${id}/unschedule`, { id: String(id) }, {});
 		}
 	},
 

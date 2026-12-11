@@ -565,6 +565,13 @@ export async function tick(
 	return summary;
 }
 
+/** #802: run one of the engine's `AND status = 'active'` writes. False when it changed no row:
+ *  a cancel (or another writer) ended the pass first, so the caller writes no event, bumps no
+ *  counter and reports 'lost'. */
+async function changedRow(stmt: D1PreparedStatement): Promise<boolean> {
+	return !!(await stmt.run()).meta?.changes;
+}
+
 async function processEnrollment(
 	db: D1Database,
 	cfg: EngineConfig,
@@ -584,10 +591,10 @@ async function processEnrollment(
 	//    'lost' every tick forever — close it out instead. Shouldn't happen for active
 	//    enrollments, but a pre-#74 backfill miss or direct DB edit could produce one.
 	if (e.current_step_id === null) {
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=?`)
-			.bind(e.id)
-			.run();
+		const closed = await changedRow(
+			db.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`).bind(e.id)
+		);
+		if (!closed) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, null, 'completed');
 		return { outcome: 'completed', sent: false };
 	}
@@ -612,10 +619,10 @@ async function processEnrollment(
 	if (!step) {
 		// The step was deleted out from under the pointer (builder re-points on delete,
 		// but defend anyway) → nothing left to do here.
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=?`)
-			.bind(e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.bind(e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, null, 'completed');
 		return { outcome: 'completed', sent: false };
 	}
@@ -629,18 +636,18 @@ async function processEnrollment(
 	// tags, conditions, waits, actions and End only; an email step ends the pass (step 4').
 	const unsubscribedRun = !!contact && contact.subscribed !== 1 && e.trigger_type === SUBSCRIPTION_KIND;
 	if (!contact || (contact.subscribed !== 1 && !unsubscribedRun)) {
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='cancelled', next_run_at=NULL, ended_at=datetime('now') WHERE id=?`)
-			.bind(e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET status='cancelled', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.bind(e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'cancelled', contact ? 'unsubscribed' : 'contact deleted');
 		return { outcome: 'cancelled', sent: false };
 	}
 	if (contact.archived_at) {
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='cancelled', next_run_at=NULL, ended_at=datetime('now'), last_error='archived' WHERE id=?`)
-			.bind(e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET status='cancelled', next_run_at=NULL, ended_at=datetime('now'), last_error='archived' WHERE id=? AND status = 'active'`)
+			.bind(e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'cancelled', 'archived');
 		return { outcome: 'cancelled', sent: false };
 	}
@@ -651,12 +658,10 @@ async function processEnrollment(
 	if (rules.length && e.enrolled_at) {
 		const kind = await goalHit(db, rules, { contact_id: contact.id, enrolled_at: e.enrolled_at });
 		if (kind) {
-			await db
-				.prepare(
-					`UPDATE automation_enrollments SET status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=?`
-				)
-				.bind(`goal:${kind}`, e.id)
-				.run();
+			const write = db
+				.prepare(`UPDATE automation_enrollments SET status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.bind(`goal:${kind}`, e.id);
+			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 			await logEvent(db, e, step.id, 'exit', `goal:${kind}`);
 			return { outcome: 'completed', sent: false, goal: true };
 		}
@@ -666,19 +671,19 @@ async function processEnrollment(
 	//     contact — no send, no advance, attempts untouched. Saving the step releases them at
 	//     once (automation-write.ts); this re-check is only the backstop.
 	if (step.ready === 0) {
-		await db
-			.prepare(`UPDATE automation_enrollments SET next_run_at = datetime('now', ?), last_error = ? WHERE id = ?`)
-			.bind(`+${HOLD_RECHECK_SECONDS} seconds`, STEP_NOT_FINISHED, e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET next_run_at = datetime('now', ?), last_error = ? WHERE id = ? AND status = 'active'`)
+			.bind(`+${HOLD_RECHECK_SECONDS} seconds`, STEP_NOT_FINISHED, e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		return { outcome: 'held', sent: false };
 	}
 
 	// 3a'. End step: the flow terminates here by design — complete the enrollment.
 	if (step.type === 'end') {
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, last_step_at=datetime('now'), ended_at=datetime('now') WHERE id=?`)
-			.bind(e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, last_step_at=datetime('now'), ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.bind(e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'completed');
 		return { outcome: 'completed', sent: false };
 	}
@@ -725,6 +730,7 @@ async function processEnrollment(
 		// advancing. Any skip (deleted target, jump limit) records why and advances normally.
 		if (step.action_kind === 'goto_step') {
 			const jump = await runGotoStep(db, step, e, jumpGuard);
+			if (jump.lost) return { outcome: 'lost', sent: false };
 			await recordDecision(db, step.id, e, jump.label);
 			if (jump.target) return { outcome: 'advanced', sent: false, action: 'jumped' };
 			return { outcome: await advance(db, e, step), sent: false, action: 'skipped' };
@@ -759,10 +765,10 @@ async function processEnrollment(
 
 	// 4'. #444: never email an unsubscribed contact — the pass ends here instead.
 	if (unsubscribedRun) {
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, last_step_at=datetime('now'), ended_at=datetime('now') WHERE id=?`)
-			.bind(e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, last_step_at=datetime('now'), ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.bind(e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'completed', SKIPPED_EMAIL_UNSUBSCRIBED);
 		return { outcome: 'completed', sent: false };
 	}
@@ -815,17 +821,17 @@ async function processEnrollment(
 		if (since === null || e.last_error !== setupHold) await logEvent(db, e, step.id, 'held', setupHold);
 		if (since !== null && since.hours >= SETUP_HOLD_MAX_HOURS) {
 			const errMsg = setupHold === FINISH_SETUP_SENDING ? SETUP_HOLD_FAILED_SENDING : SETUP_HOLD_FAILED_FROM;
-			await db
-				.prepare(`UPDATE automation_enrollments SET status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=?`)
-				.bind(errMsg, e.id)
-				.run();
+			const write = db
+				.prepare(`UPDATE automation_enrollments SET status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.bind(errMsg, e.id);
+			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 			await logEvent(db, e, step.id, 'failed', errMsg);
 			return { outcome: 'failed', sent: false };
 		}
-		await db
-			.prepare(`UPDATE automation_enrollments SET next_run_at = datetime('now', ?), last_error = ? WHERE id = ?`)
-			.bind(`+${HOLD_RECHECK_SECONDS} seconds`, setupHold, e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET next_run_at = datetime('now', ?), last_error = ? WHERE id = ? AND status = 'active'`)
+			.bind(`+${HOLD_RECHECK_SECONDS} seconds`, setupHold, e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		return { outcome: 'held', sent: false };
 	}
 	const sendStep = from === step.from_email ? step : { ...step, from_email: from };
@@ -847,7 +853,8 @@ async function processEnrollment(
 		const hold = await frequencyHold(db, contact.id, ctx.cap);
 		if (hold) {
 			if (!(e.last_error ?? '').startsWith(FREQUENCY_CAP_PREFIX)) await logEvent(db, e, step.id, 'held', hold.reason);
-			await db.prepare('UPDATE automation_enrollments SET next_run_at = ?, last_error = ? WHERE id = ?').bind(hold.until, hold.reason, e.id).run();
+			const write = db.prepare(`UPDATE automation_enrollments SET next_run_at = ?, last_error = ? WHERE id = ? AND status = 'active'`).bind(hold.until, hold.reason, e.id);
+			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 			return { outcome: 'held', sent: false };
 		}
 	}
@@ -907,10 +914,10 @@ async function processEnrollment(
 	const code = res.results[0]?.ErrorCode ?? -1;
 	if (HARD_ERROR_CODES.has(code) || res.results[0]?.Permanent === true) {
 		const errMsg = (res.results[0]?.Message ?? `Postmark error ${code}`).slice(0, 300);
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=?`)
-			.bind(errMsg, e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.bind(errMsg, e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'failed', errMsg);
 		return { outcome: 'failed', sent: false };
 	}
@@ -930,29 +937,29 @@ async function failTransient(db: D1Database, e: DueRow, errMsg?: string): Promis
 	const truncMsg = errMsg !== undefined ? errMsg.slice(0, 300) : undefined;
 	if (attempts >= MAX_ATTEMPTS) {
 		if (truncMsg !== undefined) {
-			await db
-				.prepare(`UPDATE automation_enrollments SET status='failed', attempts=?, next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=?`)
-				.bind(attempts, truncMsg, e.id)
-				.run();
+			const write = db
+				.prepare(`UPDATE automation_enrollments SET status='failed', attempts=?, next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.bind(attempts, truncMsg, e.id);
+			if (!(await changedRow(write))) return 'lost';
 		} else {
-			await db
-				.prepare(`UPDATE automation_enrollments SET status='failed', attempts=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=?`)
-				.bind(attempts, e.id)
-				.run();
+			const write = db
+				.prepare(`UPDATE automation_enrollments SET status='failed', attempts=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.bind(attempts, e.id);
+			if (!(await changedRow(write))) return 'lost';
 		}
 		await logEvent(db, e, e.current_step_id, 'failed', truncMsg ?? 'attempts exhausted');
 		return 'failed';
 	}
 	if (truncMsg !== undefined) {
-		await db
-			.prepare(`UPDATE automation_enrollments SET attempts=?, next_run_at=datetime('now', ?), last_error=? WHERE id=?`)
-			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, truncMsg, e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET attempts=?, next_run_at=datetime('now', ?), last_error=? WHERE id=? AND status = 'active'`)
+			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, truncMsg, e.id);
+		if (!(await changedRow(write))) return 'lost';
 	} else {
-		await db
-			.prepare(`UPDATE automation_enrollments SET attempts=?, next_run_at=datetime('now', ?) WHERE id=?`)
-			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, e.id)
-			.run();
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET attempts=?, next_run_at=datetime('now', ?) WHERE id=? AND status = 'active'`)
+			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, e.id);
+		if (!(await changedRow(write))) return 'lost';
 	}
 	return 'retried';
 }
@@ -961,31 +968,35 @@ async function failTransient(db: D1Database, e: DueRow, errMsg?: string): Promis
  *  #119: a `weekday_only` step computes its due instant in JS (now + delay, shifted off
  *  a weekend) and binds it as a literal timestamp instead of the SQL modifier.
  *  The timezone is read only when that flag is set. */
-async function goToStep(db: D1Database, e: DueRow, step: StepRow): Promise<void> {
+async function goToStep(db: D1Database, e: DueRow, step: StepRow): Promise<boolean> {
 	// #397: moving the pointer ends any wait in progress and appends `reached` to the timeline.
+	// #802: only while the pass is still active — a cancel that landed mid-step sticks (false).
 	const dueLiteral = await weekdayDueUtc(db, step.delay_before_seconds ?? 0, step.weekday_only);
+	let res: D1Result;
 	if (dueLiteral) {
-		await db
+		res = await db
 			.prepare(
 				`UPDATE automation_enrollments
 				 SET current_step_id=?, next_run_at=?,
 				     last_step_at=datetime('now'), attempts=0, wait_started_at=NULL
-				 WHERE id=?`
+				 WHERE id=? AND status = 'active'`
 			)
 			.bind(step.id, dueLiteral, e.id)
 			.run();
 	} else {
-		await db
+		res = await db
 			.prepare(
 				`UPDATE automation_enrollments
 				 SET current_step_id=?, next_run_at=datetime('now', ?),
 				     last_step_at=datetime('now'), attempts=0, wait_started_at=NULL
-				 WHERE id=?`
+				 WHERE id=? AND status = 'active'`
 			)
 			.bind(step.id, `+${Math.max(0, step.delay_before_seconds ?? 0)} seconds`, e.id)
 			.run();
 	}
+	if (!res.meta?.changes) return false;
 	await logEvent(db, e, step.id, 'reached');
+	return true;
 }
 
 /** Route into a branch / wait lane (#75, #397): its first step, or — an empty lane — straight
@@ -998,10 +1009,7 @@ async function enterLane(db: D1Database, e: DueRow, step: StepRow, label: 'yes' 
 		)
 		.bind(step.id, label)
 		.first<StepRow>();
-	if (child) {
-		await goToStep(db, e, child);
-		return 'advanced';
-	}
+	if (child) return (await goToStep(db, e, child)) ? 'advanced' : 'lost';
 	return advance(db, e, step);
 }
 
@@ -1038,8 +1046,8 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		await db.prepare('UPDATE automation_enrollments SET wait_started_at = ? WHERE id = ?').bind(started, e.id).run();
 	}
 	const park = async (until: Date) => {
-		await db.prepare('UPDATE automation_enrollments SET next_run_at = ? WHERE id = ?').bind(sqliteUtc(until), e.id).run();
-		return { outcome: 'waiting' as Outcome, sent: false };
+		const write = db.prepare(`UPDATE automation_enrollments SET next_run_at = ? WHERE id = ? AND status = 'active'`).bind(sqliteUtc(until), e.id);
+		return { outcome: ((await changedRow(write)) ? 'waiting' : 'lost') as Outcome, sent: false };
 	};
 
 	if (w.mode === 'delay') {
@@ -1133,12 +1141,10 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		if (!target || (arrived && now.getTime() >= target.getTime())) {
 			const why = target ? 'date already passed' : 'date missing or unreadable';
 			if (w.if_passed === 'exit') {
-				await db
-					.prepare(
-						`UPDATE automation_enrollments SET status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=?`
-					)
-					.bind(FIELD_DATE_EXIT_REASON, e.id)
-					.run();
+				const write = db
+					.prepare(`UPDATE automation_enrollments SET status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+					.bind(FIELD_DATE_EXIT_REASON, e.id);
+				if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 				await logEvent(db, e, step.id, 'exit', `${why} — ended`);
 				return { outcome: 'completed', sent: false };
 			}
@@ -1173,21 +1179,22 @@ async function advance(db: D1Database, e: DueRow, fromStep: StepRow): Promise<Ou
 
 	if (!next) {
 		// Done. The pointer keeps the last executed step's id; status carries the state.
-		await db
+		// #802: only while still active — a pass cancelled mid-step stays cancelled ('lost').
+		const done = await db
 			.prepare(
 				`UPDATE automation_enrollments
 				 SET status='completed', next_run_at=NULL,
 				     last_step_at=datetime('now'), ended_at=datetime('now'), attempts=0
-				 WHERE id=?`
+				 WHERE id=? AND status = 'active'`
 			)
 			.bind(e.id)
 			.run();
+		if (!done.meta?.changes) return 'lost';
 		await logEvent(db, e, fromStep.id, 'completed');
 		return 'completed';
 	}
 
-	await goToStep(db, e, next);
-	return 'advanced';
+	return (await goToStep(db, e, next)) ? 'advanced' : 'lost';
 }
 
 /**
@@ -1368,7 +1375,7 @@ async function runGotoStep(
 	step: StepRow,
 	e: DueRow,
 	jumpGuard: Map<number, number>
-): Promise<{ label: string; target: StepRow | null }> {
+): Promise<{ label: string; target: StepRow | null; lost?: true }> {
 	const target = step.target_step_id
 		? await db
 				.prepare(`SELECT ${STEP_COLS} FROM automation_steps WHERE id = ? AND automation_id = ?`)
@@ -1385,8 +1392,9 @@ async function runGotoStep(
 
 	// Count the jump first (#395: the target's already-sent guard is keyed on jump_count, so a
 	// crash between the two writes can only cost a duplicate jump, never a skipped send).
-	await db.prepare('UPDATE automation_enrollments SET jump_count = jump_count + 1 WHERE id = ?').bind(e.id).run();
-	await goToStep(db, e, target);
+	// #802: both writes only while the pass is active; a cancel that won → lost (no jump logged).
+	const bump = db.prepare(`UPDATE automation_enrollments SET jump_count = jump_count + 1 WHERE id = ? AND status = 'active'`).bind(e.id);
+	if (!(await changedRow(bump)) || !(await goToStep(db, e, target))) return { label: '', target: null, lost: true };
 	jumpGuard.set(e.id, tickJumps + 1);
 
 	const all = await db

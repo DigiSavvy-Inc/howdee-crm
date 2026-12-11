@@ -7,6 +7,7 @@ import { compileSegment, parseRules } from './segment-query';
 import { classifyProxyOpen } from './engagement';
 import { containsSql } from './sql-match';
 import { stepShortTitle } from '$lib/automation-action-labels';
+import { auditStatement, type ApiAuditCtx } from './api-audit';
 import {
 	FREQUENCY_CAP_OFF,
 	FREQUENCY_CAP_PREFIX,
@@ -42,6 +43,52 @@ export async function logEvent(
 	} catch {
 		/* best-effort */
 	}
+}
+
+export type CancelEnrollmentResult =
+	| { ok: true; contact_id: number }
+	| { ok: false; reason: 'not_found' | 'not_active'; status: string | null };
+
+/**
+ * #802: end one ACTIVE pass of `automationId` — the enrollment inspector's Cancel and
+ * POST /api/v1/automations/:id/enrollments/:enrollmentId/cancel share it. One conditional UPDATE
+ * (a tick that finishes the pass first leaves nothing to cancel; the engine's own writes after
+ * its claim are guarded on `status = 'active'`, so a cancel that lands mid-step sticks); a pass
+ * of another automation is `not_found`. With `audit` (the API), the audit row is written in the
+ * same batch as the UPDATE and only when it changed the row.
+ */
+export async function cancelEnrollment(
+	db: D1Database,
+	automationId: number,
+	enrollmentId: number,
+	opts: { audit?: ApiAuditCtx } = {}
+): Promise<CancelEnrollmentResult> {
+	const cur = await db
+		.prepare('SELECT status, contact_id FROM automation_enrollments WHERE id = ? AND automation_id = ?')
+		.bind(enrollmentId, automationId)
+		.first<{ status: string; contact_id: number }>();
+	if (!cur) return { ok: false, reason: 'not_found', status: null };
+	if (cur.status !== 'active') return { ok: false, reason: 'not_active', status: cur.status };
+	const update = db
+		.prepare(
+			`UPDATE automation_enrollments SET status = 'cancelled', next_run_at = NULL, ended_at = datetime('now')
+			 WHERE id = ? AND automation_id = ? AND status = 'active'`
+		)
+		.bind(enrollmentId, automationId);
+	const results = await db.batch(
+		opts.audit
+			? [
+					update,
+					auditStatement(db, opts.audit, 'enrollment.cancel', { type: 'enrollment', id: enrollmentId }, {
+						automation_id: automationId,
+						contact_id: cur.contact_id
+					})
+				]
+			: [update]
+	);
+	if (results[0].meta?.changes) return { ok: true, contact_id: cur.contact_id };
+	const now = await db.prepare('SELECT status FROM automation_enrollments WHERE id = ?').bind(enrollmentId).first<{ status: string }>();
+	return now ? { ok: false, reason: 'not_active', status: now.status } : { ok: false, reason: 'not_found', status: null };
 }
 
 /** `enrolled` events for passes just created (their current step = the entry step). */

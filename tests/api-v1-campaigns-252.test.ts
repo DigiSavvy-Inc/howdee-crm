@@ -16,7 +16,7 @@ import { generateApiKey, type ApiScope } from '../src/lib/server/api-keys';
 import { GET as listGET, POST } from '../src/routes/api/v1/campaigns/+server';
 import { GET as oneGET, PATCH, DELETE } from '../src/routes/api/v1/campaigns/[id]/+server';
 import { GET as discovery } from '../src/routes/api/v1/+server';
-import { updateDraft } from '../src/lib/server/campaign-drafts';
+import { updateDraft, NOT_A_DRAFT } from '../src/lib/server/campaign-drafts';
 import { processScheduledCampaigns } from '../src/lib/server/scheduled';
 
 const db = (env as any).DB as D1Database;
@@ -211,7 +211,7 @@ describe('PATCH /api/v1/campaigns/:id', () => {
 			const id = await insertCampaign(`c ${status}`, status);
 			const res = await patch(id, t, { subject: 'hijack' });
 			expect(res.status).toBe(409);
-			expect((await jsonOf(res)).error).toBe('Only drafts can be edited via the API.');
+			expect((await jsonOf(res)).error).toBe(NOT_A_DRAFT);
 			expect((await db.prepare('SELECT subject FROM campaigns WHERE id = ?').bind(id).first<any>()).subject).toBe(`c ${status}`);
 		}
 		expect((await patch(999999, t, { subject: 'x' })).status).toBe(404);
@@ -235,7 +235,7 @@ describe('PATCH /api/v1/campaigns/:id', () => {
 				};
 			}
 		} as unknown as D1Database;
-		expect(await updateDraft(racing, id, { subject: 'late edit' })).toEqual({ ok: false, status: 409, error: 'Only drafts can be edited via the API.' });
+		expect(await updateDraft(racing, id, { subject: 'late edit' })).toEqual({ ok: false, status: 409, error: NOT_A_DRAFT });
 		expect((await db.prepare('SELECT subject, status FROM campaigns WHERE id = ?').bind(id).first<any>())).toEqual({ subject: 'Agent draft', status: 'scheduled' });
 	});
 
@@ -345,17 +345,45 @@ function moduleGraph(entries: string[]): Set<string> {
 }
 
 describe('structural: campaign API cannot send or schedule', () => {
+	// Code that sends right now (or fires scheduled sends): no campaign API handler may reach it.
+	const SENDS = ['send.ts', 'postmark.ts', 'scheduled.ts', 'resend.ts', 'best-time.ts', 'mail/index.ts', 'mail/postmark.ts', 'mail/resend.ts'].map(
+		(f) => `../src/lib/server/${f}`
+	);
+	// #802: the scheduling helper — only the schedule handler may reach it.
+	const SCHEDULING = ['../src/lib/server/campaign-schedule.ts', '../src/lib/server/campaign-schedule-api.ts'];
+
 	it('module graph of the handlers excludes send/postmark/scheduled/resend', () => {
 		const graph = moduleGraph([
 			'../src/routes/api/v1/campaigns/+server.ts',
 			'../src/routes/api/v1/campaigns/[id]/+server.ts',
-			'../src/routes/api/v1/campaigns/[id]/checks/+server.ts'
+			'../src/routes/api/v1/campaigns/[id]/checks/+server.ts',
+			'../src/routes/api/v1/campaigns/[id]/unschedule/+server.ts'
 		]);
 		expect(graph.has('../src/lib/server/campaign-drafts.ts')).toBe(true);
 		expect(graph.has('../src/lib/server/campaigns-api.ts')).toBe(true);
 		expect(graph.has('../src/lib/server/campaign-engagement.ts')).toBe(true);
-		const banned = ['send.ts', 'postmark.ts', 'scheduled.ts', 'resend.ts'].map((f) => `../src/lib/server/${f}`);
-		expect([...graph].filter((f) => banned.includes(f))).toEqual([]);
+		expect([...graph].filter((f) => SENDS.includes(f))).toEqual([]);
+		// #802: list, read, create, edit, delete, checks and unschedule never reach scheduling code.
+		expect([...graph].filter((f) => SCHEDULING.includes(f))).toEqual([]);
+	});
+
+	it('#802: the schedule handler reaches the scheduling helper but nothing that sends now', () => {
+		const graph = moduleGraph(['../src/routes/api/v1/campaigns/[id]/schedule/+server.ts']);
+		expect(graph.has('../src/lib/server/campaign-schedule.ts')).toBe(true);
+		// The "is sending set up" check is reached through the mail-free read, not mail/index.ts.
+		expect(graph.has('../src/lib/server/mail/configured.ts')).toBe(true);
+		expect([...graph].filter((f) => SENDS.includes(f))).toEqual([]);
+	});
+
+	it('#802: no campaign handler and not the enrollment cancel reaches code that sends now', () => {
+		const handlers = Object.keys(sources).filter(
+			(f) => (f.startsWith('../src/routes/api/v1/campaigns/') || f.startsWith('../src/routes/api/v1/automations/[id]/enrollments/')) && f.endsWith('+server.ts')
+		);
+		expect(handlers.length).toBe(6);
+		const graph = moduleGraph(handlers);
+		expect([...graph].filter((f) => SENDS.includes(f))).toEqual([]);
+		// The cancel shares the inspector's code and never touches the engine.
+		expect(graph.has('../src/lib/server/automations.ts')).toBe(false);
 	});
 
 	it('the walker does see a sending import (sanity)', () => {

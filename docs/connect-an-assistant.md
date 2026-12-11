@@ -6,10 +6,12 @@ any other MCP client) and by your own scripts. There are two doors, and both use
 - **The MCP server** at `https://<your-app>/mcp`: ready-made tools an assistant can call.
 - **The Data API** at `https://<your-app>/api/v1/*`: plain JSON over HTTPS.
 
-No MCP tool and no draft endpoint can send an email, schedule a send, activate an automation or
-enroll a contact. Assistants create and edit **drafts**; a person reviews them in the app and sends
-or activates them. (A `read_write` key can start contacts on live automations through the Data API;
-see below.)
+No MCP tool and no draft endpoint can send an email right now, activate an automation or enroll a
+contact. Assistants create and edit **drafts**; a person reviews them in the app and sends or
+activates them. Two exceptions, both opt-in through the key you create: a `read_write` key can start
+contacts on live automations through the Data API, and a **Drafts and scheduling**
+(`campaigns:schedule`) key can schedule a checked draft to go out at a set time, at least 15 minutes
+ahead (see "Scheduling campaigns" below). Nothing can send now.
 
 This is separate from the assistant built into the app (the chat panel, configured in
 **Settings → Assistant**), which uses your Anthropic key and the signed-in user's session.
@@ -23,6 +25,7 @@ An admin creates keys in **Settings → API**. Each key has one scope:
 | Read-only | `read` | Read data: every `GET` on the Data API, every read tool on MCP |
 | Drafts only | `campaigns:draft` | Create and edit campaign drafts, nothing else (no reads) |
 | Automation drafts only | `automations:draft` | Create and edit draft automations, nothing else (no reads, never activate) |
+| Drafts and scheduling | `campaigns:schedule` | Everything a Drafts only key can do, plus read one campaign, run its pre-send checks, **schedule** a draft and take a scheduled campaign back to draft. Nothing else. This key can schedule real sends to real people |
 | Read + write | `read_write` | Everything the API offers, including deletes, bulk contact changes and enrolling contacts in an active automation |
 
 The full key is shown **once**, when it is created or rotated. The app stores only a hash, so copy
@@ -32,7 +35,9 @@ time; revoking takes effect on the next request.
 **Pick the narrowest scope that does the job.** For an assistant that answers questions, use
 `read`. For one that drafts emails or automations for you to review, use a draft scope (and a
 separate `read` key if it also needs to look things up). Reserve `read_write` for scripts you
-wrote and trust: it can change and delete records.
+wrote and trust: it can change and delete records. Only create a `campaigns:schedule` key when you
+want an assistant to put emails on the calendar without you clicking Schedule; it is the only key
+that can schedule, and `read_write` cannot.
 
 Send the key as a header on every request:
 
@@ -91,10 +96,12 @@ The client only sees the tools its key may use.
 | --- | --- |
 | `read` | `search_contacts`, `get_contact`, `list_groups`, `list_campaigns`, `get_campaign`, `run_campaign_checks`, `list_automations`, `get_automation`, `get_automation_spec_format`, `get_deliverability`, `list_scores`, `get_contact_scores`, `get_score_leaders`, `get_engagement_summary`, `list_forms`, `get_form_submissions` |
 | `campaigns:draft` | `create_campaign_draft`, `update_campaign_draft` |
+| `campaigns:schedule` | `create_campaign_draft`, `update_campaign_draft`, `run_campaign_checks`, `schedule_campaign`, `unschedule_campaign` |
 | `automations:draft` | `build_automation`, `update_automation`, `replace_automation_spec`, `add_automation_step`, `edit_automation_step`, `delete_automation_step`, `reorder_automation_steps`, `duplicate_automation`, plus `get_automation_spec_format` (a format reference, no CRM data) |
-| `read_write` | All of the above |
+| `read_write` | All of the above except `schedule_campaign` and `unschedule_campaign` |
 
-There is no send, schedule, activate or enroll tool at any scope. Draft tools return a link to the
+There is no send-now, activate or enroll tool at any scope, and only a `campaigns:schedule` key
+sees `schedule_campaign`. Draft tools return a link to the
 draft in the app (`compose_url` for campaigns, `editor_url` for automations); share it with the
 person who will review it.
 
@@ -118,17 +125,26 @@ Paging: `limit` (default 50, max 200) and `offset`.
 | Companies (write) | `POST /companies`, `PATCH /companies/:id` | `read_write` |
 | Lists, events, engagement, scores, site events, newsletter, pipeline, forms | `GET /lists`, `/events`, `/engagement/summary`, `/scores`, `/site-events`, `/newsletter`, `/pipeline/stages`, `/pipeline/cards`, `/forms`, `/forms/:id/submissions` | `read` |
 | Campaigns | `GET /campaigns`, `GET /campaigns/:id`, `POST /campaigns/:id/checks` | `read` |
-| Campaign drafts | `POST /campaigns`, `PATCH /campaigns/:id` (drafts only) | `campaigns:draft` or `read_write` |
+| Campaign drafts | `POST /campaigns`, `PATCH /campaigns/:id` (drafts only) | `campaigns:draft`, `campaigns:schedule` or `read_write` |
+| One campaign, its checks | `GET /campaigns/:id`, `POST /campaigns/:id/checks` | also `campaigns:schedule` |
+| Schedule a draft | `POST /campaigns/:id/schedule` | `campaigns:schedule` only (`read_write` is refused) |
+| Back to draft | `POST /campaigns/:id/unschedule` | `campaigns:schedule` or `read_write` |
 | Campaign delete | `DELETE /campaigns/:id` (an unsent, empty draft) | `read_write` |
 | Automations | `GET /automations`, `GET /automations/:id` | `read` |
 | Automation drafts | `POST /automations`, `PATCH /automations/:id`, `PUT /automations/:id/spec`, `POST /automations/:id/steps`, `PATCH` / `DELETE /automations/:id/steps/:stepId`, `POST /automations/:id/steps/reorder`, `POST /automations/:id/duplicate` | `automations:draft` or `read_write` |
 | Automation delete, enroll | `DELETE /automations/:id` (an unused draft), `POST /automations/:id/enroll` | `read_write` |
+| Cancel an enrollment | `POST /automations/:id/enrollments/:enrollmentId/cancel` | `read_write` |
 | Reports | `GET /reports`, `GET /reports/:ref/run`, `POST /reports/run` | `read` |
 
 All paths are under `/api/v1`. Some notes:
 
 - Campaign draft endpoints never send or schedule. `scheduled_at` on a draft records the intended
-  time only; a person schedules it in the app.
+  time only; scheduling is its own endpoint (below).
+- `POST /automations/:id/enrollments/:enrollmentId/cancel` ends one **active** pass of a contact
+  through that automation, the same as Cancel in the app's enrollment inspector. A finished pass,
+  or one that belongs to another automation, is refused (409 / 404). A cancelled pass stays
+  cancelled and takes no further step, but an email step that is already being sent when the
+  cancel arrives may still go out.
 - Automation write endpoints refuse a `status`, `activate` or `enroll` field, and only touch
   automations in draft (or paused, when nobody is mid-flow).
 - Keys carry no user role, so reports run as a non-admin member: admin-only figures are refused.
@@ -136,6 +152,41 @@ All paths are under `/api/v1`. Some notes:
   adding a tag fires "added to tag" triggers, and `enroll: true` with a `list` enrolls the contact
   in that list's automations. Don't give an assistant a `read_write` key unless you want it to be
   able to do that.
+
+### Scheduling campaigns
+
+With a `campaigns:schedule` key an assistant can run the whole loop: create or edit a draft, run
+its checks, schedule it, and take it back if something needs fixing.
+
+- `POST /campaigns/:id/schedule` with `{ "scheduled_at": "2030-05-01T09:00:00Z" }`: ISO 8601 with
+  an upper-case `T` and `Z` or an offset such as `-07:00`. A date or hour that doesn't exist
+  (`2030-02-30`, `T24:00:00`) is refused. The time is kept to the whole second, and as kept it must
+  be **at least 15 minutes from now** and at most 90 days out (after "Weekdays only" moves a weekend
+  time to Monday), otherwise 400. The campaign must be a draft, otherwise 409.
+- Scheduling runs the same validation and pre-send checks as the app's Schedule button: a subject,
+  a From address, an audience with subscribed contacts, no deliverability hold on an included list,
+  no blocking pre-send check, and a sending provider set up in Settings → Sending whose saved
+  credentials can be read. Any problem is a
+  409 `{ "error": "…", "problems": ["…"] }` and nothing changes. There is no "send anyway". The
+  draft's "Weekdays only", best-time and auto-resend choices apply as they do in the app; an
+  auto-resend choice the app doesn't know is refused. "Publish to newsletter archive" applies when
+  an admin ticked it on the draft.
+- If the draft is edited (`PATCH`) while the checks run, the schedule is refused with 409 "The
+  draft changed while it was being checked. Run the schedule again." and nothing changes; if it is
+  deleted meanwhile, 404. Two schedules of the same draft: one wins, the other is a 409.
+- The answer is the campaign record with `status: "scheduled"`, `scheduled_at` (UTC),
+  `recipient_count`, `held` and `notice`. The send goes out on the app's schedule like any other.
+  `held: true` means the draft still carries a deliverability hold from before it was taken back:
+  it is scheduled, but it will not go out until an admin releases the hold in Deliverability
+  (`notice` says so).
+- **There is no send-now endpoint, and no way to edit a scheduled campaign in place.** To change
+  one: `POST /campaigns/:id/unschedule` (back to a draft, the time is kept as the intended time),
+  `PATCH /campaigns/:id`, then schedule again. `PATCH` on a scheduled campaign is a 409 that says so.
+  Unschedule only works while the campaign is `scheduled`: once it is sending or sent, it is a 409.
+- Every schedule, unschedule and enrollment cancel made with a key is recorded with the key's label
+  and id (never the key itself), the record and the time, in the same write as the change (a
+  refused call records nothing). The record is kept; repeating an action never pushes older
+  entries out. Admins see the latest 20 in **Settings → API**.
 
 ## 4. The command-line client
 

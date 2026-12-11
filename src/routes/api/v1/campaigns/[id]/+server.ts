@@ -9,9 +9,9 @@ function parseId(raw: string | undefined): number | null {
 	return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-// GET /api/v1/campaigns/:id (#252, read) — the full record; a sent campaign adds `stats`.
+// GET /api/v1/campaigns/:id (#252, read; #802 also campaigns:schedule) — the full record; a sent campaign adds `stats`.
 export const GET: RequestHandler = async (event) => {
-	const gate = await requireKey(event, 'read');
+	const gate = await requireKey(event, 'read', { also: ['campaigns:schedule'] });
 	if ('response' in gate) return gate.response;
 	const id = parseId(event.params.id);
 	if (!id) return apiError(400, 'Invalid id.');
@@ -20,11 +20,12 @@ export const GET: RequestHandler = async (event) => {
 	return apiData(c);
 };
 
-// PATCH /api/v1/campaigns/:id (#252) — edit a DRAFT (read_write or campaigns:draft key).
-// Anything that isn't a draft is 409. Never sends or schedules: scheduled_at is stored as
-// the intended time and the row stays a draft.
+// PATCH /api/v1/campaigns/:id (#252) — edit a DRAFT (read_write, campaigns:draft or #802
+// campaigns:schedule key). Anything that isn't a draft is 409 (a scheduled one: unschedule
+// first). Never sends or schedules: scheduled_at is stored as the intended time and the row
+// stays a draft.
 export const PATCH: RequestHandler = async (event) => {
-	const gate = await requireKey(event, 'campaigns:draft');
+	const gate = await requireKey(event, 'campaigns:draft', { also: ['campaigns:schedule'] });
 	if ('response' in gate) return gate.response;
 	const id = parseId(event.params.id);
 	if (!id) return apiError(400, 'Invalid id.');

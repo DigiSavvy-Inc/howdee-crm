@@ -12,7 +12,22 @@
 // uses them without joining the Timing/GitHub sync registry.
 
 import { isValidKey, open, seal } from '../crypto-box';
-import type { IntegrationEnv, ProviderId } from './index';
+
+/** The integrations hub's providers (#802: defined here, re-exported by ./index.ts). */
+export type ProviderId = 'timing' | 'github' | 'zoho_books';
+
+/**
+ * The secrets the integrations hub (./index.ts) reads. Typed loosely so tests can pass a plain object.
+ * MAIL_TOKEN_KEY opens in-app tokens (#175): the entry points below resolve the provider
+ * tokens through `resolveIntegrationEnv` (in-app token → Worker secret → unset).
+ */
+export type IntegrationEnv = {
+	TIMING_API_TOKEN?: string;
+	GITHUB_TOKEN?: string;
+	MAIL_TOKEN_KEY?: string;
+	/** Zoho Books (#353): the opened OAuth config + chosen org, filled by resolveIntegrationEnv. */
+	ZOHO_BOOKS?: ZohoEnv | null;
+};
 
 /** Providers whose credential is one pasted token (Zoho Books uses OAuth, #353 — below). */
 export type TokenProviderId = Exclude<ProviderId, 'zoho_books'>;

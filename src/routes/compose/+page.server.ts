@@ -4,10 +4,8 @@ import { fail, redirect, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB, env, FINISH_SETUP_SENDING, mailToken, sendingUnconfigured } from '$lib/server/db';
 import { publicBaseUrlFor } from '$lib/server/public-url';
-import { MERGE_TAGS, UNSUB_PLACEHOLDER } from '$lib/server/email';
-import { parseBlocks } from '$lib/blocks';
-import type { TemplateRow } from '$lib/server/templates';
-import { readComposeBody, storedBlocks, bodyIsEmpty, bodyBlocksColumn, renderBody, renderBodyInTemplate } from '$lib/server/compose-body';
+import { MERGE_TAGS } from '$lib/server/email';
+import { readComposeBody, storedBlocks, bodyIsEmpty, bodyBlocksColumn, renderBody } from '$lib/server/compose-body';
 import { getSignature } from '$lib/server/email-signature';
 import { sendCampaignEmail } from '$lib/server/send';
 import { mailSetup } from '$lib/server/mail';
@@ -16,14 +14,12 @@ import { getSettings, fromAllowed, getTimezone, DEFAULT_TIMEZONE } from '$lib/se
 import { aiResendSubjectAvailable } from '$lib/server/ai-subject';
 import { applyWeekdayOnly, parseZonedLocal, localParts } from '$lib/server/businessdays';
 import { memberCount } from '$lib/server/segments';
-import { audienceFromForm, existingGroups, readAudience, recipientsForAudience, writeAudience } from '$lib/server/campaign-audience';
-import { runPresendChecks } from '$lib/server/presend-checks';
-import { getPresendPolicy } from '$lib/server/presend-policy';
-import { applyPolicy, canSendAnyway } from '$lib/presend-policy';
-import { resolveTopicId, topicRows } from '$lib/server/topics';
+import { audienceFromForm, existingGroups, readAudience, writeAudience } from '$lib/server/campaign-audience';
+import { topicRows } from '$lib/server/topics';
 import { parseTopicChoice, topicDisplay } from '$lib/topics';
 import { sendTestEmail } from '$lib/server/test-send';
 import { forPicker } from '$lib/server/group-archive';
+import { prepareBroadcast, storeScheduled, writeTopic } from '$lib/server/campaign-schedule';
 
 // Shared UTC-string format for scheduled_at / resend_at — 'YYYY-MM-DD HH:MM:SS',
 // directly comparable to SQLite's datetime('now').
@@ -54,11 +50,6 @@ type DraftRow = {
 };
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
-
-/** #414: "This email belongs to topic …" — NULL = automatic, 0 = none, else a list id. */
-async function writeTopic(db: D1Database, campaignId: number, topic: number | null) {
-	await db.prepare('UPDATE campaigns SET topic_list_id = ? WHERE id = ?').bind(topic, campaignId).run();
-}
 
 /** The compose form value for a stored choice ('' = automatic). */
 const topicValue = (t: number | null) => (t == null ? '' : String(t));
@@ -104,8 +95,11 @@ async function draftForCompose(db: D1Database, d: DraftRow, templates: { id: num
 	};
 }
 
-/** #240: Save draft — subject only is required; never sends, schedules or creates recipients. */
-async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string) {
+/** #240: Save draft — subject only is required; never sends, schedules or creates recipients.
+ *  #481 / #802: "Publish to newsletter archive" is stored only from an admin's save; a member's
+ *  save keeps whatever is stored (off on a new draft), so the stored flag is always an admin's
+ *  choice and POST /api/v1/campaigns/:id/schedule may honour it. */
+async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, isAdmin: boolean) {
 	const draftId = Number(data.get('draft_id')) || 0;
 	const subject = String(data.get('subject') ?? '').trim();
 	const from = String(data.get('from') ?? '').trim() || fallbackFrom;
@@ -184,7 +178,7 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string) {
 		if (!row) return fail(400, { error: 'This draft was already sent or scheduled.', values });
 		await writeAudience(db, row.id, audience);
 		await writeTopic(db, row.id, topic);
-		await setArchiveAfterSend(db, row.id, data.get('archive_after_send') === '1'); // #481
+		if (isAdmin) await setArchiveAfterSend(db, row.id, data.get('archive_after_send') === '1'); // #481
 		return { id: row.id };
 	}
 	const row = await db
@@ -199,7 +193,7 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string) {
 		.first<{ id: number }>();
 	await writeAudience(db, row!.id, audience);
 	await writeTopic(db, row!.id, topic);
-	await setArchiveAfterSend(db, row!.id, data.get('archive_after_send') === '1'); // #481
+	if (isAdmin) await setArchiveAfterSend(db, row!.id, data.get('archive_after_send') === '1'); // #481
 	return { id: row!.id };
 }
 
@@ -302,9 +296,9 @@ export const actions: Actions = {
 	saveDraft: async (event) => {
 		const db = getDB(event);
 		const data = await event.request.formData();
-		if (event.locals?.user?.role !== 'admin') data.delete('archive_after_send'); // #481: admin only
+		const isAdmin = event.locals?.user?.role === 'admin'; // #481: the archive flag is admin only
 		const settings = await getSettings(db);
-		const res = await saveDraft(db, data, settings.default_from || (event.platform?.env?.POSTMARK_FROM ?? ''));
+		const res = await saveDraft(db, data, settings.default_from || (event.platform?.env?.POSTMARK_FROM ?? ''), isAdmin);
 		if (!('id' in res)) return res;
 		throw redirect(303, `/compose?draft=${res.id}&saved=1`);
 	},
@@ -377,7 +371,9 @@ export const actions: Actions = {
 		// #240: sending/scheduling from a draft promotes that row instead of inserting a new one.
 		const draftId = Number(data.get('draft_id')) || 0;
 		// #481: Publish to newsletter archive after sending (broadcasts only).
-		const archiveAfterSend = data.get('archive_after_send') === '1' && event.locals?.user?.role === 'admin';
+		// #481 / #802: the stored flag is an admin's choice and holds whoever schedules or sends: an
+		// admin's checkbox sets it either way, a member's Schedule / Send leaves it as stored (null).
+		const archiveAfterSend = event.locals?.user?.role === 'admin' ? data.get('archive_after_send') === '1' : null;
 
 		// Auto-resend to non-openers (#82): '' (off) | '24h' | '3d' | 'custom'.
 		const resendDelay = String(data.get('resend_delay') ?? '').trim();
@@ -468,73 +464,24 @@ export const actions: Actions = {
 			return fail(400, { error: 'Invalid auto-resend option.', values });
 		}
 
-		if (!subject) return fail(400, { error: 'Subject is required.', values });
-		if (!from) return fail(400, { error: 'From address is required.', values });
-		if (!templateId && bodyIsEmpty(body)) return fail(400, { error: 'Email body is empty.', values });
-		if (!listId) return fail(400, { error: 'Choose a list or segment to send to.', values });
-		if (bestTime && !scheduledAt) {
-			return fail(400, { error: "Sending at each contact's best time needs a scheduled start.", values });
+		// #802: validation, recipients, the pre-send checks and rendering live in one shared helper
+		// (also behind POST /api/v1/campaigns/:id/schedule). A block needs the explicit "Send
+		// anyway" tick, from a role the Settings policy lets override.
+		const content = { subject, from, body, preheader, audience, topic, templateId, bestTime, scheduledAt };
+		const prepared = await prepareBroadcast(db, content, {
+			env: event.platform?.env,
+			media: event.platform?.env?.MEDIA,
+			sendAnyway: String(data.get('send_anyway') ?? '') === '1',
+			role: event.locals?.user?.role
+		});
+		// #731: no sending provider → 409 FINISH_SETUP_SENDING (checked in the shared helper, #802).
+		if (!prepared.ok) {
+			if (prepared.setup) return fail(409, { error: prepared.error, values });
+			return fail(400, prepared.checks ? { error: prepared.error, values, checks: prepared.checks } : { error: prepared.error, values });
 		}
-		{
-			const settings = await getSettings(db);
-			if (!fromAllowed(from, settings.approved_senders)) {
-				return fail(400, { error: `From “${from}” isn't an approved Postmark sender (Settings → Approved senders).`, values });
-			}
-		}
-
-		// Start-from template (#60/#64): builder templates are layout shells — the
-		// composed content (bodyMd) lands in their content area at assembly.
-		let template: TemplateRow | null = null;
-		if (templateId) {
-			template = await db
-				.prepare('SELECT name, kind, blocks, html, use_global_header, use_global_footer, canvas FROM templates WHERE id = ?')
-				.bind(templateId)
-				.first();
-			if (!template) return fail(400, { error: 'That template no longer exists.', values });
-			if (template.kind === 'html' && !(template.html ?? '').trim()) {
-				return fail(400, { error: `Template “${template.name}” has no HTML yet.`, values });
-			}
-			if (template.kind === 'builder' && parseBlocks(template.blocks).length === 0 && bodyIsEmpty(body)) {
-				return fail(400, { error: `Template “${template.name}” is empty and so is the content.`, values });
-			}
-		}
-
-		const recipientRows = await recipientsForAudience(db, audience, { topicId: await resolveTopicId(db, topic, audience) });
-		if (recipientRows.length === 0) {
-			return fail(400, {
-				error: audience.include.length > 1 || audience.exclude.length ? 'That audience has no subscribed contacts.' : 'That list has no subscribed contacts.',
-				values
-			});
-		}
-		const recipients = { results: recipientRows };
-
-		// #311: pre-send checks, enforced here and not only in the panel. A block (placeholder
-		// link, unknown merge tag, …) needs the explicit "Send anyway" tick. #479: the live link
-		// check runs here too (the panel's result isn't trusted), with the policy from Settings →
-		// General → Pre-send checks applied. At schedule time a failing link only warns: it is
-		// checked again when the send fires. Only admins may override, and only when allowed.
-		const policy = await getPresendPolicy(db);
-		const checks = applyPolicy(
-			await runPresendChecks(
-				db,
-				{ subject, preheader, body, templateId: templateId || null, audience, topicId: topic },
-				{ media: event.platform?.env?.MEDIA, recipients: recipientRows, checkLinks: true }
-			),
-			policy,
-			{ scheduling: !!scheduledAt }
-		);
-		if (checks.blocks > 0) {
-			const anyway = String(data.get('send_anyway') ?? '') === '1';
-			const allowed = canSendAnyway(policy, event.locals?.user?.role);
-			if (!anyway || !allowed) {
-				const fix = `Fix ${checks.blocks === 1 ? 'it' : 'them'}`;
-				return fail(400, {
-					error: `Pre-send checks found ${checks.blocks} blocking problem${checks.blocks === 1 ? '' : 's'}. ${allowed ? `${fix} or tick “Send anyway”.` : `${fix} first${policy.override === 'none' ? ': overrides are off in Settings → General → Pre-send checks' : ': only an admin can send anyway'}.`}`,
-					values,
-					checks
-				});
-			}
-		}
+		const recipients = { results: prepared.recipients };
+		const { htmlTemplate, textTemplate, bodyBlocks } = prepared;
+		bodyMd = prepared.bodyMd;
 
 		// #700: the active sending provider; the token / stream still fall back to the env.
 		// #731: none configured → refused inline before any campaign row is written or changed
@@ -546,47 +493,6 @@ export const actions: Actions = {
 		const secret = env(event, 'SESSION_SECRET');
 		const baseUrl = await publicBaseUrlFor(event);
 
-		// Permission reminder (#54): bake the audience's origin note into the footer (the
-		// first included group's, #332).
-		const originRow = await db
-			.prepare('SELECT origin FROM lists WHERE id = ?')
-			.bind(listId)
-			.first<{ origin: string | null }>();
-		const originNote = originRow?.origin ?? undefined;
-
-		let htmlTemplate: string;
-		let textTemplate: string;
-		// #250: the editor's blocks are kept with the row (NULL for a markdown body and
-		// for raw-HTML templates, which ignore the editor).
-		let bodyBlocks = bodyBlocksColumn(body);
-		if (template?.kind === 'builder') {
-			// Layout-shell assembly (#64): global header + template (content area filled
-			// with the composed content) + global footer → the standard email shell.
-			({ html: htmlTemplate, text: textTemplate } = await renderBodyInTemplate(db, template, body, { preheader, originNote }));
-			bodyMd = bodyMd || `[Template: ${template.name}]`; // campaigns.body_md is NOT NULL
-		} else if (template?.kind === 'html') {
-			// Raw HTML is sent as-is — but never without an unsubscribe path: if the
-			// placeholder is missing, append the standard footer (with the reminder).
-			let raw = template.html ?? '';
-			if (!raw.includes(UNSUB_PLACEHOLDER)) {
-				const reminder = originNote ? `You're receiving this email because: ${originNote}<br>` : '';
-				const footer = `<div style="max-width:640px;padding:16px 24px 40px;font-family:Arial,sans-serif;font-size:12px;line-height:1.5;color:#8b949e;">${reminder}Don't want these emails? <a href="${UNSUB_PLACEHOLDER}" style="color:#8b949e;">Unsubscribe here</a>.</div>`;
-				raw = raw.includes('</body>') ? raw.replace('</body>', `${footer}</body>`) : raw + footer;
-			}
-			htmlTemplate = raw;
-			bodyMd = `[HTML template: ${template.name}]`;
-			bodyBlocks = null;
-			const stripped = raw
-				.replace(/<style[\s\S]*?<\/style>/gi, ' ')
-				.replace(/<[^>]+>/g, ' ')
-				.replace(/\s{2,}/g, ' ')
-				.trim()
-				.slice(0, 5000);
-			textTemplate = `${stripped}\n\nUnsubscribe: ${UNSUB_PLACEHOLDER}`;
-		} else {
-			({ html: htmlTemplate, text: textTemplate } = renderBody(body, { preheader, originNote, signature: await getSignature(db) }));
-		}
-
 		// Scheduled (#35): store the fully-rendered campaign; the heartbeat fires it.
 		// Recipients are re-resolved at send time (current membership + subscriptions).
 		// A scheduled auto-resend (#82) is set up front too — resend_status='pending'
@@ -594,60 +500,23 @@ export const actions: Actions = {
 		// #240: preheader / template / resend choice are stored too, so Edit on a scheduled
 		// campaign reopens compose with them.
 		if (scheduledAt) {
-			const scheduledFields = [
-				subject,
-				bodyMd,
-				htmlTemplate,
-				textTemplate,
-				listId,
-				from,
-				scheduledAt,
-				recipients.results.length,
+			const scheduledId = await storeScheduled(db, draftId || null, { ...content, scheduledAt }, prepared, {
 				tagOnOpen,
 				tagOnClick,
 				resendAt,
-				resendAt ? 'pending' : null,
-				resendSubjectRaw,
-				weekdayOnly ? 1 : 0,
-				bestTime ? 1 : 0,
-				preheader || null,
-				templateId || null,
-				resendDelay || null,
-				bodyBlocks
-			];
-			const scheduledCampaign = draftId
-				? await db
-						.prepare(
-							`UPDATE campaigns SET subject = ?, body_md = ?, body_html = ?, body_text = ?, list_id = ?, from_email = ?,
-							        status = 'scheduled', scheduled_at = ?, recipient_count = ?, tag_on_open = ?, tag_on_click = ?,
-							        resend_at = ?, resend_status = ?, resend_subject = ?, weekday_only = ?, best_time = ?,
-							        preheader = ?, template_id = ?, resend_delay = ?, body_blocks = ?, error = NULL
-							 WHERE id = ? AND status = 'draft'
-							 RETURNING id`
-						)
-						.bind(...scheduledFields, draftId)
-						.first<{ id: number }>()
-				: await db
-						.prepare(
-							`INSERT INTO campaigns (subject, body_md, body_html, body_text, list_id, from_email, status, scheduled_at, recipient_count, tag_on_open, tag_on_click, resend_at, resend_status, resend_subject, weekday_only, best_time, preheader, template_id, resend_delay, body_blocks)
-							 VALUES (?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-							 RETURNING id`
-						)
-						.bind(...scheduledFields)
-						.first<{ id: number }>();
-			if (!scheduledCampaign) return fail(400, { error: 'This draft was already sent or scheduled.', values });
-			// #332: the scheduler resolves these groups again when it fires.
-			await writeAudience(db, scheduledCampaign.id, audience);
-			await writeTopic(db, scheduledCampaign.id, topic);
-			// #481: "Publish to newsletter archive after sending" — applied when the scheduler sends it.
-			await setArchiveAfterSend(db, scheduledCampaign.id, archiveAfterSend);
+				resendSubject: resendSubjectRaw,
+				resendDelay: resendDelay || null,
+				weekdayOnly,
+				archiveAfterSend
+			});
+			if (!scheduledId) return fail(400, { error: 'This draft was already sent or scheduled.', values });
 			// #119: one-time query-param flags so the campaign page can show "(moved to
 			// Monday — weekdays only)" right after scheduling — not persisted beyond this redirect.
 			const movedParams = new URLSearchParams();
 			if (scheduleMoved) movedParams.set('sched_moved', '1');
 			if (resendMoved) movedParams.set('resend_moved', '1');
 			const qs = movedParams.toString();
-			throw redirect(303, `/campaign/${scheduledCampaign!.id}${qs ? `?${qs}` : ''}`);
+			throw redirect(303, `/campaign/${scheduledId}${qs ? `?${qs}` : ''}`);
 		}
 
 		// Create the campaign first so unsubscribe links can reference its id.
@@ -680,8 +549,8 @@ export const actions: Actions = {
 		// #481: the archive reads the preheader (teaser) and template kind (raw-HTML fallback),
 		// which a fresh send row doesn't otherwise store.
 		await db
-			.prepare('UPDATE campaigns SET archive_after_send = ?, preheader = COALESCE(preheader, ?), template_id = COALESCE(template_id, ?) WHERE id = ?')
-			.bind(archiveAfterSend ? 1 : 0, preheader || null, templateId || null, campaignId)
+			.prepare('UPDATE campaigns SET archive_after_send = COALESCE(?, archive_after_send), preheader = COALESCE(preheader, ?), template_id = COALESCE(template_id, ?) WHERE id = ?')
+			.bind(archiveAfterSend === null ? null : archiveAfterSend ? 1 : 0, preheader || null, templateId || null, campaignId)
 			.run();
 
 		const { accepted, failed, firstError } = await sendCampaignEmail(db, {

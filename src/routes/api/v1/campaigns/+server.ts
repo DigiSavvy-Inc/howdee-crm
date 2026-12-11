@@ -26,9 +26,10 @@ export const GET: RequestHandler = async (event) => {
 };
 
 // POST /api/v1/campaigns (#238) — create a Compose DRAFT from { subject, body (markdown) }.
-// Never sends, never schedules, sets no recipients. Needs a read_write or campaigns:draft key.
+// Never sends, never schedules, sets no recipients. Needs a read_write, campaigns:draft or
+// (#802) campaigns:schedule key.
 export const POST: RequestHandler = async (event) => {
-	const gate = await requireKey(event, 'campaigns:draft');
+	const gate = await requireKey(event, 'campaigns:draft', { also: ['campaigns:schedule'] });
 	if ('response' in gate) return gate.response;
 
 	let raw: unknown;

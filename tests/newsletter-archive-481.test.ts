@@ -560,6 +560,58 @@ describe('publishing', () => {
 		expect((await db.prepare('SELECT archive_published_at FROM campaigns WHERE id = ?').bind(cid).first<any>()).archive_published_at).toBeNull();
 	});
 
+	// #802: the stored flag is an admin's choice and holds whoever schedules or sends.
+	const flaggedDraft = (flag: number) =>
+		id(
+			`INSERT INTO campaigns (subject, body_md, body_html, from_email, status, list_id, archive_after_send)
+			 VALUES ('Flagged issue', 'x', '<p>x</p>', 'alan@ourco.example', 'draft', ?, ?) RETURNING id`,
+			listId,
+			flag
+		);
+	const draftFields = (draftId: number, extra: [string, string][] = []): [string, string][] => [
+		['draft_id', String(draftId)],
+		['subject', 'Flagged issue'],
+		['from', 'alan@ourco.example'],
+		['body_md', 'Some real content for the issue, long enough to read.'],
+		['include_id', String(listId)],
+		['send_anyway', '1'],
+		...extra
+	];
+	const flagOf = async (cid: number) => (await db.prepare('SELECT archive_after_send FROM campaigns WHERE id = ?').bind(cid).first<any>()).archive_after_send;
+
+	it('compose: a member scheduling an admin-flagged draft keeps the flag, and it publishes when sent', async () => {
+		const draftId = await flaggedDraft(1);
+		const when = new Date(Date.now() + 3600_000).toISOString();
+		// The member's form has no archive checkbox ticked (it is admin-only): the stored choice holds.
+		const r = await run(compose.send!, actionEvent('/compose', 'send', draftFields(draftId, [['schedule_at', when]]), {}, member));
+		expect(Number(r.redirect!.match(/\/campaign\/(\d+)/)![1])).toBe(draftId);
+		expect(await flagOf(draftId)).toBe(1);
+		await db.prepare("UPDATE campaigns SET scheduled_at = datetime('now', '-1 minute') WHERE id = ?").bind(draftId).run();
+		expect(await processScheduledCampaigns(db, cfg)).toEqual({ fired: 1, failed: 0 });
+		expect((await db.prepare('SELECT archive_published_at FROM campaigns WHERE id = ?').bind(draftId).first<any>()).archive_published_at).not.toBeNull();
+	});
+
+	it("compose: a member's Send now of an admin-flagged draft publishes; a member can't turn it on", async () => {
+		const flagged = await flaggedDraft(1);
+		await run(compose.send!, actionEvent('/compose', 'send', draftFields(flagged), {}, member));
+		expect(await flagOf(flagged)).toBe(1);
+		expect((await db.prepare('SELECT archive_published_at FROM campaigns WHERE id = ?').bind(flagged).first<any>()).archive_published_at).not.toBeNull();
+		const plain = await flaggedDraft(0);
+		const when = new Date(Date.now() + 3600_000).toISOString();
+		await run(compose.send!, actionEvent('/compose', 'send', draftFields(plain, [['schedule_at', when], ['archive_after_send', '1']]), {}, member));
+		expect(await flagOf(plain)).toBe(0);
+	});
+
+	it("compose: an admin's checkbox still sets the flag either way on schedule", async () => {
+		const flagged = await flaggedDraft(1);
+		const when = new Date(Date.now() + 3600_000).toISOString();
+		await run(compose.send!, actionEvent('/compose', 'send', draftFields(flagged, [['schedule_at', when]])));
+		expect(await flagOf(flagged)).toBe(0);
+		const plain = await flaggedDraft(0);
+		await run(compose.send!, actionEvent('/compose', 'send', draftFields(plain, [['schedule_at', when], ['archive_after_send', '1']])));
+		expect(await flagOf(plain)).toBe(1);
+	});
+
 	it('compose: a scheduled send publishes when the scheduler sends it', async () => {
 		const when = new Date(Date.now() + 3600_000).toISOString();
 		const r = await run(

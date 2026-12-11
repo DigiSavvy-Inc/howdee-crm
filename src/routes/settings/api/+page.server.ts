@@ -2,12 +2,13 @@ import { error, fail, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { publicBaseUrlFor } from '$lib/server/public-url';
-import { generateApiKey, type ApiKeyRow, type ApiScope } from '$lib/server/api-keys';
+import { API_SCOPES, generateApiKey, type ApiKeyRow, type ApiScope } from '$lib/server/api-keys';
+import { recentApiActions } from '$lib/server/api-audit';
 import { toolsForScope } from '$lib/server/mcp/tools';
 
 function normScope(v: FormDataEntryValue | null): ApiScope {
 	const s = String(v ?? '');
-	return s === 'read_write' || s === 'campaigns:draft' || s === 'automations:draft' ? s : 'read';
+	return (API_SCOPES as readonly string[]).includes(s) ? (s as ApiScope) : 'read';
 }
 
 // #532: admin-only — load AND every action (a member could mint a read_write key / read ingest tokens).
@@ -25,9 +26,10 @@ export const load: PageServerLoad = async (event) => {
 
 	const baseUrl = await publicBaseUrlFor(event);
 	// #348: the MCP card — endpoint + which tools each scope gets.
-	const scopes: ApiScope[] = ['read', 'campaigns:draft', 'automations:draft', 'read_write'];
-	const mcpTools = scopes.map((scope) => ({ scope, tools: toolsForScope(scope) }));
-	return { keys: keys.results, apiBase: `${baseUrl}/api/v1`, mcpUrl: `${baseUrl}/mcp`, mcpTools };
+	const mcpTools = API_SCOPES.map((scope) => ({ scope, tools: toolsForScope(scope) }));
+	// #802: what keys scheduled, unscheduled or cancelled (label + id, never the key).
+	const apiActions = await recentApiActions(db, 20);
+	return { keys: keys.results, apiBase: `${baseUrl}/api/v1`, mcpUrl: `${baseUrl}/mcp`, mcpTools, apiActions };
 };
 
 /** Mint a key, persist its hash, and return the plaintext once for show-once display. */

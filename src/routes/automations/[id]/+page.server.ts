@@ -30,6 +30,7 @@ import { normalizeRuleSet, parseGateRules, type ConditionRule, type ConditionRul
 import { triggerEmailNames, triggerEmailOptions, triggerLinkOptions } from '$lib/server/engagement-trigger-read';
 import { storedBlocks } from '$lib/server/compose-body';
 import {
+	cancelEnrollment,
 	cleanDay,
 	clearPendingTriggers,
 	funnelStats,
@@ -932,17 +933,10 @@ export const actions: Actions = {
 		const enrollmentId = Number((await event.request.formData()).get('enrollment_id'));
 		if (!enrollmentId) return fail(400, { error: 'Missing enrollment_id.' });
 
-		const enr = await db
-			.prepare(`SELECT status FROM automation_enrollments WHERE id = ? AND automation_id = ?`)
-			.bind(enrollmentId, id)
-			.first<{ status: string }>();
-		if (!enr || enr.status !== 'active') {
+		// #802: shared with POST /api/v1/automations/:id/enrollments/:enrollmentId/cancel.
+		if (!(await cancelEnrollment(db, id, enrollmentId)).ok) {
 			return fail(400, { error: 'Cannot cancel: enrollment must be active.' });
 		}
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='cancelled', next_run_at=NULL, ended_at=datetime('now') WHERE id=?`)
-			.bind(enrollmentId)
-			.run();
 		return { ok: true };
 	}
 };

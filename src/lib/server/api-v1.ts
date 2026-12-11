@@ -1,15 +1,16 @@
 // #72/#73: shared helpers for the /api/v1 Data API — auth gate, response envelopes,
 // pagination, and resource serialization. Keep route handlers thin and consistent.
 import { json, type RequestEvent } from '@sveltejs/kit';
-import { authenticateApiKey, type ApiScope, type ApiKeyRow } from '$lib/server/api-keys';
+import { authenticateApiKey, type ApiScope, type ApiKeyRow, type ScopeOpts } from '$lib/server/api-keys';
 import { compileSegment, parseRules } from '$lib/server/segment-query';
 
 /** Gate a request on an API key with at least `scope`. Returns the key, or a ready Response. */
 export async function requireKey(
 	event: RequestEvent,
-	scope: ApiScope
+	scope: ApiScope,
+	opts: ScopeOpts = {}
 ): Promise<{ key: ApiKeyRow } | { response: Response }> {
-	const res = await authenticateApiKey(event, scope);
+	const res = await authenticateApiKey(event, scope, opts);
 	if (!res.ok) return { response: apiError(res.status, res.error) };
 	return { key: res.key };
 }

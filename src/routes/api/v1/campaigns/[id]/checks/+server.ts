@@ -12,7 +12,8 @@ import { applyPolicy } from '$lib/presend-policy';
 // body `{ "check_links": false }` skips it. The policy from Settings → General → Pre-send
 // checks is applied, so the levels returned are the levels a send enforces.
 export const POST: RequestHandler = async (event) => {
-	const gate = await requireKey(event, 'read');
+	// #802: a campaigns:schedule key may check the drafts it schedules.
+	const gate = await requireKey(event, 'read', { also: ['campaigns:schedule'] });
 	if ('response' in gate) return gate.response;
 	const id = Number(event.params.id);
 	if (!Number.isInteger(id) || id <= 0) return apiError(400, 'Invalid id.');

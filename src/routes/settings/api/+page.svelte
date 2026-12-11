@@ -44,12 +44,23 @@
 			2
 		)
 	);
-	const scopeTitle = (s: string) =>
-		s === 'read_write' ? 'Read + write' : s === 'campaigns:draft' ? 'Drafts only' : s === 'automations:draft' ? 'Automation drafts only' : 'Read-only';
+	const SCOPE_TITLES: Record<string, string> = {
+		read_write: 'Read + write',
+		'campaigns:draft': 'Drafts only',
+		'campaigns:schedule': 'Drafts and scheduling',
+		'automations:draft': 'Automation drafts only'
+	};
+	const scopeTitle = (s: string) => SCOPE_TITLES[s] ?? 'Read-only';
+	const ACTION_TEXT: Record<string, string> = {
+		'campaign.schedule': 'Scheduled campaign',
+		'campaign.unschedule': 'Unscheduled campaign',
+		'enrollment.cancel': 'Cancelled enrollment'
+	};
+	let newScope = $state('read');
 
 	const active = $derived(data.keys.filter((k) => !k.revoked_at));
 	const revoked = $derived(data.keys.filter((k) => k.revoked_at));
-	const scopeLabel = (s: string) => (s === 'read_write' ? 'read + write' : s === 'campaigns:draft' ? 'drafts only' : s === 'automations:draft' ? 'automation drafts only' : 'read-only');
+	const scopeLabel = (s: string) => scopeTitle(s).toLowerCase();
 </script>
 
 <svelte:head><title>API keys</title></svelte:head>
@@ -89,8 +100,9 @@
 	<p class="muted hint">
 		Claude Code, Claude Desktop, Cowork and other MCP clients can use this app directly. Authenticate with an
 		API key below; its access decides which tools the client sees. Drafts-only keys get just their draft
-		tools, with no reads of contacts or other data. Every write is a draft: no tool sends,
-		schedules, activates an automation or enrolls anyone.
+		tools, with no reads of contacts or other data. No tool sends now, activates an automation or
+		enrolls anyone, and only a <strong>Drafts and scheduling</strong> key gets the tool that schedules
+		a send.
 	</p>
 	<div class="urlrow">
 		<input class="url" readonly value={data.mcpUrl} onclick={(e) => (e.target as HTMLInputElement).select()} />
@@ -151,13 +163,20 @@
 		</label>
 		<label class="field">
 			<span>Access</span>
-			<select name="scope">
+			<select name="scope" bind:value={newScope}>
 				<option value="read">Read-only — GET data</option>
 				<option value="read_write">Read + write — full CRUD</option>
 				<option value="campaigns:draft">Drafts only — create and edit Compose drafts, nothing else</option>
+				<option value="campaigns:schedule">Drafts and scheduling — drafts, checks, schedule and unschedule campaigns</option>
 				<option value="automations:draft">Automation drafts only — create and edit draft automations, never activate</option>
 			</select>
 		</label>
+		{#if newScope === 'campaigns:schedule'}
+			<p class="notice warn" role="status">
+				This key can schedule real sends to real people. The send time must be at least 15 minutes away, every
+				pre-send check must pass, and there is no send-now. It is the only key that can schedule.
+			</p>
+		{/if}
 		<button type="submit">Create key</button>
 	</form>
 	<p class="muted hint">The key is shown once after creation. Read-only is the safe default for apps that only pull data.</p>
@@ -174,7 +193,7 @@
 				<li class:fresh={form?.createdId === k.id}>
 					<div class="krow">
 						<strong>{k.label}</strong>
-						<span class="badge {k.scope === 'read_write' ? 'sent' : 'draft'}">{scopeLabel(k.scope)}</span>
+						<span class="badge {k.scope === 'read_write' ? 'sent' : k.scope === 'campaigns:schedule' ? 'sending' : 'draft'}">{scopeLabel(k.scope)}</span>
 						<code class="mask">{k.token_prefix}…{k.token_last4}</code>
 						<span class="meta muted">
 							· {k.request_count} request{k.request_count === 1 ? '' : 's'}
@@ -227,6 +246,26 @@
 							<input type="hidden" name="id" value={k.id} />
 							<button type="submit" class="iconbtn" title="Delete permanently" aria-label="Delete"><Icon name="close" size={14} /></button>
 						</form>
+					</div>
+				</li>
+			{/each}
+		</ul>
+	</section>
+{/if}
+
+{#if data.apiActions.length > 0}
+	<section class="card">
+		<h2>Scheduling by keys</h2>
+		<p class="muted hint">Schedules, unschedules and enrollment cancels made with an API key, newest first (UTC).</p>
+		<ul class="keylist">
+			{#each data.apiActions as a (a.id)}
+				<li>
+					<div class="krow">
+						<span>{ACTION_TEXT[a.action] ?? a.action}</span>
+						{#if a.campaign_id}<a href="/campaign/{a.campaign_id}">#{a.campaign_id}</a>{/if}
+						{#if a.automation_id}<a href="/automations/{a.automation_id}#inspector">automation #{a.automation_id}</a>{/if}
+						{#if a.scheduled_at}<span class="muted">for {a.scheduled_at}</span>{/if}
+						<span class="meta muted">· {a.at} · key “{a.key_label}” (#{a.key_id})</span>
 					</div>
 				</li>
 			{/each}

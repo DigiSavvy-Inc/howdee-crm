@@ -6,12 +6,16 @@
 // here is the intended time only — the row stays a draft, and the scheduler fires
 // status='scheduled' rows alone.
 // #313: reopenAsDraft / duplicateAsDraft only ever produce drafts too.
+// #802: unscheduleCampaign (POST /api/v1/campaigns/:id/unschedule) turns a scheduled campaign
+// back into a draft — away from sending, never towards it.
 import { renderEmailHtml, renderEmailText } from '$lib/server/email';
 import { storedBlocks, renderBody } from '$lib/server/compose-body';
 import { getSignature } from '$lib/server/email-signature';
 import { getSettings, fromAllowed } from '$lib/server/settings';
 import { isEmail } from '$lib/csv';
 import { existingGroups, normalizeAudience, readAudience, writeAudience, MAX_AUDIENCE_GROUPS, type Audience } from '$lib/server/campaign-audience';
+import { visibleCampaignSql } from '$lib/server/system-mail';
+import { auditStatement, type ApiAuditCtx } from '$lib/server/api-audit';
 
 export const MAX_SUBJECT = 300;
 export const MAX_BODY = 200_000;
@@ -69,34 +73,64 @@ export const PARTLY_SENT = 'This campaign already went out to some recipients, s
 
 export type ReopenResult = { ok: true } | { ok: false; reason: 'not_found' | 'status' | 'sent'; error: string };
 
-export async function reopenAsDraft(db: D1Database, id: number): Promise<ReopenResult> {
+// #802: POST /api/v1/campaigns/:id/unschedule passes `['scheduled']` — only a scheduled campaign
+// goes back. The UPDATE is the claim, so it can't race the tick's claimScheduledCampaign: if the
+// tick took the row first (scheduled → sending), nothing changes and the answer is 'status'.
+// With `audit` the audit row goes in the same batch as the UPDATE, written only when it changed
+// the row.
+export async function reopenAsDraft(
+	db: D1Database,
+	id: number,
+	statuses: readonly ('scheduled' | 'canceled')[] = ['scheduled', 'canceled'],
+	opts: { audit?: ApiAuditCtx } = {}
+): Promise<ReopenResult> {
+	const only = statuses.length === 1 ? statuses[0] : null;
 	const cur = await db
 		.prepare(
-			`SELECT status, sent_at,
+			`SELECT status, sent_at, scheduled_at,
 			        EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id) AS has_recipients
 			 FROM campaigns WHERE id = ?`
 		)
 		.bind(id)
-		.first<{ status: string; sent_at: string | null; has_recipients: number }>();
+		.first<{ status: string; sent_at: string | null; scheduled_at: string | null; has_recipients: number }>();
 	if (!cur) return { ok: false, reason: 'not_found', error: 'No campaign with that id.' };
-	if (cur.status !== 'scheduled' && cur.status !== 'canceled') {
-		return { ok: false, reason: 'status', error: 'Only a scheduled or canceled campaign can be reopened.' };
+	if (!(statuses as readonly string[]).includes(cur.status)) {
+		return { ok: false, reason: 'status', error: only ? `Only a ${only} campaign can be taken back to draft (this one is ${cur.status}).` : 'Only a scheduled or canceled campaign can be reopened.' };
 	}
 	if (cur.sent_at || cur.has_recipients) return { ok: false, reason: 'sent', error: PARTLY_SENT };
 	// #479: Edit on a send held by its pre-send checks clears that hold (the schedule is kept);
 	// scheduling it again runs the checks again. A deliverability hold stays.
-	const res = await db
+	const update = db
 		.prepare(
 			`UPDATE campaigns SET status = 'draft', resend_status = NULL, recipient_count = 0,
 			        held_at = CASE WHEN held_reason = 'preflight' THEN NULL ELSE held_at END,
 			        held_reason = CASE WHEN held_reason = 'preflight' THEN NULL ELSE held_reason END,
 			        preflight_retry_until = NULL, preflight_override_by = NULL, preflight_override_user_id = NULL
-			 WHERE id = ? AND status IN ('scheduled', 'canceled') AND sent_at IS NULL
+			 WHERE id = ? AND status IN (${statuses.map(() => '?').join(', ')}) AND sent_at IS NULL
 			   AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)`
 		)
-		.bind(id)
-		.run();
-	if (!res.meta?.changes) return { ok: false, reason: 'status', error: 'This campaign is no longer scheduled or canceled.' };
+		.bind(id, ...statuses);
+	const [res] = await db.batch(
+		opts.audit
+			? [update, auditStatement(db, opts.audit, 'campaign.unschedule', { type: 'campaign', id }, { scheduled_at: cur.scheduled_at })]
+			: [update]
+	);
+	if (!res.meta?.changes) return { ok: false, reason: 'status', error: only ? `This campaign is no longer ${only}.` : 'This campaign is no longer scheduled or canceled.' };
+	return { ok: true };
+}
+
+export type UnscheduleResult = { ok: true } | { ok: false; status: 404 | 409; error: string };
+
+/** Take a scheduled campaign back to a draft. Only `status = 'scheduled'`; the time is kept. */
+export async function unscheduleCampaign(
+	db: D1Database,
+	id: number,
+	ctx: ApiAuditCtx
+): Promise<UnscheduleResult> {
+	const visible = await db.prepare(`SELECT 1 AS ok FROM campaigns c WHERE id = ? AND ${visibleCampaignSql('c')}`).bind(id).first();
+	if (!visible) return { ok: false, status: 404, error: 'No campaign with that id.' };
+	const res = await reopenAsDraft(db, id, ['scheduled'], { audit: ctx });
+	if (!res.ok) return { ok: false, status: res.reason === 'not_found' ? 404 : 409, error: res.error };
 	return { ok: true };
 }
 
@@ -150,7 +184,9 @@ export type DraftPatch = {
 const PATCH_FIELDS = ['subject', 'preheader', 'body', 'list_id', 'audience', 'template_id', 'from_email', 'scheduled_at', 'resend_delay'];
 const FORBIDDEN_PATCH = ['status', 'send', 'schedule', 'recipients', 'to'];
 export const MAX_PREHEADER = 500;
-export const NOT_A_DRAFT = 'Only drafts can be edited via the API.';
+// #802: a scheduled campaign is taken back to a draft first, edited, then scheduled again.
+export const NOT_A_DRAFT =
+	'Only drafts can be edited via the API. To change a scheduled campaign, unschedule it first (POST /api/v1/campaigns/:id/unschedule), edit the draft, then schedule it again.';
 
 function idOrNull(v: unknown): number | null | undefined {
 	if (v === null) return null;

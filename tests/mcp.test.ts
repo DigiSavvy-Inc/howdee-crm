@@ -49,6 +49,7 @@ let ro = '';
 let rw = '';
 let autoDraft = '';
 let campDraft = '';
+let campSchedule = '';
 
 function spec(): AutomationSpec {
 	return { ...structuredClone(EXAMPLE_SPEC), name: 'MCP flow', trigger: { type: 'list_added', list_id: LIST } };
@@ -76,6 +77,7 @@ beforeEach(async () => {
 	rw = await makeKey('read_write');
 	autoDraft = await makeKey('automations:draft');
 	campDraft = await makeKey('campaigns:draft');
+	campSchedule = await makeKey('campaigns:schedule');
 });
 
 describe('protocol', () => {
@@ -122,6 +124,7 @@ describe('tools/list per scope', () => {
 	const READ = MCP_TOOLS.filter((t) => t.group === 'read').map((t) => t.name).sort();
 	const AUTO = MCP_TOOLS.filter((t) => t.group === 'automations:draft').map((t) => t.name);
 	const CAMP = MCP_TOOLS.filter((t) => t.group === 'campaigns:draft').map((t) => t.name);
+	const SCHED = MCP_TOOLS.filter((t) => t.group === 'campaigns:schedule').map((t) => t.name);
 
 	it('read = read tools; each draft scope only its drafts (#538); read_write = all', async () => {
 		expect(names((await rpc(ro, 'tools/list')).body)).toEqual(READ);
@@ -130,15 +133,60 @@ describe('tools/list per scope', () => {
 		expect(names((await rpc(campDraft, 'tools/list')).body)).toEqual([...CAMP].sort());
 		expect(toolsForScope('campaigns:draft')).not.toContain('search_contacts');
 		expect(toolsForScope('automations:draft')).not.toContain('search_contacts');
-		expect(names((await rpc(rw, 'tools/list')).body)).toEqual(MCP_TOOLS.map((t) => t.name).sort());
+		// #802: read_write gets everything except the scheduling tools.
+		expect(names((await rpc(rw, 'tools/list')).body)).toEqual(MCP_TOOLS.filter((t) => t.group !== 'campaigns:schedule').map((t) => t.name).sort());
 		expect(toolsForScope('read')).toContain('search_contacts');
 		expect(READ).toEqual(expect.arrayContaining(['search_contacts', 'get_contact', 'list_groups', 'list_campaigns', 'get_campaign', 'run_campaign_checks', 'list_automations', 'get_automation', 'get_deliverability', 'get_engagement_summary']));
 		expect(AUTO).toEqual(expect.arrayContaining(['build_automation', 'add_automation_step', 'edit_automation_step', 'delete_automation_step', 'reorder_automation_steps', 'duplicate_automation']));
 		expect(CAMP).toEqual(['create_campaign_draft', 'update_campaign_draft']);
+		expect(SCHED).toEqual(['schedule_campaign', 'unschedule_campaign']);
 	});
 
-	it('no tool sends, schedules, activates or enrolls', () => {
-		for (const t of MCP_TOOLS) expect(t.name).not.toMatch(/send|schedul|activat|enrol|pause|delete_automation$/);
+	it('#802: only a campaigns:schedule key sees schedule_campaign / unschedule_campaign', async () => {
+		expect(names((await rpc(campSchedule, 'tools/list')).body)).toEqual(
+			['create_campaign_draft', 'update_campaign_draft', 'run_campaign_checks', 'schedule_campaign', 'unschedule_campaign'].sort()
+		);
+		for (const k of [ro, rw, autoDraft, campDraft]) {
+			const list = names((await rpc(k, 'tools/list')).body);
+			expect(list).not.toContain('schedule_campaign');
+			expect(list).not.toContain('unschedule_campaign');
+		}
+		expect(toolsForScope('read_write')).not.toContain('schedule_campaign');
+		// Calling it anyway is refused before the handler runs.
+		const r = await call(rw, 'schedule_campaign', { campaign_id: 1, scheduled_at: '2030-01-01T00:00:00Z' });
+		expect(r.body.result.isError).toBe(true);
+		// The error names the one key that qualifies and never tells a read_write key it does.
+		expect(r.body.result.content[0].text).toBe("This key's scope (read_write) does not allow schedule_campaign. It needs a campaigns:schedule key.");
+		for (const k of [ro, campDraft, autoDraft]) {
+			const t = (await call(k, 'unschedule_campaign', { campaign_id: 1 })).body.result.content[0].text;
+			expect(t).toMatch(/It needs a campaigns:schedule key\.$/);
+			expect(t).not.toMatch(/or read_write/);
+		}
+		// Other tools still name read_write; a tool a campaigns:schedule key may also use says so.
+		expect((await call(campDraft, 'search_contacts', { q: 'x' })).body.result.content[0].text).toMatch(/It needs a read or read_write key\.$/);
+		expect((await call(autoDraft, 'run_campaign_checks', { campaign_id: 1 })).body.result.content[0].text).toMatch(
+			/It needs a read, campaigns:schedule or read_write key\.$/
+		);
+		expect(await db.prepare("SELECT COUNT(*) AS n FROM campaigns WHERE status = 'scheduled'").first<{ n: number }>()).toEqual({ n: 0 });
+	});
+
+	it('#802: schedule_campaign is destructive and open-world; instructions say who can schedule', async () => {
+		const tools = (await rpc(campSchedule, 'tools/list')).body.result.tools as { name: string; annotations: Record<string, boolean> }[];
+		expect(tools.find((t) => t.name === 'schedule_campaign')!.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, openWorldHint: true });
+		expect(tools.find((t) => t.name === 'unschedule_campaign')!.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: false });
+		expect(tools.find((t) => t.name === 'create_campaign_draft')!.annotations.destructiveHint).toBe(false);
+		const init = (await rpc(campSchedule, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).body;
+		const text = init.result.instructions as string;
+		expect(text).not.toMatch(/nothing here sends, schedules/);
+		expect(text).toMatch(/campaigns:schedule key gets schedule_campaign/);
+		expect(text).toMatch(/read_write keys both but never schedule/);
+	});
+
+	it('no tool sends now, activates or enrolls; only the campaigns:schedule group schedules', () => {
+		for (const t of MCP_TOOLS) {
+			expect(t.name).not.toMatch(/send|activat|enrol|pause|delete_automation$/);
+			if (t.group !== 'campaigns:schedule') expect(t.name).not.toMatch(/schedul/);
+		}
 		const desc = MCP_TOOLS.find((t) => t.name === 'build_automation')!.description;
 		expect(desc).toMatch(/AutomationSpec/);
 		expect(desc).toMatch(/GET \/api\/v1/);

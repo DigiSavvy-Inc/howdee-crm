@@ -23,27 +23,17 @@
 import { syncTimingCompanies, timingProjects } from './timing';
 import { syncGithubRepos } from './github';
 import { accessToken, apiBase, parseOrgs, syncZohoBooks, ZohoAuthError } from './zoho';
-import { resolveIntegrationEnv, tokenInfo, type TokenInfo, type ZohoEnv } from './secrets';
+import { resolveIntegrationEnv, tokenInfo, type IntegrationEnv, type ProviderId, type TokenInfo } from './secrets';
 import { evaluateMetricCrossings } from '../metric-trigger';
 import { USER_AGENT } from '../user-agent';
 
 export { resolveIntegrationEnv } from './secrets';
 
-export type ProviderId = 'timing' | 'github' | 'zoho_books';
+// #802: ProviderId and IntegrationEnv live in ./secrets so it needn't import this module (which
+// reaches the automation engine) — the Data API's import graph stays clear of send code.
+export type { ProviderId, IntegrationEnv } from './secrets';
 export type SyncTrigger = 'cron' | 'manual';
 
-/**
- * The secrets this module reads. Typed loosely so tests can pass a plain object.
- * MAIL_TOKEN_KEY opens in-app tokens (#175): the entry points below resolve the provider
- * tokens through `resolveIntegrationEnv` (in-app token → Worker secret → unset).
- */
-export type IntegrationEnv = {
-	TIMING_API_TOKEN?: string;
-	GITHUB_TOKEN?: string;
-	MAIL_TOKEN_KEY?: string;
-	/** Zoho Books (#353): the opened OAuth config + chosen org, filled by resolveIntegrationEnv. */
-	ZOHO_BOOKS?: ZohoEnv | null;
-};
 
 export type ProbeState = 'connected' | 'rejected' | 'error';
 export type ProbeResult = {

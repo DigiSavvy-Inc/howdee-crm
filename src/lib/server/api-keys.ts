@@ -9,13 +9,22 @@ import { getDB } from '$lib/server/db';
 // (PATCH /api/v1/campaigns/:id) Compose drafts; no reads, no deletes.
 // #347: 'automations:draft' = may ONLY create and edit draft / paused automations over
 // /api/v1/automations (never activate, pause, enroll or delete); no reads.
-export type ApiScope = 'read' | 'read_write' | 'campaigns:draft' | 'automations:draft';
+// #802: 'campaigns:schedule' = everything 'campaigns:draft' can do, plus GET one campaign, its
+// checks, and schedule / unschedule. It is the ONLY scope that may schedule: read_write may not,
+// so a leaked general key can't cause a send. Endpoints opt it in with `also`.
+export type ApiScope = 'read' | 'read_write' | 'campaigns:draft' | 'automations:draft' | 'campaigns:schedule';
+
+export const API_SCOPES: readonly ApiScope[] = ['read', 'campaigns:draft', 'campaigns:schedule', 'automations:draft', 'read_write'];
 
 /** Draft-only scopes: each works on its own endpoints and nowhere else. */
 const DRAFT_SCOPES: Record<string, string> = {
 	'campaigns:draft': 'can only create and edit Compose drafts',
-	'automations:draft': 'can only create and edit automation drafts'
+	'automations:draft': 'can only create and edit automation drafts',
+	'campaigns:schedule': 'can only create, edit, check, schedule and unschedule campaign drafts'
 };
+
+/** Extra scopes an endpoint lets in besides `requiredScope` (#802). */
+export type ScopeOpts = { also?: readonly ApiScope[] };
 
 export type ApiKeyRow = {
 	id: number;
@@ -75,26 +84,36 @@ export type AuthResult =
  */
 export async function authenticateApiKey(
 	event: RequestEvent,
-	requiredScope: ApiScope
+	requiredScope: ApiScope,
+	opts: ScopeOpts = {}
 ): Promise<AuthResult> {
 	const found = await findApiKey(event);
 	if (!found.ok) return found;
 	const key = found.key;
 	const db = getDB(event);
-
-	// #238/#347: a draft-only key works on its own draft endpoints and nowhere else.
-	if (key.scope in DRAFT_SCOPES && requiredScope !== key.scope) {
-		return { ok: false, status: 403, error: `This key is scoped to ${key.scope} and ${DRAFT_SCOPES[key.scope]}.` };
-	}
-	if (requiredScope in DRAFT_SCOPES && key.scope !== 'read_write' && key.scope !== requiredScope) {
-		return { ok: false, status: 403, error: `A read_write or ${requiredScope} key is required for this operation.` };
-	}
-	if (requiredScope === 'read_write' && key.scope !== 'read_write') {
-		return { ok: false, status: 403, error: 'This key is read-only; a read_write key is required for this operation.' };
-	}
-
+	const problem = scopeProblem(key.scope, requiredScope, opts);
+	if (problem) return { ok: false, status: 403, error: problem };
 	await bumpApiKeyUsage(db, key.id);
 	return { ok: true, key };
+}
+
+/** Why a key with `scope` may not call an endpoint that needs `requiredScope` (null = it may). */
+export function scopeProblem(scope: ApiScope, requiredScope: ApiScope, opts: ScopeOpts = {}): string | null {
+	if (scope === requiredScope || opts.also?.includes(scope)) return null;
+	// #802: scheduling needs its own key; read_write is refused on purpose.
+	if (requiredScope === 'campaigns:schedule') return 'Only a campaigns:schedule key can schedule campaigns.';
+
+	// #238/#347: a draft-only key works on its own draft endpoints and nowhere else.
+	if (scope in DRAFT_SCOPES && requiredScope !== scope) {
+		return `This key is scoped to ${scope} and ${DRAFT_SCOPES[scope]}.`;
+	}
+	if (requiredScope in DRAFT_SCOPES && scope !== 'read_write' && scope !== requiredScope) {
+		return `A read_write or ${requiredScope} key is required for this operation.`;
+	}
+	if (requiredScope === 'read_write' && scope !== 'read_write') {
+		return 'This key is read-only; a read_write key is required for this operation.';
+	}
+	return null;
 }
 
 /**

@@ -4,9 +4,35 @@ import { AUTOMATION_VOCABULARY } from '$lib/server/automations-api';
 
 // GET /api/v1 — discovery + key check. Returns the authenticated key's scope and the
 // available resources. Any valid (read) key works, so clients can use it to verify a key.
+// #802: a campaigns:schedule key gets its own short answer: the endpoints it may call.
 export const GET: RequestHandler = async (event) => {
-	const gate = await requireKey(event, 'read');
+	const gate = await requireKey(event, 'read', { also: ['campaigns:schedule'] });
 	if ('response' in gate) return gate.response;
+	if (gate.key.scope === 'campaigns:schedule') {
+		return json({
+			version: 'v1',
+			scope: gate.key.scope,
+			endpoints: [
+				'POST /api/v1/campaigns',
+				'GET /api/v1/campaigns/:id',
+				'PATCH /api/v1/campaigns/:id',
+				'POST /api/v1/campaigns/:id/checks',
+				'POST /api/v1/campaigns/:id/schedule',
+				'POST /api/v1/campaigns/:id/unschedule'
+			],
+			resources: {
+				campaigns: {
+					read: 'one',
+					write: 'draft',
+					checks: true,
+					schedule: true,
+					unschedule: true,
+					send: false,
+					note: 'Drafts, their checks, schedule (at least 15 minutes and at most 90 days ahead) and unschedule. Nothing sends now; nothing else is reachable with this key.'
+				}
+			}
+		});
+	}
 
 	return json({
 		version: 'v1',
@@ -63,7 +89,11 @@ export const GET: RequestHandler = async (event) => {
 				send: false,
 				// #311: POST /api/v1/campaigns/:id/checks (read) — the pre-send checks
 				checks: true,
-				note: 'Drafts only. Scheduling and sending happen in the app UI (open compose_url).'
+				// #802: POST :id/schedule needs a campaigns:schedule key (never read_write; that key
+				// gets its own answer above); POST :id/unschedule takes campaigns:schedule or read_write.
+				schedule: false,
+				unschedule: gate.key.scope === 'read_write',
+				note: 'Drafts only. Scheduling needs a campaigns:schedule key, or the app UI (open compose_url). Nothing sends now.'
 			},
 			// #358: GET /reports, GET /reports/{id|builtin:key}/run, POST /reports/run (spec body).
 			// Keys carry no role, so reports run as a member: hours, billing and pipeline value → 403.
