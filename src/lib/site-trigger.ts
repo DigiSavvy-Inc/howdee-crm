@@ -18,6 +18,21 @@ export function isPathOp(op: string): op is PathOp {
 	return PATH_OPS.some((o) => o.op === op);
 }
 
+/** #808: a site_visit trigger's "Count only real people", stored as `{ real_people }` in
+ *  trigger_config. A trigger stored without it (made before #808) reads as off, so it keeps
+ *  counting every visit as it did; new triggers are saved with it (on unless unticked). */
+export function siteVisitRealPeople(json: string | null | undefined): boolean {
+	if (!json) return false;
+	try {
+		return JSON.parse(json)?.real_people === true;
+	} catch {
+		return false;
+	}
+}
+
+/** #808: "Visits a page" also takes `any` (every page, no path). */
+export const SITE_VISIT_PATH_OPS: { op: PathOp | 'any'; label: string }[] = [{ op: 'any', label: 'any page' }, ...PATH_OPS];
+
 /** `/pricing/` and `/pricing` are the same page for `equals`/`wildcard`; root stays `/`. */
 function trimSlash(p: string): string {
 	return p.length > 1 ? p.replace(/\/+$/, '') || '/' : p;
@@ -55,6 +70,7 @@ export function siteTriggerLabel(
 	const verb = op === 'equals' ? 'is' : op === 'wildcard' ? 'matches' : 'contains';
 	const site = siteName ? ` on ${siteName}` : ' on any site';
 	const cd = cooldownHours ?? DEFAULT_COOLDOWN_HOURS;
+	if (op === 'any') return `Visits any page${site} (cooldown ${cd} h)`;
 	return `Visits a page whose path ${verb} “${pattern ?? ''}”${site} (cooldown ${cd} h)`;
 }
 

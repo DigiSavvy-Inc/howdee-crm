@@ -25,7 +25,12 @@ export const TRIGGER_TYPES = [
 	'site_activity',
 	'subscription_changed',
 	'score_changed',
-	'form_submitted'
+	'form_submitted',
+	'contact_added',
+	'tag_removed',
+	'replied',
+	'field_changed',
+	'date_arrives'
 ] as const;
 export type TriggerType = (typeof TRIGGER_TYPES)[number];
 
@@ -55,6 +60,12 @@ export type TriggerType = (typeof TRIGGER_TYPES)[number];
  * - `form_submitted` (#516, stored as JSON in `trigger_config`): `form_id` (null = any form),
  *   `filter` (optional FormRuleSet over the answers, `$lib/form-logic`). Fires only for forms
  *   whose `settings.enroll` is on. See `$lib/form-trigger`.
+ * - #808 (`$lib/contact-triggers`, docs/automation-triggers.md): `contact_added` `added_via`
+ *   (form|import|api|manual|integration; [] = any way in); `tag_removed` `list_id` (the tag);
+ *   `replied` `email` (like the engagement kinds); `field_changed` `field`, `to` (null = any
+ *   change); `date_arrives` `field`, `relation` on|before|after, `days`, `time` 'HH:MM',
+ *   `yearly`. `real_people` (default true) on `email_clicked`, `site_visit`, `site_activity`;
+ *   on `email_opened` it sets `ignore_proxy_opens`. `site_visit` `path_op` may be 'any'.
  */
 export type TriggerSpec = {
 	type: TriggerType;
@@ -85,6 +96,14 @@ export type TriggerSpec = {
 	band?: string | null;
 	form_id?: number | null;
 	filter?: FormRuleSet | null;
+	/** #808 */
+	added_via?: string[];
+	field?: string | null;
+	to?: string | null;
+	relation?: 'on' | 'before' | 'after' | null;
+	time?: string | null;
+	yearly?: boolean;
+	real_people?: boolean;
 };
 
 export const STEP_TYPES = ['email', 'tag', 'branch', 'action', 'end', 'wait'] as const;
@@ -214,6 +233,8 @@ export type StepFields = {
 	tag_add?: string[];
 	tag_remove?: string[];
 	tag_fires_triggers?: boolean;
+	/** #808: email steps — tag on open / click counts only real people (a new step: on). */
+	tag_real_people?: boolean;
 	condition?: BranchCondition;
 	action?: ActionSpec;
 	wait?: WaitSpec;

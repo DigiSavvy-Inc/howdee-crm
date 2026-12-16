@@ -92,6 +92,8 @@
 			{ op: 'eq', label: '=' }
 		],
 		never_opened: [{ op: 'yes', label: 'yes (sent ≥ 1, no opens)' }, { op: 'no', label: 'no (has opened)' }],
+		// #808: value = last N days, blank = ever.
+		replied: [{ op: 'yes', label: 'has replied' }, { op: 'no', label: 'has NOT replied' }],
 		// #279 deliverability
 		bounced: [
 			{ op: 'any', label: 'any bounce' },
@@ -224,6 +226,7 @@
 	}
 	function valuePlaceholder(r: SegmentRule) {
 		if (r.field === 'opened' || r.field === 'clicked' || r.field === 'created' || r.field === 'last_open_within_days') return 'days';
+		if (r.field === 'replied') return 'in the last N days (blank = ever)';
 		if (r.field === 'opens_last_90d') return 'opens';
 		if (r.field === 'score_value') return 'points';
 		if (r.field === 'company_metric') return opsOf(r)[0]?.op === 'older' ? 'days' : 'number';

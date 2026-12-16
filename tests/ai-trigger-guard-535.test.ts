@@ -393,3 +393,35 @@ describe('create, restore, tier, pipeline, company, email and resubscribe', () =
 		expect(notes.at(-1)).toMatch(/1 of these contacts is not in it yet/);
 	});
 });
+
+// #808: the newer start triggers. "Contact is added" never starts a contact the assistant
+// creates, so it adds no note; a date field a live "Date arrives" trigger watches does.
+describe('create_contact and the #808 triggers', () => {
+	beforeEach(quiet);
+	async function live(type: string, config: Record<string, unknown>): Promise<number> {
+		const id = await newId(
+			`INSERT INTO automations (name, status, trigger_type, trigger_config) VALUES (?, 'active', ?, ?) RETURNING id`,
+			`Auto ${T} ${++seq}`,
+			type,
+			JSON.stringify(config)
+		);
+		await syncLegacyTrigger(db, id);
+		automations.push(id);
+		return id;
+	}
+
+	it('a live "Contact is added" asks nothing; a watched date field asks, saying when it can start', async () => {
+		await live('contact_added', { added_via: [] });
+		const c = await ctx();
+		const plain = await call(c, 'create_contact', { email: `new-${T}-a@x.example.net` });
+		expect(plain.action?.status).toBe('applied');
+
+		await live('date_arrives', { field: `renews_${T}`, relation: 'on', days: 0, time: '09:00', yearly: false });
+		const dated = await call(c, 'create_contact', { email: `new-${T}-b@x.example.net`, custom_fields: { [`renews_${T}`]: '2027-05-03' } });
+		expect(dated.pending).toBe(true);
+		expect(dated.action!.scope!.notes!.some((n) => /starts on the date in “renews_/.test(n) && /When the date written here comes/.test(n))).toBe(true);
+		const other = await call(c, 'create_contact', { email: `new-${T}-c@x.example.net`, custom_fields: { plan: 'gold' } });
+		expect(other.action?.status).toBe('applied');
+		expect(await enrollments()).toBe(0);
+	});
+});

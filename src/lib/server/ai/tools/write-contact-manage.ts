@@ -29,7 +29,7 @@ import { syncCompanyMembership } from '../../companies';
 import { HYGIENE_INVALID_TAG, checkAddress } from '../../hygiene';
 import { snapshot as seoSnapshot } from '../../snapshot';
 import { contactIdsArg, displayName, emailArg, emailOwner } from './write-contacts';
-import { contactWriteTriggerNotes, newContactTriggerNotes, restoreTriggerNotes } from './trigger-guard';
+import { contactWriteTriggerNotes, dateTriggerContactNotes, newContactTriggerNotes, restoreTriggerNotes } from './trigger-guard';
 import { ToolInputError, UndoRefused, strArg, type ToolContext, type WriteTool } from './types';
 import { DELETE_OFF_MESSAGE, getAssistantConfig } from '../config';
 import { setTierOverride, tierOverrideStates } from '../../tier-override';
@@ -216,7 +216,8 @@ const createContact: WriteTool = {
 		const notes = await newContactTriggerNotes(ctx.db, {
 			tags: [...c.tags, HYGIENE_INVALID_TAG],
 			listIds: c.lists.map((g) => g.id),
-			company: !!c.scalars.company
+			company: !!c.scalars.company,
+			fields: Object.keys(c.fields) // #808: a "Date arrives" field
 		});
 		return { count: 1, sample: [c.email], summary: `Create ${c.email}`, ...(notes.length ? { approve: true, notes } : {}) };
 	},
@@ -227,8 +228,8 @@ const createContact: WriteTool = {
 		try {
 			const row = await ctx.db
 				.prepare(
-					`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed)
-					 VALUES (?, ?, ?, ?, ?, 'assistant', 1) RETURNING id`
+					`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, added_via)
+					 VALUES (?, ?, ?, ?, ?, 'assistant', 1, 'assistant') RETURNING id`
 				)
 				.bind(c.email, c.scalars.name, c.scalars.first_name, c.scalars.last_name, c.scalars.company)
 				.first<{ id: number }>();
@@ -394,7 +395,9 @@ const resubscribeContacts: WriteTool = {
 			'Contacts Postmark suppresses for a hard bounce or spam complaint are skipped; other Postmark suppressions are not lifted.',
 			...(already ? [`${plural(already, 'contact')} already subscribed — left as is.`] : []),
 			// #535: a trigger segment on `subscribed` (or the tier, which resubscribing restores, #444).
-			...(await contactWriteTriggerNotes(ctx.db, unsubscribed, { subscribed: true, tier: true }))
+			...(await contactWriteTriggerNotes(ctx.db, unsubscribed, { subscribed: true, tier: true })),
+			// #808: an unsubscribed contact is never started by "Date arrives"; resubscribed ones can be.
+			...(await dateTriggerContactNotes(ctx.db, unsubscribed))
 		];
 		return { count: sel.ids.length, sample: await sampleWithEmails(ctx, sel.ids), summary: `Resubscribe ${plural(sel.ids.length, 'contact')}`, notes };
 	},
@@ -473,7 +476,9 @@ const restoreContactsTool: WriteTool = {
 	plan: async (ctx, input) => {
 		const sel = await selection(ctx, input);
 		// #535: archived contacts are in no dynamic segment, so a restored one can enter a trigger segment.
-		const trigger = await restoreTriggerNotes(ctx.db, sel.ids);
+		// #808: a "Date arrives" trigger skips archived contacts; restored ones count again.
+		const archived = await idsWhere(ctx.db, sel.ids, 'archived_at IS NOT NULL');
+		const trigger = [...(await restoreTriggerNotes(ctx.db, sel.ids)), ...(await dateTriggerContactNotes(ctx.db, archived))];
 		return {
 			count: sel.ids.length,
 			sample: await sampleWithEmails(ctx, sel.ids),

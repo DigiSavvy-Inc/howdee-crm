@@ -6,6 +6,8 @@ import { tick } from '$lib/server/automations';
 import { providerFor, resolveMailCredentials } from '$lib/server/mail';
 import { processEnrollQueue } from '$lib/server/automation-enroll';
 import { processSegmentTriggers } from '$lib/server/segment-trigger';
+import { pruneTriggerFires, runPolledContactTriggers } from '$lib/server/contact-triggers';
+import { processSettledClicks } from '$lib/server/mail-event-ingest';
 import { runTriggerCatchup } from '$lib/server/automation-trigger-catchup';
 import { processScheduledCampaigns, processScheduledResends } from '$lib/server/scheduled';
 import { snapshot } from '$lib/server/snapshot';
@@ -159,6 +161,10 @@ export const POST: RequestHandler = async (event) => {
 		console.error('segment triggers failed:', (e instanceof Error ? e.message : String(e)).slice(0, 200));
 		segmentTriggers = { error: 'segment triggers failed' };
 	}
+	// #808: "Contact is added" / "Date arrives" (polled), and clicks that waited out the settle time.
+	const contactTriggers = await guard('contact triggers', () => runPolledContactTriggers(db));
+	const settledClicks = await guard('settled clicks', () => processSettledClicks(db));
+	const triggerFiresPruned = await guard('trigger fires prune', () => pruneTriggerFires(db));
 
 	// Scheduled broadcasts (#35) ride the same heartbeat.
 	// #479: links are checked again when a scheduled send fires; a held send notifies the alert
@@ -380,5 +386,5 @@ export const POST: RequestHandler = async (event) => {
 		sendsOff ? db.prepare(upsert).bind(SENDS_SKIPPED_KEY, TICK_SKIPPED_NO_SENDING) : db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(SENDS_SKIPPED_KEY)
 	]);
 
-	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
+	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, contactTriggers, settledClicks, triggerFiresPruned, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
 };

@@ -1,4 +1,5 @@
 import type { RequestHandler } from '@sveltejs/kit';
+import { fireTagRemovedTriggers } from '$lib/server/contact-triggers';
 import { hygieneOnEntry } from '$lib/server/hygiene';
 import { json } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
@@ -182,8 +183,8 @@ export const POST: RequestHandler = async (event) => {
 	try {
 		const inserted = await db
 			.prepare(
-				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed)
-				 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`
+				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, added_via)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, 'api') RETURNING id`
 			)
 			.bind(
 				email,
@@ -210,7 +211,8 @@ export const POST: RequestHandler = async (event) => {
 	const approvedHook = snapshot.enabled(event.platform?.env)
 		? snapshot.approvedHook(db, event.platform?.env, { allowReenroll: true })
 		: undefined;
-	await applyMemberships(db, id, body, approvedHook);
+	const memberships = await applyMemberships(db, id, body, approvedHook);
+	for (const tagId of memberships.removedTagIds) await fireTagRemovedTriggers(db, tagId, [id]); // #808
 
 	return json({ data: (await loadContact(db, id))! }, { status: 201 });
 };

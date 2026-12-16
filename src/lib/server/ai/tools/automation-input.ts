@@ -11,6 +11,7 @@ import { getSettings } from '../../settings';
 import { validateSpec } from '../../automation-write';
 import { triggerSummary, triggersSummary, type TriggerRowFields } from '$lib/automation-trigger';
 import { isEngagementKind } from '$lib/engagement-trigger';
+import { STANDARD_WATCH_FIELDS } from '$lib/contact-triggers';
 import { triggerEmailNames } from '../../engagement-trigger-read';
 import { ruleText, tierActionTitle } from '$lib/automation-action-labels';
 import { DEFAULT_WAIT, waitText as flowWaitText, type WaitSpec } from '$lib/automation-flow';
@@ -145,6 +146,11 @@ export class AutomationInput {
 		delete out.site;
 		if (t.type === 'list_added') out.list_id = await this.ref(`${base}.list`, GROUPS, t.list_id ?? t.list);
 		if (t.type === 'pipeline_stage_entered') out.stage_id = await this.ref(`${base}.stage`, STAGES, t.stage_id ?? t.stage);
+		// #808: "Tag is removed" — the tag by id or name.
+		if (t.type === 'tag_removed') {
+			delete out.tag;
+			out.list_id = await this.ref(`${base}.tag`, GROUPS, t.list_id ?? t.tag ?? t.list);
+		}
 		// #412: opens / clicks — the optional list by id or name; emails stay ids (campaign_id / step_id / step_ref).
 		if ((t.type === 'email_opened' || t.type === 'email_clicked') && (t.list_id ?? t.list) !== undefined && (t.list_id ?? t.list) !== null) {
 			out.list_id = await this.ref(`${base}.list`, GROUPS, t.list_id ?? t.list);
@@ -527,17 +533,43 @@ export async function outlineLines(db: D1Database, spec: AutomationSpec): Promis
 		trigger_path: t.path ?? null,
 		trigger_cooldown_hours: t.cooldown_hours ?? null,
 		trigger_stage_id: t.stage_id ?? null,
-		// #412: the engagement kinds' fields, as stored.
+		// #412: the engagement kinds' fields, as stored. #808: the contact triggers too, and "Count
+		// only real people" as a new trigger stores it (on unless the spec says false).
 		trigger_config:
-			isEngagementKind(t.type) || t.type === 'site_activity' || t.type === 'subscription_changed' || t.type === 'score_changed' || t.type === 'form_submitted'
-				? JSON.stringify(t)
-				: null
+			t.type === 'site_visit'
+				? JSON.stringify({ real_people: t.real_people !== false })
+				: isEngagementKind(t.type) || t.type === 'site_activity'
+					? JSON.stringify({ ...t, real_people: t.real_people ?? (t.type === 'email_opened' ? t.ignore_proxy_opens !== false : true) })
+					: t.type === 'subscription_changed' ||
+						  t.type === 'score_changed' ||
+						  t.type === 'form_submitted' ||
+						  t.type === 'contact_added' ||
+						  t.type === 'replied' ||
+						  t.type === 'field_changed' ||
+						  t.type === 'date_arrives'
+						? JSON.stringify(t)
+						: null
 	}));
+	// #808: field labels for "Field changes" / "Date arrives" (custom fields; the standard ones
+	// carry their own label).
+	const fieldKeys = triggers.map((t) => (t.type === 'field_changed' || t.type === 'date_arrives' ? String(t.field ?? '') : '')).filter(Boolean);
+	const fields = [
+		...STANDARD_WATCH_FIELDS.map((f) => ({ key: f.key, label: f.label })),
+		...(fieldKeys.length
+			? (
+					await db
+						.prepare('SELECT key, label FROM custom_fields WHERE key IN (SELECT value FROM json_each(?))')
+						.bind(JSON.stringify(fieldKeys))
+						.all<{ key: string; label: string }>()
+				).results
+			: [])
+	];
 	const ctx = {
 		lists,
 		sites: [...names.sites].map(([id, name]) => ({ id, name })),
 		stages: [...names.stages].map(([id, name]) => ({ id, name })),
-		emails: await triggerEmailNames(db, rows)
+		emails: await triggerEmailNames(db, rows),
+		fields
 	};
 	// #805: one line for one trigger (as before); several are joined with "or".
 	lines.push(
@@ -545,6 +577,16 @@ export async function outlineLines(db: D1Database, spec: AutomationSpec): Promis
 			? `Starts when: ${triggersSummary(rows, spec.reentry ?? 'once', ctx, rows.length)}`
 			: `Trigger: ${triggerSummary({ ...(rows[0] ?? MANUAL_ROW), reentry: spec.reentry ?? 'once' }, ctx)}`
 	);
+	// #808: say so when a trigger counts machines too ("Count only real people" off).
+	const machines = triggers.filter(
+		(t) =>
+			['email_clicked', 'site_visit', 'site_activity', 'email_opened'].includes(t.type) &&
+			(t.real_people === false || (t.type === 'email_opened' && t.real_people === undefined && t.ignore_proxy_opens === false))
+	);
+	for (const t of machines) {
+		const what = t.type === 'email_opened' ? 'automatic opens' : t.type === 'email_clicked' ? 'security scanner clicks' : 'page views right after a security scanner';
+		lines.push(`  Count only real people is off for “${triggerSummary({ ...rows[triggers.indexOf(t)], reentry: spec.reentry ?? 'once' }, ctx)}”: ${what} count too.`);
+	}
 	const pad = (level: number) => '  '.repeat(level);
 	const lane = (steps: StepSpec[] | undefined, level: number) => {
 		for (const s of steps ?? []) {

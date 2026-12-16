@@ -1,4 +1,5 @@
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
+import { fireTagRemovedTriggers } from '$lib/server/contact-triggers';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { getMailProvider } from '$lib/server/mail';
@@ -423,6 +424,8 @@ async function bulk(event: RequestEvent, action: BulkFormAction) {
 		actor: event.locals?.user?.github_login
 	});
 	if (!out.ok) return fail(out.status, { bulkError: out.error });
+	// #808: a tag really taken off → "Tag is removed" start triggers.
+	if (out.removedTag) await fireTagRemovedTriggers(db, out.removedTag.id, out.removedTag.contactIds);
 	return { bulkSuccess: out.message, affected: out.affected, skipped: out.skipped, bulkHref: out.href ?? null };
 }
 

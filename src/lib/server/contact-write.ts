@@ -189,7 +189,7 @@ export async function applyMemberships(
 	id: number,
 	body: ContactWriteBody,
 	afterTag?: (contactId: number, tagName: string) => Promise<void>
-): Promise<void> {
+): Promise<{ removedTagIds: number[] }> {
 	const addedLists: { id: number; added: boolean }[] = [];
 	if (has(body, 'list')) {
 		const r = await addToListResult(db, String(body.list ?? ''), id);
@@ -213,8 +213,9 @@ export async function applyMemberships(
 			}
 		}
 	}
+	const removedTagIds: number[] = [];
 	if (Array.isArray(body.remove_tags)) {
-		for (const t of body.remove_tags) await removeTag(db, String(t ?? ''), id);
+		for (const t of body.remove_tags) removedTagIds.push(...(await removeTag(db, String(t ?? ''), id)));
 	}
 	if (body.enroll === true && addedLists.length) {
 		for (const l of addedLists) {
@@ -226,4 +227,6 @@ export async function applyMemberships(
 			}
 		}
 	}
+	// #808: the tags really taken off; the caller fires "Tag is removed" (fireTagRemovedTriggers).
+	return { removedTagIds };
 }

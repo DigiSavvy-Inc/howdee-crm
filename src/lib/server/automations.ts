@@ -2481,10 +2481,16 @@ export async function applyTagAction(db: D1Database, step: Pick<StepRow, 'tag_ch
  * Removed tags: the "removed from tag" start comes with #808; `applied.removed` is where it plugs in.
  */
 async function fireTagStepTriggers(db: D1Database, e: DueRow, stepId: number, applied: AppliedTags, ctx: TickCtx): Promise<void> {
-	const targets: { automationId: number; status: string; triggerId: number }[] = [];
+	const targets: { automationId: number; status: string; triggerId: number; type: 'list_added' | 'tag_removed' }[] = [];
 	for (const tag of applied.added) {
 		for (const a of await listAddedAutomations(db, tag.id)) {
-			if (a.id !== e.automation_id) targets.push({ automationId: a.id, status: a.status, triggerId: a.trigger_id });
+			if (a.id !== e.automation_id) targets.push({ automationId: a.id, status: a.status, triggerId: a.trigger_id, type: 'list_added' });
+		}
+	}
+	// #808: a tag the step really took off starts the "Tag is removed" automations on it.
+	for (const tag of applied.removed) {
+		for (const t of await liveTriggersOfType(db, 'tag_removed', 't.trigger_list_id = ?', [tag.id])) {
+			if (t.automation_id !== e.automation_id) targets.push({ automationId: t.automation_id, status: t.status, triggerId: t.id, type: 'tag_removed' });
 		}
 	}
 	if (!targets.length) return;
@@ -2502,7 +2508,7 @@ async function fireTagStepTriggers(db: D1Database, e: DueRow, stepId: number, ap
 
 	for (const t of targets) {
 		if (t.status === 'paused') {
-			await recordPendingTriggers(db, t.automationId, [contactId], 'list_added', t.triggerId, { restartable: [contactId], actorAutomationId: e.automation_id });
+			await recordPendingTriggers(db, t.automationId, [contactId], t.type, t.triggerId, { restartable: [contactId], actorAutomationId: e.automation_id });
 			continue;
 		}
 		const count = ctx.actionEnrollGuard.get(contactId) ?? 0;
@@ -2512,7 +2518,7 @@ async function fireTagStepTriggers(db: D1Database, e: DueRow, stepId: number, ap
 		}
 		const r = await enroll(db, t.automationId, [contactId], {
 			now: stepNow(ctx),
-			trigger: { id: t.triggerId, type: 'list_added' },
+			trigger: { id: t.triggerId, type: t.type },
 			restartable: [contactId],
 			actorAutomationId: e.automation_id,
 			chainHops: chain.hops,

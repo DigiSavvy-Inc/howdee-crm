@@ -152,7 +152,7 @@ describe('trigger config validation', () => {
 		const ok = normalizeEngagementConfig('email_opened', {});
 		expect(ok).toEqual({
 			ok: true,
-			config: { email: 'any', list_id: null, link: 'any', exclude: [], ignore_proxy_opens: true, once_per_email: true }
+			config: { email: 'any', list_id: null, link: 'any', exclude: [], ignore_proxy_opens: true, once_per_email: true, real_people: true }
 		});
 		expect(normalizeEngagementConfig('email_opened', { link: { op: 'contains', value: '/x' } })).toMatchObject({ ok: false, error: expect.stringContaining('link') });
 		expect(normalizeEngagementConfig('email_opened', { exclude: [{ link: { op: 'contains', value: 'u' } }] })).toMatchObject({ ok: false });

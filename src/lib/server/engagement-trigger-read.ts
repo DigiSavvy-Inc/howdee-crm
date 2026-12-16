@@ -3,6 +3,7 @@
 // imports (the list page, the API and the assistant's summary use it).
 
 import { configEmailIds, isEngagementKind, parseEngagementConfig } from '$lib/engagement-trigger';
+import { triggerConfigEmailIds } from '$lib/contact-triggers';
 import { extractLinks } from '$lib/presend-checks';
 import { stepNumbers } from '$lib/automation-action-labels';
 import { CLICK_LINK_SQL } from './event-detail';
@@ -18,8 +19,8 @@ export async function triggerEmailNames(
 	const campaigns = new Set<number>();
 	const steps = new Set<number>();
 	for (const r of rows) {
-		if (!isEngagementKind(r.trigger_type)) continue;
-		const ids = configEmailIds(parseEngagementConfig(r.trigger_type, r.trigger_config ?? null));
+		const ids = triggerConfigEmailIds(r.trigger_type, r.trigger_config ?? null);
+		if (!ids) continue;
 		ids.campaigns.forEach((id) => campaigns.add(id));
 		ids.steps.forEach((id) => steps.add(id));
 	}

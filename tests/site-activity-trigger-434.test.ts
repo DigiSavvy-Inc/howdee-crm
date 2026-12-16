@@ -46,7 +46,8 @@ describe('site_activity config', () => {
 			site_id: null,
 			path_op: 'contains',
 			path: '',
-			cooldown_hours: 168
+			cooldown_hours: 168,
+			real_people: true // #808: a new trigger counts only real people
 		});
 		expect(normalizeSiteActivityConfig({})).toEqual({ ok: true, config: defaultSiteActivityConfig() });
 	});
@@ -65,7 +66,7 @@ describe('site_activity config', () => {
 		const r = normalizeSiteActivityConfig({ measure: 'visits', threshold: '1000', days: '180', cooldown_hours: '0', site_id: '3', path: ' /blog ' });
 		expect(r).toEqual({
 			ok: true,
-			config: { measure: 'visits', threshold: 1000, days: 180, site_id: 3, path_op: 'contains', path: '/blog', cooldown_hours: 0 }
+			config: { measure: 'visits', threshold: 1000, days: 180, site_id: 3, path_op: 'contains', path: '/blog', cooldown_hours: 0, real_people: true }
 		});
 	});
 	it('parse clamps stored values and falls back to defaults on junk', () => {
@@ -267,7 +268,8 @@ describe('write layer', () => {
 			site_id: siteId,
 			path_op: 'contains',
 			path: '',
-			cooldown_hours: 168
+			cooldown_hours: 168,
+			real_people: true // #808
 		});
 		const spec = await readSpec(db, aid);
 		expect(spec.ok && spec.data.trigger).toMatchObject({ type: 'site_activity', measure: 'visits', threshold: 5, days: 14, site_id: siteId });

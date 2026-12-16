@@ -1,4 +1,6 @@
 import { fail, isActionFailure, type Actions, type RequestEvent } from '@sveltejs/kit';
+import { anyWatching, fireTagRemovedTriggers, fireWatchedChanges, watchSnapshots, type WatchValues } from '$lib/server/contact-triggers';
+import { STANDARD_WATCH_FIELDS } from '$lib/contact-triggers';
 import type { PageServerLoad } from './$types';
 import Papa from 'papaparse';
 import { unguardCsvCell } from '$lib/csv';
@@ -459,6 +461,8 @@ async function bulkForm(event: RequestEvent, data: FormData, action: BulkFormAct
 		actor: event.locals?.user?.github_login
 	});
 	if (!out.ok) return fail(out.status, { bulkError: out.error });
+	// #808: a tag really taken off → "Tag is removed" start triggers.
+	if (out.removedTag) await fireTagRemovedTriggers(db, out.removedTag.id, out.removedTag.contactIds);
 	return { bulkSuccess: out.message, affected: out.affected, skipped: out.skipped, bulkHref: out.href ?? null };
 }
 
@@ -605,8 +609,8 @@ export const actions: Actions = {
 
 		// `subscribed` applies to new contacts only — an existing one keeps its status.
 		const upsert = db.prepare(
-			`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, added_via)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'import')
 			 ON CONFLICT(email) DO UPDATE SET
 			   name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
 			   first_name = COALESCE(NULLIF(excluded.first_name, ''), contacts.first_name),
@@ -621,13 +625,28 @@ export const actions: Actions = {
 
 		// Count how many of these emails already exist (before the upsert) → updated vs new.
 		let updated = 0;
+		// #808: "Field changes" on the name / company columns an import may overwrite: the
+		// existing contacts' values before, only when a live trigger watches one of them.
+		// A failure here never stops the import: it only means no "Field changes" starts.
+		const watched = await anyWatching(db, STANDARD_WATCH_FIELDS.filter((f) => f.column).map((f) => f.key)).catch((e) => {
+			console.error('field change watch (import) failed:', e instanceof Error ? e.message : e);
+			return false;
+		});
+		const before = new Map<number, WatchValues>();
 		for (const part of chunk(rows.map((r) => r.email), 100)) {
 			const placeholders = part.map(() => '?').join(',');
 			const res = await db
-				.prepare(`SELECT COUNT(*) AS n FROM contacts WHERE email IN (${placeholders})`)
+				.prepare(`SELECT id FROM contacts WHERE email IN (${placeholders})`)
 				.bind(...part)
-				.first<{ n: number }>();
-			updated += res?.n ?? 0;
+				.all<{ id: number }>();
+			updated += res.results.length;
+			if (watched) {
+				try {
+					for (const [id, v] of await watchSnapshots(db, res.results.map((r) => r.id))) before.set(id, v);
+				} catch (e) {
+					console.error('field change snapshot (import) failed:', e instanceof Error ? e.message : e);
+				}
+			}
 		}
 		const added = rows.length - updated;
 
@@ -641,6 +660,10 @@ export const actions: Actions = {
 			const res = await db.batch(part.map((r) => link.bind(listId, r.email)));
 			for (const r of res) joined.push(...((r.results ?? []) as { contact_id: number }[]).map((x) => x.contact_id));
 		}
+
+		// Best-effort inside (never throws); at most FIELD_CHANGE_INLINE_MAX starts per trigger here,
+		// the rest wait for the heartbeat.
+		if (before.size) await fireWatchedChanges(db, before);
 
 		// Hygiene before auto-enroll, so a new invalid contact is already unsubscribed (enroll skips it).
 		try {
@@ -752,8 +775,8 @@ export const actions: Actions = {
 		}
 
 		const upsert = db.prepare(
-			`INSERT INTO contacts (email, name, first_name, last_name, source)
-			 VALUES (?, ?, ?, ?, ?)
+			`INSERT INTO contacts (email, name, first_name, last_name, source, added_via)
+			 VALUES (?, ?, ?, ?, ?, 'manual')
 			 ON CONFLICT(email) DO UPDATE SET
 			   name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
 			   first_name = COALESCE(NULLIF(excluded.first_name, ''), contacts.first_name),
@@ -764,6 +787,19 @@ export const actions: Actions = {
 			 SELECT ?, id FROM contacts WHERE email = ? RETURNING contact_id`
 		);
 		const joined: number[] = []; // #806: contacts whose membership row is new
+		// #808: "Field changes" on the name columns this may overwrite (existing contacts only).
+		const before = new Map<number, WatchValues>();
+		try {
+			if (await anyWatching(db, ['contact:name', 'contact:first_name', 'contact:last_name'])) {
+				for (const part of chunk(rows.map((r) => r.email), 100)) {
+					const ids = await db.prepare(`SELECT id FROM contacts WHERE email IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(part)).all<{ id: number }>();
+					for (const [id, v] of await watchSnapshots(db, ids.results.map((r) => r.id))) before.set(id, v);
+				}
+			}
+		} catch (e) {
+			console.error('field change snapshot (manual add) failed:', e instanceof Error ? e.message : e);
+			before.clear();
+		}
 		for (const part of chunk(rows, 50)) {
 			await db.batch(part.map((r) => upsert.bind(r.email, r.name, r.first, r.last, source)));
 			if (listId) {
@@ -771,6 +807,8 @@ export const actions: Actions = {
 				for (const r of res) joined.push(...((r.results ?? []) as { contact_id: number }[]).map((x) => x.contact_id));
 			}
 		}
+
+		if (before.size) await fireWatchedChanges(db, before);
 
 		// #306: hygiene — stored and tagged, never a reject; typo suggestions go in the banner.
 		const { byEmail, unchecked } = await hygieneForEmails(rows.map((r) => r.email));

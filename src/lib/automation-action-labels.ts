@@ -270,6 +270,10 @@ export function ruleText(r: ConditionRule, names: RuleNames = {}): string {
 			return r.op === 'no' ? 'never marked us as spam' : 'marked us as spam';
 		case 'never_opened':
 			return r.op === 'no' ? 'has opened an email' : 'never opened an email';
+		case 'replied': {
+			const when = Number(v) > 0 ? ` in the last ${days(v)}` : '';
+			return `${r.op === 'no' ? 'has not replied' : 'has replied'}${when}`;
+		}
 		case 'visited':
 		case 'event': {
 			const when = Number(v2) > 0 ? ` in the last ${days(v2)}` : '';

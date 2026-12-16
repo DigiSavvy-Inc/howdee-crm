@@ -45,6 +45,23 @@
 			</label>
 		</div>
 	</section>
+	<!-- #808 -->
+	<section class="card">
+		<h2>Click settle time</h2>
+		<p class="muted small">
+			Security scanners open every link of an email within seconds, and the first link they open looks like a real click until the
+			next ones arrive. So a click trigger, or tag on click, with “Count only real people” on waits this long before it acts, and then
+			acts only if the click wasn't a scanner's. Set 0 for no wait (the click acts at once, and the first click of a scanner may
+			count), or 2 to 30 minutes: a scanner can take up to 2 minutes to be recognised, so 1 minute isn't offered. The wait is
+			checked once a minute, so a click acts up to a minute after the settle time.
+		</p>
+		<label class="check">
+			Wait
+			<input name="click_settle_minutes" type="number" min="0" max={data.settleMax} step="1" value={data.settle} aria-label="Click settle time in minutes" />
+			minutes
+		</label>
+		{#if form?.settleError}<p class="err" role="alert">{form.settleError}</p>{/if}
+	</section>
 	<div class="actions">
 		<button type="submit">Save</button>
 		{#if form?.saved}<span class="ok" role="status">Saved.</span>{/if}

@@ -7,6 +7,8 @@ import { credentialError, mailSetup } from '$lib/server/mail';
 import { getSettings, parseEmailList } from '$lib/server/settings';
 import { pickInboundText } from '$lib/server/inbound-text';
 import { markDirty } from '$lib/server/engagement';
+import { fireReplyTriggers } from '$lib/server/contact-triggers';
+import { isAutoReply } from '$lib/server/auto-reply';
 import {
 	conversationsFor,
 	inReplyToFromHeaders,
@@ -166,23 +168,57 @@ export const POST: RequestHandler = async (event) => {
 	// The sender's own Message-ID (#159) — what a reply from the app answers.
 	const messageIdHeader = messageIdFromHeaders(p.Headers, 'message-id');
 
+	// #808: the provider's id of this inbound message: a retried webhook (same id) is stored once.
+	// The row records when the work after storing it finished (triggers_done_at, forwarded_at): a
+	// repeat of a finished one is a duplicate; a repeat of one cut short resumes at what is missing.
+	// An automatic reply is stored but marked.
+	const inboundId = String(p.MessageID ?? '').trim().slice(0, 200) || null;
+	const autoReply = isAutoReply(p.Headers, subject, fromEmail);
 	const inserted = await db
 		.prepare(
-			`INSERT INTO replies (contact_id, campaign_id, from_email, subject, text, raw, in_reply_to_message_id, message_id_header, html_body)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`INSERT OR IGNORE INTO replies (contact_id, campaign_id, from_email, subject, text, raw, in_reply_to_message_id, message_id_header, html_body, inbound_message_id, auto_reply, processing_until)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+2 minutes'))
 			 RETURNING id`
 		)
-		.bind(contactId, campaignId, fromEmail, subject || null, text || null, raw, inReplyTo, messageIdHeader, picked.html)
+		.bind(contactId, campaignId, fromEmail, subject || null, text || null, raw, inReplyTo, messageIdHeader, picked.html, inboundId, autoReply ? 1 : 0)
 		.first<{ id: number }>();
+	let replyId: number;
+	let doTriggers = true;
+	let doForward = true;
+	if (inserted) replyId = inserted.id;
+	else {
+		const prev = inboundId
+			? await db
+					.prepare('SELECT id, triggers_done_at, forwarded_at FROM replies WHERE inbound_message_id = ?')
+					.bind(inboundId)
+					.first<{ id: number; triggers_done_at: string | null; forwarded_at: string | null }>()
+			: null;
+		if (!prev || (prev.triggers_done_at && prev.forwarded_at)) return json({ ok: true, duplicate: true }, { status: 200 });
+		// A two-minute lease (a conditional UPDATE): a request still doing the work holds it, so a
+		// redelivery meanwhile does nothing; an expired lease is taken over.
+		const lease = await db
+			.prepare("UPDATE replies SET processing_until = datetime('now', '+2 minutes') WHERE id = ? AND (processing_until IS NULL OR processing_until <= datetime('now'))")
+			.bind(prev.id)
+			.run();
+		if (!(lease.meta.changes ?? 0)) return json({ ok: true, in_progress: true }, { status: 200 });
+		replyId = prev.id;
+		doTriggers = !prev.triggers_done_at;
+		doForward = !prev.forwarded_at;
+	}
 
 	// Contact engagement rollup (#111/#113): a reply is a strong engagement signal —
 	// flag the contact for recompute on the next heartbeat tick. Best-effort.
-	if (contactId) {
+	// Stamped done only when the trigger call did not fail (a redelivery tries it again).
+	let triggersOk = true;
+	if (contactId && doTriggers) {
 		try {
 			await markDirty(db, [contactId]);
 		} catch (e) {
 			console.error('engagement markDirty failed:', e);
 		}
+		// #808: the "Contact replies" start trigger (best-effort inside). Only a reply that is not
+		// automatic (out of office, an auto-responder) and comes from the contact's own address.
+		if (!autoReply) triggersOk = !(await fireReplyTriggers(db, { contactId, campaignId, fromEmail })).failed;
 		// Snapshot feature (#190): a real reply tags snapshot:replied; an auto-reply doesn't.
 		if (snapshots && !reviewThread) {
 			try {
@@ -192,6 +228,8 @@ export const POST: RequestHandler = async (event) => {
 			}
 		}
 	}
+
+	if (doTriggers && triggersOk) await db.prepare("UPDATE replies SET triggers_done_at = datetime('now') WHERE id = ?").bind(replyId).run();
 
 	// Forward a copy to the operator's inbox (best-effort, #381). From = a dedicated sender
 	// with the contact's name ("Ann Lee via <app name>", Settings → Branding), Reply-To = the contact, so
@@ -205,7 +243,10 @@ export const POST: RequestHandler = async (event) => {
 				'REVIEW_FROM, POSTMARK_FROM or the Default From to an address on the sending domain.'
 		);
 	}
-	if (forwardTo && senderAddress) {
+	// #808: done = sent, or nothing to send (no forward address or no sender); a failed send is
+	// left open, so a repeat delivery tries again.
+	let forwardDone = !forwardTo || !senderAddress;
+	if (doForward && forwardTo && senderAddress) {
 		try {
 			// #700: the active sending provider (Settings → Sending, else the env).
 			const { provider: mail, creds: mailCreds } = await mailSetup(db, event.platform?.env);
@@ -219,7 +260,7 @@ export const POST: RequestHandler = async (event) => {
 				crmUrl = `${baseUrl}/contacts/${contactId}`;
 				try {
 					const thread = (await conversationsFor(db, contactId)).find((t) =>
-						t.messages.some((m) => m.reply_id === inserted?.id)
+						t.messages.some((m) => m.reply_id === replyId)
 					);
 					if (thread) crmUrl = `${baseUrl}/conversations/${encodeURIComponent(thread.key)}`;
 				} catch (e) {
@@ -264,15 +305,19 @@ export const POST: RequestHandler = async (event) => {
 				forwardFallbackAddress(platformEnv)
 			);
 			if (!sent.ok) console.error('inbound forward failed:', sent.error);
+			forwardDone = sent.ok;
 			// #585: answering the forward from a mail client names it in In-Reply-To / References;
 			// its id on the reply row is how that answer finds this thread.
-			if (sent.ok && sent.messageId && inserted?.id) {
-				await db.prepare('UPDATE replies SET forward_message_id = ?, forward_provider = ? WHERE id = ?').bind(sent.messageId, mail.id, inserted.id).run();
+			if (sent.ok && sent.messageId) {
+				await db.prepare('UPDATE replies SET forward_message_id = ?, forward_provider = ? WHERE id = ?').bind(sent.messageId, mail.id, replyId).run();
 			}
 		} catch (e) {
 			console.error('inbound forward failed:', e);
 		}
 	}
+	if (doForward && forwardDone) await db.prepare("UPDATE replies SET forwarded_at = datetime('now') WHERE id = ?").bind(replyId).run();
+	// The work is over: let the lease go (a redelivery of an unfinished reply may take over at once).
+	await db.prepare('UPDATE replies SET processing_until = NULL WHERE id = ?').bind(replyId).run();
 
 	return json({ ok: true, contact_id: contactId, campaign_id: campaignId });
 };

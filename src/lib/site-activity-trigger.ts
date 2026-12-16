@@ -38,10 +38,13 @@ export type SiteActivityConfig = {
 	path_op: PathOp;
 	path: string;
 	cooldown_hours: number;
+	/** #808 "Count only real people". New configs: on unless set off. A stored config without
+	 *  the key (made before #808) reads as off, so it keeps counting every visit. */
+	real_people: boolean;
 };
 
 export function defaultSiteActivityConfig(): SiteActivityConfig {
-	return { measure: 'pages', threshold: 10, days: 30, site_id: null, path_op: 'contains', path: '', cooldown_hours: SITE_ACTIVITY_DEFAULT_COOLDOWN };
+	return { measure: 'pages', threshold: 10, days: 30, site_id: null, path_op: 'contains', path: '', cooldown_hours: SITE_ACTIVITY_DEFAULT_COOLDOWN, real_people: true };
 }
 
 function int(v: unknown): number | null {
@@ -91,6 +94,7 @@ export function normalizeSiteActivityConfig(
 		if (n === null || n < 0 || n > SITE_ACTIVITY_MAX_COOLDOWN) return { ok: false, error: `Cooldown must be 0 to ${SITE_ACTIVITY_MAX_COOLDOWN} whole hours.` };
 		cfg.cooldown_hours = n;
 	}
+	if (src.real_people !== undefined && src.real_people !== null) cfg.real_people = !(src.real_people === false || src.real_people === 'false' || src.real_people === 0 || src.real_people === '0');
 	return { ok: true, config: cfg };
 }
 
@@ -114,6 +118,8 @@ export function parseSiteActivityConfig(json: string | null | undefined): SiteAc
 	num('threshold', 1, SITE_ACTIVITY_MAX_THRESHOLD);
 	num('days', 1, SITE_ACTIVITY_MAX_DAYS);
 	num('cooldown_hours', 0, SITE_ACTIVITY_MAX_COOLDOWN);
+	// #808: stored without the key = made before "Count only real people" = off.
+	if (fixed.real_people === undefined) fixed.real_people = false;
 	const r = normalizeSiteActivityConfig(fixed);
 	return r.ok ? r.config : defaultSiteActivityConfig();
 }

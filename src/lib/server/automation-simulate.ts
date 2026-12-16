@@ -338,16 +338,18 @@ async function tagStepPreview(db: D1Database, s: StepRow, contactId: number, aut
 	if (adds.length) parts.push(`Adds ${q(adds)}`);
 	if (removes.length) parts.push(`Removes ${q(removes)}`);
 	if (!parts.length) parts.push('No tag would change (they already match)');
-	if (s.tag_fires_triggers === 1 && adds.length) {
+	// #808: a real removal starts the "Tag is removed" automations on that tag.
+	if (s.tag_fires_triggers === 1 && (adds.length || removes.length)) {
 		const starts = await db
 			.prepare(
 				`SELECT a.name, MAX(a.status) AS status FROM automation_triggers t
 				 JOIN automations a ON a.id = t.automation_id AND a.status IN ('active', 'paused') AND a.id != ?
 				 JOIN lists l ON l.id = t.trigger_list_id AND l.kind = 'tag'
-				 WHERE t.trigger_type = 'list_added' AND LOWER(l.name) IN (SELECT value FROM json_each(?))
+				 WHERE (t.trigger_type = 'list_added' AND LOWER(l.name) IN (SELECT value FROM json_each(?)))
+				    OR (t.trigger_type = 'tag_removed' AND LOWER(l.name) IN (SELECT value FROM json_each(?)))
 				 GROUP BY a.id ORDER BY a.name COLLATE NOCASE`
 			)
-			.bind(automationId, JSON.stringify(adds.map((n) => n.toLowerCase())))
+			.bind(automationId, JSON.stringify(adds.map((n) => n.toLowerCase())), JSON.stringify(removes.map((n) => n.toLowerCase())))
 			.all<{ name: string; status: string }>();
 		const q2 = (rows: { name: string }[]) => rows.map((r) => `“${r.name}”`).join(', ');
 		const active = starts.results.filter((r) => r.status === 'active');

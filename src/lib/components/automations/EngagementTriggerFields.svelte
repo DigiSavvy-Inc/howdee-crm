@@ -58,6 +58,8 @@
 	let linkOp = $state<LinkOp>(start.link === 'any' ? 'contains' : start.link.op);
 	let linkValue = $state(start.link === 'any' ? '' : start.link.value);
 	let ignoreProxy = $state(start.ignore_proxy_opens);
+	// #808: "Count only real people" — for opens it is the auto-open switch above.
+	let realClicks = $state(start.real_people);
 	let oncePerEmail = $state(start.once_per_email);
 	let nextKey = 1;
 	let rows = $state<Row[]>(
@@ -76,7 +78,8 @@
 				.filter((r) => clicks || r.type === 'email')
 				.map((r) => (r.type === 'link' ? { link: { op: r.op, value: r.value } } : r.ref)),
 			ignore_proxy_opens: ignoreProxy,
-			once_per_email: oncePerEmail
+			once_per_email: oncePerEmail,
+			real_people: clicks ? realClicks : ignoreProxy
 		})
 	);
 
@@ -168,7 +171,14 @@
 {/if}
 
 {#if !clicks}
-	<label class="checkbox"><input type="checkbox" bind:checked={ignoreProxy} /> Ignore Apple Mail / proxy auto-opens</label>
+	<label class="checkbox"><input type="checkbox" bind:checked={ignoreProxy} /> Count only real people</label>
+	<p class="hint muted">Leaves out opens made by Apple Mail Privacy Protection or a prefetching mail client, which load the email by themselves.</p>
+{:else}
+	<label class="checkbox"><input type="checkbox" bind:checked={realClicks} /> Count only real people</label>
+	<p class="hint muted">
+		Leaves out security scanners that follow every link. A click waits the settle time (Settings → Automations, 2 minutes by default) before it
+		starts anyone, so a scanner can be recognised first.
+	</p>
 {/if}
 <label class="checkbox"><input type="checkbox" bind:checked={oncePerEmail} /> Fire at most once per email per contact</label>
 <p class="hint muted">

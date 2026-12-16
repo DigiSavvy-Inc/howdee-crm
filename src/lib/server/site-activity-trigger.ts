@@ -6,6 +6,7 @@ import { countVisits, pageCounts, parseSiteActivityConfig, SITE_ACTIVITY_ROW_CAP
 import { enroll } from './automations';
 import { sqlTime } from './site-tracking';
 import { recordPendingTriggers } from './automation-flow';
+import { scannerVisit } from './site-trigger';
 
 export type SiteActivitySummary = { matched: number; enrolled: number; cooling: number };
 
@@ -77,6 +78,8 @@ export async function fireSiteActivityTriggers(
 				continue;
 			}
 		}
+		// #808: "Count only real people" — a page view right after a scanner fetched their links.
+		if (cfg.real_people && (await scannerVisit(db, ev.contactId, now))) continue;
 		if ((await siteActivityCount(db, ev.contactId, cfg, now)) < cfg.threshold) continue;
 		if (a.status === 'paused') {
 			await recordPendingTriggers(db, a.id, [ev.contactId], 'site_activity', a.trigger_id);

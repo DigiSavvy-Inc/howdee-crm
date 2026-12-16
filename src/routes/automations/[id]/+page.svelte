@@ -26,7 +26,7 @@
 		statusTone as statusToneOf,
 		waitNodeText
 	} from '$lib/automation-editor';
-	import { MANUAL_ONLY_TEXT, MAX_TRIGGERS, TRIGGER_TYPES, reentryText, removeStartConfirm, startedByText, triggerIcon, triggerText, type TriggerRowFields } from '$lib/automation-trigger';
+	import { MANUAL_ONLY_TEXT, MAX_TRIGGERS, TAG_ADDED_CHOICE, TRIGGER_TYPES, pickerChoice, triggerFailingWarning, reentryText, removeStartConfirm, startedByText, triggerIcon, triggerText, type TriggerRowFields } from '$lib/automation-trigger';
 	import {
 		IGNORED_REASON_LABELS,
 		REENTRY_CHOICES,
@@ -67,6 +67,7 @@
 	import Avatar from '$lib/components/Avatar.svelte';
 	import RuleBuilder from '$lib/components/RuleBuilder.svelte';
 	import EngagementTriggerFields from '$lib/components/automations/EngagementTriggerFields.svelte';
+	import ContactTriggerFields from '$lib/components/automations/ContactTriggerFields.svelte';
 	import SiteActivityTriggerFields from '$lib/components/automations/SiteActivityTriggerFields.svelte';
 	import { defaultSiteActivityConfig, parseSiteActivityConfig } from '$lib/site-activity-trigger';
 	import SubscriptionTriggerFields from '$lib/components/automations/SubscriptionTriggerFields.svelte';
@@ -107,7 +108,7 @@
 		triggerLabel,
 		visibleMetrics
 	} from '$lib/company-metrics';
-	import { DEFAULT_COOLDOWN_HOURS, PATH_OPS, decodeVisited, siteTriggerLabel, visitedLabel } from '$lib/site-trigger';
+	import { DEFAULT_COOLDOWN_HOURS, SITE_VISIT_PATH_OPS, decodeVisited, siteTriggerLabel, siteVisitRealPeople, visitedLabel } from '$lib/site-trigger';
 	import {
 		NO_PREVIOUS_EMAIL,
 		WAIT_DAYS,
@@ -413,6 +414,9 @@
 	let editingTrigger = $state<(TriggerRowFields & { id: number }) | null>(null);
 	const et = $derived<TriggerRowFields>(editingTrigger ?? BLANK_TRIGGER);
 	let triggerType = $state('manual');
+	// #808: the site visit trigger's path match (any page hides the path) and its real-people option.
+	let sitePathOp = $state('contains');
+	let siteRealPeople = $state(true);
 	let triggerMetric = $state<string>(TRIGGER_METRICS[0].key);
 	// #445: the trigger's metric picker, grouped by source; Billing only with billing access.
 	const triggerMetricGroups = $derived(groupMetrics(visibleMetrics(data.billing).filter((m) => m.kind === 'number')));
@@ -499,7 +503,11 @@
 		selectedId = null;
 		editingTrigger = t;
 		triggerEditBtn = from;
-		triggerType = t ? t.trigger_type : data.triggers.length ? 'list_added' : 'manual';
+		// #808: a list_added trigger on a tag shows as the "Tag is added" card.
+		triggerType = t ? pickerChoice(t.trigger_type, data.lists.find((l) => l.id === t.trigger_list_id)?.kind) : data.triggers.length ? 'list_added' : 'manual';
+		sitePathOp = t?.trigger_path_op ?? 'contains';
+		// Kept as stored (a trigger from before #808 reads as off); a new one starts on.
+		siteRealPeople = t?.trigger_type === 'site_visit' ? siteVisitRealPeople(t.trigger_config) : true;
 		triggerMetric = t?.trigger_metric ?? TRIGGER_METRICS[0].key;
 		reentryChoice = a.reentry;
 		setWindowFields(a.restart_window_seconds ?? RESTART_WINDOW_DEFAULT);
@@ -1038,6 +1046,7 @@
 	let editTagOnOpenEnabled = $state(false);
 	let editTagOnOpen = $state('');
 	let editTagOnClickEnabled = $state(false);
+	let editTagRealPeople = $state(true);
 	let editTagOnClick = $state('');
 	// #396: subject + From are tracked so the unsaved-changes guard sees them.
 	let editSubject = $state('');
@@ -1466,6 +1475,9 @@
 	const tagOptions = $derived(tagNames.map((t) => ({ value: t, label: t })));
 	const labelOptions = $derived(data.allLabels.map((l) => ({ value: l, label: l })));
 	const groupOptions = $derived(groupOptionsFromLists(data.lists));
+	// #808: the "Tag is added" / "Tag is removed" pickers take tags; "Added to a list or segment" the rest.
+	const tagGroupOptions = $derived(groupOptionsFromLists(data.lists.filter((l) => l.kind === 'tag')));
+	const listGroupOptions = $derived(groupOptionsFromLists(data.lists.filter((l) => l.kind !== 'tag')));
 	const automationOptions = $derived([
 		...(editActionKind === 'end_automation' ? [{ value: '__all__', label: 'All other automations' }] : []),
 		...data.targetAutomations.map((ta) => ({ value: ta.id, label: ta.name, detail: ta.status }))
@@ -1672,6 +1684,7 @@
 		editTagOnOpen = s.tag_on_open ?? `Opened — ${s.subject || 'email'}`;
 		editTagOnClickEnabled = !!s.tag_on_click;
 		editTagOnClick = s.tag_on_click ?? `Clicked — ${s.subject || 'email'}`;
+		editTagRealPeople = s.tag_real_people === 1;
 		// #397: wait-until fields (defaults for a bare / unreadable config).
 		const w = parseWait(s.wait_config);
 		editWaitMode = w?.mode ?? 'delay';
@@ -2086,19 +2099,28 @@
 		</form>
 	</div>
 {/if}
+{#if data.triggerFailing}
+	<!-- #808: a start trigger that keeps failing; dismissable like the chain warning. -->
+	<div class="notice warn trigger-failing" role="status">
+		<span>{triggerFailingWarning(data.triggerFailing.count, data.triggerFailing.at)}</span>
+		<form method="POST" action="?/dismissTriggerFailures" use:enhance class="inline">
+			<button type="submit" class="secondary sm">Dismiss</button>
+		</form>
+	</div>
+{/if}
 {#if form?.labelError}<p class="err">{form.labelError}</p>{/if}
 
 <div class="summary">
 	<!-- #805: every start trigger, one row each; any one of them enrolls a contact. -->
 	<section class="tile starts-tile" class:wide={data.triggers.length > 1} aria-labelledby="tile-trigger">
 		<div class="tile-head">
-			<h2 id="tile-trigger"><Icon name={triggerIcon(data.triggers[0]?.trigger_type ?? 'manual')} size={16} /> Starts when</h2>
+			<h2 id="tile-trigger"><Icon name={triggerIcon(data.triggers[0]?.trigger_type ?? 'manual', data.lists.find((l) => l.id === data.triggers[0]?.trigger_list_id)?.kind)} size={16} /> Starts when</h2>
 		</div>
 		<ul class="starts">
 			{#each data.triggers as t, i (t.id)}
 				{#if i > 0}<li class="or muted" aria-hidden="true">or</li>{/if}
 				<li class="start">
-					<Icon name={triggerIcon(t.trigger_type)} size={16} />
+					<Icon name={triggerIcon(t.trigger_type, data.lists.find((l) => l.id === t.trigger_list_id)?.kind)} size={16} />
 					<span class="start-text" title={triggerText(t, triggerCtx)}>{#if i > 0}<span class="sr-only">or </span>{/if}{triggerText(t, triggerCtx)}</span>
 					<span class="start-actions">
 						<button type="button" class="secondary sm" onclick={(e) => openTrigger(t, e.currentTarget)} aria-haspopup="dialog" aria-label="Edit start: {triggerText(t, triggerCtx)}">
@@ -3044,7 +3066,7 @@
 		onkeydown={(e) => trapFocus(e, triggerDrawerEl)}
 	>
 		<header class="drawer-head">
-			<span class="glyph"><Icon name={triggerIcon(triggerType)} size={16} /></span>
+			<span class="glyph"><Icon name={triggerIcon(triggerType, triggerType === 'list_added' ? 'list' : null)} size={16} /></span>
 			<h3 id="trigger-drawer-title">{editingTrigger ? 'Start trigger' : data.triggers.length ? 'Add another start' : 'Starts when'}</h3>
 			{@render drawerModeButtons()}
 			<button type="button" class="iconbtn drawer-close" onclick={closeTrigger} aria-label="Close trigger editor"><Icon name="close" size={16} /></button>
@@ -3061,17 +3083,42 @@
 					Contacts join only when you enroll them — the Enroll contacts button, a bulk bar, the API, or another automation's action step.
 					{#if editingTrigger}Saving removes this start.{/if}
 				</p>
-			{:else if triggerType === 'list_added'}
+			{:else if triggerType === 'list_added' || triggerType === TAG_ADDED_CHOICE}
+				<!-- #808: two plainer cards, one stored trigger (list_added). -->
 				<div class="field">
-					<span>When a contact is added to</span>
+					<span>{triggerType === TAG_ADDED_CHOICE ? 'When a contact gets the tag' : 'When a contact is added to'}</span>
 					<SearchSelect
 						name="trigger_list_id"
 						value={et.trigger_list_id ?? ''}
-						options={groupOptions}
-						placeholder="Choose a list/segment/tag…"
-						ariaLabel="Trigger list"
+						options={triggerType === TAG_ADDED_CHOICE ? tagGroupOptions : listGroupOptions}
+						placeholder={triggerType === TAG_ADDED_CHOICE ? 'Choose a tag…' : 'Choose a list or segment…'}
+						ariaLabel={triggerType === TAG_ADDED_CHOICE ? 'Trigger tag' : 'Trigger list'}
 					/>
 				</div>
+			{:else if triggerType === 'tag_removed'}
+				<div class="field">
+					<span>When this tag is taken off a contact</span>
+					<SearchSelect
+						name="trigger_list_id"
+						value={et.trigger_type === 'tag_removed' ? (et.trigger_list_id ?? '') : ''}
+						options={tagGroupOptions}
+						placeholder="Choose a tag…"
+						ariaLabel="Removed tag"
+					/>
+				</div>
+				<p class="hint muted">
+					Only real removals count: taking off a tag the contact didn't have starts nothing. Removals from the contact page, the bulk bar,
+					the API, forms, integrations and tag steps count; deleting, emptying or merging the tag on the Tags page doesn't. {START_LIMITS_TEXT}
+				</p>
+			{:else if triggerType === 'contact_added' || triggerType === 'replied' || triggerType === 'field_changed' || triggerType === 'date_arrives'}
+				<!-- #808: the triggers about the contact itself — config posted as trigger_config JSON. -->
+				<ContactTriggerFields
+					kind={triggerType}
+					config={et.trigger_type === triggerType ? (et.trigger_config ?? null) : null}
+					automationId={a.id}
+					fields={data.customFields}
+					names={data.triggerEmails}
+				/>
 			{:else if triggerType === 'company_metric'}
 				{#if !data.billing && isBillingMetric(triggerMetric)}
 					<!-- #445: a billing trigger seen without billing access — kept as saved, read-only. -->
@@ -3109,19 +3156,27 @@
 							<option value={ts.id} selected={ts.id === et.trigger_site_id}>on {ts.name}{ts.enabled ? '' : ' (disabled)'}</option>
 						{/each}
 					</select>
-					<select name="trigger_path_op" aria-label="Path match">
-						{#each PATH_OPS as o (o.op)}
-							<option value={o.op} selected={(et.trigger_path_op ?? 'contains') === o.op}>{o.label}</option>
+					<select name="trigger_path_op" aria-label="Path match" bind:value={sitePathOp}>
+						{#each SITE_VISIT_PATH_OPS as o (o.op)}
+							<option value={o.op}>{o.label}</option>
 						{/each}
 					</select>
-					<input class="path-input" name="trigger_path" value={et.trigger_path ?? ''} placeholder="/pricing" maxlength="300" aria-label="Page path" />
+					{#if sitePathOp !== 'any'}
+						<input class="path-input" name="trigger_path" value={et.trigger_path ?? ''} placeholder="/pricing" maxlength="300" aria-label="Page path" />
+					{/if}
 					<label class="cooldown">
 						cooldown
 						<input name="trigger_cooldown_hours" type="number" min="0" step="1" value={et.trigger_cooldown_hours ?? DEFAULT_COOLDOWN_HOURS} aria-label="Cooldown (hours)" />
 						h
 					</label>
 				</div>
+				<label class="checkbox">
+					<input type="checkbox" name="trigger_real_people" value="1" bind:checked={siteRealPeople} />
+					Count only real people
+				</label>
+				<input type="hidden" name="trigger_real_people_present" value="1" />
 				<p class="hint muted">
+					“Count only real people” leaves out a page view that comes right after a security scanner fetched the contact's email links.
 					Checked as each page view arrives from the tracking snippet (known contacts only). After the trigger
 					enrolls a contact it waits out the cooldown before it can fire for them again, so a refresh doesn't
 					re-trigger; the re-entry setting below still applies. <code>*</code> matches anything, e.g.
@@ -3945,7 +4000,18 @@
 								/>
 							</div>
 						{/if}
-						<p class="hint muted">Applied when Postmark reports the open/click. Creates the tag if it's new — shows on the contact's record.</p>
+						{#if editTagOnOpenEnabled || editTagOnClickEnabled}
+							<label class="check">
+								<input type="checkbox" name="tag_real_people" value="1" bind:checked={editTagRealPeople} />
+								Count only real people
+							</label>
+						{/if}
+						<input type="hidden" name="tag_real_people_present" value={editTagOnOpenEnabled || editTagOnClickEnabled ? '1' : ''} />
+						<p class="hint muted">
+							Applied when the open or click is reported. Creates the tag if it's new; it shows on the contact's record. “Count only real people”
+							leaves out automatic opens (Apple Mail, prefetching) and security scanners' clicks; a click then tags after the settle time
+							(Settings → Automations).
+						</p>
 					</fieldset>
 				{/if}
 

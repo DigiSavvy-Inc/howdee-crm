@@ -24,6 +24,10 @@ export type EngagementEvent = {
 	/** The parsed Postmark payload (OriginalLink, UserAgent, Client, FirstOpen …). */
 	detail: Record<string, unknown>;
 	now?: Date;
+	/** #808: which click triggers act now. `immediate` = the click just arrived: triggers with
+	 *  "Count only real people" off; `settled` = the click waited out the settle time and is
+	 *  still a real click: triggers with it on; `all` (default) = both (settle time 0, opens). */
+	phase?: 'all' | 'immediate' | 'settled';
 };
 
 export type EngagementFireSummary = {
@@ -39,7 +43,7 @@ export type EngagementFireSummary = {
 
 type CampaignRef = { id: number; automation_step_id: number | null };
 
-function emailMatches(ref: EmailRef | ExcludeEntry, c: CampaignRef): boolean {
+export function emailMatches(ref: EmailRef | ExcludeEntry, c: CampaignRef): boolean {
 	if (ref === 'any') return true;
 	if ('campaign_id' in ref) return ref.campaign_id === c.id;
 	if ('step_id' in ref) return c.automation_step_id !== null && ref.step_id === c.automation_step_id;
@@ -95,6 +99,11 @@ export async function fireEngagementTriggers(db: D1Database, ev: EngagementEvent
 
 	for (const a of autos.results) {
 		const cfg = parseEngagementConfig(kind, a.trigger_config);
+		if (kind === 'email_clicked') {
+			const phase = ev.phase ?? 'all';
+			if (phase === 'immediate' && cfg.real_people) continue;
+			if (phase === 'settled' && !cfg.real_people) continue;
+		} else if (ev.phase === 'settled') continue;
 		if (!emailMatches(cfg.email, campaign)) continue;
 		if (kind === 'email_clicked' && cfg.link !== 'any' && !linkMatches(link, cfg.link)) continue;
 		const excluded = cfg.exclude.some((x) =>

@@ -14,6 +14,7 @@
 // working). The email is a direct campaign on the transactional stream — no tracking, no
 // unsubscribe footer — like the snapshot review / job emails.
 
+import { fireContactAddedOnConfirm, fireWatchedChange, watchSnapshot } from './contact-triggers';
 import { sendCampaignEmail } from './send';
 import { getSettings } from './settings';
 import { publicBaseUrl } from './public-url';
@@ -178,7 +179,9 @@ function parseIntent(json: string | null): ConfirmIntent {
  * Apply an intent to a (now subscribed) contact: lists by name / id, tags, topics, fields.
  * List and tag adds fire `list_added` automations only when `enroll` is set.
  */
-export async function applyIntent(db: D1Database, contactId: number, intent: ConfirmIntent): Promise<void> {
+/** #808: `opts.created` = a brand-new contact confirming: its first field values are not a
+ *  "Field changes" change (they are "Contact is added"), like form-submit.ts. */
+export async function applyIntent(db: D1Database, contactId: number, intent: ConfirmIntent, opts: { created?: boolean } = {}): Promise<void> {
 	// #806: `added` = the membership row is new (a contact already on the list is never restarted).
 	const enrollIn = async (listId: number | null, added: boolean) => {
 		if (!listId || !intent.enroll) return;
@@ -230,7 +233,11 @@ export async function applyIntent(db: D1Database, contactId: number, intent: Con
 				Object.entries(fields).filter(([k, v]) => v !== null && v !== '' && have[k.trim().slice(0, 50)] === undefined)
 			);
 		}
-		if (Object.keys(fields).length) await applyContactMeta(db, contactId, fields);
+		if (Object.keys(fields).length) {
+			const before = await watchSnapshot(db, contactId); // #808: "Field changes"
+			await applyContactMeta(db, contactId, fields);
+			await fireWatchedChange(db, contactId, before, { created: !!opts.created });
+		}
 	}
 	if (intent.ratings?.length) await insertRatings(db, contactId, intent.ratings);
 }
@@ -362,6 +369,8 @@ export async function requestConfirmation(
 		contact?: { name?: string | null; first_name?: string | null; last_name?: string | null; company?: string | null };
 		keepArchived?: boolean;
 		keepOpenIntent?: boolean;
+		/** #808: how a brand-new contact came in (`contacts.added_via`); default a form. */
+		addedVia?: 'form' | 'api' | 'integration';
 	},
 	opts: DoiOpts = {}
 ): Promise<RequestResult> {
@@ -391,12 +400,12 @@ export async function requestConfirmation(
 		const s = (v: unknown) => (v === null || v === undefined ? null : String(v).trim() || null);
 		const row = await db
 			.prepare(
-				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, confirm_pending)
-				 VALUES (?, ?, ?, ?, ?, ?, 0, 1)
+				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, confirm_pending, added_via)
+				 VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?)
 				 ON CONFLICT(email) DO UPDATE SET confirm_pending = CASE WHEN contacts.subscribed = 1 THEN 0 ELSE 1 END
 				 RETURNING id, email, subscribed, confirm_pending`
 			)
-			.bind(email, s(c.name), s(c.first_name), s(c.last_name), s(c.company), intent.source ?? input.source ?? null)
+			.bind(email, s(c.name), s(c.first_name), s(c.last_name), s(c.company), intent.source ?? input.source ?? null, input.addedVia ?? 'form')
 			.first<{ id: number; email: string; subscribed: number; confirm_pending: number }>();
 		contact = row!;
 		if (contact.subscribed === 1) {
@@ -625,7 +634,8 @@ export async function confirmSubscription(
 			.bind(nowSql, contact.id, row.id)
 	]);
 	try {
-		await applyIntent(db, contact.id, intent);
+		// A contact who was never subscribed (not a resubscribe) is new: see applyIntent.
+		await applyIntent(db, contact.id, intent, { created: !intent.resubscribe });
 	} catch (e) {
 		console.error('double opt-in intent failed:', e);
 	}
@@ -647,6 +657,9 @@ export async function confirmSubscription(
 	}
 	await subscriptionChanged(db, [contact.id], 'subscribed', { source: 'double_optin', now });
 	if (intent.resubscribe) await subscriptionChanged(db, [contact.id], 'resubscribed', { source: 'double_optin', now });
+	// #808: a new contact who waited on this confirmation starts "Contact is added" now (an
+	// unsubscribed contact coming back is not new). Best-effort inside.
+	else await fireContactAddedOnConfirm(db, contact.id, now);
 	return { ok: true, contactId: contact.id, email: contact.email };
 }
 

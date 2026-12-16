@@ -69,14 +69,16 @@ export async function addTagAndEnroll(db: D1Database, name: string, contactId: n
 	}
 }
 
-/** Remove a contact from a tag by name (no-op if absent). */
-export async function removeTag(db: D1Database, name: string, contactId: number): Promise<void> {
+/** Remove a contact from a tag by name (no-op if absent). #808: returns the ids of the tags
+ *  really taken off (for the caller's "Tag is removed" start triggers). */
+export async function removeTag(db: D1Database, name: string, contactId: number): Promise<number[]> {
 	const tn = name.trim();
-	if (!tn) return;
-	await db
-		.prepare("DELETE FROM list_members WHERE contact_id = ? AND list_id IN (SELECT id FROM lists WHERE name = ? AND kind = 'tag')")
+	if (!tn) return [];
+	const res = await db
+		.prepare("DELETE FROM list_members WHERE contact_id = ? AND list_id IN (SELECT id FROM lists WHERE name = ? AND kind = 'tag') RETURNING list_id")
 		.bind(contactId, tn)
-		.run();
+		.all<{ list_id: number }>();
+	return res.results.map((r) => r.list_id);
 }
 
 /** Find-or-create a `kind='list'` list by name and add the contact. Returns the list id. */

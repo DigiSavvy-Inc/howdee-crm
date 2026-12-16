@@ -72,6 +72,8 @@ export const AUTOMATION_RULE_OPS: Record<string, { op: string; label: string }[]
 	step_clicked: [{ op: 'yes', label: 'yes' }, { op: 'no', label: 'no' }],
 	// #516: the form-logic comparisons (`$lib/form-logic`), against the pass's submission.
 	form_answer: FORM_RULE_OPS.map((op) => ({ op, label: FORM_RULE_OP_LABELS[op] })),
+	// #808: value = the window in days (blank = ever).
+	replied: [{ op: 'yes', label: 'has replied' }, { op: 'no', label: 'has NOT replied' }],
 	// #516: value = a form id (blank = any form), value2 = the window in days (blank = ever).
 	form_submitted: [{ op: 'yes', label: 'submitted' }, { op: 'no', label: 'did NOT submit' }]
 };
@@ -96,6 +98,8 @@ export const RULE_KINDS: RuleKind[] = [
 	{ field: 'last_open_within_days', label: 'Opened in the last N days', group: 'Engagement' },
 	{ field: 'never_opened', label: 'Never opened', group: 'Engagement' },
 	{ field: 'opened', label: 'Opened any email', group: 'Engagement' },
+	// #808: a captured reply (value = last N days, blank = ever).
+	{ field: 'replied', label: 'Replied', group: 'Engagement' },
 	{ field: 'clicked', label: 'Clicked any email', group: 'Engagement' },
 	{ field: 'opens_last_90d', label: 'Opens (last 90 days)', group: 'Engagement' },
 	{ field: 'step_opened', label: 'Opened email step', group: 'Engagement', only: 'automation', step: true },
@@ -240,6 +244,8 @@ export function ruleIncomplete(r: ConditionRule): string | null {
 			return null;
 		case 'form_submitted':
 			return v2 && !(Number.isInteger(Number(v2)) && Number(v2) > 0) ? 'a whole number of days' : null;
+		case 'replied':
+			return v && !(Number.isInteger(Number(v)) && Number(v) > 0) ? 'a whole number of days' : null;
 		case 'form_answer': {
 			if (!formAnswerRef(r.value2)) return 'a form and a question';
 			const op = formAnswerOp(r.op);

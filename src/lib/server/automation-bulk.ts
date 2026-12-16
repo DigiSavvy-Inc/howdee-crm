@@ -38,7 +38,7 @@ export function activationProblem(
 	stepCount: number
 ): 'no steps' | 'no trigger list' | null {
 	if (stepCount === 0) return 'no steps';
-	if (a.trigger_type === 'list_added' && !a.trigger_list_id) return 'no trigger list';
+	if ((a.trigger_type === 'list_added' || a.trigger_type === 'tag_removed') && !a.trigger_list_id) return 'no trigger list'; // #808: tag_removed too
 	return null;
 }
 

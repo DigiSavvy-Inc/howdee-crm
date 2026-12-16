@@ -9,11 +9,14 @@
 // country) was built on those field names.
 
 import { addTag, autoEnroll, markOwnChange } from './automations';
-import { clickTypeFor, getEngagementConfig, markDirty, reclassifyScannerClicks } from './engagement';
-import { fireEngagementTriggers } from './engagement-trigger';
+import { classifyProxyOpen, clickTypeFor, getEngagementConfig, markDirty, reclassifyScannerClicks } from './engagement';
+import { emailMatches, fireEngagementTriggers } from './engagement-trigger';
+import { parseEngagementConfig } from '$lib/engagement-trigger';
 import { compactEventDetail } from './event-detail';
 import { subscriptionChanged } from './subscription-trigger';
 import { webhookDedupeKey } from './webhook-dedupe';
+import { getClickSettleMinutes } from './click-settle';
+import { sqliteUtc } from './businessdays';
 
 export type EventRecipient = { id: number; campaign_id: number; contact_id: number | null; email: string };
 
@@ -36,6 +39,8 @@ export async function ingestMailEvent(
 		context?: string;
 		/** #702: the provider named in the unsubscribe audit row (`via <name>`). Default Postmark. */
 		via?: string;
+		/** #808: the clock for the click settle time (tests). */
+		now?: Date;
 	}
 ): Promise<{ duplicate: boolean; eventId?: number }> {
 	const { payload, type, messageId, email, recipient } = input;
@@ -78,7 +83,7 @@ export async function ingestMailEvent(
 
 	const step: StepRef = { name: 'start' };
 	try {
-		await processEvent(db, { payload, type, storedType, email, recipient, eventId, via: input.via }, step);
+		await processEvent(db, { payload, type, storedType, email, recipient, eventId, via: input.via, now: input.now }, step);
 		step.name = 'mark processed';
 		await db.prepare("UPDATE events SET processed_at = datetime('now') WHERE id = ?").bind(eventId).run();
 	} catch (e) {
@@ -106,6 +111,8 @@ export async function processEvent(
 		recipient: EventRecipient | null;
 		eventId: number;
 		via?: string;
+		/** #808: the clock for the settle time (tests). */
+		now?: Date;
 	},
 	step: StepRef = { name: 'start' }
 ): Promise<void> {
@@ -139,46 +146,16 @@ export async function processEvent(
 		}
 	}
 
-	// Engagement auto-tagging (#42/#12): if this open/click is for an email configured to
-	// tag on that engagement (automation step OR broadcast campaign), tag the contact —
-	// and fire tag triggers, so "opened/clicked → enroll in automation" works end to end.
-	// Idempotent: addTag is INSERT OR IGNORE and enroll() dedupes, so repeat events of the
-	// same kind can't double-tag or double-enroll.
+	// Engagement auto-tagging (#42/#12) and the engagement triggers (#412). #808: "Count only
+	// real people": an auto-open never tags a step that has it on, and a click waits out the
+	// settle time (pending_click_events, drained by the heartbeat) before the parts with it on act.
 	if ((type === 'open' || (type === 'click' && isRealClick)) && recipient?.contact_id && recipient?.campaign_id) {
+		const settle = type === 'click' ? await getClickSettleMinutes(db) : 0;
+		const phase = type === 'click' && settle > 0 ? 'immediate' : 'all';
 		step.name = 'engagement tag';
-		// Step-level tags win; campaign-level (#12, broadcasts) fill in otherwise.
-		const stepTags = await db
-			.prepare(
-				`SELECT COALESCE(s.tag_on_open, c.tag_on_open) AS tag_on_open,
-				        COALESCE(s.tag_on_click, c.tag_on_click) AS tag_on_click, c.automation_id,
-				        (SELECT a.reentry FROM automations a WHERE a.id = c.automation_id) AS reentry
-				 FROM campaigns c
-				 LEFT JOIN automation_steps s ON s.id = c.automation_step_id
-				 WHERE c.id = ?`
-			)
-			.bind(recipient.campaign_id)
-			.first<{ tag_on_open: string | null; tag_on_click: string | null; automation_id: number | null; reentry: string | null }>();
-		const tagName = type === 'open' ? stepTags?.tag_on_open : stepTags?.tag_on_click;
-		if (tagName && tagName.trim()) {
-			// #806: `added` = the contact did not have the tag yet (a repeat open re-adds nothing), and
-			// an automation's own email carries that automation: its own start is not fired by it
-			// (directly, or through a rule-based segment that reads the tag).
-			const added = await addTag(db, tagName.trim(), recipient.contact_id);
-			const actor = stepTags?.automation_id ?? null;
-			// The marker only matters to a restart automation (the others never skip own starts).
-			if (actor && added && stepTags?.reentry === 'restart') await markOwnChange(db, actor, recipient.contact_id);
-			try {
-				const tag = await db
-					.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'tag'")
-					.bind(tagName.trim())
-					.first<{ id: number }>();
-				if (tag) await autoEnroll(db, tag.id, [recipient.contact_id], { added: added ? [recipient.contact_id] : [], actorAutomationId: actor });
-			} catch (e) {
-				console.error('engagement auto-enroll failed:', e);
-			}
-		}
+		await engagementTag(db, type, { id: recipient.id, contact_id: recipient.contact_id, campaign_id: recipient.campaign_id }, payload, phase, ctx.now);
 
-		// #412: the "Opens an email" / "Clicks a link in an email" triggers. Best-effort — a
+		// #412: the "Opens an email" / "Clicks a link in an email" triggers. Best-effort: a
 		// trigger failure never fails the webhook (Postmark would retry the whole event).
 		step.name = 'engagement triggers';
 		try {
@@ -187,10 +164,22 @@ export async function processEvent(
 				campaignId: recipient.campaign_id,
 				contactId: recipient.contact_id,
 				recipientId: recipient.id,
-				detail: payload
+				detail: payload,
+				now: ctx.now,
+				phase
 			});
 		} catch (e) {
 			console.error('engagement triggers failed:', e);
+		}
+		// Queued only when something reads it later: a live click trigger or this email's tag on
+		// click with "Count only real people" on. Idempotent: a retry finds its row already there.
+		if (phase === 'immediate' && (await clickNeedsSettle(db, recipient.campaign_id))) {
+			step.name = 'click settle';
+			const now = ctx.now ?? new Date();
+			await db
+				.prepare('INSERT OR IGNORE INTO pending_click_events (event_id, due_at, queued_at) VALUES (?, ?, ?)')
+				.bind(ctx.eventId, sqliteUtc(new Date(now.getTime() + settle * 60_000)), sqliteUtc(now))
+				.run();
 		}
 	}
 
@@ -252,4 +241,166 @@ export async function processEvent(
 			if (added && type === 'spam') await subscriptionChanged(db, [contactId], 'complained', { source: 'postmark' });
 		}
 	}
+}
+
+/**
+ * #808: an email's tag on open / tag on click for one real open or click. Step-level tags win;
+ * campaign-level (#12, broadcasts) fill in otherwise. With the step's "Count only real people"
+ * (`tag_real_people`) on, an auto-open (Apple Mail / prefetch) tags nobody and a click tags only
+ * once it settled. `phase`: `immediate` = a click that just arrived (only a step with the option
+ * off tags now), `settled` = after the settle time (only a step with it on), `all` = both.
+ * Idempotent: addTag is INSERT OR IGNORE and enroll() dedupes.
+ */
+async function engagementTag(
+	db: D1Database,
+	type: string,
+	recipient: { id: number; campaign_id: number; contact_id: number },
+	payload: Record<string, any>,
+	phase: 'all' | 'immediate' | 'settled',
+	now: Date = new Date()
+): Promise<void> {
+	const stepTags = await db
+		.prepare(
+			`SELECT COALESCE(s.tag_on_open, c.tag_on_open) AS tag_on_open,
+			        COALESCE(s.tag_on_click, c.tag_on_click) AS tag_on_click, c.automation_id,
+			        COALESCE(s.tag_real_people, 0) AS real_people,
+			        (SELECT a.reentry FROM automations a WHERE a.id = c.automation_id) AS reentry
+			 FROM campaigns c
+			 LEFT JOIN automation_steps s ON s.id = c.automation_step_id
+			 WHERE c.id = ?`
+		)
+		.bind(recipient.campaign_id)
+		.first<{ tag_on_open: string | null; tag_on_click: string | null; automation_id: number | null; real_people: number; reentry: string | null }>();
+	const tagName = type === 'open' ? stepTags?.tag_on_open : stepTags?.tag_on_click;
+	if (!tagName || !tagName.trim()) return;
+	const realPeople = stepTags?.real_people === 1;
+	if (type === 'click') {
+		if (phase === 'immediate' && realPeople) return;
+		if (phase === 'settled' && !realPeople) return;
+	} else if (realPeople) {
+		const d = await db
+			.prepare(`SELECT MIN(recorded_at) AS at FROM events WHERE recipient_id = ? AND type = 'delivery'`)
+			.bind(recipient.id)
+			.first<{ at: string | null }>();
+		// The open's own time (Postmark's ReceivedAt, else now), so the "first open within a minute of
+		// delivery" prefetch rule runs too, not just the Apple Mail one.
+		const openedAt = typeof payload?.ReceivedAt === 'string' && payload.ReceivedAt ? payload.ReceivedAt : sqliteUtc(now);
+		if (classifyProxyOpen(payload, d?.at ?? null, openedAt)) return;
+	}
+	// #806: `added` = the contact did not have the tag yet (a repeat open re-adds nothing), and
+	// an automation's own email carries that automation: its own start is not fired by it
+	// (directly, or through a rule-based segment that reads the tag).
+	const added = await addTag(db, tagName.trim(), recipient.contact_id);
+	const actor = stepTags?.automation_id ?? null;
+	// The marker only matters to a restart automation (the others never skip own starts).
+	if (actor && added && stepTags?.reentry === 'restart') await markOwnChange(db, actor, recipient.contact_id);
+	try {
+		const tag = await db.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'tag'").bind(tagName.trim()).first<{ id: number }>();
+		if (tag) await autoEnroll(db, tag.id, [recipient.contact_id], { added: added ? [recipient.contact_id] : [], actorAutomationId: actor });
+	} catch (e) {
+		console.error('engagement auto-enroll failed:', e);
+	}
+}
+
+/** #808: will anything act on this click after the settle time? A live (active or paused)
+ *  click trigger with "Count only real people" on whose email filter takes THIS email (any
+ *  email, this campaign, or this step), or this email's tag on click (the step's, else the
+ *  campaign's) with its step's "Count only real people" on. */
+async function clickNeedsSettle(db: D1Database, campaignId: number): Promise<boolean> {
+	const c = await db
+		.prepare(
+			`SELECT c.id, c.automation_step_id, COALESCE(s.tag_real_people, 0) AS real_people,
+			        TRIM(COALESCE(s.tag_on_click, c.tag_on_click, '')) AS tag_on_click
+			 FROM campaigns c LEFT JOIN automation_steps s ON s.id = c.automation_step_id WHERE c.id = ?`
+		)
+		.bind(campaignId)
+		.first<{ id: number; automation_step_id: number | null; real_people: number; tag_on_click: string }>();
+	if (!c) return false;
+	if (c.real_people === 1 && c.tag_on_click !== '') return true;
+	const live = await db
+		.prepare(
+			`SELECT t.trigger_config FROM automation_triggers t JOIN automations a ON a.id = t.automation_id
+			 WHERE a.status IN ('active', 'paused') AND t.trigger_type = 'email_clicked'
+			   AND json_valid(t.trigger_config) AND json_extract(t.trigger_config, '$.real_people') = 1`
+		)
+		.all<{ trigger_config: string }>();
+	return live.results.some((t) => emailMatches(parseEngagementConfig('email_clicked', t.trigger_config).email, { id: c.id, automation_step_id: c.automation_step_id }));
+}
+
+export type SettledClicksSummary = { taken: number; acted: number; scanner: number; failed: number; expired: number };
+
+/** At most this many settled clicks per heartbeat, so the stages after it always run. */
+export const SETTLED_CLICKS_PER_TICK = 100;
+/** How long a drain holds the clicks it took; a drain that failed lets them go after this. */
+export const SETTLE_CLAIM_MINUTES = 5;
+
+/**
+ * #808: the heartbeat's half of the click settle time. Claims due rows of `pending_click_events`
+ * (`claimed_until`, a conditional UPDATE, so two heartbeats never take the same click; at most
+ * `limit`, set-based reads), and for each click still judged real (a `click`, not re-judged a
+ * security scanner's, #518) runs the parts with "Count only real people" on: tag on click and
+ * the click triggers. Then deletes the row. A click whose work failed keeps its row and is taken
+ * again once the claim runs out (both parts are idempotent: the tag is added once, a pass is
+ * started once). Rows queued more than a day ago are deleted.
+ */
+export async function processSettledClicks(db: D1Database, now: Date = new Date(), limit = SETTLED_CLICKS_PER_TICK): Promise<SettledClicksSummary> {
+	const summary: SettledClicksSummary = { taken: 0, acted: 0, scanner: 0, failed: 0, expired: 0 };
+	const nowText = sqliteUtc(now);
+	const old = await db.prepare('DELETE FROM pending_click_events WHERE queued_at < ?').bind(sqliteUtc(new Date(now.getTime() - 86_400_000))).run();
+	summary.expired = old.meta.changes ?? 0;
+	if (summary.expired) console.warn(`click settle: ${summary.expired} waiting click(s) were over a day old and were dropped without acting`);
+	const claimed = await db
+		.prepare(
+			`UPDATE pending_click_events SET claimed_until = ?1
+			 WHERE event_id IN (SELECT event_id FROM pending_click_events
+			                    WHERE due_at <= ?2 AND (claimed_until IS NULL OR claimed_until <= ?2)
+			                    ORDER BY due_at, event_id LIMIT ?3)
+			   AND (claimed_until IS NULL OR claimed_until <= ?2)
+			 RETURNING event_id`
+		)
+		.bind(sqliteUtc(new Date(now.getTime() + SETTLE_CLAIM_MINUTES * 60_000)), nowText, limit)
+		.all<{ event_id: number }>();
+	const ids = claimed.results.map((r) => r.event_id);
+	summary.taken = ids.length;
+	if (!ids.length) return summary;
+	const events = await db
+		.prepare('SELECT id, type, campaign_id, recipient_id, contact_id, detail FROM events WHERE id IN (SELECT value FROM json_each(?))')
+		.bind(JSON.stringify(ids))
+		.all<{ id: number; type: string; campaign_id: number | null; recipient_id: number | null; contact_id: number | null; detail: string | null }>();
+	const byId = new Map(events.results.map((e) => [e.id, e]));
+	const done: number[] = [];
+	for (const id of ids) {
+		const ev = byId.get(id);
+		if (!ev || ev.type !== 'click' || !ev.campaign_id || !ev.contact_id || !ev.recipient_id) {
+			if (ev && ev.type !== 'click') summary.scanner++;
+			done.push(id);
+			continue;
+		}
+		let payload: Record<string, any> = {};
+		try {
+			const v = JSON.parse(ev.detail ?? '{}');
+			if (v && typeof v === 'object') payload = v;
+		} catch {
+			payload = {};
+		}
+		try {
+			await engagementTag(db, 'click', { id: ev.recipient_id, campaign_id: ev.campaign_id, contact_id: ev.contact_id }, payload, 'settled', now);
+			await fireEngagementTriggers(db, {
+				type: 'click',
+				campaignId: ev.campaign_id,
+				contactId: ev.contact_id,
+				recipientId: ev.recipient_id,
+				detail: payload,
+				now,
+				phase: 'settled'
+			});
+			summary.acted++;
+			done.push(id);
+		} catch (e) {
+			summary.failed++;
+			console.error('settled click failed:', e instanceof Error ? e.message : e);
+		}
+	}
+	if (done.length) await db.prepare('DELETE FROM pending_click_events WHERE event_id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(done)).run();
+	return summary;
 }

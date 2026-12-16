@@ -102,6 +102,17 @@ export function compileRule(r: SegmentRule): { clause: string; binds: unknown[] 
 			return { clause: `EXISTS (${inner})`, binds: [id] };
 		}
 
+		// #808: has / hasn't replied to our emails (a captured reply; value = last N days, blank = ever).
+		// Like the "Contact replies" trigger: only a reply from the contact's own address that is
+		// not an automatic reply (auto_reply is NULL for replies stored before #808).
+		case 'replied': {
+			if (r.op !== 'yes' && r.op !== 'no') return null;
+			const n = v ? Number(v) : null;
+			if (n !== null && !(Number.isInteger(n) && n > 0)) return null;
+			const inner = `SELECT 1 FROM replies rp WHERE rp.contact_id = c.id AND lower(trim(rp.from_email)) = lower(trim(c.email)) AND COALESCE(rp.auto_reply, 0) = 0${n ? " AND rp.received_at >= datetime('now', ?)" : ''}`;
+			return { clause: `${r.op === 'no' ? 'NOT ' : ''}EXISTS (${inner})`, binds: n ? [`-${Math.min(n, 3650)} days`] : [] };
+		}
+
 		// #516: submitted a form (value = form id, blank = any form; value2 = last N days, blank = ever).
 		case 'form_submitted': {
 			if (r.op !== 'yes' && r.op !== 'no') return null;

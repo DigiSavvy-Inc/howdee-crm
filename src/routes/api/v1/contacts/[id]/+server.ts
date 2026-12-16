@@ -1,4 +1,5 @@
 import type { RequestHandler } from '@sveltejs/kit';
+import { fireTagRemovedTriggers, fireWatchedChange, watchSnapshot } from '$lib/server/contact-triggers';
 import { getDB } from '$lib/server/db';
 import { json } from '@sveltejs/kit';
 import { isEmail, isStoredEmail } from '$lib/csv';
@@ -87,6 +88,7 @@ export const PATCH: RequestHandler = async (event) => {
 		}
 	}
 
+	const before = await watchSnapshot(db, id); // #808: "Field changes" on the standard fields
 	try {
 		await applyContactFields(db, id, body, { currentEmail: existing.email });
 	} catch (e) {
@@ -96,11 +98,13 @@ export const PATCH: RequestHandler = async (event) => {
 		}
 		throw e;
 	}
+	await fireWatchedChange(db, id, before);
 	// #604: no snapshot release hook unless SNAPSHOT_MODE turns snapshots on.
 	const approvedHook = snapshot.enabled(event.platform?.env)
 		? snapshot.approvedHook(db, event.platform?.env, { allowReenroll: true })
 		: undefined;
-	await applyMemberships(db, id, body, approvedHook);
+	const memberships = await applyMemberships(db, id, body, approvedHook);
+	for (const tagId of memberships.removedTagIds) await fireTagRemovedTriggers(db, tagId, [id]); // #808
 	if (tierReq?.ok) await setTierOverride(db, [id], { ...tierReq.value, source: `api:${gate.key.id}` });
 
 	return apiData((await loadContact(db, id))!);

@@ -2,30 +2,55 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import type { IconName } from '$lib/icons/glyphs';
 	import { radioKeyTarget } from '$lib/trigger-type-picker';
+	import { TRIGGER_SECTIONS } from '$lib/automation-trigger';
 
 	// Trigger type picker (#425): a radio group of small cards (a grid on wide drawers, one column
 	// ≤ 640px). Each card is role="radio"; a visually hidden native radio per card carries the
-	// form field, so ?/setTrigger still receives `name` (trigger_type) unchanged.
+	// form field, so ?/setTrigger still receives `name` (trigger_type) unchanged. #808: cards with
+	// a `section` are shown under its heading, in the order the sections first appear (one
+	// radio group; arrow keys move through every card in that order).
 	let {
 		options,
 		value = $bindable(),
 		name = 'trigger_type',
-		label = 'Trigger type'
+		label = 'Trigger type',
+		sections = TRIGGER_SECTIONS
 	}: {
-		options: { type: string; label: string; description: string; icon: IconName }[];
+		options: { type: string; label: string; description: string; icon: IconName; section?: string }[];
 		value: string;
 		name?: string;
 		label?: string;
+		/** #808: the section order (default the trigger picker's; others follow, in first-appearance order). */
+		sections?: readonly string[];
 	} = $props();
 
+	// #808: group by section (first appearance order); cards without one form a single group.
+	const groups = $derived.by(() => {
+		const out: { section: string; items: { o: (typeof options)[number]; i: number }[] }[] = [];
+		for (const o of [...options].sort((a, b) => sectionRank(a) - sectionRank(b))) {
+			const key = o.section ?? '';
+			let g = out.find((x) => x.section === key);
+			if (!g) out.push((g = { section: key, items: [] }));
+			g.items.push({ o, i: 0 });
+		}
+		let n = 0;
+		for (const g of out) for (const it of g.items) it.i = n++;
+		return out;
+	});
+	const ordered = $derived(groups.flatMap((g) => g.items.map((it) => it.o)));
+	function sectionRank(o: { section?: string }): number {
+		const listed = sections.indexOf(o.section ?? '');
+		if (listed >= 0) return listed;
+		return sections.length + Math.max(0, options.findIndex((x) => (x.section ?? '') === (o.section ?? '')));
+	}
 	let cards: HTMLButtonElement[] = $state([]);
 	const uid = $props.id();
 	const labelId = `ttp-${uid}`;
 	// Roving tabindex: the checked card, else the first one, is the group's single tab stop.
-	const tabStop = $derived(Math.max(0, options.findIndex((o) => o.type === value)));
+	const tabStop = $derived(Math.max(0, ordered.findIndex((o) => o.type === value)));
 
 	function pick(i: number, focus = false) {
-		value = options[i].type;
+		value = ordered[i].type;
 		if (focus) cards[i]?.focus();
 	}
 
@@ -35,7 +60,7 @@
 			pick(i);
 			return;
 		}
-		const next = radioKeyTarget(e.key, i, options.length);
+		const next = radioKeyTarget(e.key, i, ordered.length);
 		if (next === null) return;
 		e.preventDefault();
 		pick(next, true);
@@ -44,26 +69,33 @@
 
 <div class="ttp">
 	<span class="ttp-label" id={labelId}>{label}</span>
-	<div class="ttp-grid" role="radiogroup" aria-labelledby={labelId}>
-		{#each options as o, i (o.type)}
-			<button
-				type="button"
-				class="ttp-card"
-				class:on={value === o.type}
-				role="radio"
-				aria-checked={value === o.type}
-				tabindex={i === tabStop ? 0 : -1}
-				bind:this={cards[i]}
-				onclick={() => pick(i)}
-				onkeydown={(e) => onkeydown(e, i)}
-			>
-				<span class="ttp-icon"><Icon name={o.icon} size={16} /></span>
-				<span class="ttp-text">
-					<span class="ttp-name">{o.label}</span>
-					<span class="ttp-desc">{o.description}</span>
-				</span>
-			</button>
-			<input class="ttp-native" type="radio" {name} value={o.type} bind:group={value} tabindex="-1" aria-hidden="true" />
+	<div class="ttp-sections" role="radiogroup" aria-labelledby={labelId}>
+		{#each groups as g (g.section)}
+			<div class="ttp-section" role="group" aria-label={g.section || undefined}>
+				{#if g.section}<span class="ttp-heading" aria-hidden="true">{g.section}</span>{/if}
+				<div class="ttp-grid">
+					{#each g.items as { o, i } (o.type)}
+						<button
+							type="button"
+							class="ttp-card"
+							class:on={value === o.type}
+							role="radio"
+							aria-checked={value === o.type}
+							tabindex={i === tabStop ? 0 : -1}
+							bind:this={cards[i]}
+							onclick={() => pick(i)}
+							onkeydown={(e) => onkeydown(e, i)}
+						>
+							<span class="ttp-icon"><Icon name={o.icon} size={16} /></span>
+							<span class="ttp-text">
+								<span class="ttp-name">{o.label}</span>
+								<span class="ttp-desc">{o.description}</span>
+							</span>
+						</button>
+						<input class="ttp-native" type="radio" {name} value={o.type} bind:group={value} tabindex="-1" aria-hidden="true" />
+					{/each}
+				</div>
+			</div>
 		{/each}
 	</div>
 </div>
@@ -78,6 +110,23 @@
 		font-size: var(--size-s);
 		line-height: var(--line-s);
 		letter-spacing: var(--letter-spacing-s);
+		color: var(--muted);
+	}
+	.ttp-sections {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-s);
+	}
+	.ttp-section {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-xxs);
+	}
+	.ttp-heading {
+		font-size: var(--size-xs);
+		line-height: var(--line-xs);
+		letter-spacing: var(--letter-spacing-xs);
+		font-weight: var(--weight-ui-medium);
 		color: var(--muted);
 	}
 	.ttp-grid {

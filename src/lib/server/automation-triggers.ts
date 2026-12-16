@@ -11,6 +11,7 @@ import { isSubscriptionKind, parseSubscriptionConfig } from '$lib/subscription-t
 import { isScoreTriggerKind, parseScoreTriggerConfig } from '$lib/score-trigger';
 import { isFormTriggerKind, parseFormTriggerConfig } from '$lib/form-trigger';
 import { triggerEmailNames } from './engagement-trigger-read';
+import { parseDateTrigger, parseFieldChanged } from '$lib/contact-triggers';
 
 export const TRIGGER_COLUMNS = [
 	'trigger_type',
@@ -100,7 +101,16 @@ export async function triggerContextFor(db: D1Database, rows: TriggerRowFields[]
 	const listIds = new Set<number>();
 	const scoreIds = new Set<number>();
 	const formIds = new Set<number>();
+	// #808: the field / date triggers name a custom field by key.
+	const fieldKeys = new Set<string>();
 	for (const r of rows) {
+		if (r.trigger_type === 'field_changed') {
+			const f = parseFieldChanged(r.trigger_config ?? null)?.field;
+			if (f) fieldKeys.add(f);
+		} else if (r.trigger_type === 'date_arrives') {
+			const f = parseDateTrigger(r.trigger_config ?? null)?.field;
+			if (f) fieldKeys.add(f);
+		}
 		if (r.trigger_list_id) listIds.add(r.trigger_list_id);
 		const cfg = r.trigger_config ?? null;
 		if (isEngagementKind(r.trigger_type)) {
@@ -128,7 +138,15 @@ export async function triggerContextFor(db: D1Database, rows: TriggerRowFields[]
 		stages: (await db.prepare('SELECT id, name FROM pipeline_stages').all<{ id: number; name: string }>()).results,
 		scores: await byIds<{ id: number; name: string }>('SELECT id, name FROM score_defs WHERE id IN (SELECT value FROM json_each(?))', scoreIds),
 		forms: await byIds<{ id: number; name: string }>('SELECT id, name FROM forms WHERE id IN (SELECT value FROM json_each(?))', formIds),
-		emails: await triggerEmailNames(db, rows)
+		emails: await triggerEmailNames(db, rows),
+		fields: fieldKeys.size
+			? (
+					await db
+						.prepare('SELECT key, label FROM custom_fields WHERE key IN (SELECT value FROM json_each(?))')
+						.bind(JSON.stringify([...fieldKeys]))
+						.all<{ key: string; label: string }>()
+				).results
+			: []
 	};
 }
 

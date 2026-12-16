@@ -18,10 +18,11 @@
 // yet; it is in the signatures so the audit trail can be added without changing callers.
 
 import { customFieldByKey } from './custom-fields';
+import { sqliteUtc } from './businessdays';
 import { fromAllowed, getSettings } from './settings';
 import { MAX_LABELS_PER_AUTOMATION, addLabel as insertLabel, copyLabels, listLabels, normalizeLabel, removeLabel as deleteLabel } from './automation-labels';
 import { TRIGGER_METRICS, decodeCondition, normalizeCondition } from '$lib/company-metrics';
-import { DEFAULT_COOLDOWN_HOURS, MAX_COOLDOWN_HOURS, PATTERN_MAX, decodeVisited, isPathOp, normalizeVisited } from '$lib/site-trigger';
+import { DEFAULT_COOLDOWN_HOURS, MAX_COOLDOWN_HOURS, PATTERN_MAX, decodeVisited, isPathOp, normalizeVisited, siteVisitRealPeople } from '$lib/site-trigger';
 import { normalizeRuleSet, parseGateRules, type ConditionRuleSet } from '$lib/condition-rules';
 import { conditionRulesProblem } from './condition-eval';
 import { bodyBlocksColumn, bodyIsEmpty, composeBodyFrom, renderBody, storedBlocks } from './compose-body';
@@ -81,6 +82,18 @@ import { isScoreTriggerKind, normalizeAdjustScore, normalizeScoreTriggerConfig, 
 import { parseBands } from '$lib/scoring';
 import { fieldsTagChanges, legacyTagColumns, stepTagChanges, tagChangesProblem, tagListProblem } from '$lib/automation-tags';
 import { MAX_TRIGGERS } from '$lib/automation-trigger';
+import {
+	normalizeContactAdded,
+	normalizeDateTrigger,
+	normalizeFieldChanged,
+	normalizeReplyTrigger,
+	parseContactAdded,
+	parseDateTrigger,
+	parseFieldChanged,
+	parseReplyTrigger,
+	isStandardWatchField,
+	triggerConfigEmailIds
+} from '$lib/contact-triggers';
 import { TRIGGER_COLUMNS, legacyMirror, triggersOf } from './automation-triggers';
 import {
 	cleanResendGuard,
@@ -246,7 +259,11 @@ function remapConfigSteps(
 		}
 		return r;
 	};
-	const out = { ...cfg, email: fix(cfg.email), exclude: (cfg.exclude ?? []).map(fix) };
+	if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return json;
+	// #808: only the keys the config has (a config without `email` / `exclude` gains none).
+	const out: Record<string, unknown> = { ...cfg };
+	if ('email' in cfg) out.email = fix(cfg.email);
+	if (Array.isArray(cfg.exclude)) out.exclude = cfg.exclude.map(fix);
 	const s = JSON.stringify(out);
 	return s === JSON.stringify(cfg) ? json : s;
 }
@@ -325,6 +342,55 @@ async function triggerColumns(
 		cols.trigger_list_id = Number(t.list_id) || null;
 		if (!cols.trigger_list_id) return fail('Choose a list/segment for the “added to list” trigger.');
 	}
+	// #808: the triggers about the contact itself ($lib/contact-triggers, docs/automation-triggers.md).
+	if (type === 'tag_removed') {
+		cols.trigger_list_id = Number(t.list_id) || null;
+		const tag = cols.trigger_list_id
+			? await db.prepare("SELECT id FROM lists WHERE id = ? AND kind = 'tag'").bind(cols.trigger_list_id).first()
+			: null;
+		if (!tag) return fail('Choose a tag for the “tag is removed” trigger.');
+	}
+	if (type === 'contact_added') {
+		const r = normalizeContactAdded(t as unknown as Record<string, unknown>);
+		if (!r.ok) return fail(r.error);
+		cols.trigger_config = JSON.stringify(r.config);
+	}
+	if (type === 'replied') {
+		const r = normalizeReplyTrigger(t as unknown as Record<string, unknown>, { allowRefs: !!opts.refs });
+		if (!r.ok) return fail(r.error);
+		const e = r.config.email;
+		if (e !== 'any') {
+			if ('campaign_id' in e && !(await db.prepare('SELECT id FROM campaigns WHERE id = ? AND automation_step_id IS NULL').bind(e.campaign_id).first())) {
+				return fail('Reply trigger: that campaign no longer exists.');
+			}
+			if ('step_id' in e && !(await db.prepare("SELECT id FROM automation_steps WHERE id = ? AND type = 'email'").bind(e.step_id).first())) {
+				return fail('Reply trigger: that email step no longer exists.');
+			}
+			if ('step_ref' in e && opts.refs?.get(e.step_ref) !== 'email') return fail(`Reply trigger: no email step has the ref “${e.step_ref}”.`);
+		}
+		cols.trigger_config = JSON.stringify(r.config);
+	}
+	if (type === 'field_changed') {
+		const r = normalizeFieldChanged(t as unknown as Record<string, unknown>);
+		if (!r.ok) return fail(r.error);
+		// A standard field, or a defined custom field that isn't archived (checked again on activate).
+		if (!isStandardWatchField(r.config.field)) {
+			const cf = await customFieldByKey(db, r.config.field);
+			if (!cf) return fail(`There is no field “${r.config.field}”. Choose a custom field or a contact field.`);
+			if (cf.archived_at) return fail(`“${cf.label}” is archived. Choose an active field.`);
+		}
+		cols.trigger_config = JSON.stringify(r.config);
+	}
+	if (type === 'date_arrives') {
+		const r = normalizeDateTrigger(t as unknown as Record<string, unknown>);
+		if (!r.ok) return fail(r.error);
+		// Like the date-field wait (#627): a defined, active custom field of type date.
+		const cf = await customFieldByKey(db, r.config.field);
+		if (!cf) return fail('That custom field no longer exists. Choose a date field.');
+		if (cf.type !== 'date') return fail(`“${cf.label}” is not a date field. Choose a custom field of type Date.`);
+		if (cf.archived_at) return fail(`“${cf.label}” is archived. Choose an active date field.`);
+		cols.trigger_config = JSON.stringify(r.config);
+	}
 	// #170: "Company metric crossed" — evaluated after each integration sync.
 	if (type === 'company_metric') {
 		const metric = String(t.metric ?? '');
@@ -346,10 +412,14 @@ async function triggerColumns(
 			cols.trigger_site_id = siteId;
 		}
 		const pathOp = String(t.path_op ?? 'contains');
-		if (!isPathOp(pathOp)) return fail('Choose how the page path is matched.');
+		// #808: 'any' = every page (no path).
+		if (pathOp !== 'any' && !isPathOp(pathOp)) return fail('Choose how the page path is matched.');
 		cols.trigger_path_op = pathOp;
-		cols.trigger_path = String(t.path ?? '').trim().slice(0, PATTERN_MAX);
-		if (!cols.trigger_path) return fail('Set the page path for the “visits a page” trigger.');
+		cols.trigger_path = pathOp === 'any' ? null : String(t.path ?? '').trim().slice(0, PATTERN_MAX);
+		if (pathOp !== 'any' && !cols.trigger_path) return fail('Set the page path for the “visits a page” trigger, or choose any page.');
+		// #808 "Count only real people": always stored (a stored trigger without it reads as off);
+		// a new trigger that leaves it out gets it on.
+		cols.trigger_config = JSON.stringify({ real_people: t.real_people === undefined || t.real_people === null ? true : t.real_people !== false });
 		const cooldown = t.cooldown_hours === null || t.cooldown_hours === undefined ? DEFAULT_COOLDOWN_HOURS : Number(t.cooldown_hours);
 		if (!Number.isInteger(cooldown) || cooldown < 0 || cooldown > MAX_COOLDOWN_HOURS) {
 			return fail('Cooldown must be a whole number of hours (0 or more).');
@@ -411,16 +481,17 @@ async function triggerListColumns(
 	db: D1Database,
 	list: TriggerSpec[],
 	opts: { refs?: Map<string, StepType> } = {}
-): Promise<{ ok: true; cols: { id?: number; cols: TriggerCols }[] } | WriteFailure> {
+): Promise<{ ok: true; cols: { id?: number; cols: TriggerCols; omitsRealPeople?: boolean }[] } | WriteFailure> {
 	if (!Array.isArray(list)) return fail('Triggers must be a list.');
 	const real = list.filter((t) => !(t && typeof t === 'object' && t.type === 'manual'));
 	if (real.length > MAX_TRIGGERS) return fail(`An automation can have at most ${MAX_TRIGGERS} start triggers.`);
-	const out: { id?: number; cols: TriggerCols }[] = [];
+	const out: { id?: number; cols: TriggerCols; omitsRealPeople?: boolean }[] = [];
 	for (const [i, t] of real.entries()) {
 		const r = await triggerColumns(db, t, opts);
 		if (!r.ok) return real.length > 1 ? fail(`Trigger ${i + 1}: ${r.error}`, r.status) : r;
 		const id = Number((t as { id?: unknown }).id);
-		out.push(Number.isInteger(id) && id > 0 ? { id, cols: r.cols } : { cols: r.cols });
+		const omits = omitsRealPeople(t); // #808
+		out.push(Number.isInteger(id) && id > 0 ? { id, cols: r.cols, omitsRealPeople: omits } : { cols: r.cols, omitsRealPeople: omits });
 	}
 	return { ok: true, cols: out };
 }
@@ -433,8 +504,12 @@ async function triggerListColumns(
  *  stored rows are removed by writeTriggerRows. */
 export function matchTriggerRows(
 	current: { id: number; cols: TriggerCols }[],
-	incoming: { id?: number; cols: TriggerCols }[]
+	incoming: { id?: number; cols: TriggerCols; omitsRealPeople?: boolean }[]
 ): { id?: number; cols: TriggerCols }[] {
+	// #808: an incoming trigger that left "Count only real people" out keeps the stored row's
+	// value (and is compared with it that way); a new one keeps the default (on).
+	const keep = (t: { cols: TriggerCols; omitsRealPeople?: boolean }, stored: TriggerCols) =>
+		t.omitsRealPeople ? withRealPeople(t.cols, storedRealPeople(stored)) : t.cols;
 	const free = new Set(current.map((c) => c.id));
 	// An id that isn't one of this automation's rows (a spec copied from another automation, a
 	// stale read) counts as no id, so the "identical trigger keeps its row" rule still applies.
@@ -446,21 +521,91 @@ export function matchTriggerRows(
 	const same = (a: TriggerCols, b: TriggerCols) => TRIGGER_COLUMNS.every((k) => (a[k] ?? null) === (b[k] ?? null));
 	return incoming.map((t, i) => {
 		const kept = byId[i];
-		if (kept !== null) return { id: kept, cols: t.cols };
-		const hit = current.find((c) => free.has(c.id) && same(c.cols, t.cols));
+		if (kept !== null) return { id: kept, cols: keep(t, current.find((c) => c.id === kept)!.cols) };
+		const hit = current.find((c) => free.has(c.id) && same(c.cols, keep(t, c.cols)));
 		if (!hit) return { cols: t.cols };
 		free.delete(hit.id);
-		return { id: hit.id, cols: t.cols };
+		return { id: hit.id, cols: keep(t, hit.cols) };
 	});
+}
+
+/** #808: does changing a stored trigger to `next` make its state meaningless? A new type; for
+ *  "Date arrives" another field, relation or every-year setting; for "Field changes" another
+ *  field. (The time of day and the number of days keep it.) */
+export function triggerStateResets(prev: TriggerCols, next: TriggerCols): boolean {
+	if (prev.trigger_type !== next.trigger_type) return true;
+	if (next.trigger_type === 'date_arrives') {
+		const a = parseDateTrigger(prev.trigger_config);
+		const b = parseDateTrigger(next.trigger_config);
+		return a?.field !== b?.field || a?.relation !== b?.relation || a?.yearly !== b?.yearly;
+	}
+	if (next.trigger_type === 'field_changed') return parseFieldChanged(prev.trigger_config)?.field !== parseFieldChanged(next.trigger_config)?.field;
+	return false;
+}
+
+/** #808: the statements that clear one trigger's state (poll position, fire and cooldown records,
+ *  queued contacts, segment baseline, the starts it held while paused) and date it as made
+ *  `now`, so it starts like a trigger just turned on: nothing from before fires. */
+function resetTriggerState(db: D1Database, triggerId: number, now: string): D1PreparedStatement[] {
+	return [
+		...[
+			'trigger_poll_state',
+			'trigger_once_fires',
+			'trigger_contact_queue',
+			'trigger_site_fires',
+			'trigger_engagement_fires',
+			'trigger_segment_members',
+			'trigger_segment_state',
+			'automation_pending_triggers'
+		].map(
+			(table) => db.prepare(`DELETE FROM ${table} WHERE trigger_id = ?`).bind(triggerId)
+		),
+		db.prepare('UPDATE automation_triggers SET created_at = ? WHERE id = ?').bind(now, triggerId)
+	];
+}
+
+/** #808: the trigger kinds with "Count only real people". */
+const REAL_PEOPLE_KINDS = ['email_opened', 'email_clicked', 'site_visit', 'site_activity'];
+
+/** #808: does this trigger input leave "Count only real people" out? (opens: also the older
+ *  `ignore_proxy_opens`, which is the same switch). */
+function omitsRealPeople(t: TriggerSpec): boolean {
+	if (!t || typeof t !== 'object' || !REAL_PEOPLE_KINDS.includes(String(t.type))) return false;
+	if (t.real_people !== undefined && t.real_people !== null) return false;
+	return !(t.type === 'email_opened' && t.ignore_proxy_opens !== undefined && t.ignore_proxy_opens !== null);
+}
+
+/** #808: a stored trigger's "Count only real people" (null for kinds without it). */
+function storedRealPeople(c: TriggerCols): boolean | null {
+	if (c.trigger_type === 'email_opened' || c.trigger_type === 'email_clicked') return parseEngagementConfig(c.trigger_type, c.trigger_config).real_people;
+	if (c.trigger_type === 'site_visit') return siteVisitRealPeople(c.trigger_config);
+	if (c.trigger_type === 'site_activity') return parseSiteActivityConfig(c.trigger_config).real_people;
+	return null;
+}
+
+/** #808: trigger columns with "Count only real people" set to `value` (null = unchanged). */
+function withRealPeople(c: TriggerCols, value: boolean | null): TriggerCols {
+	if (value === null || !REAL_PEOPLE_KINDS.includes(c.trigger_type)) return c;
+	let cfg: Record<string, unknown> = {};
+	try {
+		const v = c.trigger_config ? JSON.parse(c.trigger_config) : {};
+		if (v && typeof v === 'object') cfg = v;
+	} catch {
+		cfg = {};
+	}
+	cfg.real_people = value;
+	if (c.trigger_type === 'email_opened') cfg.ignore_proxy_opens = value;
+	return { ...c, trigger_config: JSON.stringify(cfg) };
 }
 
 /** #805: make an automation's trigger rows these, in this order. An item with an `id` updates
  *  that row (it keeps its id, and so its segment baseline); one without is added; rows not
  *  listed are removed. Then the first trigger is copied to the old `automations.trigger_*`. */
 async function writeTriggerRows(db: D1Database, automationId: number, items: { id?: number; cols: TriggerCols }[]): Promise<number[]> {
-	const existing = new Set(
-		(await db.prepare('SELECT id FROM automation_triggers WHERE automation_id = ?').bind(automationId).all<{ id: number }>()).results.map((r) => r.id)
-	);
+	const stored = new Map((await triggerCols(db, automationId)).map((c) => [c.id, c.cols]));
+	const existing = new Set(stored.keys());
+	// #808: a kept row whose type or key settings change starts over, as if just turned on.
+	const nowText = sqliteUtc(new Date());
 	const set = TRIGGER_COLUMNS.map((c) => `${c} = ?`).join(', ');
 	const values = (c: TriggerCols) => TRIGGER_COLUMNS.map((k) => c[k]);
 	const kept = new Set<number>();
@@ -469,6 +614,13 @@ async function writeTriggerRows(db: D1Database, automationId: number, items: { i
 		if (item.id && existing.has(item.id)) {
 			kept.add(item.id);
 			stmts.push(db.prepare(`UPDATE automation_triggers SET position = ?, ${set} WHERE id = ?`).bind(i, ...values(item.cols), item.id));
+			const prev = stored.get(item.id)!;
+			if (triggerStateResets(prev, item.cols)) stmts.push(...resetTriggerState(db, item.id, nowText));
+			// Any other edit of a "Field changes" trigger (its "changes to" value included) drops the
+			// starts still queued for it: they were seen under the old settings.
+			else if (item.cols.trigger_type === 'field_changed' && prev.trigger_config !== item.cols.trigger_config) {
+				stmts.push(db.prepare('DELETE FROM trigger_contact_queue WHERE trigger_id = ?').bind(item.id));
+			}
 		} else {
 			stmts.push(
 				db
@@ -1057,20 +1209,21 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 	const tagOnOpen = f.tag_on_open ? String(f.tag_on_open).trim() || null : null;
 	const tagOnClick = f.tag_on_click ? String(f.tag_on_click).trim() || null : null;
 	if ((tagOnOpen && tagOnOpen.length > TAG_MAX) || (tagOnClick && tagOnClick.length > TAG_MAX)) return fail('Tag is too long (60 chars max).');
-	return {
-		ok: true,
-		cols: {
-			subject,
-			from_email: from,
-			body_md: body.md,
-			body_blocks: bodyBlocksColumn(body),
-			preheader: preheader || null,
-			tag_on_open: tagOnOpen,
-			tag_on_click: tagOnClick,
-			...timing
-		},
-		fixups: []
+	const cols: Cols = {
+		subject,
+		from_email: from,
+		body_md: body.md,
+		body_blocks: bodyBlocksColumn(body),
+		preheader: preheader || null,
+		tag_on_open: tagOnOpen,
+		tag_on_click: tagOnClick,
+		...timing
 	};
+	// #808 "Count only real people" for tag on open / click: given = stored; left out = kept on an
+	// edit, on for a step a spec creates (a new step; steps from before #808 keep 0).
+	if (f.tag_real_people !== undefined && f.tag_real_people !== null) cols.tag_real_people = f.tag_real_people === true ? 1 : 0;
+	else if (spec) cols.tag_real_people = 1;
+	return { ok: true, cols, fixups: [] };
 }
 
 /** Columns this module may write (the keys of `Cols` objects — never user input). */
@@ -1088,6 +1241,7 @@ const WRITABLE = new Set([
 	'tag_name',
 	'tag_changes',
 	'tag_fires_triggers',
+	'tag_real_people',
 	'gate_kind',
 	'gate_name',
 	'gate_value',
@@ -1235,8 +1389,8 @@ export async function addStep(
 			`INSERT INTO automation_steps
 			   (automation_id, position, delay_before_seconds, type, tag_action, tag_name, gate_kind,
 			    subject, body_md, preheader, from_email, parent_step_id, branch_label, action_kind, target_automation_id, target_step_id,
-			    target_stage_id, only_from_stage_id, ready, wait_config, tag_fires_triggers)
-			 VALUES (?, ?, 0, ?, ?, '', ?, '', '', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+			    target_stage_id, only_from_stage_id, ready, wait_config, tag_fires_triggers, tag_real_people)
+			 VALUES (?, ?, 0, ?, ?, '', ?, '', '', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
 		)
 		// #395: a bare step isn't ready (the engine holds contacts there) until a save passes
 		// validation — `configure` below, or the drawer's updateStep. An end step has nothing to set.
@@ -1258,7 +1412,9 @@ export async function addStep(
 			// #625: a bare wait starts as "A set period of time", 1 day.
 			type === 'wait' ? JSON.stringify(DEFAULT_WAIT) : null,
 			// #807: a new tag step may start other automations (steps from before #807 keep 0).
-			type === 'tag' ? 1 : 0
+			type === 'tag' ? 1 : 0,
+			// #808: a new email step's tag on open / click counts only real people.
+			type === 'email' ? 1 : 0
 		)
 		.first<{ id: number }>();
 	const stepId = created!.id;
@@ -1490,11 +1646,11 @@ export async function duplicateStep(
 		.prepare(
 			`INSERT INTO automation_steps
 			   (automation_id, position, delay_before_seconds, type, tag_action, tag_name, tag_on_open, tag_on_click, gate_kind, gate_name, gate_value, subject, body_md, preheader, from_email, parent_step_id, branch_label, gate_ref_id, split_pct, weekday_only, action_kind, target_automation_id, target_step_id,
-			    target_stage_id, only_from_stage_id, gate_rules, body_blocks, ready, target_tier, tier_days, action_config, tag_changes, tag_fires_triggers)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+			    target_stage_id, only_from_stage_id, gate_rules, body_blocks, ready, target_tier, tier_days, action_config, tag_changes, tag_fires_triggers, tag_real_people)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
 		)
 		// #146: a copied goto keeps the same target step (same automation, still valid).
-		.bind(automationId, src.position + 1, src.delay_before_seconds, src.type, src.tag_action, src.tag_name, src.tag_on_open, src.tag_on_click, src.gate_kind, src.gate_name, src.gate_value, src.subject, src.body_md, src.preheader, src.from_email, src.parent_step_id, src.branch_label, src.gate_ref_id, src.split_pct, src.weekday_only, src.action_kind, src.target_automation_id, src.target_step_id, src.target_stage_id, src.only_from_stage_id, src.gate_rules, src.body_blocks ?? null, src.ready ?? 1, src.target_tier ?? null, src.tier_days ?? null, src.action_config ?? null, src.tag_changes ?? null, src.tag_fires_triggers ?? 0)
+		.bind(automationId, src.position + 1, src.delay_before_seconds, src.type, src.tag_action, src.tag_name, src.tag_on_open, src.tag_on_click, src.gate_kind, src.gate_name, src.gate_value, src.subject, src.body_md, src.preheader, src.from_email, src.parent_step_id, src.branch_label, src.gate_ref_id, src.split_pct, src.weekday_only, src.action_kind, src.target_automation_id, src.target_step_id, src.target_stage_id, src.only_from_stage_id, src.gate_rules, src.body_blocks ?? null, src.ready ?? 1, src.target_tier ?? null, src.tier_days ?? null, src.action_config ?? null, src.tag_changes ?? null, src.tag_fires_triggers ?? 0, src.tag_real_people ?? 0)
 		.first<{ id: number }>();
 	return { ok: true, data: { step_id: row!.id } };
 }
@@ -1612,7 +1768,7 @@ const SUBTREE_COPY_COLS = [
 	'delay_before_seconds', 'type', 'subject', 'body_md', 'body_blocks', 'preheader', 'from_email', 'tag_action', 'tag_name',
 	'tag_on_open', 'tag_on_click', 'gate_kind', 'gate_name', 'gate_value', 'gate_rules', 'gate_ref_id', 'split_pct', 'weekday_only',
 	'action_kind', 'target_automation_id', 'target_step_id', 'target_stage_id', 'only_from_stage_id', 'wait_config', 'target_tier', 'tier_days',
-	'action_config', 'tag_changes', 'tag_fires_triggers'
+	'action_config', 'tag_changes', 'tag_fires_triggers', 'tag_real_people'
 ] as const;
 
 /**
@@ -1648,6 +1804,7 @@ async function insertSubtree(
 		const vals: Record<string, unknown> = {};
 		for (const c of SUBTREE_COPY_COLS) vals[c] = (r as Record<string, unknown>)[c] ?? null;
 		vals.tag_fires_triggers ??= 0; // #807: NOT NULL (an undo snapshot from before #807 has none)
+		vals.tag_real_people ??= 0; // #808: NOT NULL (an undo snapshot from before #808 has none)
 		// Refs inside the set are fixed up below; outside ones only while they still exist.
 		vals.target_step_id = r.target_step_id && !inSet.has(r.target_step_id) && liveSteps.has(r.target_step_id) ? r.target_step_id : null;
 		const gref = stepGateRef(r);
@@ -2194,8 +2351,8 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 					    gate_kind, gate_name, gate_value, subject, body_md, preheader, from_email,
 					    parent_step_id, branch_label, gate_ref_id, split_pct, weekday_only, action_kind, target_automation_id,
 					    target_stage_id, only_from_stage_id, gate_rules, body_blocks, ready, wait_config, target_tier, tier_days, action_config,
-					    tag_changes, tag_fires_triggers)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+					    tag_changes, tag_fires_triggers, tag_real_people)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
 				)
 				.bind(
 					newId, s.position, s.delay_before_seconds, s.type, s.tag_action, s.tag_name,
@@ -2221,7 +2378,8 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 					s.tier_days ?? null,
 					s.action_config ?? null, // #467
 					s.tag_changes ?? null, // #807
-					s.tag_fires_triggers ?? 0
+					s.tag_fires_triggers ?? 0,
+					s.tag_real_people ?? 0 // #808
 				)
 				.first<{ id: number }>();
 			idMap.set(s.id, row!.id);
@@ -2355,8 +2513,8 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 	// #412: an engagement trigger on one of this automation's own email steps names it by ref.
 	const own = new Set(rows.map((r) => r.id));
 	for (const t of triggers) {
-		if (!isEngagementKind(t.trigger_type)) continue;
-		for (const id of configEmailIds(parseEngagementConfig(t.trigger_type, t.trigger_config)).steps) if (own.has(id)) referenced.add(id);
+		// #808: "Contact replies" names an email the same way.
+		for (const id of triggerConfigEmailIds(t.trigger_type, t.trigger_config)?.steps ?? []) if (own.has(id)) referenced.add(id);
 	}
 	const refOf = new Map<number, string>();
 	order.forEach((s, i) => {
@@ -2379,6 +2537,8 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 			else out.body_md = s.body_md;
 			out.tag_on_open = s.tag_on_open ?? null;
 			out.tag_on_click = s.tag_on_click ?? null;
+			// #808: written out only when off (on is what a spec step gets when it says nothing).
+			if (s.tag_real_people !== 1) out.tag_real_people = false;
 		} else if (s.type === 'tag') {
 			// #807: one change reads in the one-tag form, as before; several as tag_add / tag_remove
 			// (the full picture), plus tag_action / tag_name set to the first change so an older
@@ -2513,10 +2673,12 @@ function triggerSpec(a: TriggerCols, stepRef?: (stepId: number) => number | { st
 			};
 			if (a.trigger_type === 'email_clicked') out.link = cfg.link;
 			else out.ignore_proxy_opens = cfg.ignore_proxy_opens;
+			// #808: "Count only real people", written only when off.
+			if (!cfg.real_people) out.real_people = false;
 			return out;
 		}
 		case 'site_activity':
-			return { type: 'site_activity', ...parseSiteActivityConfig(a.trigger_config) };
+			return { type: 'site_activity', ...parseSiteActivityConfig(a.trigger_config) } as TriggerSpec;
 		case 'subscription_changed':
 			return { type: 'subscription_changed', ...parseSubscriptionConfig(a.trigger_config) };
 		case 'score_changed':
@@ -2527,8 +2689,28 @@ function triggerSpec(a: TriggerCols, stepRef?: (stepId: number) => number | { st
 			return { type: 'list_added', list_id: a.trigger_list_id };
 		case 'company_metric':
 			return { type: 'company_metric', metric: a.trigger_metric, direction: a.trigger_direction === 'below' ? 'below' : 'above', threshold: a.trigger_threshold };
-		case 'site_visit':
-			return { type: 'site_visit', site_id: a.trigger_site_id, path_op: a.trigger_path_op, path: a.trigger_path, cooldown_hours: a.trigger_cooldown_hours };
+		case 'site_visit': {
+			const out: TriggerSpec = { type: 'site_visit', site_id: a.trigger_site_id, path_op: a.trigger_path_op, path: a.trigger_path, cooldown_hours: a.trigger_cooldown_hours };
+			if (!siteVisitRealPeople(a.trigger_config)) out.real_people = false; // #808: written only when off
+			return out;
+		}
+		// #808
+		case 'contact_added':
+			return { type: 'contact_added', ...parseContactAdded(a.trigger_config) };
+		case 'tag_removed':
+			return { type: 'tag_removed', list_id: a.trigger_list_id };
+		case 'replied': {
+			const json = a.trigger_config && stepRef ? remapConfigSteps(a.trigger_config, stepRef) : a.trigger_config;
+			return { type: 'replied', email: parseReplyTrigger(json, { allowRefs: true }).email };
+		}
+		case 'field_changed': {
+			const c = parseFieldChanged(a.trigger_config);
+			return { type: 'field_changed', field: c?.field ?? null, to: c?.to ?? null };
+		}
+		case 'date_arrives': {
+			const c = parseDateTrigger(a.trigger_config);
+			return c ? { type: 'date_arrives', ...c } : { type: 'date_arrives', field: null };
+		}
 		case 'pipeline_stage_entered':
 			return { type: 'pipeline_stage_entered', stage_id: a.trigger_stage_id };
 		default:

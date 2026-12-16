@@ -31,6 +31,8 @@
 	let pathOp = $state<PathOp>(start.path_op);
 	let path = $state(start.path);
 	let cooldown = $state<number>(start.cooldown_hours);
+	// #808: kept as stored (a trigger from before #808 has it off); a new trigger starts with it on.
+	let realPeople = $state<boolean>(start.real_people);
 
 	const json = $derived(
 		JSON.stringify({
@@ -40,7 +42,8 @@
 			site_id: siteId === '' ? null : Number(siteId),
 			path_op: pathOp,
 			path,
-			cooldown_hours: cooldown
+			cooldown_hours: cooldown,
+			real_people: realPeople
 		})
 	);
 </script>
@@ -92,6 +95,9 @@
 	<input type="number" min="0" max={SITE_ACTIVITY_MAX_COOLDOWN} step="1" bind:value={cooldown} aria-label="Cooldown (hours)" />
 	h
 </label>
+
+<label class="inline field-gap"><input type="checkbox" bind:checked={realPeople} /> Count only real people</label>
+<p class="hint muted">Leaves out a page view that comes right after a security scanner fetched the contact's email links.</p>
 
 <p class="hint muted">
 	Checked as each page view arrives from the tracking snippet (known contacts only): once a contact's count in the window

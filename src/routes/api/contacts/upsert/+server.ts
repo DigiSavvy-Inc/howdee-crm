@@ -1,4 +1,5 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
+import { fireTagRemovedTriggers, fireWatchedChange, watchSnapshot, type WatchValues } from '$lib/server/contact-triggers';
 import { getDB } from '$lib/server/db';
 import { isEmail, isStoredEmail } from '$lib/csv';
 import { safeEqual } from '$lib/server/auth';
@@ -93,6 +94,7 @@ export const POST: RequestHandler = async (event) => {
 			email,
 			contactId: target?.id ?? null,
 			source: 'upsert',
+			addedVia: 'api', // #808
 			intent: {
 				lists: has('list') && str(body.list) ? [str(body.list)!] : [],
 				tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
@@ -133,11 +135,13 @@ export const POST: RequestHandler = async (event) => {
 
 	// --- Create or update (shared write helpers — same invariants as /api/v1, #73) ---
 	let contactId: number;
+	// #808: the watched values before the write ("Field changes", the date recheck mark).
+	const before: WatchValues = creating ? {} : await watchSnapshot(db, target!.id);
 	if (creating) {
 		const row = await db
 			.prepare(
-				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed)
-				 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`
+				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, added_via)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, 'api') RETURNING id`
 			)
 			.bind(
 				finalEmail,
@@ -163,9 +167,8 @@ export const POST: RequestHandler = async (event) => {
 	}
 
 	// Custom fields → contacts.meta, key-present per key (#84).
-	if (has('fields')) {
-		await applyContactMeta(db, contactId, body.fields as Record<string, unknown>);
-	}
+	if (has('fields')) await applyContactMeta(db, contactId, body.fields as Record<string, unknown>);
+	await fireWatchedChange(db, contactId, before, { created: creating });
 
 	// Address hygiene (#306) on a new address: `meta.hygiene` + `hygiene:invalid`, never a reject.
 	if (creating || finalEmail !== target!.email) await hygieneOnEntry(db, contactId, finalEmail);
@@ -174,12 +177,13 @@ export const POST: RequestHandler = async (event) => {
 	const snapshots = snapshot.enabled(event.platform?.env);
 
 	// List / tag membership + opt-in list enrollment via the shared helper.
-	await applyMemberships(
+	const memberships = await applyMemberships(
 		db,
 		contactId,
 		body as ContactWriteBody,
 		snapshots ? snapshot.approvedHook(db, event.platform?.env, { allowReenroll: true }) : undefined
 	);
+	for (const tagId of memberships.removedTagIds) await fireTagRemovedTriggers(db, tagId, [contactId]); // #808
 
 	// The snapshot feature's magnet transform (#84) + job queue (#95), for the sources it recognises.
 	if (snapshots) await snapshot.afterContactUpsert(db, event.platform?.env, contactId, body);

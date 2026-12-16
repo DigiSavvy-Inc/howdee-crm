@@ -1,6 +1,7 @@
 // #807: can automations start each other in a loop through tag changes? Automation A has a tag step
 // (with "Let this change start other automations" on) that adds a tag B starts on, and B adds a tag
-// A starts on. Read-only; used by the editor and the activation check, which only warn: the engine
+// A starts on. #808: also a tag step that removes a tag a "Tag is removed" automation starts on.
+// Read-only; used by the editor and the activation check, which only warn: the engine
 // stops any chain after TAG_CHAIN_MAX_HOPS anyway.
 
 import { TAG_CHAIN_MAX_HOPS, stepTagChanges } from '$lib/automation-tags';
@@ -18,32 +19,38 @@ export async function tagLoopFor(db: D1Database, automationId: number): Promise<
 			 WHERE s.type = 'tag' AND s.tag_fires_triggers = 1 AND (a.status IN ('active', 'paused') OR a.id = ?)`
 		).bind(automationId),
 		db.prepare(
-			`SELECT t.automation_id, LOWER(l.name) AS tag FROM automation_triggers t
+			`SELECT t.automation_id, t.trigger_type, LOWER(l.name) AS tag FROM automation_triggers t
 			 JOIN lists l ON l.id = t.trigger_list_id AND l.kind = 'tag'
 			 JOIN automations a ON a.id = t.automation_id
-			 WHERE t.trigger_type = 'list_added' AND (a.status IN ('active', 'paused') OR a.id = ?)`
+			 WHERE t.trigger_type IN ('list_added', 'tag_removed') AND (a.status IN ('active', 'paused') OR a.id = ?)`
 		).bind(automationId),
 		db.prepare(`SELECT id, name FROM automations WHERE status IN ('active', 'paused') OR id = ?`).bind(automationId)
 	]);
 
-	// Who starts on each tag.
+	// Who starts on each tag being added, and on each tag being removed (#808).
 	const startsOn = new Map<string, Set<number>>();
-	for (const t of triggers.results as { automation_id: number; tag: string }[]) {
-		const set = startsOn.get(t.tag) ?? new Set<number>();
+	const startsOnRemoved = new Map<string, Set<number>>();
+	for (const t of triggers.results as { automation_id: number; trigger_type: string; tag: string }[]) {
+		const map = t.trigger_type === 'tag_removed' ? startsOnRemoved : startsOn;
+		const set = map.get(t.tag) ?? new Set<number>();
 		set.add(t.automation_id);
-		startsOn.set(t.tag, set);
+		map.set(t.tag, set);
 	}
-	// X → Y when a tag step of X adds a tag Y starts on (never X → X: a step never starts its own).
+	// X → Y when a tag step of X adds a tag Y starts on, or removes a tag Y starts on the removal
+	// of (never X → X: a step never starts its own).
 	const edges = new Map<number, Set<number>>();
-	for (const s of steps.results as { automation_id: number; tag_changes: string | null; tag_action: string | null; tag_name: string | null }[]) {
-		for (const name of stepTagChanges(s).add) {
-			for (const y of startsOn.get(name.toLowerCase()) ?? []) {
-				if (y === s.automation_id) continue;
-				const out = edges.get(s.automation_id) ?? new Set<number>();
-				out.add(y);
-				edges.set(s.automation_id, out);
-			}
+	const link = (x: number, ys: Iterable<number>) => {
+		for (const y of ys) {
+			if (y === x) continue;
+			const out = edges.get(x) ?? new Set<number>();
+			out.add(y);
+			edges.set(x, out);
 		}
+	};
+	for (const s of steps.results as { automation_id: number; tag_changes: string | null; tag_action: string | null; tag_name: string | null }[]) {
+		const changes = stepTagChanges(s);
+		for (const name of changes.add) link(s.automation_id, startsOn.get(name.toLowerCase()) ?? []);
+		for (const name of changes.remove) link(s.automation_id, startsOnRemoved.get(name.toLowerCase()) ?? []);
 	}
 
 	// Breadth-first from automationId until an edge leads back to it.

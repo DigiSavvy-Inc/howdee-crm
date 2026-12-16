@@ -1,4 +1,5 @@
 import type { RequestHandler } from '@sveltejs/kit';
+import { fireTagRemovedTriggers } from '$lib/server/contact-triggers';
 import { getDB } from '$lib/server/db';
 import { getMailProvider } from '$lib/server/mail';
 import { requireKey, apiData, apiError } from '$lib/server/api-v1';
@@ -125,6 +126,8 @@ export const POST: RequestHandler = async (event) => {
 
 	const out = await runBulk(db, sel, op);
 	if (!out.ok) return apiError(out.status, out.error);
+	// #808: a tag really taken off → "Tag is removed" start triggers.
+	if (out.removedTag) await fireTagRemovedTriggers(db, out.removedTag.id, out.removedTag.contactIds);
 	return apiData({
 		action,
 		matched: sel.ids.length,

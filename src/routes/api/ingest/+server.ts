@@ -1,4 +1,5 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
+import { fireWatchedChange, watchSnapshot, type WatchValues } from '$lib/server/contact-triggers';
 import { getDB } from '$lib/server/db';
 import { isEmail } from '$lib/csv';
 import { safeEqual } from '$lib/server/auth';
@@ -316,12 +317,15 @@ export const POST: RequestHandler = async (event) => {
 		.prepare('SELECT id, company FROM contacts WHERE email = ?')
 		.bind(email)
 		.first<{ id: number; company: string | null }>();
+	// #808: an existing contact's watched values before this write ("Field changes", the date
+	// recheck mark).
+	const before: WatchValues = existing ? await watchSnapshot(db, existing.id) : {};
 
 	await db
 		.prepare(
 			trusted
-				? `INSERT INTO contacts (email, name, first_name, last_name, company, source)
-				   VALUES (?, ?, ?, ?, ?, ?)
+				? `INSERT INTO contacts (email, name, first_name, last_name, company, source, added_via)
+				   VALUES (?, ?, ?, ?, ?, ?, 'form')
 				   ON CONFLICT(email) DO UPDATE SET
 				     name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
 				     first_name = COALESCE(NULLIF(excluded.first_name, ''), contacts.first_name),
@@ -329,8 +333,8 @@ export const POST: RequestHandler = async (event) => {
 				     company = COALESCE(NULLIF(excluded.company, ''), contacts.company),
 				     archived_at = NULL` // #280: arriving again = re-engaged → restore
 				: // #742: body not trusted — fill blank fields only, never overwrite, never restore.
-					`INSERT INTO contacts (email, name, first_name, last_name, company, source)
-				   VALUES (?, ?, ?, ?, ?, ?)
+					`INSERT INTO contacts (email, name, first_name, last_name, company, source, added_via)
+				   VALUES (?, ?, ?, ?, ?, ?, 'form')
 				   ON CONFLICT(email) DO UPDATE SET
 				     name = COALESCE(NULLIF(contacts.name, ''), NULLIF(excluded.name, ''), contacts.name),
 				     first_name = COALESCE(NULLIF(contacts.first_name, ''), NULLIF(excluded.first_name, ''), contacts.first_name),
@@ -376,6 +380,7 @@ export const POST: RequestHandler = async (event) => {
 					.bind(safeMetaJson(merged), c.id)
 					.run();
 			}
+			await fireWatchedChange(db, c.id, before, { created: !existing });
 			await autoEnroll(db, list.id, [c.id], { added: joinedList ? [c.id] : [] });
 			await recordHygiene(db, c.id, hygiene);
 			if (companyApplied) await syncCompanyMembership(db, c.id, company);

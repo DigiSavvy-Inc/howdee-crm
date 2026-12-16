@@ -2,12 +2,24 @@
 // pure over the automation row + the pickers the page already loads.
 import type { IconName } from '$lib/icons/glyphs';
 import { triggerLabel } from '$lib/company-metrics';
-import { DEFAULT_COOLDOWN_HOURS } from '$lib/site-trigger';
+import { DEFAULT_COOLDOWN_HOURS, siteVisitRealPeople } from '$lib/site-trigger';
 import { engagementTriggerText, isEngagementKind, parseEngagementConfig } from '$lib/engagement-trigger';
 import { isSiteActivityKind, parseSiteActivityConfig, siteActivityTriggerText } from '$lib/site-activity-trigger';
 import { isSubscriptionKind, parseSubscriptionConfig, subscriptionTriggerText } from '$lib/subscription-trigger';
 import { isScoreTriggerKind, parseScoreTriggerConfig, scoreTriggerText } from '$lib/score-trigger';
 import { formTriggerText, isFormTriggerKind, parseFormTriggerConfig } from '$lib/form-trigger';
+import {
+	contactAddedText,
+	dateTriggerText,
+	fieldChangedText,
+	parseContactAdded,
+	parseDateTrigger,
+	parseFieldChanged,
+	parseReplyTrigger,
+	replyTriggerText,
+	tagRemovedText,
+	STANDARD_WATCH_FIELDS
+} from '$lib/contact-triggers';
 
 export type TriggerFields = {
 	trigger_type: string;
@@ -45,29 +57,75 @@ export type TriggerContext = {
 	scores?: { id: number; name: string }[];
 	/** #516: form names for the form_submitted trigger. */
 	forms?: { id: number; name: string }[];
+	/** #808: custom field labels for the field / date triggers (by key). */
+	fields?: { key: string; label: string }[];
 };
 
-// `description` is the one-liner under each card in the Trigger drawer's picker (#425).
-export const TRIGGER_TYPES: { type: string; label: string; description: string; icon: IconName }[] = [
-	{ type: 'manual', label: 'Manual', description: 'You or the API enroll contacts', icon: 'automations' },
-	{ type: 'list_added', label: 'Added to list/segment/tag', description: 'When a contact joins the chosen group', icon: 'tag' },
-	{ type: 'company_metric', label: 'Company metric', description: "When a company's metric crosses a threshold", icon: 'companies' },
-	{ type: 'site_visit', label: 'Visits a page', description: 'From site tracking', icon: 'site-visit' },
-	{ type: 'pipeline_stage_entered', label: 'Enters pipeline stage', description: 'When a card lands in a stage', icon: 'pipeline' },
-	{ type: 'email_opened', label: 'Opens an email', description: 'When a contact opens a chosen email, or any email', icon: 'eye' },
-	{ type: 'email_clicked', label: 'Clicks a link in an email', description: 'When a contact clicks a link in a chosen email, or any email', icon: 'link' },
-	{ type: 'site_activity', label: 'Visits the site often', description: '10 pages or 10 visits in 30 days — you set the numbers', icon: 'site-visit' },
+/** #808: the warning on an automation whose start trigger keeps failing (the heartbeat backs
+ *  off: 1, 5, 15, then 60 minutes between tries). */
+export function triggerFailingWarning(count: number, at: string | null): string {
+	return `${count === 1 ? 'A start trigger' : `${count} start triggers`} of this automation could not start contacts several times in a row${at ? ` (last on ${at})` : ''}. ${count === 1 ? 'It is' : 'They are'} being tried again, less often each time, and nobody is lost: the contacts it should start are started once it works again.`;
+}
+
+/** #808: the trigger picker's sections, in order (each card names its own). */
+export const TRIGGER_SECTIONS = [
+	'People',
+	'Email activity',
+	'Site activity',
+	'Forms',
+	'Tags and lists',
+	'Dates and fields',
+	'Pipeline and scores'
+] as const;
+export type TriggerSection = (typeof TRIGGER_SECTIONS)[number];
+
+/** #808: the picker's "Tag is added" card. Not a stored type: it saves as `list_added` with a
+ *  tag (the "Added to a list or segment" card saves `list_added` with a list or segment). */
+export const TAG_ADDED_CHOICE = 'tag_added';
+
+// `description` is the one-liner under each card in the Trigger drawer's picker (#425). The
+// array order is kept (older code and tests index it); the picker groups by `section` (#808).
+export const TRIGGER_TYPES: { type: string; label: string; description: string; icon: IconName; section: TriggerSection }[] = [
+	{ type: 'manual', label: 'Manual', description: 'You or the API enroll contacts', icon: 'automations', section: 'People' },
+	{ type: 'list_added', label: 'Added to a list or segment', description: 'When a contact joins the chosen list or segment', icon: 'list', section: 'Tags and lists' },
+	{ type: 'company_metric', label: 'Company metric', description: "When a company's metric crosses a threshold", icon: 'companies', section: 'Pipeline and scores' },
+	{ type: 'site_visit', label: 'Visits a page', description: 'From site tracking', icon: 'site-visit', section: 'Site activity' },
+	{ type: 'pipeline_stage_entered', label: 'Enters pipeline stage', description: 'When a card lands in a stage', icon: 'pipeline', section: 'Pipeline and scores' },
+	{ type: 'email_opened', label: 'Opens an email', description: 'When a contact opens a chosen email, or any email', icon: 'eye', section: 'Email activity' },
+	{ type: 'email_clicked', label: 'Clicks a link in an email', description: 'When a contact clicks a link in a chosen email, or any email', icon: 'link', section: 'Email activity' },
+	{ type: 'site_activity', label: 'Visits the site often', description: '10 pages or 10 visits in 30 days — you set the numbers', icon: 'site-visit', section: 'Site activity' },
 	{
 		type: 'subscription_changed',
 		label: 'Subscription changes',
 		description: 'When a contact unsubscribes, resubscribes, bounces, complains or opts out of a topic',
-		icon: 'mail'
+		icon: 'mail',
+		section: 'People'
 	},
-	{ type: 'score_changed', label: 'Score changes', description: 'When a score crosses a value, enters a band or changes', icon: 'reports' },
-	{ type: 'form_submitted', label: 'Form submitted', description: 'When a contact submits a chosen form, or any form', icon: 'forms' }
+	{ type: 'score_changed', label: 'Score changes', description: 'When a score crosses a value, enters a band or changes', icon: 'reports', section: 'Pipeline and scores' },
+	{ type: 'form_submitted', label: 'Form submitted', description: 'When a contact submits a chosen form, or any form', icon: 'forms', section: 'Forms' },
+	// #808
+	{ type: 'contact_added', label: 'Contact is added', description: 'Once for each new contact, from any source or the ones you pick', icon: 'contacts', section: 'People' },
+	{ type: TAG_ADDED_CHOICE, label: 'Tag is added', description: 'When a contact gets the chosen tag', icon: 'tag', section: 'Tags and lists' },
+	{ type: 'tag_removed', label: 'Tag is removed', description: 'When the chosen tag is taken off a contact who had it', icon: 'tag', section: 'Tags and lists' },
+	{ type: 'replied', label: 'Contact replies', description: 'When a contact replies to any email, or a chosen one', icon: 'reply', section: 'Email activity' },
+	{ type: 'field_changed', label: 'Field changes', description: 'When a custom field really changes, or changes to a value', icon: 'edit', section: 'Dates and fields' },
+	{ type: 'date_arrives', label: 'Date arrives', description: 'On, before or after a date field, at a time of day; once or every year', icon: 'schedule', section: 'Dates and fields' }
 ];
 
-export function triggerIcon(type: string): IconName {
+/** #808: the picker's cards grouped by section, in section order. */
+export function triggerTypeSections(): { section: TriggerSection; types: (typeof TRIGGER_TYPES)[number][] }[] {
+	return TRIGGER_SECTIONS.map((section) => ({ section, types: TRIGGER_TYPES.filter((t) => t.section === section) })).filter((g) => g.types.length);
+}
+
+/** #808: the picker card a stored trigger shows as ("Tag is added" for a list_added on a tag). */
+export function pickerChoice(type: string, listKind: string | null | undefined): string {
+	return type === 'list_added' && listKind === 'tag' ? TAG_ADDED_CHOICE : type;
+}
+
+/** #808: `listKind` = the kind of a `list_added` trigger's group: a tag (or unknown) keeps the
+ *  tag glyph, a list or segment shows the list glyph. */
+export function triggerIcon(type: string, listKind?: string | null): IconName {
+	if (type === 'list_added') return listKind && listKind !== 'tag' ? 'list' : 'tag';
 	return TRIGGER_TYPES.find((t) => t.type === type)?.icon ?? 'automations';
 }
 
@@ -78,6 +136,7 @@ export function reentryText(reentry: string): string {
 }
 
 const PATH_VERB: Record<string, string> = { contains: 'containing', equals: 'exactly', wildcard: 'matching' };
+
 
 /** "When added to tag “opened-launch”", "Visits a page containing “/pricing” on any site · 24h cooldown", … */
 export function triggerText(a: TriggerRowFields, ctx: TriggerContext): string {
@@ -99,7 +158,26 @@ export function triggerText(a: TriggerRowFields, ctx: TriggerContext): string {
 		return formTriggerText(parseFormTriggerConfig(a.trigger_config ?? null), (id) => ctx.forms?.find((f) => f.id === id)?.name ?? null);
 	}
 	if (isSiteActivityKind(a.trigger_type)) {
-		return siteActivityTriggerText(parseSiteActivityConfig(a.trigger_config ?? null), (id) => ctx.sites.find((s) => s.id === id)?.name ?? null);
+		const cfg = parseSiteActivityConfig(a.trigger_config ?? null);
+		const text = siteActivityTriggerText(cfg, (id) => ctx.sites.find((s) => s.id === id)?.name ?? null);
+		return cfg.real_people ? `${text} · real people only` : text;
+	}
+	// #808: the triggers about the contact itself.
+	const fieldLabel = (k: string) => ctx.fields?.find((f) => f.key === k)?.label ?? STANDARD_WATCH_FIELDS.find((f) => f.key === k)?.label ?? k;
+	switch (a.trigger_type) {
+		case 'contact_added':
+			return contactAddedText(parseContactAdded(a.trigger_config));
+		case 'tag_removed':
+			return tagRemovedText(ctx.lists.find((l) => l.id === a.trigger_list_id)?.name ?? null, !!a.trigger_list_id);
+		case 'replied':
+			return replyTriggerText(parseReplyTrigger(a.trigger_config), {
+				campaign: (id) => ctx.emails?.campaigns.find((c) => c.id === id)?.subject ?? null,
+				step: (id) => ctx.emails?.steps.find((s) => s.id === id)?.label ?? null
+			});
+		case 'field_changed':
+			return fieldChangedText(parseFieldChanged(a.trigger_config), fieldLabel);
+		case 'date_arrives':
+			return dateTriggerText(parseDateTrigger(a.trigger_config), fieldLabel);
 	}
 	switch (a.trigger_type) {
 		case 'list_added': {
@@ -117,7 +195,10 @@ export function triggerText(a: TriggerRowFields, ctx: TriggerContext): string {
 					? 'any site'
 					: (ctx.sites.find((s) => s.id === a.trigger_site_id)?.name ?? '(deleted site)');
 			const cd = a.trigger_cooldown_hours ?? DEFAULT_COOLDOWN_HOURS;
-			return `Visits a page ${verb} “${a.trigger_path ?? ''}” on ${site} · ${cd}h cooldown`;
+			const people = siteVisitRealPeople(a.trigger_config) ? ' · real people only' : ''; // #808, like clicks
+			// #808: 'any' = every page.
+			if (a.trigger_path_op === 'any') return `Visits any page on ${site} · ${cd}h cooldown${people}`;
+			return `Visits a page ${verb} “${a.trigger_path ?? ''}” on ${site} · ${cd}h cooldown${people}`;
 		}
 		case 'pipeline_stage_entered': {
 			const st = a.trigger_stage_id ? ctx.stages.find((s) => s.id === a.trigger_stage_id) : null;

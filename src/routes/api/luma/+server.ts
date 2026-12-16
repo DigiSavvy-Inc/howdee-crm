@@ -1,4 +1,5 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
+import { fireTagRemovedTriggers, fireWatchedChange, watchSnapshot, type WatchValues } from '$lib/server/contact-triggers';
 import { hygieneOnEntry } from '$lib/server/hygiene';
 import { getDB } from '$lib/server/db';
 import { isEmail } from '$lib/csv';
@@ -119,10 +120,12 @@ export const POST: RequestHandler = async (event) => {
 			.prepare('SELECT id FROM contacts WHERE email = ?')
 			.bind(guest.email)
 			.first<{ id: number }>();
+		// #808: an existing contact's watched values before this write ("Field changes").
+		const before: WatchValues = existing ? await watchSnapshot(db, existing.id) : {};
 		await db
 			.prepare(
-				`INSERT INTO contacts (email, name, first_name, last_name, source)
-				 VALUES (?, ?, ?, ?, 'luma')
+				`INSERT INTO contacts (email, name, first_name, last_name, source, added_via)
+				 VALUES (?, ?, ?, ?, 'luma', 'integration')
 				 ON CONFLICT(email) DO UPDATE SET
 				   name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
 				   first_name = COALESCE(NULLIF(excluded.first_name, ''), contacts.first_name),
@@ -161,13 +164,15 @@ export const POST: RequestHandler = async (event) => {
 		if (guest.status) {
 			const keep = STATUS_TAG_NAME[guest.status];
 			const drop = STATUS_TAGS.filter((s) => s !== guest.status).map((s) => STATUS_TAG_NAME[s]);
-			await db
+			const dropped = await db
 				.prepare(
 					`DELETE FROM list_members WHERE contact_id = ? AND list_id IN
-					   (SELECT id FROM lists WHERE kind = 'tag' AND name IN (?, ?))`
+					   (SELECT id FROM lists WHERE kind = 'tag' AND name IN (?, ?)) RETURNING list_id`
 				)
 				.bind(contact.id, drop[0], drop[1])
-				.run();
+				.all<{ list_id: number }>();
+			// #808: a status tag really taken off → "Tag is removed".
+			for (const r of dropped.results) await fireTagRemovedTriggers(db, r.list_id, [contact.id]);
 			if (await addTag(db, keep, contact.id)) newTags.add(keep);
 			appliedTags.push(keep);
 		}
@@ -214,6 +219,7 @@ export const POST: RequestHandler = async (event) => {
 			guardReportUrl(merged);
 			await db.prepare('UPDATE contacts SET meta = ? WHERE id = ?').bind(safeMetaJson(merged), contact.id).run();
 		}
+		await fireWatchedChange(db, contact.id, before, { created: !existing });
 
 		// Address hygiene (#306) for a new contact: `meta.hygiene` + `hygiene:invalid`, never a reject.
 		if (!existing) await hygieneOnEntry(db, contact.id, guest.email);

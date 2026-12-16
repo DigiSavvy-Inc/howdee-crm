@@ -12,6 +12,10 @@
 //                    how "any email but not X" stacks (link entries: clicks only)
 //   ignore_proxy_opens  skip Apple Mail / prefetch auto-opens (opens only; default on)
 //   once_per_email      fire at most once per email per contact (default on)
+//   real_people         #808 "Count only real people" (default on; a click trigger stored
+//                       without the key, from before #808, reads as off): opens = ignore_proxy_opens
+//                       (kept in step with it); clicks wait out the settle time and skip a
+//                       click later judged a security scanner's (docs/automation-triggers.md)
 
 export const ENGAGEMENT_TRIGGER_KINDS = ['email_opened', 'email_clicked'] as const;
 export type EngagementTriggerKind = (typeof ENGAGEMENT_TRIGGER_KINDS)[number];
@@ -38,13 +42,14 @@ export type EngagementTriggerConfig = {
 	exclude: ExcludeEntry[];
 	ignore_proxy_opens: boolean;
 	once_per_email: boolean;
+	real_people: boolean;
 };
 
 export const MAX_TRIGGER_EXCLUDES = 10;
 export const LINK_VALUE_MAX = 500;
 
 export function defaultEngagementConfig(): EngagementTriggerConfig {
-	return { email: 'any', list_id: null, link: 'any', exclude: [], ignore_proxy_opens: true, once_per_email: true };
+	return { email: 'any', list_id: null, link: 'any', exclude: [], ignore_proxy_opens: true, once_per_email: true, real_people: true };
 }
 
 function positiveInt(v: unknown): number | null {
@@ -130,6 +135,12 @@ export function normalizeEngagementConfig(
 
 	if (src.ignore_proxy_opens !== undefined) cfg.ignore_proxy_opens = src.ignore_proxy_opens !== false && src.ignore_proxy_opens !== 'false' && src.ignore_proxy_opens !== 0;
 	if (src.once_per_email !== undefined) cfg.once_per_email = src.once_per_email !== false && src.once_per_email !== 'false' && src.once_per_email !== 0;
+	// #808: one option for opens, clicks and visits. On opens it is the auto-open switch.
+	if (src.real_people !== undefined) {
+		cfg.real_people = src.real_people !== false && src.real_people !== 'false' && src.real_people !== 0;
+		if (kind === 'email_opened') cfg.ignore_proxy_opens = cfg.real_people;
+	}
+	if (kind === 'email_opened') cfg.real_people = cfg.ignore_proxy_opens;
 	return { ok: true, config: cfg };
 }
 
@@ -139,12 +150,18 @@ export function parseEngagementConfig(
 	json: string | null | undefined,
 	opts: { allowRefs?: boolean } = {}
 ): EngagementTriggerConfig {
-	if (!json) return defaultEngagementConfig();
+	// #808: a click trigger stored before #808 has no `real_people` key and keeps firing at once
+	// (off); new ones are saved with it (on unless unticked). A new trigger in the editor starts
+	// from defaultEngagementConfig() (on).
+	const stored = (c: EngagementTriggerConfig, raw: unknown): EngagementTriggerConfig =>
+		kind === 'email_clicked' && !(raw && typeof raw === 'object' && 'real_people' in raw) ? { ...c, real_people: false } : c;
+	if (!json) return stored(defaultEngagementConfig(), null);
 	try {
-		const r = normalizeEngagementConfig(kind, JSON.parse(json), opts);
-		return r.ok ? r.config : defaultEngagementConfig();
+		const raw = JSON.parse(json);
+		const r = normalizeEngagementConfig(kind, raw, opts);
+		return stored(r.ok ? r.config : defaultEngagementConfig(), r.ok ? raw : null);
 	} catch {
-		return defaultEngagementConfig();
+		return stored(defaultEngagementConfig(), null);
 	}
 }
 
@@ -199,7 +216,8 @@ export function engagementTriggerText(kind: EngagementTriggerKind, cfg: Engageme
 		return `When opens ${email}${exceptText}${listText}${proxy}`;
 	}
 	const link = cfg.link === 'any' ? 'any link' : `a link ${linkVerb(cfg.link.op)} “${cfg.link.value}”`;
-	return `When clicks ${link} in ${email}${exceptText}${listText}`;
+	const real = cfg.real_people ? ' · real people only' : '';
+	return `When clicks ${link} in ${email}${exceptText}${listText}${real}`;
 }
 
 /** Campaign / step ids a config names (for loading their titles). */
@@ -212,4 +230,19 @@ export function configEmailIds(cfg: EngagementTriggerConfig): { campaigns: numbe
 		if ('step_id' in r) steps.push(r.step_id);
 	}
 	return { campaigns, steps };
+}
+
+/** #808: how long a real click waits before click triggers and tag on click with "Count only
+ *  real people" act on it (Settings → Automations; 0 = no wait). */
+export const CLICK_SETTLE_DEFAULT_MINUTES = 2;
+/** The shortest wait other than none: a scanner burst is recognised within up to 120 seconds
+ *  (Settings → Engagement), so a 1-minute wait could act before it is. */
+export const CLICK_SETTLE_MIN_MINUTES = 2;
+export const CLICK_SETTLE_MAX_MINUTES = 30;
+
+/** Settings form value → minutes, or null unless it is 0 (no wait) or 2 to 30 whole minutes. */
+export function cleanSettleMinutes(v: unknown): number | null {
+	const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+	if (typeof n !== 'number' || !Number.isInteger(n)) return null;
+	return n === 0 || (n >= CLICK_SETTLE_MIN_MINUTES && n <= CLICK_SETTLE_MAX_MINUTES) ? n : null;
 }

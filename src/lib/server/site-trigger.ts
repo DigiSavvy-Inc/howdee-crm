@@ -2,12 +2,31 @@
 // /api/track. Separate from ./site-activity because it enrolls through the engine
 // (./automations imports site-activity for the `visited` Condition — avoids an import cycle).
 
-import { DEFAULT_COOLDOWN_HOURS, pathMatches } from '$lib/site-trigger';
+import { DEFAULT_COOLDOWN_HOURS, pathMatches, siteVisitRealPeople } from '$lib/site-trigger';
 import { enroll } from './automations';
 import { sqlTime } from './site-tracking';
 import { recordPendingTriggers } from './automation-flow';
 
 export type SiteVisitSummary = { matched: number; enrolled: number; cooling: number };
+
+/** #808: how long after a security scanner fetched a contact's email links a page view may be
+ *  that scanner's (a "Count only real people" visit trigger skips it). */
+export const SCANNER_VISIT_WINDOW_MINUTES = 2;
+
+/** #808: true when the contact had a scanner click (#518) in the last few minutes and no real
+ *  click: the page view is most likely the scanner opening the link, not the person. */
+export async function scannerVisit(db: D1Database, contactId: number, now: Date): Promise<boolean> {
+	const since = sqlTime(now.getTime() - SCANNER_VISIT_WINDOW_MINUTES * 60_000);
+	const r = await db
+		.prepare(
+			`SELECT SUM(type = 'scanner_click') AS scanner, SUM(type = 'click') AS real FROM events
+			 WHERE contact_id = ? AND type IN ('scanner_click', 'click') AND recorded_at >= ?`
+		)
+		.bind(contactId, since)
+		.first<{ scanner: number | null; real: number | null }>();
+	return (r?.scanner ?? 0) > 0 && (r?.real ?? 0) === 0;
+}
+
 
 type TriggerRow = {
 	id: number;
@@ -16,6 +35,7 @@ type TriggerRow = {
 	trigger_path_op: string | null;
 	trigger_path: string | null;
 	trigger_cooldown_hours: number | null;
+	trigger_config: string | null;
 	last_fired: string | null;
 };
 
@@ -36,7 +56,7 @@ export async function fireSiteVisitTriggers(
 	const summary: SiteVisitSummary = { matched: 0, enrolled: 0, cooling: 0 };
 	const autos = await db
 		.prepare(
-			`SELECT a.id, t.id AS trigger_id, a.status, t.trigger_path_op, t.trigger_path, t.trigger_cooldown_hours, f.fired_at AS last_fired
+			`SELECT a.id, t.id AS trigger_id, a.status, t.trigger_path_op, t.trigger_path, t.trigger_cooldown_hours, t.trigger_config, f.fired_at AS last_fired
 			 FROM automation_triggers t
 			 JOIN automations a ON a.id = t.automation_id
 			 LEFT JOIN trigger_site_fires f ON f.trigger_id = t.id AND f.contact_id = ?
@@ -47,8 +67,14 @@ export async function fireSiteVisitTriggers(
 		.bind(ev.contactId, ev.siteId)
 		.all<TriggerRow>();
 
+	let scanner: boolean | null = null;
 	for (const a of autos.results) {
-		if (!a.trigger_path || !pathMatches(ev.path, a.trigger_path_op ?? 'contains', a.trigger_path)) continue;
+		// #808: 'any' = every page; other ops need a path.
+		if (a.trigger_path_op !== 'any' && (!a.trigger_path || !pathMatches(ev.path, a.trigger_path_op ?? 'contains', a.trigger_path))) continue;
+		if (siteVisitRealPeople(a.trigger_config)) {
+			scanner ??= await scannerVisit(db, ev.contactId, now);
+			if (scanner) continue;
+		}
 		// #397: a paused automation records the trigger (offered on resume), never enrolls.
 		if (a.status === 'paused') {
 			await recordPendingTriggers(db, a.id, [ev.contactId], 'site_visit', a.trigger_id);

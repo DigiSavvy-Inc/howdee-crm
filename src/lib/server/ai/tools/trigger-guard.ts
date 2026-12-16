@@ -8,6 +8,12 @@
 // reason on the card. A tag / list / company / pipeline write counts for a score too when a
 // scoring event rule can award points for the rows it adds (`pointsScores`, #552).
 //
+// #808: the newer start triggers never start anyone from an assistant write: a contact it
+// creates is never "added" (`added_via` = 'assistant'), and its field writes and tag removals
+// never call the "Field changes" / "Tag is removed" hooks. The one that reads stored data later
+// is "Date arrives": a date the assistant writes into a date field such a trigger watches can
+// start the contact when that date comes, so that write asks too (`dateTriggerNotes`).
+//
 // Read-only, engine-free (no automations / enroll import — tests/ai-no-send.test.ts).
 
 import { eventTypeDef, parseFilter } from '$lib/scoring';
@@ -103,6 +109,51 @@ async function notInSegment(db: D1Database, rules: SegmentRules, ids: number[]):
 	return row?.n ?? 0;
 }
 
+/** #808: one card note per live "Date arrives" trigger whose date field is one of `fields`
+ *  (custom field keys, any case). */
+export async function dateTriggerNotes(db: D1Database, fields: string[]): Promise<string[]> {
+	if (!fields.length) return [];
+	const rows = await db
+		.prepare(
+			`SELECT a.name, a.status, json_extract(t.trigger_config, '$.field') AS field FROM automation_triggers t
+			 JOIN automations a ON a.id = t.automation_id
+			 WHERE a.status IN ('active', 'paused') AND t.trigger_type = 'date_arrives' AND json_valid(t.trigger_config)
+			   AND lower(json_extract(t.trigger_config, '$.field')) IN (SELECT lower(value) FROM json_each(?))
+			 ORDER BY a.id, t.position, t.id`
+		)
+		.bind(JSON.stringify(fields))
+		.all<{ name: string; status: string; field: string }>();
+	return rows.results.map((r) =>
+		r.status === 'paused'
+			? `Paused automation “${r.name}” starts on the date in “${r.field}”. When the date written here comes, the contact is held as a pending start.`
+			: `Active automation “${r.name}” starts on the date in “${r.field}”. When the date written here comes, it can start the contact.`
+	);
+}
+
+/** #808: notes for a write that makes contacts eligible again (restore from archive, resubscribe):
+ *  per live "Date arrives" trigger, how many of `ids` have a date in its field, so they can be
+ *  started when that date comes. */
+export async function dateTriggerContactNotes(db: D1Database, ids: number[]): Promise<string[]> {
+	if (!ids.length) return [];
+	const rows = await db
+		.prepare(
+			`SELECT a.name, a.status, json_extract(t.trigger_config, '$.field') AS field,
+			        (SELECT COUNT(*) FROM contacts c WHERE c.id IN (SELECT value FROM json_each(?1)) AND json_valid(c.meta)
+			           AND TRIM(COALESCE(CAST(json_extract(c.meta, '$."' || REPLACE(json_extract(t.trigger_config, '$.field'), '"', '') || '"') AS TEXT), '')) != '') AS n
+			 FROM automation_triggers t JOIN automations a ON a.id = t.automation_id
+			 WHERE a.status IN ('active', 'paused') AND t.trigger_type = 'date_arrives' AND json_valid(t.trigger_config)
+			 ORDER BY a.id, t.position, t.id`
+		)
+		.bind(JSON.stringify(ids))
+		.all<{ name: string; status: string; field: string; n: number }>();
+	return rows.results
+		.filter((r) => r.n > 0)
+		.map(
+			(r) =>
+				`${r.status === 'paused' ? 'Paused' : 'Active'} automation “${r.name}” starts on the date in “${r.field}”. ${r.n.toLocaleString('en-US')} of these contacts ${r.n === 1 ? 'has' : 'have'} a date there, so when it comes ${r.status === 'paused' ? 'they are held as pending starts' : 'it can start them'}.`
+		);
+}
+
 function automationText(t: TriggerSegment): string {
 	return t.status === 'paused'
 		? `the trigger of paused automation “${t.automation_name}” (contacts who enter are held as pending triggers)`
@@ -177,6 +228,8 @@ export async function contactWriteTriggerNotes(db: D1Database, ids: number[], to
 			`Segment “${t.segment_name}” is ${automationText(t)}. ${why}, and ${outside.toLocaleString('en-US')} of these contacts ${outside === 1 ? 'is' : 'are'} not in it yet, so they may enter it.`
 		);
 	}
+	// #808: a date field a "Date arrives" trigger watches.
+	if (touched.fields?.length) notes.push(...(await dateTriggerNotes(db, touched.fields)));
 	return notes;
 }
 
@@ -185,6 +238,7 @@ export type NewContactAttrs = {
 	tags: string[]; // incl. any the write may add on its own (hygiene:invalid)
 	listIds: number[];
 	company: boolean; // a company puts the contact in a company group too
+	fields?: string[]; // #808: custom field keys it is given (a "Date arrives" field asks)
 };
 
 /**
@@ -216,6 +270,9 @@ export async function newContactTriggerNotes(db: D1Database, given: NewContactAt
 			`Segment “${t.segment_name}” is ${automationText(t)}. A new contact can't be checked against its rules until it exists, and it may match them, so it may enter it.`
 		);
 	}
+	// #808: "Contact is added" never starts a contact the assistant creates, so it adds no note;
+	// a date field a "Date arrives" trigger watches does.
+	if (given.fields?.length) notes.push(...(await dateTriggerNotes(db, given.fields)));
 	return notes;
 }
 

@@ -138,6 +138,7 @@ export const STEP_FIELD_KEYS = [
 	'body_blocks',
 	'tag_on_open',
 	'tag_on_click',
+	'tag_real_people',
 	'tag_action',
 	'tag_name',
 	'tag_add',
@@ -190,14 +191,20 @@ export const AUTOMATION_VOCABULARY = {
 		manual: [],
 		list_added: ['list_id'],
 		company_metric: ['metric', 'direction (above|below)', 'threshold'],
-		site_visit: ['site_id (null = any)', 'path_op (contains|equals|wildcard)', 'path', 'cooldown_hours (null = 24)'],
+		site_visit: [
+			'site_id (null = any)',
+			'path_op (any|contains|equals|wildcard; any = every page, no path)',
+			'path',
+			'cooldown_hours (null = 24)',
+			'real_people (default true: a page view right after a security scanner fetched their email links does not count)'
+		],
 		pipeline_stage_entered: ['stage_id'],
 		// #412: opens / clicks (stored in trigger_config).
 		email_opened: [
 			'email ("any" | { campaign_id } | { step_id } | in a spec { step_ref })',
 			'list_id (null = any list; the contact must be in it)',
 			'exclude ([{ campaign_id } | { step_id } | { step_ref }], max 10: "any email except …")',
-			'ignore_proxy_opens (default true: Apple Mail / prefetch auto-opens don\'t fire)',
+			'ignore_proxy_opens (default true: Apple Mail / prefetch auto-opens don\'t fire; real_people sets it too)',
 			'once_per_email (default true)'
 		],
 		email_clicked: [
@@ -205,7 +212,8 @@ export const AUTOMATION_VOCABULARY = {
 			'list_id (null = any list)',
 			'link ("any" | { op: contains|equals|starts_with, value })',
 			'exclude (emails as above, or { link: { op, value } }; max 10)',
-			'once_per_email (default true)'
+			'once_per_email (default true)',
+			'real_people (default true: the click waits the settle time, Settings → Automations, and a security scanner\'s click does not count)'
 		],
 		// #434: "Visits the site often" (stored in trigger_config).
 		site_activity: [
@@ -214,7 +222,8 @@ export const AUTOMATION_VOCABULARY = {
 			'days (1–180; site events older than 180 days are deleted)',
 			'site_id (null = any)',
 			'path_op (contains|equals|wildcard) + path (blank = every page)',
-			'cooldown_hours (0–8760, default 168)'
+			'cooldown_hours (0–8760, default 168)',
+			'real_people (default true, as for site_visit)'
 		],
 		// #444: "Subscription changes" (stored in trigger_config).
 		subscription_changed: [
@@ -235,8 +244,33 @@ export const AUTOMATION_VOCABULARY = {
 			'form_id (null = any form)',
 			'filter (optional { match: all|any, rules: [{ field: <answer key>, op, value? }] }; op is one of eq | neq | in | contains | gt | gte | lt | lte | empty | not_empty | checked | unchecked)',
 			'Anonymous submissions never enrol; a submission waiting on a double opt-in confirmation enrols when the person confirms (never, if they do not).'
+		],
+		// #808 (docs/automation-triggers.md)
+		contact_added: [
+			'added_via (list of form | import | api | manual | integration; [] = any way in)',
+			'Once per new contact, picked up by the heartbeat at least a minute after the contact was made; contacts added before the automation was turned on are not started, and contacts the in-app assistant creates never are.'
+		],
+		tag_removed: ['list_id (the tag; real removals only)'],
+		replied: [
+			'email ("any" | { campaign_id } | { step_id } | in a spec { step_ref })',
+			'A reply captured through the reply address, from the contact\'s own address; automatic replies (out of office) do not count, and a webhook delivered twice counts once.'
+		],
+		field_changed: [
+			'field (a custom field key that is defined and not archived, or contact:first_name | contact:last_name | contact:name | contact:company | phone; not email or the subscription)',
+			'to (null = any real change; "" = changes to blank; else only a change to this value, trimmed and not case-sensitive, when the old value did not already match)'
+		],
+		date_arrives: [
+			'field (a custom field of type date)',
+			'relation (on | before | after)',
+			'days (before / after: 1 to 3650)',
+			'time ("HH:MM" in Settings → Timezone; default "09:00"; an empty string is refused)',
+			'yearly (true = every year)',
+			'Checked once a day at that time (a heartbeat that was down catches up, up to 7 days); a date written today after that time is picked up within 15 minutes. A date that had already passed when it was entered starts nobody. Each contact starts once per date (once per year, for yearly), even after the date is corrected.'
 		]
 	},
+	// #808: "Count only real people" on email_opened, email_clicked, site_visit and site_activity.
+	real_people:
+		'real_people (true / false): "Count only real people". Leaves out automatic opens, security scanner clicks (a click waits the settle time, Settings → Automations) and page views right after a scanner. A new trigger without it gets true; on a write, a trigger that keeps its id (or matches a stored one) keeps its stored value when it is left out. Email steps have tag_real_people the same way.',
 	entry_rules: 'Optional on every trigger: { match: all|any, rules: [{ field, op, value?, value2? }] } (the segment / Condition rule shape, no email-step rules). Contacts that don\'t match are not enrolled; null = none.',
 	reentry: ['once', 'multiple', 'restart'],
 	reentry_help:
@@ -248,7 +282,15 @@ export const AUTOMATION_VOCABULARY = {
 	step_types: STEP_TYPES,
 	step_fields: {
 		common: ['wait_seconds (before the step)', 'weekday_only', 'ref (spec only: a local name other steps point at)'],
-		email: ['subject', 'from_email (optional: default From)', 'body_md or body_blocks', 'preheader', 'tag_on_open', 'tag_on_click'],
+		email: [
+			'subject',
+			'from_email (optional: default From)',
+			'body_md or body_blocks',
+			'preheader',
+			'tag_on_open',
+			'tag_on_click',
+			'tag_real_people (default true for a new step: tag on open skips automatic opens, tag on click waits the settle time and skips security scanners; a kept step keeps its value when left out)'
+		],
 		tag: [
 			'tag_add (a list of up to 10 tag names to add; a single text is refused, never split on commas)',
 			'tag_remove (a list of up to 10 tag names to remove; every add and remove lands in one write)',

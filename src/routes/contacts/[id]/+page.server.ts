@@ -1,4 +1,5 @@
 import { error, fail, type Actions } from '@sveltejs/kit';
+import { fireTagRemovedTriggers, fireWatchedChange, watchSnapshot } from '$lib/server/contact-triggers';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { getMailProvider } from '$lib/server/mail';
@@ -374,6 +375,7 @@ export const actions: Actions = {
 		const last = norm(data.get('last_name'));
 		const company = norm(data.get('company'));
 
+		const before = await watchSnapshot(db, id); // #808: "Field changes" on the standard fields
 		const res = await db
 			.prepare(
 				`UPDATE contacts
@@ -384,6 +386,7 @@ export const actions: Actions = {
 			.run();
 		if (!res.meta.changes) return fail(404, { detailError: 'Contact not found.' });
 		await syncCompanyMembership(db, id, company); // keep the company group in sync (#47)
+		await fireWatchedChange(db, id, before);
 		return { detailOk: true };
 	},
 
@@ -412,6 +415,7 @@ export const actions: Actions = {
 
 		const row = await db.prepare('SELECT meta FROM contacts WHERE id = ?').bind(id).first<{ meta: string | null }>();
 		if (!row) return fail(404, { fieldError: 'Contact not found.' });
+		const before = await watchSnapshot(db, id); // #808: "Field changes", the date recheck mark
 		let meta: Record<string, unknown> = {};
 		try {
 			meta = row.meta ? JSON.parse(row.meta) : {};
@@ -422,6 +426,7 @@ export const actions: Actions = {
 		else meta[name] = value;
 		guardReportUrl(meta);
 		await db.prepare('UPDATE contacts SET meta = ? WHERE id = ?').bind(safeMetaJson(meta), id).run();
+		await fireWatchedChange(db, id, before);
 		return { fieldOk: true };
 	},
 
@@ -431,6 +436,7 @@ export const actions: Actions = {
 		const name = String((await event.request.formData()).get('field_name') ?? '');
 		const row = await db.prepare('SELECT meta FROM contacts WHERE id = ?').bind(id).first<{ meta: string | null }>();
 		if (!row?.meta) return { fieldOk: true };
+		const before = await watchSnapshot(db, id); // #808
 		try {
 			const meta = JSON.parse(row.meta) as Record<string, unknown>;
 			delete meta[name];
@@ -441,6 +447,7 @@ export const actions: Actions = {
 		} catch {
 			/* malformed meta — leave as-is */
 		}
+		await fireWatchedChange(db, id, before);
 		return { fieldOk: true };
 	},
 
@@ -465,10 +472,12 @@ export const actions: Actions = {
 		const id = Number(event.params.id);
 		const tagId = Number((await event.request.formData()).get('tag_id'));
 		if (!tagId) return fail(400, { tagError: 'Missing tag.' });
-		await db
-			.prepare("DELETE FROM list_members WHERE list_id = ? AND contact_id = ? AND list_id IN (SELECT id FROM lists WHERE kind = 'tag')")
+		const removed = await db
+			.prepare("DELETE FROM list_members WHERE list_id = ? AND contact_id = ? AND list_id IN (SELECT id FROM lists WHERE kind = 'tag') RETURNING list_id")
 			.bind(tagId, id)
-			.run();
+			.first<{ list_id: number }>();
+		// #808: a tag really taken off → "Tag is removed".
+		if (removed) await fireTagRemovedTriggers(db, removed.list_id, [id]);
 		return { tagOk: true };
 	},
 

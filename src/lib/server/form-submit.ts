@@ -6,6 +6,7 @@
 //   contact ticking consent, #541) → enroll_automation actions → submission row (+ fired
 //   outcome ids) → (activity is read from the row) → notify → the form webhook (#620, fire
 //   and forget)
+import { fireWatchedChange, removeTagAndFire, watchSnapshot, type WatchValues } from './contact-triggers';
 import {
 	answerText,
 	cleanRedirectUrl,
@@ -374,8 +375,8 @@ async function writeContact(
 		const c = plan.columns;
 		const row = await db
 			.prepare(
-				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed)
-				 VALUES (?, ?, ?, ?, ?, ?, 1)
+				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, added_via)
+				 VALUES (?, ?, ?, ?, ?, ?, 1, 'form')
 				 ON CONFLICT(email) DO NOTHING RETURNING id`
 			)
 			.bind(email, c.name || null, c.first_name || null, c.last_name || null, c.company || null, plan.source.slice(0, 60))
@@ -391,6 +392,8 @@ async function writeContact(
 	} else {
 		id = existing.id;
 	}
+	// #808: "Field changes" (an existing contact's real changes) and the date recheck mark.
+	const before: WatchValues = created ? {} : await watchSnapshot(db, id);
 	if (!created) {
 		// Only answered fields are written; a blank answer never clears what's there.
 		const body: Record<string, unknown> = {};
@@ -403,13 +406,10 @@ async function writeContact(
 	const meta: Record<string, string> = {};
 	for (const [k, v] of Object.entries(plan.meta)) if (v !== '') meta[k] = v;
 	if (Object.keys(meta).length) await applyContactMeta(db, id, meta);
+	await fireWatchedChange(db, id, before, { created });
 	for (const t of plan.tags) await addTagAndEnroll(db, t, id);
-	for (const t of plan.removeTags) {
-		await db
-			.prepare("DELETE FROM list_members WHERE contact_id = ? AND list_id IN (SELECT id FROM lists WHERE name = ? COLLATE NOCASE AND kind = 'tag')")
-			.bind(id, t)
-			.run();
-	}
+	// #808: a tag really taken off fires "Tag is removed" (tags always fire triggers, like adds).
+	for (const t of plan.removeTags) await removeTagAndFire(db, t, id);
 	for (const l of plan.lists) await addToListById(db, l, id, enroll);
 	if (plan.topics.size) {
 		const valid = await db

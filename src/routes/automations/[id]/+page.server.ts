@@ -11,6 +11,7 @@ import { ensureSegmentBaseline, segmentBaselineExists, segmentEligibleCount, seg
 import { triggersOf, type TriggerRow } from '$lib/server/automation-triggers';
 import { fromAllowed, getSettings, getTimezone } from '$lib/server/settings';
 import { formatDateTime } from '$lib/report-view';
+import { dismissFailingTriggers, failingTriggers } from '$lib/server/contact-triggers';
 import { allLabelsWithCounts, listLabels } from '$lib/server/automation-labels';
 import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt } from '$lib/server/automation-bulk';
 import { tagLoopFor, tagLoopWarning } from '$lib/server/automation-tag-loops';
@@ -241,12 +242,15 @@ export const load: PageServerLoad = async (event) => {
 
 	// #807: a tag-change loop through this automation, shown as a warning in the editor.
 	const tagLoop = await tagLoopFor(db, id);
+	// #808: a start trigger that keeps failing (the heartbeat retries it, backing off).
+	const failing = await failingTriggers(db, id);
 
 	return {
 		automation,
 		tagLoopWarning: tagLoop ? tagLoopWarning(tagLoop) : null,
 		// #807: the chain warning's last time, in Settings → Timezone.
 		chainCappedAt: automation.chain_capped_at ? formatDateTime(automation.chain_capped_at, await getTimezone(db)) : null,
+		triggerFailing: failing.count ? { count: failing.count, at: failing.failed_at ? formatDateTime(failing.failed_at, await getTimezone(db)) : null } : null,
 		triggers,
 		// #254: blocks parsed + sanitised for the editor (NULL = a markdown step).
 		steps: steps.map((s) => ({ ...s, body_blocks: storedBlocks(s.body_blocks) })),
@@ -585,6 +589,12 @@ export const actions: Actions = {
 		const id = Number(event.params.id);
 		await db.prepare('UPDATE automations SET chain_capped_count = 0, chain_capped_at = NULL WHERE id = ?').bind(id).run();
 		return { chainWarningDismissed: true };
+	},
+
+	// #808: the admin has seen the failing-trigger warning; it comes back with the next streak.
+	dismissTriggerFailures: async (event) => {
+		await dismissFailingTriggers(getDB(event), Number(event.params.id));
+		return { triggerFailuresDismissed: true };
 	},
 
 	discardPending: async (event) => {
@@ -1120,7 +1130,12 @@ function triggerFromForm(data: FormData): TriggerSpec {
 		type === 'site_activity' ||
 		type === 'subscription_changed' ||
 		type === 'score_changed' ||
-		type === 'form_submitted'
+		type === 'form_submitted' ||
+		// #808 (ContactTriggerFields)
+		type === 'contact_added' ||
+		type === 'replied' ||
+		type === 'field_changed' ||
+		type === 'date_arrives'
 	) {
 		let cfg: Record<string, unknown> = {};
 		try {
@@ -1135,7 +1150,8 @@ function triggerFromForm(data: FormData): TriggerSpec {
 	const rawSite = String(data.get('trigger_site_id') ?? '').trim();
 	const rawCd = String(data.get('trigger_cooldown_hours') ?? '').trim();
 	return {
-		type,
+		// #808: the "Tag is added" card saves the list_added trigger on a tag.
+		type: (type as string) === 'tag_added' ? 'list_added' : type,
 		list_id: num(data.get('trigger_list_id')),
 		metric: String(data.get('trigger_metric') ?? ''),
 		direction: String(data.get('trigger_direction') ?? '') === 'below' ? 'below' : 'above',
@@ -1144,7 +1160,9 @@ function triggerFromForm(data: FormData): TriggerSpec {
 		path_op: String(data.get('trigger_path_op') ?? 'contains'),
 		path: String(data.get('trigger_path') ?? ''),
 		cooldown_hours: rawCd === '' ? null : Number(rawCd),
-		stage_id: num(data.get('trigger_stage_id'))
+		stage_id: num(data.get('trigger_stage_id')),
+		// #808: the site visit trigger's "Count only real people" checkbox.
+		...(data.get('trigger_real_people_present') === '1' ? { real_people: data.get('trigger_real_people') === '1' } : {})
 	};
 }
 
@@ -1303,6 +1321,8 @@ function stepFieldsFromForm(type: string, data: FormData): StepFields {
 		// Engagement auto-tags (#42): a name only when its checkbox is on.
 		fields.tag_on_open = data.get('tag_on_open_enabled') ? String(data.get('tag_on_open') ?? '') : null;
 		fields.tag_on_click = data.get('tag_on_click_enabled') ? String(data.get('tag_on_click') ?? '') : null;
+		// #808: "Count only real people", only when the drawer showed it (else the step keeps its own).
+		if (data.get('tag_real_people_present') === '1') fields.tag_real_people = data.get('tag_real_people') === '1';
 	}
 	return fields;
 }

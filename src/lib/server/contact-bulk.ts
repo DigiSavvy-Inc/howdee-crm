@@ -42,7 +42,9 @@ export type Selection =
 	| { ok: false; error: string; empty?: boolean };
 
 export type BulkOutcome =
-	| { ok: true; affected: number; skipped: number; message: string; href?: string; blocked?: number }
+	// #808: `removedTag` = a tag really taken off these contacts; the route fires "Tag is removed"
+	// with it (fireTagRemovedTriggers). This module never starts automations itself.
+	| { ok: true; affected: number; skipped: number; message: string; href?: string; blocked?: number; removedTag?: { id: number; contactIds: number[] } }
 	| { ok: false; status: number; error: string };
 
 type Group = { id: number; name: string; kind: string; rules: string | null };
@@ -211,14 +213,14 @@ async function addMembers(db: D1Database, ids: number[], listId: number, enroll 
 	return { added: added.length, already: ids.length - added.length };
 }
 
-async function removeMembers(db: D1Database, ids: number[], listId: number): Promise<number> {
-	let removed = 0;
+async function removeMembers(db: D1Database, ids: number[], listId: number): Promise<number[]> {
+	const removed: number[] = [];
 	for (const part of chunk(ids, BULK_CHUNK)) {
 		const res = await db
 			.prepare(`DELETE FROM list_members WHERE list_id = ? AND contact_id IN ${IDS} RETURNING contact_id`)
 			.bind(listId, JSON.stringify(part))
 			.all<{ contact_id: number }>();
-		removed += res.results.length;
+		removed.push(...res.results.map((r) => r.contact_id));
 	}
 	return removed;
 }
@@ -244,13 +246,16 @@ export async function bulkAddToGroup(
 /** Remove from a list, tag or hand-picked segment. Membership only — contacts stay. */
 export async function bulkRemoveFromGroup(db: D1Database, sel: Selection & { ok: true }, group: Group): Promise<BulkOutcome> {
 	if (!editable(group)) return { ok: false, status: 400, error: `Cannot remove members from “${group.name}” — its membership is derived.` };
-	const removed = await removeMembers(db, sel.ids, group.id);
+	const removedIds = await removeMembers(db, sel.ids, group.id);
+	const removed = removedIds.length;
 	const notIn = sel.ids.length - removed;
 	const message =
 		group.kind === 'tag'
 			? `Removed tag “${group.name}” from ${fmt(removed)}${notIn ? ` · ${fmt(notIn)} didn't have it` : ''}`
 			: `Removed ${fmt(removed)} from “${group.name}”${notIn ? ` · ${fmt(notIn)} weren't in it` : ''}`;
-	return { ok: true, affected: removed, skipped: notIn + sel.missing, message: message + missingNote(sel.missing) };
+	const out: BulkOutcome = { ok: true, affected: removed, skipped: notIn + sel.missing, message: message + missingNote(sel.missing) };
+	if (group.kind === 'tag' && removed) out.removedTag = { id: group.id, contactIds: removedIds };
+	return out;
 }
 
 /**
