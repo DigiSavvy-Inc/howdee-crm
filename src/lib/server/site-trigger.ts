@@ -11,6 +11,7 @@ export type SiteVisitSummary = { matched: number; enrolled: number; cooling: num
 
 type TriggerRow = {
 	id: number;
+	trigger_id: number;
 	status: string;
 	trigger_path_op: string | null;
 	trigger_path: string | null;
@@ -20,7 +21,8 @@ type TriggerRow = {
 
 /**
  * A stored pageview → enroll the contact into every ACTIVE `site_visit` automation whose
- * site (NULL = any) and path pattern match. Per (automation, contact) cooldown: if the
+ * site (NULL = any) and path pattern match. Per (trigger, contact) cooldown (#805:
+ * `trigger_site_fires`, so another trigger on the same automation keeps its own): if the
  * trigger enrolled this contact less than `trigger_cooldown_hours` ago (default 24), skip —
  * so a refresh or a second matching page doesn't re-trigger. `enroll()` applies the rest
  * (unsubscribed skipped, one active pass, the automation's re-entry policy). The cooldown
@@ -34,11 +36,13 @@ export async function fireSiteVisitTriggers(
 	const summary: SiteVisitSummary = { matched: 0, enrolled: 0, cooling: 0 };
 	const autos = await db
 		.prepare(
-			`SELECT a.id, a.status, a.trigger_path_op, a.trigger_path, a.trigger_cooldown_hours, f.fired_at AS last_fired
-			 FROM automations a
-			 LEFT JOIN site_visit_fires f ON f.automation_id = a.id AND f.contact_id = ?
-			 WHERE a.status IN ('active', 'paused') AND a.trigger_type = 'site_visit'
-			   AND (a.trigger_site_id IS NULL OR a.trigger_site_id = ?)`
+			`SELECT a.id, t.id AS trigger_id, a.status, t.trigger_path_op, t.trigger_path, t.trigger_cooldown_hours, f.fired_at AS last_fired
+			 FROM automation_triggers t
+			 JOIN automations a ON a.id = t.automation_id
+			 LEFT JOIN trigger_site_fires f ON f.trigger_id = t.id AND f.contact_id = ?
+			 WHERE a.status IN ('active', 'paused') AND t.trigger_type = 'site_visit'
+			   AND (t.trigger_site_id IS NULL OR t.trigger_site_id = ?)
+			 ORDER BY a.id, t.position, t.id`
 		)
 		.bind(ev.contactId, ev.siteId)
 		.all<TriggerRow>();
@@ -47,7 +51,7 @@ export async function fireSiteVisitTriggers(
 		if (!a.trigger_path || !pathMatches(ev.path, a.trigger_path_op ?? 'contains', a.trigger_path)) continue;
 		// #397: a paused automation records the trigger (offered on resume), never enrolls.
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, [ev.contactId], 'site_visit');
+			await recordPendingTriggers(db, a.id, [ev.contactId], 'site_visit', a.trigger_id);
 			continue;
 		}
 		summary.matched++;
@@ -59,15 +63,15 @@ export async function fireSiteVisitTriggers(
 				continue;
 			}
 		}
-		const res = await enroll(db, a.id, [ev.contactId], { now });
+		const res = await enroll(db, a.id, [ev.contactId], { now, trigger: { id: a.trigger_id, type: 'site_visit' } });
 		if (res.enrolled === 0) continue;
 		summary.enrolled++;
 		await db
 			.prepare(
-				`INSERT INTO site_visit_fires (automation_id, contact_id, fired_at) VALUES (?, ?, ?)
-				 ON CONFLICT(automation_id, contact_id) DO UPDATE SET fired_at = excluded.fired_at`
+				`INSERT INTO trigger_site_fires (trigger_id, contact_id, fired_at) VALUES (?, ?, ?)
+				 ON CONFLICT(trigger_id, contact_id) DO UPDATE SET fired_at = excluded.fired_at`
 			)
-			.bind(a.id, ev.contactId, sqlTime(now.getTime()))
+			.bind(a.trigger_id, ev.contactId, sqlTime(now.getTime()))
 			.run();
 	}
 	return summary;

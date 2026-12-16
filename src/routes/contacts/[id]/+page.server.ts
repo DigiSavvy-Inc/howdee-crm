@@ -587,6 +587,7 @@ export const actions: Actions = {
 		const ignoreEntryRules = force || form.get('ignore_entry') === '1';
 		const ignoreReentry = force;
 
+		let restarted = false;
 		if (restart) {
 			// Only end the run when a forced enroll would then succeed: the automation is active with
 			// a trunk step, and the one thing in the way is that running pass (never for an
@@ -600,11 +601,16 @@ export const actions: Actions = {
 				.first<{ status: string; trunk: number }>();
 			if (auto?.status === 'active' && (auto.trunk ?? 0) > 0) {
 				const reason = await enrollSkipReason(db, automationId, id, { ignoreEntryRules: true, ignoreReentry: true });
-				if (reason === 'active') await restartEnrollment(db, automationId, id);
+				if (reason === 'active') restarted = (await restartEnrollment(db, automationId, id)) > 0;
 			}
 		}
 
-		const result = await enrollContactsInAutomation(db, automationId, [id], { ignoreEntryRules, ignoreReentry });
+		// #805: a restart is recorded as one; anything else from this page is by hand.
+		const result = await enrollContactsInAutomation(db, automationId, [id], {
+			ignoreEntryRules,
+			ignoreReentry,
+			source: { kind: restarted ? 'restart' : 'manual' }
+		});
 		if (!result.ok) return fail(400, { enrollError: result.error });
 		// #642: nothing enrolled → say exactly why (archived, unsubscribed, active pass, once only,
 		// contact conditions). Null = none of those (a race, say); the page shows a plain line.

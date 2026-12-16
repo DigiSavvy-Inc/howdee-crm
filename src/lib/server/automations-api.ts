@@ -92,7 +92,7 @@ export async function automationRecord(db: D1Database, id: number, base: string)
 		id: a.id,
 		name: a.name,
 		status: a.status,
-		trigger: a.trigger_type,
+		trigger: a.trigger_type, // #805: the first start trigger's type ('manual' = none); all of them are in spec.triggers
 		reentry: a.reentry,
 		labels: await listLabels(db, id),
 		created_at: a.created_at,
@@ -166,7 +166,10 @@ export const EXAMPLE_SPEC: AutomationSpec = {
 
 /** The spec format, for discovery (`GET /api/v1`) — enough for an agent to write a flow. */
 export const AUTOMATION_VOCABULARY = {
-	spec: 'POST /api/v1/automations and PUT /api/v1/automations/:id/spec take { name, trigger, reentry?, labels?, entry_rules?, steps }. GET /api/v1/automations/:id returns the same shape as `spec`.',
+	spec: 'POST /api/v1/automations and PUT /api/v1/automations/:id/spec take { name, triggers (or one trigger), reentry?, labels?, entry_rules?, steps }. GET /api/v1/automations/:id returns the same shape as `spec`.',
+	// #805: several start triggers.
+	triggers:
+		'triggers is a list of up to 10 start triggers; any one of them enrolls a contact, at most one active pass per contact. [] (or only manual ones) = started only by hand or by the API. A read spec has `triggers` (every trigger, each with its `id`) and `trigger` (a copy of the first, or manual, for older clients). On a write each trigger may carry its `id` to keep that trigger (its segment baseline, cooldowns and pending contacts); a trigger without an id that is the same as a stored one keeps it too; the rest are new, and stored ones left out are removed. Rules for create, PUT /api/v1/automations/:id/spec and PATCH /api/v1/automations/:id: only `triggers` = used; only `trigger` = used while the automation has at most one trigger, else 400 (send `triggers`); both = accepted when `trigger` equals `triggers[0]` (as a read returns them), else 400 (send `triggers`).',
 	trigger_types: TRIGGER_TYPES,
 	trigger_fields: {
 		manual: [],

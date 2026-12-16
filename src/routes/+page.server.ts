@@ -219,7 +219,7 @@ export const actions: Actions = {
 		}
 		const ids = await goingColdIds(db);
 		if (ids.length === 0) return fail(400, { coldError: 'Nobody is going cold right now.' });
-		const result = await enrollContactsInAutomation(db, automationId, ids);
+		const result = await enrollContactsInAutomation(db, automationId, ids, { source: { kind: 'bulk' } });
 		if (!result.ok) return fail(400, { coldError: result.error });
 		return {
 			coldOk: `Enrolled ${result.enrolled} in “${result.automationName}”${result.skipped ? ` (${result.skipped} skipped — already in it or unsubscribed)` : ''}.`,

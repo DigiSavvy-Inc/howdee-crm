@@ -96,12 +96,13 @@ export const load: PageServerLoad = async (event) => {
 	);
 
 	// Automations whose list_added trigger is one of these groups (for the count column and
-	// the delete modal's warning).
+	// the delete modal's warning). #805: any of an automation's start triggers.
 	const autos = await db
 		.prepare(
-			`SELECT a.id, a.name, a.status, a.trigger_list_id FROM automations a
-			 JOIN lists l ON l.id = a.trigger_list_id AND l.kind = ?
-			 ORDER BY a.name COLLATE NOCASE`
+			`SELECT DISTINCT a.id, a.name, a.status, t.trigger_list_id FROM automation_triggers t
+			 JOIN automations a ON a.id = t.automation_id
+			 JOIN lists l ON l.id = t.trigger_list_id AND l.kind = ?
+			 ORDER BY a.name COLLATE NOCASE, a.id`
 		)
 		.bind(kind)
 		.all<{ id: number; name: string; status: string; trigger_list_id: number }>();

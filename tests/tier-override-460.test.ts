@@ -27,6 +27,7 @@ import { toolByName } from '../src/lib/server/ai/tools';
 import type { WriteTool } from '../src/lib/server/ai/tools/types';
 import { generateApiKey } from '../src/lib/server/api-keys';
 import { GET as getContact, PATCH as patchContact } from '../src/routes/api/v1/contacts/[id]/+server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const engineCfg = { token: 'x', secret: 's', baseUrl: 'https://app.test', stream: 'broadcast' };
@@ -166,6 +167,7 @@ async function tierFlow(action: Record<string, unknown>, trigger: 'manual' | 'su
 		.prepare(`UPDATE automations SET status = 'active', trigger_type = ?, trigger_config = ?, reentry = 'multiple' WHERE id = ?`)
 		.bind(trigger, trigger === 'subscription_changed' ? JSON.stringify(defaultSubscriptionConfig()) : null, aid)
 		.run();
+	await syncLegacyTrigger(db, aid);
 	return aid;
 }
 

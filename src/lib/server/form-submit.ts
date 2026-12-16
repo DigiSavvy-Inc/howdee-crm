@@ -739,7 +739,7 @@ async function processSubmission(
 		else {
 			for (const aid of plan.automations) {
 				try {
-					const r = await enrollContactsInAutomation(db, aid, [contactId]);
+					const r = await enrollContactsInAutomation(db, aid, [contactId], { source: { kind: 'form', formId: form.id } });
 					if (!r.ok) notes.push(`automation ${aid}: ${r.error.slice(0, 80)}`);
 				} catch (e) {
 					console.error('form enroll_automation failed:', e);

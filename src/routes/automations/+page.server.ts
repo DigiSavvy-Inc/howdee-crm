@@ -11,8 +11,7 @@ import {
 } from '$lib/server/automation-labels';
 import { bulkLabel, bulkSetStatus, deleteAutomations, type BulkResult } from '$lib/server/automation-bulk';
 import { createAutomation, createFromSpec } from '$lib/server/automation-write';
-import { triggerEmailNames } from '$lib/server/engagement-trigger-read';
-import { isEngagementKind, parseEngagementConfig } from '$lib/engagement-trigger';
+import { triggerContextFor } from '$lib/server/automation-triggers';
 import { defaultFrom } from '$lib/server/automations-api';
 import { RECIPES, recipeByKey, recipeStepCount } from '$lib/automation-recipes';
 import { tagParam } from '$lib/automations-filter';
@@ -72,23 +71,9 @@ export const load: PageServerLoad = async (event) => {
 			retried: number;
 		}>();
 
-	// #396: the pickers' names for the shared triggerSummary (same helper as the editor's tile).
-	// #412: engagement triggers keep their list in trigger_config, plus the emails they name.
-	const configListIds = automations.map((a) => (isEngagementKind(a.trigger_type) ? parseEngagementConfig(a.trigger_type, a.trigger_config).list_id : null));
-	const triggerCtx = {
-		lists: (
-			await db
-				.prepare(
-					`SELECT id, name, kind, (kind = 'segment' AND rules IS NOT NULL) AS dynamic FROM lists
-					 WHERE id IN (SELECT trigger_list_id FROM automations WHERE trigger_list_id IS NOT NULL) OR id IN (SELECT value FROM json_each(?))`
-				)
-				.bind(JSON.stringify(configListIds.filter((x): x is number => !!x)))
-				.all<{ id: number; name: string; kind: string; dynamic: number }>()
-		).results,
-		sites: (await db.prepare('SELECT id, name FROM tracking_sites').all<{ id: number; name: string }>()).results,
-		stages: (await db.prepare('SELECT id, name FROM pipeline_stages').all<{ id: number; name: string }>()).results,
-		emails: await triggerEmailNames(db, automations)
-	};
+	// #396: the pickers' names for the shared trigger text (same helper as the editor's tile).
+	// #805: every start trigger of every listed automation.
+	const triggerCtx = await triggerContextFor(db, automations.flatMap((a) => a.triggers));
 
 	// #398: "Start from a recipe" cards + their pickers.
 	const recipes = RECIPES.map((r) => ({ key: r.key, name: r.name, description: r.description, needs: r.needs, needsLabel: r.needsLabel, steps: recipeStepCount(r) }));

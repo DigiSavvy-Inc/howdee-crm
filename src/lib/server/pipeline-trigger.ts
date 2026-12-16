@@ -3,6 +3,7 @@
 // pipeline.ts so that module stays a plain data layer; this one only knows how to enroll.
 import { enroll } from './automations';
 import { recordPendingTriggers } from './automation-flow';
+import { liveTriggersOfType } from './automation-triggers';
 import type { Actor } from './pipeline';
 
 /** Enroll the contact into every active `pipeline_stage_entered` automation watching
@@ -16,21 +17,20 @@ export async function firePipelineStageTriggers(
 	stageId: number,
 	actor: Actor
 ): Promise<number> {
-	const autos = await db
-		.prepare(
-			`SELECT id, status FROM automations
-			 WHERE status IN ('active', 'paused') AND trigger_type = 'pipeline_stage_entered' AND trigger_stage_id = ?`
-		)
-		.bind(stageId)
-		.all<{ id: number; status: string }>();
+	// #805: every "Enters pipeline stage" trigger on this stage (an automation may have several).
+	const autos = (await liveTriggersOfType(db, 'pipeline_stage_entered', 't.trigger_stage_id = ?', [stageId])).map((t) => ({
+		id: t.automation_id,
+		status: t.status,
+		trigger_id: t.id
+	}));
 	let created = 0;
-	for (const a of autos.results) {
+	for (const a of autos) {
 		if (actor.kind === 'automation' && actor.id === a.id) continue;
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, [contactId], 'pipeline_stage_entered');
+			await recordPendingTriggers(db, a.id, [contactId], 'pipeline_stage_entered', a.trigger_id);
 			continue;
 		}
-		created += (await enroll(db, a.id, [contactId])).enrolled;
+		created += (await enroll(db, a.id, [contactId], { trigger: { id: a.trigger_id, type: 'pipeline_stage_entered' } })).enrolled;
 	}
 	return created;
 }

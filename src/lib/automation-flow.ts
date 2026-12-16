@@ -507,7 +507,8 @@ export function timelineText(ev: { kind: string; detail: string | null }, stepTi
 	const at = stepTitle ? ` · ${stepTitle}` : '';
 	switch (ev.kind) {
 		case 'enrolled':
-			return `Enrolled${at}`;
+			// #805: detail = "Started by: …".
+			return `Enrolled${at}${ev.detail ? ` · ${ev.detail}` : ''}`;
 		case 'reached':
 			return `Reached${at}`;
 		case 'sent':

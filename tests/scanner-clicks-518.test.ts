@@ -19,12 +19,13 @@ import { campaignLinks, campaignScannerFetches } from '../src/lib/server/campaig
 import { engagementBreakdown } from '../src/lib/server/campaign-engagement';
 import { campaignCounts } from '../src/lib/server/reports/campaign-counts';
 import { load as campaignPageLoad } from '../src/routes/campaign/[id]/+page.server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 
 beforeEach(async () => {
 	await db.batch([
-		db.prepare('DELETE FROM engagement_trigger_fires'),
+		db.prepare('DELETE FROM trigger_engagement_fires'), // #805: per trigger
 		db.prepare('DELETE FROM automation_pending_triggers'),
 		db.prepare('DELETE FROM automation_enrollment_events'),
 		db.prepare('DELETE FROM events'),
@@ -187,6 +188,7 @@ describe('webhook', () => {
 				 VALUES ('Clicked', 'active', 'email_clicked', '{}', 'multiple') RETURNING id`
 			)
 		).id;
+		await syncLegacyTrigger(db, auto);
 		await db
 			.prepare(
 				"INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, delay_before_seconds, subject, body_md, from_email) VALUES (?, 0, 'tag', 'add', 'x', 3600, '', '', '')"

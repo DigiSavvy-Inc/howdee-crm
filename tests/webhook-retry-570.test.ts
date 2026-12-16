@@ -3,6 +3,7 @@ import { env } from 'cloudflare:test';
 import { POST as webhook } from '../src/routes/api/webhook/+server';
 import { lastSuppressionSync, runSuppressionSyncAfterSend } from '../src/lib/server/suppression-sync';
 import { defaultSubscriptionConfig } from '../src/lib/subscription-trigger';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // #570: a webhook event whose processing failed is processed again on Postmark's retry (the
 // events row is only "done" once processed_at is set), every step is safe to run twice, and a
@@ -124,6 +125,7 @@ describe('every step is safe to run twice', () => {
 			.prepare(`INSERT INTO automations (name, status, trigger_type, trigger_config, reentry) VALUES ('Bounced', 'active', 'subscription_changed', ?, 'multiple') RETURNING id`)
 			.bind(JSON.stringify({ ...defaultSubscriptionConfig(), events: ['bounced'] }))
 			.first<{ id: number }>())!.id;
+		await syncLegacyTrigger(db, aid);
 		await db
 			.prepare(
 				`INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email, delay_before_seconds)

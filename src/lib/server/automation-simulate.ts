@@ -15,6 +15,9 @@ import { fieldDateTarget, goalHit, waitDateTarget, windowNextOpen } from './auto
 import { previewBranch } from './automations';
 import { evaluateRules } from './condition-eval';
 import { getTimezone } from './settings';
+import { startedByFor } from './automation-triggers';
+import { startedByText } from '$lib/automation-trigger';
+import { SUBSCRIPTION_KIND } from '$lib/subscription-trigger';
 
 export type SimStep = {
 	step_id: number;
@@ -35,6 +38,8 @@ export type SimStep = {
 
 export type SimResult = {
 	contact: { id: number; email: string; name: string | null };
+	/** #805: "Started by: …" when a start trigger was picked. */
+	started_by?: string;
 	/** Why they wouldn't be enrolled / would stop early (empty = they would be). */
 	notes: string[];
 	path: SimStep[];
@@ -49,7 +54,15 @@ function atText(seconds: number): string {
 	return seconds <= 0 ? 'right away' : `after ${durationText(seconds)}`;
 }
 
-export async function simulateContact(db: D1Database, automationId: number, contactId: number, now: Date = new Date()): Promise<SimResult | null> {
+/** #805: `opts.triggerId` = simulate the pass as started by that start trigger (its words show in
+ *  the notes; a "Subscription changes" trigger lets an unsubscribed contact in, emails skipped). */
+export async function simulateContact(
+	db: D1Database,
+	automationId: number,
+	contactId: number,
+	now: Date = new Date(),
+	opts: { triggerId?: number | null } = {}
+): Promise<SimResult | null> {
 	const auto = await db
 		.prepare('SELECT id, reentry, exit_rules FROM automations WHERE id = ?')
 		.bind(automationId)
@@ -61,7 +74,16 @@ export async function simulateContact(db: D1Database, automationId: number, cont
 	if (!auto || !contact) return null;
 
 	const notes: string[] = [];
-	if (contact.subscribed !== 1) notes.push('Unsubscribed — they wouldn’t be enrolled.');
+	const trigger = opts.triggerId
+		? await db
+				.prepare('SELECT id, trigger_type FROM automation_triggers WHERE id = ? AND automation_id = ?')
+				.bind(opts.triggerId, automationId)
+				.first<{ id: number; trigger_type: string }>()
+		: null;
+	const startedBy = trigger ? startedByText(await startedByFor(db, trigger.id)) : null;
+	if (contact.subscribed !== 1 && trigger?.trigger_type === SUBSCRIPTION_KIND) {
+		notes.push('Unsubscribed — this trigger still enrolls them, but email steps are skipped.');
+	} else if (contact.subscribed !== 1) notes.push('Unsubscribed — they wouldn’t be enrolled.');
 	if (contact.archived_at) notes.push('Archived — they wouldn’t be enrolled.');
 	const passes = (
 		await db
@@ -95,7 +117,13 @@ export async function simulateContact(db: D1Database, automationId: number, cont
 			numbers.get(s.id),
 			stepShortTitle({ ...s, target_stage_name: s.action_kind === 'pipeline_move' ? (stageNames.get(s.target_stage_id ?? 0) ?? null) : undefined })
 		);
-	const result = (path: SimStep[], end: string): SimResult => ({ contact: { id: contact.id, email: contact.email, name: contact.name }, notes, path, end });
+	const result = (path: SimStep[], end: string): SimResult => ({
+		contact: { id: contact.id, email: contact.email, name: contact.name },
+		...(startedBy ? { started_by: startedBy } : {}),
+		notes,
+		path,
+		end
+	});
 
 	// Exit goals that are already met (tag / segment — reply and stage only count after enrolling).
 	const rules = parseExitRules(auto.exit_rules);

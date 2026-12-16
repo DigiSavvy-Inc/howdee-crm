@@ -12,11 +12,13 @@ import { GET as threadGET } from '../src/routes/api/assistant/threads/[id]/+serv
 import { POST as actionPOST } from '../src/routes/api/assistant/actions/[id]/+server';
 import { bulkAddTag } from '../src/lib/server/contact-bulk';
 import { listStages } from '../src/lib/server/pipeline';
+import { createAutomation } from '../src/lib/server/automation-write';
 import { syncCompanyMembership } from '../src/lib/server/companies';
 import { modelInfo } from '../src/lib/ai-models';
 import { SseBuffer } from '../src/lib/sse';
 import { applyEvent, threadToItems, type ChatItem } from '../src/lib/assistant-view';
 import { selectionLabel, upsertAction, type ActionCard } from '../src/lib/assistant-actions';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // #301 (Phase 2 of #71): the assistant's write tools against real D1 — each applies, writes
 // ai_actions, and Undo restores the earlier state (or refuses when the record changed);
@@ -88,6 +90,7 @@ async function automation(trigger: { list?: number; stage?: number }): Promise<n
 		trigger.list ?? null,
 		trigger.stage ?? null
 	);
+	await syncLegacyTrigger(db, id);
 	await db
 		.prepare(`INSERT INTO automation_steps (automation_id, position, delay_before_seconds, subject, body_md, from_email, type) VALUES (?, 1, 0, 'Hi', 'Hello', 'alan@ourco.example', 'email')`)
 		.bind(id)
@@ -409,6 +412,25 @@ describe('groups', () => {
 		expect(u).toMatchObject({ ok: false, status: 409 });
 		expect((u as any).error).toMatch(/has members/);
 		expect(await db.prepare('SELECT id FROM lists WHERE id = ?').bind(listId).first()).not.toBeNull();
+	});
+});
+
+describe('#805: Undo of a created group used by a non-first start trigger', () => {
+	it('is refused and the trigger keeps its list', async () => {
+		const ctx = await freshCtx();
+		const t = await call(ctx, 'create_tag', { name: `second-start-${T}` });
+		expect(t.ok).toBe(true);
+		const tagId = (await one<{ id: number }>(`SELECT id FROM lists WHERE kind = 'tag' AND name = ?`, `second-start-${T}`)).id;
+		const first = await newId(`INSERT INTO lists (name, kind) VALUES (?, 'list') RETURNING id`, `first-start-${T}`);
+		const made = await createAutomation(db, { name: `Two starts ${T}`, triggers: [{ type: 'list_added', list_id: first }, { type: 'list_added', list_id: tagId }] }, { kind: 'user', id: 1 });
+		if (!made.ok) throw new Error(made.error);
+		await db.prepare("UPDATE automations SET status = 'active' WHERE id = ?").bind(made.data.automation_id).run();
+		const u = await undo(ctx, t.action!.id);
+		expect(u).toMatchObject({ ok: false, status: 409 });
+		expect((u as any).error).toMatch(/an automation triggers from it/);
+		expect(await db.prepare('SELECT id FROM lists WHERE id = ?').bind(tagId).first()).not.toBeNull();
+		const rows = (await db.prepare('SELECT trigger_list_id FROM automation_triggers WHERE automation_id = ? ORDER BY position').bind(made.data.automation_id).all()).results;
+		expect(rows).toEqual([{ trigger_list_id: first }, { trigger_list_id: tagId }]);
 	});
 });
 

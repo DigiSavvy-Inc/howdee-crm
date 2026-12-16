@@ -32,6 +32,7 @@ import { contactsWhere, parseContactsFilter } from '../src/lib/server/contacts-q
 import { blankField, emptyForm, withSettingsOutcome } from '../src/lib/forms';
 import { createForm, getForm } from '../src/lib/server/forms';
 import { handleSubmission } from '../src/lib/server/form-submit';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const doiEnv = { POSTMARK_TOKEN: 'pm-test', POSTMARK_FROM: 'alan@ourco.example', POSTMARK_STREAM: 'broadcast', SESSION_SECRET: 's' };
@@ -184,6 +185,8 @@ describe('confirmSubscription', () => {
 			.prepare("INSERT INTO automations (name, status, trigger_type, trigger_list_id) VALUES ('Hot', 'active', 'list_added', ?) RETURNING id")
 			.bind(tagList!.id)
 			.first<{ id: number }>();
+		await syncLegacyTrigger(db, auto!.id);
+		await syncLegacyTrigger(db, listAuto!.id);
 		await db.prepare("INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email) VALUES (?, 0, 'tag', 'add', 'y', '', '', '')").bind(listAuto!.id).run();
 
 		await requestConfirmation(

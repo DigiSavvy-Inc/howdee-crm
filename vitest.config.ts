@@ -21,7 +21,11 @@ export default defineConfig(async () => {
 					compatibilityDate: '2026-01-01',
 					// EVAL_DB (#391): the assistant eval replay resets it between cases, so it
 					// never shares the DB other suites write to.
-					d1Databases: { DB: 'test-db', EVAL_DB: 'eval-db' },
+					// MIGRATE_DB (#805): tests/automation-triggers-805-migration.test.ts builds it up to the
+					// migration before 0144, seeds old-shape rows, then applies 0144 to check the backfill.
+					// RESTORE_DB (#805): an empty database tests/automation-triggers-805-fixes.test.ts restores
+					// a backup into.
+					d1Databases: { DB: 'test-db', EVAL_DB: 'eval-db', MIGRATE_DB: 'migrate-db', RESTORE_DB: 'restore-db' },
 					bindings: { TEST_MIGRATIONS: migrations }
 				}
 			})

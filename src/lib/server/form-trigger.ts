@@ -16,6 +16,7 @@ import type { AnswerValue } from '$lib/forms';
 import { enroll } from './automations';
 import { logEvent, recordPendingTriggers } from './automation-flow';
 import { getForm } from './forms';
+import { liveTriggersOfType } from './automation-triggers';
 
 export type FormTriggerSummary = { matched: number; enrolled: number; pending: number };
 
@@ -31,23 +32,19 @@ export async function fireFormTriggers(
 ): Promise<FormTriggerSummary> {
 	const summary: FormTriggerSummary = { matched: 0, enrolled: 0, pending: 0 };
 	if (!sub.form.enroll || !sub.contactId) return summary;
-	const autos = await db
-		.prepare(
-			`SELECT id, status, trigger_config FROM automations
-			 WHERE status IN ('active', 'paused') AND trigger_type = 'form_submitted' ORDER BY id`
-		)
-		.all<{ id: number; status: string; trigger_config: string | null }>();
+	// #805: one row per "Form submitted" trigger (an automation may have several).
+	const autos = { results: (await liveTriggersOfType(db, 'form_submitted')).map((t) => ({ id: t.automation_id, status: t.status, trigger_config: t.trigger_config, trigger_id: t.id })) };
 	const detail = `submitted “${sub.form.name}”`.slice(0, 300);
 	for (const a of autos.results) {
 		const cfg = parseFormTriggerConfig(a.trigger_config);
 		if (!formTriggerMatches(cfg, { formId: sub.form.id, answers: sub.answers })) continue;
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, [sub.contactId], 'form_submitted');
+			await recordPendingTriggers(db, a.id, [sub.contactId], 'form_submitted', a.trigger_id);
 			summary.pending++;
 			continue;
 		}
 		summary.matched++;
-		const r = await enroll(db, a.id, [sub.contactId], { now, formSubmissionId: sub.submissionId });
+		const r = await enroll(db, a.id, [sub.contactId], { now, formSubmissionId: sub.submissionId, trigger: { id: a.trigger_id, type: 'form_submitted' } });
 		summary.enrolled += r.created.length;
 		for (const id of r.created) {
 			await logEvent(db, { id, automation_id: a.id, contact_id: sub.contactId }, null, 'trigger:form_submitted', detail);
@@ -94,12 +91,17 @@ export type FormAutomationRow = { id: number; name: string; status: string; filt
 /** The automations a form starts: `form_submitted` triggers on this form, then those on any form. */
 export async function automationsForForm(db: D1Database, formId: number): Promise<FormAutomationRow[]> {
 	const rows = await db
-		.prepare(`SELECT id, name, status, trigger_config FROM automations WHERE trigger_type = 'form_submitted' ORDER BY name COLLATE NOCASE, id`)
+		.prepare(
+			`SELECT a.id, a.name, a.status, t.trigger_config FROM automation_triggers t JOIN automations a ON a.id = t.automation_id
+			 WHERE t.trigger_type = 'form_submitted' ORDER BY a.name COLLATE NOCASE, a.id, t.position, t.id`
+		)
 		.all<{ id: number; name: string; status: string; trigger_config: string | null }>();
 	const out: FormAutomationRow[] = [];
 	for (const r of rows.results) {
 		const cfg = parseFormTriggerConfig(r.trigger_config);
 		if (cfg.form_id !== null && cfg.form_id !== formId) continue;
+		// #805: an automation with two triggers on this form is listed once (the first one).
+		if (out.some((o) => o.id === r.id)) continue;
 		out.push({ id: r.id, name: r.name, status: r.status, filtered: !!cfg.filter?.rules.length, any_form: cfg.form_id === null });
 	}
 	return out.sort((a, b) => Number(a.any_form) - Number(b.any_form));

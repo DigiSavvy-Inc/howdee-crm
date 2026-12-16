@@ -23,6 +23,7 @@ import { unsubscribeAll } from '../src/lib/server/unsubscribe';
 import { bulkResubscribe, bulkUnsubscribe, resolveSelection } from '../src/lib/server/contact-bulk';
 import { readSpec, setTrigger, storedTriggerProblem } from '../src/lib/server/automation-write';
 import { POST as webhook } from '../src/routes/api/webhook/+server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const engineCfg = { token: 'x', secret: 's', baseUrl: 'https://app.test', stream: 'broadcast' };
@@ -149,6 +150,7 @@ async function automation(cfg: Record<string, unknown>, steps: Step[] = [{ type:
 		.prepare(`INSERT INTO automations (name, status, trigger_type, trigger_config, reentry) VALUES ('Subs', ?, ?, ?, 'multiple') RETURNING id`)
 		.bind(o.status ?? 'active', o.trigger ?? 'subscription_changed', JSON.stringify({ ...defaultSubscriptionConfig(), ...cfg }))
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
 	let pos = 0;
 	for (const s of steps) {
 		await db

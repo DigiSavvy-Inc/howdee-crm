@@ -33,7 +33,8 @@
 	let deleteOpen = $state(false);
 	let deleteConfirm = $state('');
 	const deleteMembers = $derived(selectedRows.reduce((n, g) => n + (g.dynamic ? 0 : g.count), 0));
-	const deleteAutos = $derived(data.automations.filter((a) => selected.includes(a.trigger_list_id)));
+	// #805: an automation with start triggers on two of the selected groups is listed once.
+	const deleteAutos = $derived([...new Map(data.automations.filter((a) => selected.includes(a.trigger_list_id)).map((a) => [a.id, a])).values()]);
 	const deleteActive = $derived(deleteAutos.filter((a) => a.status === 'active'));
 	const deleteSent = $derived(selectedRows.filter((g) => g.campaign_count > 0));
 	// #228: segment rules / Conditions that use the groups being deleted (not the skipped ones).

@@ -717,6 +717,14 @@
 </Modal>
 
 {#if form?.segError}<p class="err">{form.segError}</p>{/if}
+{#if form?.automationsPaused?.length}
+	<!-- #805: deleting a segment that started an automation pauses it (like the Groups page). -->
+	<p class="notice warn">
+		Segment deleted. Paused {form.automationsPaused.length === 1 ? 'the automation' : 'these automations'} it started:
+		{#each form.automationsPaused as a, i (a.id)}{i > 0 ? ', ' : ''}<a href="/automations/{a.id}">{a.name}</a>{/each}. Choose a new start before turning
+		{form.automationsPaused.length === 1 ? 'it' : 'them'} back on.
+	</p>
+{/if}
 
 <section class="card">
 	<!-- #283: title + count | view toggle; search · Filters · columns; chips (when any). -->

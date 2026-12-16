@@ -57,6 +57,9 @@ export type TriggerType = (typeof TRIGGER_TYPES)[number];
  */
 export type TriggerSpec = {
 	type: TriggerType;
+	/** #805: the stored trigger's id on a read. A write keeps the row with this id (its segment
+	 *  baseline, pending triggers and cooldowns); ignored on a create and by Duplicate. */
+	id?: number;
 	list_id?: number | null;
 	metric?: string | null;
 	direction?: 'above' | 'below' | null;
@@ -225,7 +228,13 @@ export type StepSpec = StepFields & {
 
 export type AutomationSpec = {
 	name: string;
-	trigger: TriggerSpec;
+	/** #805: the start triggers (≤ MAX_SPEC_TRIGGERS); any one enrolls a contact. [] (or only
+	 *  manual ones) = started only by hand or by the API. Wins over `trigger`. */
+	triggers?: TriggerSpec[];
+	/** The single trigger of specs from before #805: read as `triggers: [trigger]`. `readSpec`
+	 *  fills it with the first trigger (manual when there is none) and adds `triggers` only when
+	 *  the automation has several. */
+	trigger?: TriggerSpec;
 	reentry?: 'once' | 'multiple';
 	labels?: string[];
 	/** #412: entry conditions — a contact who doesn't match is not enrolled (null = none). */
@@ -237,6 +246,63 @@ export type AutomationSpec = {
 export type SpecProblem = { path: string; message: string };
 
 export const SPEC_MAX_STEPS = 200;
+/** #805: start triggers per automation (same as MAX_TRIGGERS in $lib/automation-trigger). */
+export const MAX_SPEC_TRIGGERS = 10;
+
+/** #805: a spec's start triggers with the path each problem is reported under: `triggers` when
+ *  given (a list), else the old single `trigger`. Manual triggers are left out (manual = none). */
+export function specTriggers(spec: Pick<AutomationSpec, 'trigger' | 'triggers'> | null | undefined): { trigger: TriggerSpec; path: string }[] {
+	if (!spec || typeof spec !== 'object') return [];
+	const list: { trigger: TriggerSpec; path: string }[] = Array.isArray(spec.triggers)
+		? spec.triggers.map((trigger, i) => ({ trigger, path: `triggers[${i}]` }))
+		: spec.trigger && typeof spec.trigger === 'object'
+			? [{ trigger: spec.trigger, path: 'trigger' }]
+			: [];
+	return list.filter((t) => !(t.trigger && typeof t.trigger === 'object' && t.trigger.type === 'manual'));
+}
+/** #805: two triggers are the same when every field but `id` is (keys in any order). */
+export function sameTriggerSpec(a: unknown, b: unknown): boolean {
+	const manual = (t: unknown) => t === undefined || t === null || (typeof t === 'object' && (t as { type?: unknown }).type === 'manual');
+	if (manual(a) || manual(b)) return manual(a) && manual(b);
+	const canon = (v: unknown): unknown => {
+		if (Array.isArray(v)) return v.map(canon);
+		if (v && typeof v === 'object') {
+			return Object.fromEntries(
+				Object.keys(v as object)
+					.filter((k) => k !== 'id' && (v as Record<string, unknown>)[k] !== undefined)
+					.sort()
+					.map((k) => [k, canon((v as Record<string, unknown>)[k])])
+			);
+		}
+		return v;
+	};
+	return JSON.stringify(canon(a)) === JSON.stringify(canon(b));
+}
+
+export const TRIGGERS_ONLY_ERROR = 'This automation has several start triggers. Send `triggers`.';
+export const TRIGGERS_DIFFER_ERROR =
+	'`trigger` and `triggers[0]` differ. Send `triggers` (every start trigger); `trigger` is only a copy of the first one for older clients.';
+
+/**
+ * #805: the rules for a write that may carry the old single `trigger`, the list `triggers`, or
+ * both (a spec read back and sent again has both). `stored` = how many start triggers the
+ * automation has now (0 for a new one). Null = fine:
+ * - only `triggers`: it is used;
+ * - only `trigger`: used when the automation has at most one trigger, else refused;
+ * - both: accepted when `trigger` is the same as `triggers[0]` (then `triggers` is used),
+ *   else refused, naming the one to send.
+ */
+export function triggerInputProblem(input: { trigger?: unknown; triggers?: unknown }, stored: number): string | null {
+	const hasOne = input.trigger !== undefined;
+	const hasList = input.triggers !== undefined;
+	if (hasOne && hasList) {
+		const first = Array.isArray(input.triggers) ? input.triggers[0] : undefined;
+		return sameTriggerSpec(input.trigger, first) ? null : TRIGGERS_DIFFER_ERROR;
+	}
+	if (hasOne && stored >= 2) return TRIGGERS_ONLY_ERROR;
+	return null;
+}
+
 export const SPEC_MAX_DEPTH = 10;
 export const NAME_MAX = 200;
 export const TAG_MAX = 60;
@@ -277,7 +343,15 @@ export function specStructureProblems(spec: AutomationSpec): SpecProblem[] {
 	const name = typeof spec.name === 'string' ? spec.name.trim() : '';
 	if (!name) out.push({ path: 'name', message: 'Give the automation a name.' });
 	else if (name.length > NAME_MAX) out.push({ path: 'name', message: `A name can be at most ${NAME_MAX} characters.` });
-	if (!spec.trigger || typeof spec.trigger !== 'object') out.push({ path: 'trigger', message: 'Set a trigger.' });
+	if (spec.triggers !== undefined) {
+		if (!Array.isArray(spec.triggers)) out.push({ path: 'triggers', message: 'Triggers must be a list.' });
+		else {
+			if (spec.triggers.length > MAX_SPEC_TRIGGERS) out.push({ path: 'triggers', message: `At most ${MAX_SPEC_TRIGGERS} start triggers.` });
+			spec.triggers.forEach((t, i) => {
+				if (!t || typeof t !== 'object' || Array.isArray(t)) out.push({ path: `triggers[${i}]`, message: 'Each trigger must be an object.' });
+			});
+		}
+	} else if (!spec.trigger || typeof spec.trigger !== 'object') out.push({ path: 'trigger', message: 'Set a trigger.' });
 	if (spec.reentry !== undefined && spec.reentry !== 'once' && spec.reentry !== 'multiple') {
 		out.push({ path: 'reentry', message: 'Invalid re-entry policy.' });
 	}

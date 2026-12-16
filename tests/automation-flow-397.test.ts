@@ -42,6 +42,7 @@ import {
 import { stepNumbers } from '../src/lib/automation-action-labels';
 import { treeFromSteps } from '../src/lib/canvas-layout';
 import { actions } from '../src/routes/automations/[id]/+page.server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const cfg = { token: 'x', secret: 's', baseUrl: 'https://app.test', stream: 'broadcast' };
@@ -77,7 +78,7 @@ beforeEach(async () => {
 const one = async <T>(sql: string, ...binds: unknown[]) => (await db.prepare(sql).bind(...binds).first<T>())!;
 
 async function automation(o: { status?: string; trigger?: string; listId?: number | null; exitRules?: unknown } = {}): Promise<number> {
-	return (
+	const id = (
 		await one<{ id: number }>(
 			'INSERT INTO automations (name, status, trigger_type, trigger_list_id, exit_rules) VALUES (?, ?, ?, ?, ?) RETURNING id',
 			'Flow',
@@ -87,6 +88,8 @@ async function automation(o: { status?: string; trigger?: string; listId?: numbe
 			o.exitRules === undefined ? null : JSON.stringify(o.exitRules)
 		)
 	).id;
+	await syncLegacyTrigger(db, id);
+	return id;
 }
 
 type StepOpts = Record<string, string | number | null>;

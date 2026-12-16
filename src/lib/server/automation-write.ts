@@ -52,6 +52,8 @@ import {
 	VALUE_GATE_KINDS,
 	specRefs,
 	specStructureProblems,
+	specTriggers,
+	triggerInputProblem,
 	walkSpec,
 	type ActionKind,
 	type ActionSpec,
@@ -77,6 +79,8 @@ import { isSubscriptionKind, normalizeSubscriptionConfig, parseSubscriptionConfi
 import { isFormTriggerKind, normalizeFormTriggerConfig, parseFormTriggerConfig } from '$lib/form-trigger';
 import { isScoreTriggerKind, normalizeAdjustScore, normalizeScoreTriggerConfig, parseAdjustScore, parseScoreTriggerConfig } from '$lib/score-trigger';
 import { parseBands } from '$lib/scoring';
+import { MAX_TRIGGERS } from '$lib/automation-trigger';
+import { TRIGGER_COLUMNS, legacyMirror, triggersOf } from './automation-triggers';
 
 /** Who made an edit. `id` = users.id / api_keys.id / … for the kind. */
 export type Actor = { kind: 'user' | 'assistant' | 'api' | 'mcp' | 'system'; id?: number | null };
@@ -352,10 +356,11 @@ async function triggerColumns(
 	return { ok: true, cols };
 }
 
-/** Create a draft automation (never active). Trigger defaults to manual, re-entry to once. */
+/** Create a draft automation (never active). Triggers default to none (manual only), re-entry
+ *  to once. #805: `triggers` (a list) wins over the single `trigger`. */
 export async function createAutomation(
 	db: D1Database,
-	input: { name: string; trigger?: TriggerSpec; reentry?: 'once' | 'multiple' },
+	input: { name: string; trigger?: TriggerSpec; triggers?: TriggerSpec[]; reentry?: 'once' | 'multiple' },
 	actor: Actor,
 	opts: { refs?: Map<string, StepType> } = {}
 ): Promise<WriteResult<{ automation_id: number }>> {
@@ -363,32 +368,97 @@ export async function createAutomation(
 	const name = String(input.name ?? '').trim();
 	if (!name) return fail('Give the automation a name.');
 	if (input.reentry !== undefined && input.reentry !== 'once' && input.reentry !== 'multiple') return fail('Invalid re-entry policy.');
-	const t = await triggerColumns(db, input.trigger ?? { type: 'manual' }, opts);
+	const t = await triggerListColumns(db, input.triggers ?? (input.trigger ? [input.trigger] : []), opts);
 	if (!t.ok) return t;
-	const c = t.cols;
+	// A new automation never takes ids from a spec (they belong to another automation).
+	// Inserted as manual, then the trigger rows, then the copy of the first one (#805).
 	const row = await db
-		.prepare(
-			`INSERT INTO automations (name, status, trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold,
-			                          trigger_site_id, trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, trigger_config, reentry)
-			 VALUES (?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
-		)
-		.bind(
-			name,
-			c.trigger_type,
-			c.trigger_list_id,
-			c.trigger_metric,
-			c.trigger_direction,
-			c.trigger_threshold,
-			c.trigger_site_id,
-			c.trigger_path_op,
-			c.trigger_path,
-			c.trigger_cooldown_hours,
-			c.trigger_stage_id,
-			c.trigger_config,
-			input.reentry ?? 'once'
-		)
+		.prepare(`INSERT INTO automations (name, status, trigger_type, reentry) VALUES (?, 'draft', 'manual', ?) RETURNING id`)
+		.bind(name, input.reentry ?? 'once')
 		.first<{ id: number }>();
+	await writeTriggerRows(db, row!.id, t.cols.map((c) => ({ cols: c.cols })));
 	return { ok: true, data: { automation_id: row!.id } };
+}
+
+/** #805: every trigger of a list validated (manual ones dropped, at most MAX_TRIGGERS), each
+ *  with the stored `id` it says it is (a positive whole number, else none). */
+async function triggerListColumns(
+	db: D1Database,
+	list: TriggerSpec[],
+	opts: { refs?: Map<string, StepType> } = {}
+): Promise<{ ok: true; cols: { id?: number; cols: TriggerCols }[] } | WriteFailure> {
+	if (!Array.isArray(list)) return fail('Triggers must be a list.');
+	const real = list.filter((t) => !(t && typeof t === 'object' && t.type === 'manual'));
+	if (real.length > MAX_TRIGGERS) return fail(`An automation can have at most ${MAX_TRIGGERS} start triggers.`);
+	const out: { id?: number; cols: TriggerCols }[] = [];
+	for (const [i, t] of real.entries()) {
+		const r = await triggerColumns(db, t, opts);
+		if (!r.ok) return real.length > 1 ? fail(`Trigger ${i + 1}: ${r.error}`, r.status) : r;
+		const id = Number((t as { id?: unknown }).id);
+		out.push(Number.isInteger(id) && id > 0 ? { id, cols: r.cols } : { cols: r.cols });
+	}
+	return { ok: true, cols: out };
+}
+
+/** #805: pair incoming triggers with the stored rows. An incoming `id` that is one of this
+ *  automation's rows keeps that row; then a trigger with no id (or an id that isn't one of
+ *  this automation's) that is the same type with the same settings as a still unpaired row
+ *  keeps that row; anything else is new. A kept row keeps
+ *  its segment baseline, pending triggers and cooldown / once-per-email records; unpaired
+ *  stored rows are removed by writeTriggerRows. */
+export function matchTriggerRows(
+	current: { id: number; cols: TriggerCols }[],
+	incoming: { id?: number; cols: TriggerCols }[]
+): { id?: number; cols: TriggerCols }[] {
+	const free = new Set(current.map((c) => c.id));
+	// An id that isn't one of this automation's rows (a spec copied from another automation, a
+	// stale read) counts as no id, so the "identical trigger keeps its row" rule still applies.
+	const byId = incoming.map((t) => {
+		if (t.id === undefined || !free.has(t.id)) return null;
+		free.delete(t.id);
+		return t.id;
+	});
+	const same = (a: TriggerCols, b: TriggerCols) => TRIGGER_COLUMNS.every((k) => (a[k] ?? null) === (b[k] ?? null));
+	return incoming.map((t, i) => {
+		const kept = byId[i];
+		if (kept !== null) return { id: kept, cols: t.cols };
+		const hit = current.find((c) => free.has(c.id) && same(c.cols, t.cols));
+		if (!hit) return { cols: t.cols };
+		free.delete(hit.id);
+		return { id: hit.id, cols: t.cols };
+	});
+}
+
+/** #805: make an automation's trigger rows these, in this order. An item with an `id` updates
+ *  that row (it keeps its id, and so its segment baseline); one without is added; rows not
+ *  listed are removed. Then the first trigger is copied to the old `automations.trigger_*`. */
+async function writeTriggerRows(db: D1Database, automationId: number, items: { id?: number; cols: TriggerCols }[]): Promise<number[]> {
+	const existing = new Set(
+		(await db.prepare('SELECT id FROM automation_triggers WHERE automation_id = ?').bind(automationId).all<{ id: number }>()).results.map((r) => r.id)
+	);
+	const set = TRIGGER_COLUMNS.map((c) => `${c} = ?`).join(', ');
+	const values = (c: TriggerCols) => TRIGGER_COLUMNS.map((k) => c[k]);
+	const kept = new Set<number>();
+	const stmts: D1PreparedStatement[] = [];
+	items.forEach((item, i) => {
+		if (item.id && existing.has(item.id)) {
+			kept.add(item.id);
+			stmts.push(db.prepare(`UPDATE automation_triggers SET position = ?, ${set} WHERE id = ?`).bind(i, ...values(item.cols), item.id));
+		} else {
+			stmts.push(
+				db
+					.prepare(`INSERT INTO automation_triggers (automation_id, position, ${TRIGGER_COLUMNS.join(', ')}) VALUES (?, ?, ${TRIGGER_COLUMNS.map(() => '?').join(', ')})`)
+					.bind(automationId, i, ...values(item.cols))
+			);
+		}
+	});
+	const gone = [...existing].filter((id) => !kept.has(id));
+	if (gone.length) stmts.unshift(db.prepare('DELETE FROM automation_triggers WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(gone)));
+	stmts.push(legacyMirror(db, automationId));
+	await db.batch(stmts);
+	return (await db.prepare('SELECT id FROM automation_triggers WHERE automation_id = ? ORDER BY position, id').bind(automationId).all<{ id: number }>()).results.map(
+		(r) => r.id
+	);
 }
 
 export async function renameAutomation(
@@ -407,7 +477,11 @@ export async function renameAutomation(
 	return { ok: true, data: null };
 }
 
-/** Set the trigger (every type, with its fields; the other types' columns are cleared). */
+/** #805: setTrigger on an automation with several start triggers, without naming one. */
+export const SEVERAL_TRIGGERS_ERROR = 'This automation has several start triggers. Edit, add or remove them one at a time.';
+
+/** Set the only trigger (every type, with its fields): the automation's start triggers become
+ *  just this one (manual = none). Kept for callers that think in one trigger (#805). */
 export async function setTrigger(
 	db: D1Database,
 	automationId: number,
@@ -415,34 +489,97 @@ export async function setTrigger(
 	actor: Actor,
 	opts: WriteOpts = {}
 ): Promise<WriteResult> {
+	// The one stored trigger (if that is all there is) keeps its row unless the input names another.
+	// With several stored, a call that names none of them is refused: it would replace them all.
+	const current = input && input.id === undefined ? await triggerCols(db, automationId) : [];
+	if (current.length >= 2) return fail(SEVERAL_TRIGGERS_ERROR);
+	const one = current.length === 1 && input.type !== 'manual' ? { ...input, id: current[0].id } : input;
+	const r = await setTriggers(db, automationId, { triggers: [one] }, actor, opts);
+	return r.ok ? { ok: true, data: null } : r;
+}
+
+/** #805: replace every start trigger (in order; manual ones dropped, [] = started only by hand). */
+export async function setTriggers(
+	db: D1Database,
+	automationId: number,
+	input: { triggers: TriggerSpec[] },
+	actor: Actor,
+	opts: WriteOpts = {}
+): Promise<WriteResult<{ trigger_ids: number[] }>> {
 	void actor;
+	const t = await triggerListColumns(db, input.triggers);
+	if (!t.ok) return t;
+	const g = await guard(db, automationId, opts);
+	if (!g.ok) return g;
+	// Paired with the stored rows by id, then by being the same trigger (matchTriggerRows).
+	const current = await triggerCols(db, automationId);
+	return { ok: true, data: { trigger_ids: await writeTriggerRows(db, automationId, matchTriggerRows(current, t.cols)) } };
+}
+
+/** #805: add one start trigger at the end. */
+export async function addTrigger(
+	db: D1Database,
+	automationId: number,
+	input: TriggerSpec,
+	actor: Actor,
+	opts: WriteOpts = {}
+): Promise<WriteResult<{ trigger_id: number }>> {
+	void actor;
+	if (!input || input.type === 'manual') return fail('Choose what starts the automation.');
 	const t = await triggerColumns(db, input);
 	if (!t.ok) return t;
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
-	const c = t.cols;
-	await db
-		.prepare(
-			`UPDATE automations SET trigger_type = ?, trigger_list_id = ?, trigger_metric = ?, trigger_direction = ?, trigger_threshold = ?,
-			        trigger_site_id = ?, trigger_path_op = ?, trigger_path = ?, trigger_cooldown_hours = ?, trigger_stage_id = ?,
-			        trigger_config = ? WHERE id = ?`
-		)
-		.bind(
-			c.trigger_type,
-			c.trigger_list_id,
-			c.trigger_metric,
-			c.trigger_direction,
-			c.trigger_threshold,
-			c.trigger_site_id,
-			c.trigger_path_op,
-			c.trigger_path,
-			c.trigger_cooldown_hours,
-			c.trigger_stage_id,
-			c.trigger_config,
-			automationId
-		)
-		.run();
+	const current = await triggerCols(db, automationId);
+	if (current.length >= MAX_TRIGGERS) return fail(`An automation can have at most ${MAX_TRIGGERS} start triggers.`);
+	const ids = await writeTriggerRows(db, automationId, [...current, { cols: t.cols }]);
+	return { ok: true, data: { trigger_id: ids[ids.length - 1] } };
+}
+
+/** #805: change one start trigger in place (it keeps its id and place). Manual = remove it. */
+export async function updateTrigger(
+	db: D1Database,
+	automationId: number,
+	input: { trigger_id: number; trigger: TriggerSpec },
+	actor: Actor,
+	opts: WriteOpts = {}
+): Promise<WriteResult> {
+	if (input.trigger?.type === 'manual') return removeTrigger(db, automationId, { trigger_id: input.trigger_id }, actor, opts);
+	void actor;
+	const t = await triggerColumns(db, input.trigger);
+	if (!t.ok) return t;
+	const g = await guard(db, automationId, opts);
+	if (!g.ok) return g;
+	const current = await triggerCols(db, automationId);
+	const at = current.findIndex((c) => c.id === input.trigger_id);
+	if (at < 0) return fail('That trigger no longer exists.', 404);
+	await writeTriggerRows(db, automationId, current.map((c, i) => (i === at ? { id: c.id, cols: t.cols } : c)));
 	return { ok: true, data: null };
+}
+
+/** #805: remove one start trigger. Removing the last leaves "only when someone is added by hand". */
+export async function removeTrigger(
+	db: D1Database,
+	automationId: number,
+	input: { trigger_id: number },
+	actor: Actor,
+	opts: WriteOpts = {}
+): Promise<WriteResult> {
+	void actor;
+	const g = await guard(db, automationId, opts);
+	if (!g.ok) return g;
+	const current = await triggerCols(db, automationId);
+	if (!current.some((c) => c.id === input.trigger_id)) return fail('That trigger no longer exists.', 404);
+	await writeTriggerRows(db, automationId, current.filter((c) => c.id !== input.trigger_id));
+	return { ok: true, data: null };
+}
+
+/** #805: an automation's stored triggers as columns (in order), with their ids. */
+async function triggerCols(db: D1Database, automationId: number): Promise<{ id: number; cols: TriggerCols }[]> {
+	return (await triggersOf(db, automationId)).map((r) => ({
+		id: r.id,
+		cols: Object.fromEntries(TRIGGER_COLUMNS.map((c) => [c, r[c] ?? null])) as TriggerCols
+	}));
 }
 
 /** #412: why an entry-condition rule set can't be stored, or null. Same checks as a
@@ -1680,18 +1817,27 @@ async function compactPositions(db: D1Database, automationId: number): Promise<v
 export type SpecOpts = {
 	/** The From for email steps that omit `from_email` (Settings default From, else POSTMARK_FROM). */
 	defaultFrom?: string;
+	/** #805: how many start triggers the automation a spec replaces has (a replace only): with
+	 *  two or more, a spec with only the old single `trigger` is refused (it would drop the rest). */
+	storedTriggers?: number;
 };
 
 /** Every problem in a spec at once (empty = valid), each with a path like `steps[2].yes[0]`. */
 export async function validateSpec(db: D1Database, spec: AutomationSpec, opts: SpecOpts = {}): Promise<SpecProblem[]> {
 	const problems = specStructureProblems(spec);
 	if (!spec || typeof spec !== 'object') return problems;
-	if (spec.trigger && typeof spec.trigger === 'object') {
-		const t = await triggerColumns(db, spec.trigger, { refs: specRefs(spec) });
-		if (!t.ok) problems.push({ path: 'trigger', message: t.error });
+	// #805: `trigger` and `triggers` together must agree; `trigger` alone can't replace several.
+	const both = triggerInputProblem(spec, opts.storedTriggers ?? 0);
+	if (both) problems.unshift({ path: 'trigger', message: both });
+	// #805: every start trigger (`triggers[i]`, or the old single `trigger`).
+	const settledTriggers = new Set(problems.map((p) => p.path));
+	for (const { trigger, path } of specTriggers(spec)) {
+		if (!trigger || typeof trigger !== 'object' || settledTriggers.has(path)) continue;
+		const t = await triggerColumns(db, trigger, { refs: specRefs(spec) });
+		if (!t.ok) problems.push({ path, message: t.error });
 		else if (t.cols.trigger_list_id) {
 			const l = await db.prepare('SELECT id FROM lists WHERE id = ?').bind(t.cols.trigger_list_id).first();
-			if (!l) problems.push({ path: 'trigger', message: 'That list, segment or tag no longer exists.' });
+			if (!l) problems.push({ path, message: 'That list, segment or tag no longer exists.' });
 		}
 	}
 	// #412: entry conditions.
@@ -1739,7 +1885,9 @@ export async function createFromSpec(
 		const first = problems[0];
 		return { ok: false, error: `${first.path ? `${first.path}: ` : ''}${first.message}${problems.length > 1 ? ` (+${problems.length - 1} more)` : ''}`, problems };
 	}
-	const created = await createAutomation(db, { name: spec.name, trigger: spec.trigger, reentry: spec.reentry }, actor, { refs: specRefs(spec) });
+	const created = await createAutomation(db, { name: spec.name, triggers: specTriggers(spec).map((t) => t.trigger), reentry: spec.reentry }, actor, {
+		refs: specRefs(spec)
+	});
 	if (!created.ok) return created;
 	const id = created.data.automation_id;
 	let ids = new Map<string, number>();
@@ -1768,12 +1916,26 @@ export async function createFromSpec(
 /** #412: after a spec's steps exist — the trigger config's own-step refs → real ids, and the
  *  entry conditions (validated already). */
 async function writeSpecTriggerExtras(db: D1Database, automationId: number, spec: AutomationSpec, ids: Map<string, number>): Promise<void> {
-	const row = await db.prepare('SELECT trigger_config FROM automations WHERE id = ?').bind(automationId).first<{ trigger_config: string | null }>();
+	await resolveTriggerRefs(db, automationId, ids);
 	const set = spec.entry_rules ? normalizeRuleSet(spec.entry_rules) : null;
-	await db
-		.prepare('UPDATE automations SET trigger_config = ?, entry_rules = ? WHERE id = ?')
-		.bind(resolveConfigRefs(row?.trigger_config ?? null, ids), set ? JSON.stringify(set) : null, automationId)
-		.run();
+	await db.prepare('UPDATE automations SET entry_rules = ? WHERE id = ?').bind(set ? JSON.stringify(set) : null, automationId).run();
+}
+
+/** #805: rewrite every trigger config of an automation through `fix` (own-step refs → ids,
+ *  duplicate → the copies), then refresh the copy in the old columns. */
+async function rewriteTriggerConfigs(db: D1Database, automationId: number, fix: (json: string) => string | null): Promise<void> {
+	const stmts: D1PreparedStatement[] = [];
+	for (const t of await triggersOf(db, automationId)) {
+		if (!t.trigger_config) continue;
+		const next = fix(t.trigger_config);
+		if (next !== t.trigger_config) stmts.push(db.prepare('UPDATE automation_triggers SET trigger_config = ? WHERE id = ?').bind(next, t.id));
+	}
+	if (stmts.length) await db.batch([...stmts, legacyMirror(db, automationId)]);
+}
+
+/** #412 / #805: a spec's own-step refs in every trigger config → the real step ids. */
+async function resolveTriggerRefs(db: D1Database, automationId: number, ids: Map<string, number>): Promise<void> {
+	await rewriteTriggerConfigs(db, automationId, (json) => resolveConfigRefs(json, ids));
 }
 
 /** Insert every step of a (validated) spec into an automation, lane by lane, then apply the
@@ -1879,7 +2041,8 @@ export async function replaceSpec(
 	const enrolled = await enrollmentTotal(db, automationId);
 	if (enrolled > 0) return fail(`“${a.name}” has ${enrolled} enrollment${enrolled === 1 ? '' : 's'}; its flow can't be replaced.`, 409);
 
-	const problems = await validateSpec(db, spec, opts);
+	const current = await triggerCols(db, automationId);
+	const problems = await validateSpec(db, spec, { ...opts, storedTriggers: current.length });
 	if (problems.length) {
 		const first = problems[0];
 		return { ok: false, error: `${first.path ? `${first.path}: ` : ''}${first.message}${problems.length > 1 ? ` (+${problems.length - 1} more)` : ''}`, problems };
@@ -1892,33 +2055,13 @@ export async function replaceSpec(
 	}
 	await deleteStepRows(db, automationId, old);
 
-	const t = await triggerColumns(db, spec.trigger, { refs: specRefs(spec) });
-	if (!t.ok) return t; // validated above
-	const c = t.cols;
-	await db
-		.prepare(
-			`UPDATE automations SET name = ?, reentry = ?, trigger_type = ?, trigger_list_id = ?, trigger_metric = ?, trigger_direction = ?,
-			        trigger_threshold = ?, trigger_site_id = ?, trigger_path_op = ?, trigger_path = ?, trigger_cooldown_hours = ?, trigger_stage_id = ?,
-			        trigger_config = ?
-			 WHERE id = ?`
-		)
-		.bind(
-			spec.name.trim(),
-			spec.reentry ?? 'once',
-			c.trigger_type,
-			c.trigger_list_id,
-			c.trigger_metric,
-			c.trigger_direction,
-			c.trigger_threshold,
-			c.trigger_site_id,
-			c.trigger_path_op,
-			c.trigger_path,
-			c.trigger_cooldown_hours,
-			c.trigger_stage_id,
-			resolveConfigRefs(c.trigger_config, inserted.ids),
-			automationId
-		)
-		.run();
+	// #805: every start trigger, paired with the stored ones by id, then by being the same
+	// trigger (validated above).
+	const t = await triggerListColumns(db, specTriggers(spec).map((x) => x.trigger), { refs: specRefs(spec) });
+	if (!t.ok) return t;
+	await writeTriggerRows(db, automationId, matchTriggerRows(current, t.cols));
+	await resolveTriggerRefs(db, automationId, inserted.ids);
+	await db.prepare('UPDATE automations SET name = ?, reentry = ? WHERE id = ?').bind(spec.name.trim(), spec.reentry ?? 'once', automationId).run();
 	// #412: entry conditions only when the spec has the key (null clears them).
 	if (spec.entry_rules !== undefined) {
 		const set = spec.entry_rules ? normalizeRuleSet(spec.entry_rules) : null;
@@ -1944,39 +2087,26 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 	void actor;
 	const src = await db
 		.prepare(
-			`SELECT name, trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold, trigger_site_id,
-			        trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, exit_rules, trigger_config, entry_rules
-			 FROM automations WHERE id = ?`
+			`SELECT name, exit_rules, entry_rules FROM automations WHERE id = ?`
 		)
 		.bind(automationId)
-		.first<TriggerCols & { name: string; exit_rules: string | null; entry_rules: string | null }>();
+		.first<{ name: string; exit_rules: string | null; entry_rules: string | null }>();
 	if (!src) return fail('Automation not found.', 404);
 
+	// #805: inserted as manual; every start trigger is copied below (no check: the copy is a draft).
 	const created = await db
 		.prepare(
-			`INSERT INTO automations (name, status, trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold,
-			                          trigger_site_id, trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, exit_rules,
-			                          trigger_config, entry_rules)
-			 VALUES (?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+			`INSERT INTO automations (name, status, trigger_type, exit_rules, entry_rules)
+			 VALUES (?, 'draft', 'manual', ?, ?) RETURNING id`
 		)
 		.bind(
 			`${src.name} (copy)`,
-			src.trigger_type,
-			src.trigger_list_id,
-			src.trigger_metric,
-			src.trigger_direction,
-			src.trigger_threshold,
-			src.trigger_site_id,
-			src.trigger_path_op,
-			src.trigger_path,
-			src.trigger_cooldown_hours,
-			src.trigger_stage_id,
 			src.exit_rules, // #397: exit goals hold list / stage / tag names, never step ids — copied as-is
-			src.trigger_config, // #412: own email-step ids remapped below once the copies exist
 			src.entry_rules // #412: no step refs (refused on save) — copied as-is
 		)
 		.first<{ id: number }>();
 	const newId = created!.id;
+	await writeTriggerRows(db, newId, (await triggerCols(db, automationId)).map((c) => ({ cols: c.cols })));
 
 	const steps = await db
 		.prepare(`SELECT ${STEP_COLS}, tag_on_open, tag_on_click FROM automation_steps WHERE automation_id = ? ORDER BY position`)
@@ -2060,10 +2190,7 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 
 	// #412: an engagement trigger on one of this automation's own email steps → the copy's step
 	// (another automation's step stays as-is).
-	if (src.trigger_config) {
-		const cfg = remapConfigSteps(src.trigger_config, (id) => idMap.get(id) ?? id);
-		if (cfg !== src.trigger_config) await db.prepare('UPDATE automations SET trigger_config = ? WHERE id = ?').bind(cfg, newId).run();
-	}
+	await rewriteTriggerConfigs(db, newId, (json) => remapConfigSteps(json, (id) => idMap.get(id) ?? id));
 
 	await copyLabels(db, automationId, newId);
 	return { ok: true, data: { automation_id: newId } };
@@ -2115,13 +2242,13 @@ type SpecRow = StepRow & { tag_on_open: string | null; tag_on_click: string | nu
 export async function readSpec(db: D1Database, automationId: number): Promise<WriteResult<AutomationSpec>> {
 	const a = await db
 		.prepare(
-			`SELECT name, reentry, trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold,
-			        trigger_site_id, trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, trigger_config, entry_rules
-			 FROM automations WHERE id = ?`
+			`SELECT name, reentry, entry_rules FROM automations WHERE id = ?`
 		)
 		.bind(automationId)
-		.first<TriggerCols & { name: string; reentry: string; entry_rules: string | null }>();
+		.first<{ name: string; reentry: string; entry_rules: string | null }>();
 	if (!a) return fail('Automation not found.', 404);
+	const stored = await triggerCols(db, automationId); // #805
+	const triggers = stored.map((t) => t.cols);
 	const rows = (
 		await db
 			.prepare(`SELECT ${STEP_COLS}, tag_on_open, tag_on_click FROM automation_steps WHERE automation_id = ? ORDER BY position, id`)
@@ -2157,14 +2284,16 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 	}
 	// #412: an engagement trigger on one of this automation's own email steps names it by ref.
 	const own = new Set(rows.map((r) => r.id));
-	if (isEngagementKind(a.trigger_type)) {
-		for (const id of configEmailIds(parseEngagementConfig(a.trigger_type, a.trigger_config)).steps) if (own.has(id)) referenced.add(id);
+	for (const t of triggers) {
+		if (!isEngagementKind(t.trigger_type)) continue;
+		for (const id of configEmailIds(parseEngagementConfig(t.trigger_type, t.trigger_config)).steps) if (own.has(id)) referenced.add(id);
 	}
 	const refOf = new Map<number, string>();
 	order.forEach((s, i) => {
 		if (referenced.has(s.id)) refOf.set(s.id, `s${i + 1}`);
 	});
 	const ref = (stepId: number | null | undefined) => (stepId ? (refOf.get(stepId) ?? null) : null);
+	const stepRefOf = (id: number) => (refOf.has(id) ? { step_ref: refOf.get(id)! } : id);
 
 	const toSpec = (s: SpecRow): StepSpec => {
 		const out: StepSpec = { type: s.type as StepType };
@@ -2204,7 +2333,11 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 		ok: true,
 		data: {
 			name: a.name,
-			trigger: triggerSpec(a, (id) => (refOf.has(id) ? { step_ref: refOf.get(id)! } : id)),
+			// #805: `triggers` = every start trigger with its `id`; `trigger` = a copy of the first
+			// (manual when none) for older clients. Sent back together they agree, so a write
+			// accepts them (triggerInputProblem) and uses `triggers`.
+			trigger: stored.length ? { id: stored[0].id, ...triggerSpec(stored[0].cols, stepRefOf) } : { type: 'manual' },
+			triggers: stored.map((t) => ({ id: t.id, ...triggerSpec(t.cols, stepRefOf) })),
 			reentry: a.reentry === 'multiple' ? 'multiple' : 'once',
 			labels: await listLabels(db, automationId),
 			// #412: only when set, so a flow without entry conditions reads back unchanged.
@@ -2221,7 +2354,7 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 
 export type StoredStep = SpecRow;
 
-/** Why the stored trigger can't fire, or null. */
+/** Why one stored trigger can't fire, or null. */
 export async function storedTriggerProblem(db: D1Database, a: TriggerCols): Promise<string | null> {
 	const t = await triggerColumns(db, triggerSpec(a));
 	if (!t.ok) return t.error;

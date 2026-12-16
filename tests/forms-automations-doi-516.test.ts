@@ -17,6 +17,7 @@ import { createForm, getForm, type FormRow } from '../src/lib/server/forms';
 import { handleSubmission, type SubmitContext } from '../src/lib/server/form-submit';
 import { cleanIntent, confirmSubscription } from '../src/lib/server/double-optin';
 import { defaultFormTriggerConfig } from '../src/lib/form-trigger';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const pmEnv = { POSTMARK_TOKEN: 'pm-test', POSTMARK_FROM: 'sender@forms516.test', POSTMARK_STREAM: 'broadcast', SESSION_SECRET: 's' };
@@ -59,6 +60,7 @@ async function automation(cfg: Record<string, unknown>, reentry = 'once'): Promi
 		.prepare(`INSERT INTO automations (name, status, trigger_type, trigger_config, reentry) VALUES ('Form flow', 'active', 'form_submitted', ?, ?) RETURNING id`)
 		.bind(JSON.stringify({ ...defaultFormTriggerConfig(), ...cfg }), reentry)
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
 	await db
 		.prepare(
 			`INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email, delay_before_seconds)

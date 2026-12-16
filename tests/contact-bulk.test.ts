@@ -5,6 +5,7 @@ import { actions as listActions } from '../src/routes/lists/[id]/+page.server';
 import { POST as bulkApi } from '../src/routes/api/v1/contacts/bulk/+server';
 import { generateApiKey, type ApiScope } from '../src/lib/server/api-keys';
 import { BULK_CAP } from '../src/lib/server/contact-bulk';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // Bulk bar + Data API (#214): every action in both selection modes (checked ids, and
 // `all=1` + the page filter re-run server-side), the 20k cap, 500-row chunking,
@@ -117,6 +118,7 @@ describe('/contacts bulk: add to list / remove from list', () => {
 			.prepare("INSERT INTO automations (name, status, trigger_type, trigger_list_id) VALUES ('Welcome', 'active', 'list_added', ?) RETURNING id")
 			.bind(news)
 			.first<{ id: number }>())!.id;
+		await syncLegacyTrigger(db, aid);
 		await db
 			.prepare(
 				`INSERT INTO automation_steps (automation_id, position, delay_before_seconds, subject, body_md, from_email, type, tag_action, tag_name)

@@ -256,8 +256,9 @@ async function specWithIds(db: D1Database, automationId: number): Promise<{ spec
 // ── Whole-flow creates (build_automation, create_automation_draft) ───────────────────────
 
 const SPEC_DOC = [
-	'Input = a whole flow: { name, trigger, reentry?: "once"|"multiple", labels?: string[], steps: Step[] }.',
-	'trigger: { type: "manual" } | { type: "list_added", list } (a list, segment or tag — id or name) | { type: "pipeline_stage_entered", stage } (id or name) |',
+	'Input = a whole flow: { name, triggers: Trigger[], reentry?: "once"|"multiple", labels?: string[], steps: Step[] }.',
+	'triggers: up to 10 start triggers, any one of them enrolls a contact; [] = only when someone is added by hand. A single trigger: Trigger is also accepted.',
+	'Trigger: { type: "manual" } | { type: "list_added", list } (a list, segment or tag — id or name) | { type: "pipeline_stage_entered", stage } (id or name) |',
 	'{ type: "site_visit", site?: id/name/domain (omit = any site), path_op: contains|equals|wildcard, path, cooldown_hours? } |',
 	'{ type: "company_metric", metric, direction: above|below, threshold } |',
 	'{ type: "site_activity", measure: pages|visits (a visit = pageviews < 30 min apart), threshold (1–1000), days (1–180), site? (omit = any site), path_op?, path? (blank = every page), cooldown_hours? (default 168) } |',
@@ -283,12 +284,13 @@ const SPEC_SCHEMA = {
 	type: 'object',
 	properties: {
 		name: { type: 'string' },
-		trigger: { type: 'object', description: 'See the tool description.' },
+		triggers: { type: 'array', items: { type: 'object' }, description: 'Start triggers (see the tool description); any one enrolls a contact.' },
+		trigger: { type: 'object', description: 'A single start trigger (older form of triggers).' },
 		reentry: { type: 'string', enum: ['once', 'multiple'] },
 		labels: { type: 'array', items: { type: 'string' } },
 		steps: { type: 'array', minItems: 1, items: { type: 'object' }, description: 'Steps in order; a branch carries its yes / no lanes.' }
 	},
-	required: ['name', 'trigger', 'steps']
+	required: ['name', 'steps']
 };
 
 type CreatedAfter = { automation_id: number; snapshot?: string; created_tags?: { id: number; name: string }[] };
@@ -323,7 +325,13 @@ async function createFlow(ctx: ToolContext, input: Record<string, unknown>, tool
 	}
 	const r = await createFromSpec(ctx.db, p.spec, actorOf(ctx), { defaultFrom: await defaultFrom(ctx.db) });
 	if (!r.ok) {
-		for (const t of tags) await ctx.db.prepare("DELETE FROM lists WHERE id = ? AND kind = 'tag'").bind(t.id).run();
+		// #805: never one a start trigger already uses (any trigger, first or not).
+		for (const t of tags) {
+			await ctx.db
+				.prepare("DELETE FROM lists WHERE id = ? AND kind = 'tag' AND id NOT IN (SELECT trigger_list_id FROM automation_triggers WHERE trigger_list_id IS NOT NULL)")
+				.bind(t.id)
+				.run();
+		}
 		refused(r);
 	}
 	const id = r.data.automation_id;
@@ -352,7 +360,7 @@ async function tagUnused(db: D1Database, t: { id: number; name: string }): Promi
 	const r = await db
 		.prepare(
 			`SELECT (SELECT COUNT(*) FROM list_members WHERE list_id = ?1)
-			      + (SELECT COUNT(*) FROM automations WHERE trigger_list_id = ?1)
+			      + (SELECT COUNT(*) FROM automation_triggers WHERE trigger_list_id = ?1)
 			      + (SELECT COUNT(*) FROM campaign_audiences WHERE list_id = ?1)
 			      + (SELECT COUNT(*) FROM campaigns WHERE list_id = ?1 OR tag_on_open = ?2 COLLATE NOCASE OR tag_on_click = ?2 COLLATE NOCASE)
 			      + (SELECT COUNT(*) FROM automation_steps

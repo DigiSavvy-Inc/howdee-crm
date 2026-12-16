@@ -3,6 +3,7 @@
 // (it only knows how to match and enroll) like site-trigger.ts and pipeline-trigger.ts.
 
 import { enroll } from './automations';
+import { liveTriggersOfType } from './automation-triggers';
 import { logEvent, recordPendingTriggers } from './automation-flow';
 import { classifyProxyOpen } from './engagement';
 import { evaluateRules } from './condition-eval';
@@ -52,7 +53,7 @@ function emailMatches(ref: EmailRef | ExcludeEntry, c: CampaignRef): boolean {
  * - opens with `ignore_proxy_opens` skip an Apple Mail / prefetch auto-open
  *   (`classifyProxyOpen` with the recipient's first delivery time);
  * - `once_per_email`: a contact this trigger already enrolled for this email is skipped
- *   (`engagement_trigger_fires`, stamped when a pass was created);
+ *   (`trigger_engagement_fires`, per trigger since #805, stamped when a pass was created);
  * - `enroll()` applies the rest — subscribed, not archived, one active pass, re-entry policy,
  *   entry conditions;
  * - a PAUSED automation records the contact (`automation_pending_triggers`, offered on resume)
@@ -63,10 +64,8 @@ function emailMatches(ref: EmailRef | ExcludeEntry, c: CampaignRef): boolean {
 export async function fireEngagementTriggers(db: D1Database, ev: EngagementEvent): Promise<EngagementFireSummary> {
 	const summary: EngagementFireSummary = { matched: 0, enrolled: 0, pending: 0, skipped: 0 };
 	const kind: EngagementTriggerKind = ev.type === 'open' ? 'email_opened' : 'email_clicked';
-	const autos = await db
-		.prepare(`SELECT id, status, trigger_config FROM automations WHERE status IN ('active', 'paused') AND trigger_type = ? ORDER BY id`)
-		.bind(kind)
-		.all<{ id: number; status: string; trigger_config: string | null }>();
+	// #805: one row per start trigger of this kind (an automation may have several).
+	const autos = { results: (await liveTriggersOfType(db, kind)).map((t) => ({ id: t.automation_id, status: t.status, trigger_config: t.trigger_config, trigger_id: t.id })) };
 	if (autos.results.length === 0) return summary;
 
 	const campaign = await db
@@ -113,8 +112,8 @@ export async function fireEngagementTriggers(db: D1Database, ev: EngagementEvent
 		}
 		if (cfg.once_per_email) {
 			const fired = await db
-				.prepare('SELECT 1 FROM engagement_trigger_fires WHERE automation_id = ? AND contact_id = ? AND campaign_id = ? AND kind = ?')
-				.bind(a.id, ev.contactId, campaign.id, kind)
+				.prepare('SELECT 1 FROM trigger_engagement_fires WHERE trigger_id = ? AND contact_id = ? AND campaign_id = ? AND kind = ?')
+				.bind(a.trigger_id, ev.contactId, campaign.id, kind)
 				.first();
 			if (fired) {
 				summary.skipped++;
@@ -122,19 +121,19 @@ export async function fireEngagementTriggers(db: D1Database, ev: EngagementEvent
 			}
 		}
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, [ev.contactId], kind);
+			await recordPendingTriggers(db, a.id, [ev.contactId], kind, a.trigger_id);
 			summary.pending++;
 			continue;
 		}
-		const r = await enroll(db, a.id, [ev.contactId], { now });
+		const r = await enroll(db, a.id, [ev.contactId], { now, trigger: { id: a.trigger_id, type: kind } });
 		if (r.created.length === 0) continue;
 		summary.enrolled++;
 		await db
 			.prepare(
-				`INSERT INTO engagement_trigger_fires (automation_id, contact_id, campaign_id, kind, fired_at) VALUES (?, ?, ?, ?, ?)
-				 ON CONFLICT(automation_id, contact_id, campaign_id, kind) DO UPDATE SET fired_at = excluded.fired_at`
+				`INSERT INTO trigger_engagement_fires (trigger_id, contact_id, campaign_id, kind, fired_at) VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(trigger_id, contact_id, campaign_id, kind) DO UPDATE SET fired_at = excluded.fired_at`
 			)
-			.bind(a.id, ev.contactId, campaign.id, kind, sqliteUtc(now))
+			.bind(a.trigger_id, ev.contactId, campaign.id, kind, sqliteUtc(now))
 			.run();
 		for (const id of r.created) {
 			await logEvent(db, { id, automation_id: a.id, contact_id: ev.contactId }, null, `trigger:${kind}`, detailText);

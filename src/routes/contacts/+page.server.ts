@@ -27,7 +27,7 @@ import {
 	type BulkFormAction
 } from '$lib/server/contact-bulk';
 import { activeMemberCount } from '$lib/server/segments';
-import { invalidateGroupRules } from '$lib/server/groups-bulk';
+import { invalidateGroupRules, releaseTriggerGroups } from '$lib/server/groups-bulk';
 import { forPicker } from '$lib/server/group-archive';
 import {
 	contactsFilterParams,
@@ -876,9 +876,14 @@ export const actions: Actions = {
 		const id = Number(data.get('segment_id'));
 		if (!id) return fail(400, { segError: 'Missing segment.' });
 		// Only delete segments, never an imported list. Memberships cascade.
+		const seg = await db.prepare("SELECT id FROM lists WHERE id = ? AND kind = 'segment'").bind(id).first();
+		if (!seg) return { segDeleted: true };
+		// #805: like the Groups page delete, every start trigger on it (first or not) loses it and
+		// an active automation using it is paused and labelled, before the row goes.
+		const paused = await releaseTriggerGroups(db, [id]);
 		const res = await db.prepare("DELETE FROM lists WHERE id = ? AND kind = 'segment'").bind(id).run();
 		// #228: rules that pointed at it are marked invalid, not left dangling.
 		if (res.meta.changes) await invalidateGroupRules(db, [id]);
-		return { segDeleted: true };
+		return { segDeleted: true, automationsPaused: paused };
 	}
 };

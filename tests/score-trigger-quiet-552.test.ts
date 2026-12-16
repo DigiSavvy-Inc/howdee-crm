@@ -17,6 +17,7 @@ import type { ToolContext, WriteTool } from '../src/lib/server/ai/tools/types';
 import { actionForUser, undoAction } from '../src/lib/server/ai/actions';
 import { createThread } from '../src/lib/server/ai/threads';
 import { modelInfo } from '../src/lib/ai-models';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const T = `q${Date.now()}`;
@@ -228,6 +229,7 @@ describe('trigger-segment guard for score rules', () => {
 				)
 			).id
 		);
+		await syncLegacyTrigger(db, automations[automations.length - 1]);
 		const c = await contact();
 		const k = await ctx();
 
@@ -260,6 +262,7 @@ describe('trigger-segment guard for points a tag / list / pipeline write earns',
 				)
 			).id
 		);
+		await syncLegacyTrigger(db, automations[automations.length - 1]);
 	}
 	const tag = async (name: string) => (await one<{ id: number }>(`INSERT INTO lists (name, kind) VALUES (?, 'tag') RETURNING id`, name)).id;
 

@@ -81,7 +81,7 @@ async function removeUntouched(ctx: ToolContext, after: unknown, noun: string): 
 	const [members, campaigns, triggers, refs] = await Promise.all([
 		ctx.db.prepare('SELECT COUNT(*) AS n FROM list_members WHERE list_id = ?').bind(g.id).first<{ n: number }>(),
 		ctx.db.prepare('SELECT COUNT(*) AS n FROM campaigns WHERE list_id = ?').bind(g.id).first<{ n: number }>(),
-		ctx.db.prepare('SELECT COUNT(*) AS n FROM automations WHERE trigger_list_id = ?').bind(g.id).first<{ n: number }>(),
+		ctx.db.prepare('SELECT COUNT(*) AS n FROM automation_triggers WHERE trigger_list_id = ?').bind(g.id).first<{ n: number }>(),
 		groupRuleRefs(ctx.db, [g.id])
 	]);
 	const why =

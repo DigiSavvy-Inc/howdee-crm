@@ -91,17 +91,18 @@ export async function cancelEnrollment(
 	return now ? { ok: false, reason: 'not_active', status: now.status } : { ok: false, reason: 'not_found', status: null };
 }
 
-/** `enrolled` events for passes just created (their current step = the entry step). */
-export async function logEnrolled(db: D1Database, enrollmentIds: number[]): Promise<void> {
+/** `enrolled` events for passes just created (their current step = the entry step). #805: `detail`
+ *  = "Started by: …". */
+export async function logEnrolled(db: D1Database, enrollmentIds: number[], detail: string | null = null): Promise<void> {
 	for (let i = 0; i < enrollmentIds.length; i += 500) {
 		try {
 			await db
 				.prepare(
-					`INSERT INTO automation_enrollment_events (enrollment_id, automation_id, contact_id, step_id, kind)
-					 SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, 'enrolled'
+					`INSERT INTO automation_enrollment_events (enrollment_id, automation_id, contact_id, step_id, kind, detail)
+					 SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, 'enrolled', ?
 					 FROM automation_enrollments e WHERE e.id IN (SELECT value FROM json_each(?))`
 				)
-				.bind(JSON.stringify(enrollmentIds.slice(i, i + 500)))
+				.bind(detail, JSON.stringify(enrollmentIds.slice(i, i + 500)))
 				.run();
 		} catch {
 			/* best-effort */
@@ -472,15 +473,21 @@ export async function statusHistory(db: D1Database, automationId: number, limit 
 }
 
 /** Record contacts that triggered a PAUSED automation (first trigger per contact kept). */
-export async function recordPendingTriggers(db: D1Database, automationId: number, contactIds: number[], source: string): Promise<void> {
+export async function recordPendingTriggers(
+	db: D1Database,
+	automationId: number,
+	contactIds: number[],
+	source: string,
+	triggerId: number | null = null // #805: which start trigger fired (the first one wins per contact)
+): Promise<void> {
 	const ids = [...new Set(contactIds.filter((n) => Number.isInteger(n) && n > 0))];
 	for (let i = 0; i < ids.length; i += 500) {
 		await db
 			.prepare(
-				`INSERT OR IGNORE INTO automation_pending_triggers (automation_id, contact_id, source)
-				 SELECT ?, c.id, ? FROM contacts c WHERE c.id IN (SELECT value FROM json_each(?))`
+				`INSERT OR IGNORE INTO automation_pending_triggers (automation_id, contact_id, source, trigger_id)
+				 SELECT ?, c.id, ?, ? FROM contacts c WHERE c.id IN (SELECT value FROM json_each(?))`
 			)
-			.bind(automationId, source.slice(0, 60), JSON.stringify(ids.slice(i, i + 500)))
+			.bind(automationId, source.slice(0, 60), triggerId, JSON.stringify(ids.slice(i, i + 500)))
 			.run();
 	}
 }
@@ -496,6 +503,32 @@ export async function pendingTriggerIds(db: D1Database, automationId: number): P
 		.bind(automationId)
 		.all<{ contact_id: number }>();
 	return rows.results.map((r) => r.contact_id);
+}
+
+/** #805: the recorded contacts grouped by the trigger that fired (null = unknown / from before
+ *  several triggers), so resuming enrolls each group as started by its trigger. */
+export async function pendingTriggerGroups(db: D1Database, automationId: number): Promise<{ triggerId: number | null; contactIds: number[] }[]> {
+	const rows = await db
+		.prepare('SELECT contact_id, trigger_id FROM automation_pending_triggers WHERE automation_id = ? ORDER BY id')
+		.bind(automationId)
+		.all<{ contact_id: number; trigger_id: number | null }>();
+	const groups = new Map<number | null, number[]>();
+	for (const r of rows.results) {
+		const list = groups.get(r.trigger_id) ?? [];
+		list.push(r.contact_id);
+		groups.set(r.trigger_id, list);
+	}
+	return [...groups].map(([triggerId, contactIds]) => ({ triggerId, contactIds }));
+}
+
+/** #805: drop the recorded rows of these contacts only (the groups a resume did enroll). */
+export async function clearPendingTriggerContacts(db: D1Database, automationId: number, contactIds: number[]): Promise<void> {
+	for (let i = 0; i < contactIds.length; i += 500) {
+		await db
+			.prepare('DELETE FROM automation_pending_triggers WHERE automation_id = ? AND contact_id IN (SELECT value FROM json_each(?))')
+			.bind(automationId, JSON.stringify(contactIds.slice(i, i + 500)))
+			.run();
+	}
 }
 
 export async function clearPendingTriggers(db: D1Database, automationId: number): Promise<number> {

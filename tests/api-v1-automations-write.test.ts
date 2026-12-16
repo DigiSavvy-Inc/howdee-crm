@@ -123,7 +123,9 @@ describe('spec round-trip', () => {
 		expect(got.steps).toHaveLength(4);
 		expect(got.stats.enrollments).toEqual({ active: 0, completed: 0, cancelled: 0, failed: 0 });
 		const s = got.spec;
-		expect(s.trigger).toEqual({ type: 'list_added', list_id: LIST });
+		// #805: every start trigger with its id in `triggers`; `trigger` is a copy of the first.
+		expect(s.trigger).toEqual({ id: expect.any(Number), type: 'list_added', list_id: LIST });
+		expect(s.triggers).toEqual([s.trigger]);
 		expect(s.steps[0]).toMatchObject({ type: 'email', ref: 's1', subject: 'Welcome, {{first_name}}', from_email: 'alan@ourco.example', wait_seconds: 3600 });
 		expect(s.steps[1].condition).toEqual({ kind: 'opened', step_ref: 's1' });
 		expect(s.steps[1].yes[0]).toMatchObject({ type: 'tag', tag_action: 'add', tag_name: 'engaged' });
@@ -132,7 +134,10 @@ describe('spec round-trip', () => {
 		// Re-import the read spec as a new draft → identical spec (modulo name).
 		const again = await jsonOf(await create(draftKey, s));
 		const got2 = (await jsonOf(await oneGET(ev('/x', 'GET', ro, undefined, p(again.data.id))))).data;
-		expect(got2.spec).toEqual(s);
+		// The new draft's triggers get their own ids (a create never takes ids from a spec).
+		const newId = got2.spec.trigger.id;
+		expect(newId).not.toBe(s.trigger.id);
+		expect(got2.spec).toEqual({ ...s, trigger: { ...s.trigger, id: newId }, triggers: [{ ...s.trigger, id: newId }] });
 	});
 
 	it('400 with every problem path on a bad spec, nothing written', async () => {

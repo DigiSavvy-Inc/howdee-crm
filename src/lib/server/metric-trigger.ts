@@ -5,6 +5,7 @@
 import { TRIGGER_METRICS, crossed, type CrossDirection } from '$lib/company-metrics';
 import { enroll } from './automations';
 import { recordPendingTriggers } from './automation-flow';
+import { liveTriggersOfType } from './automation-triggers';
 
 const TRIGGER_KEYS = TRIGGER_METRICS.map((m) => m.key);
 
@@ -26,12 +27,17 @@ export async function evaluateMetricCrossings(db: D1Database): Promise<CrossingS
 		)
 		.all<Record<string, number | null> & { company_id: number; prev: string | null }>();
 
-	const autos = await db
-		.prepare(
-			`SELECT id, status, trigger_metric, trigger_direction, trigger_threshold FROM automations
-			 WHERE status IN ('active', 'paused') AND trigger_type = 'company_metric'`
-		)
-		.all<{ id: number; status: string; trigger_metric: string | null; trigger_direction: string | null; trigger_threshold: number | null }>();
+	// #805: one row per "Company metric" trigger (an automation may have several).
+	const autos = {
+		results: (await liveTriggersOfType(db, 'company_metric')).map((t) => ({
+			id: t.automation_id,
+			trigger_id: t.id,
+			status: t.status,
+			trigger_metric: t.trigger_metric,
+			trigger_direction: t.trigger_direction,
+			trigger_threshold: t.trigger_threshold
+		}))
+	};
 
 	for (const a of autos.results) {
 		if (!a.trigger_metric || !TRIGGER_KEYS.includes(a.trigger_metric) || a.trigger_threshold === null) continue;
@@ -52,10 +58,10 @@ export async function evaluateMetricCrossings(db: D1Database): Promise<CrossingS
 				.all<{ id: number }>();
 			// #397: a paused automation records the contacts (offered on resume), never enrolls.
 			if (a.status === 'paused') {
-				await recordPendingTriggers(db, a.id, contacts.results.map((c) => c.id), 'company_metric');
+				await recordPendingTriggers(db, a.id, contacts.results.map((c) => c.id), 'company_metric', a.trigger_id);
 				continue;
 			}
-			const res = await enroll(db, a.id, contacts.results.map((c) => c.id));
+			const res = await enroll(db, a.id, contacts.results.map((c) => c.id), { trigger: { id: a.trigger_id, type: 'company_metric' } });
 			summary.enrolled += res.enrolled;
 		}
 	}

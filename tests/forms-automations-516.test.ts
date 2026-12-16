@@ -17,6 +17,7 @@ import { evaluateRules, conditionRulesProblem } from '../src/lib/server/conditio
 import { automationsForForm } from '../src/lib/server/form-trigger';
 import { createAutomation, entryRulesProblem, readSpec, storedTriggerProblem } from '../src/lib/server/automation-write';
 import { actions as formActions, load as formLoad } from '../src/routes/forms/[id]/+page.server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // #516: the "Form submitted" trigger, its answer filter, `settings.enroll`, anonymous
 // submissions, re-entry, `form_answer` Condition rules and the form page's "Create automation".
@@ -49,6 +50,7 @@ async function automation(cfg: Record<string, unknown>, o: { status?: string; re
 		.prepare(`INSERT INTO automations (name, status, trigger_type, trigger_config, reentry) VALUES ('Form flow', ?, 'form_submitted', ?, ?) RETURNING id`)
 		.bind(o.status ?? 'active', JSON.stringify({ ...defaultFormTriggerConfig(), ...cfg }), o.reentry ?? 'once')
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
 	for (let i = 0; i < (o.steps ?? 1); i++) {
 		await db
 			.prepare(
@@ -248,7 +250,7 @@ describe('write layer + the form page', () => {
 		expect(created.ok).toBe(true);
 		const id = created.ok ? created.data.automation_id : 0;
 		const spec = await readSpec(db, id);
-		expect(spec.ok && spec.data.trigger).toEqual({ type: 'form_submitted', form_id: form.id, filter: null });
+		expect(spec.ok && spec.data.trigger).toEqual({ id: expect.any(Number), type: 'form_submitted', form_id: form.id, filter: null }); // #805: with its id
 		const bad = await createAutomation(db, { name: 'W', trigger: { type: 'form_submitted', form_id: 999999 } }, { kind: 'user', id: 1 });
 		expect(bad).toMatchObject({ ok: false, error: 'That form no longer exists.' });
 		const row = await db.prepare('SELECT * FROM automations WHERE id = ?').bind(id).first<any>();

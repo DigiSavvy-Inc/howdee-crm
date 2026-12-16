@@ -21,6 +21,7 @@ import { runProviderSync, zohoBooksProvider } from '../src/lib/server/integratio
 import { clearZohoTokenCache, linkCustomer } from '../src/lib/server/integrations/zoho';
 import type { ZohoEnv } from '../src/lib/server/integrations/secrets';
 import { parseReportSpec } from '../src/lib/report-spec';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 
@@ -176,6 +177,7 @@ describe('crossing trigger on a billing metric', () => {
 			)
 			.bind(threshold)
 			.first<{ id: number }>();
+		await syncLegacyTrigger(db, a!.id);
 		await db
 			.prepare(`INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email)
 			          VALUES (?, 0, 'tag', 'add', 'dunning', '', '', '')`)

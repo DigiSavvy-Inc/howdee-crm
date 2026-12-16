@@ -4,7 +4,8 @@
 //
 // What references a group, and what each action does with it:
 //  - `list_members`                 → delete / empty drop the rows; merge copies them.
-//  - `automations.trigger_list_id`  → FK. Delete nulls it and pauses the active ones
+//  - `automation_triggers.trigger_list_id` (#805; was `automations.trigger_list_id`) → FK.
+//                                     Delete nulls it and pauses the active ones
 //                                     (label "trigger deleted"); merge repoints it.
 //  - `automation_steps.gate_ref_id` → list-member branch (no FK). Merge repoints; delete
 //                                     turns it into a one-rule set marked invalid (#228).
@@ -22,6 +23,7 @@
 //    list, the Luma list setting) → merge and rename rewrite them to the new name.
 
 import { addLabel } from './automation-labels';
+import { legacyMirror } from './automation-triggers';
 import { DELETED_LIST, parseGateRules, type ConditionRule } from '$lib/condition-rules';
 import { compileSegment, parseRules, type SegmentRules } from './segment-query';
 import { segmentAudienceSql } from './active-audience';
@@ -96,14 +98,15 @@ export async function loadGroups(db: D1Database, rawIds: unknown[]): Promise<Gro
 	return out.sort((a, b) => a.id - b.id);
 }
 
-/** Automations whose `list_added` trigger is one of `ids` (any status). */
+/** Automations with a `list_added` trigger on one of `ids` (any status). #805: one row per
+ *  (automation, list) — an automation with triggers on two of them is listed twice. */
 export async function triggeringAutomations(db: D1Database, ids: number[]): Promise<TriggerAutomation[]> {
 	const out: TriggerAutomation[] = [];
 	for (const part of chunk(ids)) {
 		const res = await db
 			.prepare(
-				`SELECT id, name, status, trigger_list_id FROM automations
-				 WHERE trigger_list_id IN (${ph(part.length)}) ORDER BY name COLLATE NOCASE`
+				`SELECT DISTINCT a.id, a.name, a.status, t.trigger_list_id FROM automation_triggers t JOIN automations a ON a.id = t.automation_id
+				 WHERE t.trigger_list_id IN (${ph(part.length)}) ORDER BY a.name COLLATE NOCASE, a.id`
 			)
 			.bind(...part)
 			.all<TriggerAutomation>();
@@ -127,6 +130,41 @@ export function deleteProblem(g: Pick<GroupInfo, 'kind' | 'campaigns'>): string 
 	if (!isManageableKind(g.kind)) return 'derived from contacts';
 	if (g.campaigns > 0) return `sent to by ${g.campaigns} campaign${g.campaigns === 1 ? '' : 's'}`;
 	return null;
+}
+
+/**
+ * #805: groups about to be deleted, as start triggers: every trigger on one of them (first or
+ * not) loses its list (the automation keeps the trigger, so the activation check names what to
+ * fix); each such automation that was active is paused, every one gets the "trigger deleted"
+ * label, and the copy of the first trigger in the old columns follows. Returns the paused ones.
+ * Used by every group delete (Groups pages, the Contacts page's segment delete).
+ */
+export async function releaseTriggerGroups(db: D1Database, ids: number[]): Promise<{ id: number; name: string }[]> {
+	const autos = await triggeringAutomations(db, ids);
+	const autoIds = [...new Set(autos.map((a) => a.id))];
+	const paused = autoIds
+		.map((id) => autos.find((a) => a.id === id)!)
+		.filter((a) => a.status === 'active')
+		.map((a) => ({ id: a.id, name: a.name }));
+	for (const part of chunk(ids)) {
+		await db.prepare(`UPDATE automation_triggers SET trigger_list_id = NULL WHERE trigger_list_id IN (${ph(part.length)})`).bind(...part).run();
+	}
+	for (const part of chunk(autoIds)) {
+		await db
+			.prepare(
+				`UPDATE automations
+				 SET status = CASE WHEN status = 'active' THEN 'paused' ELSE status END
+				 WHERE id IN (${ph(part.length)})`
+			)
+			.bind(...part)
+			.run();
+	}
+	for (const id of autoIds) await legacyMirror(db, id).run();
+	for (const id of autoIds) {
+		// Best-effort note; an automation already at its label cap just doesn't get it.
+		await addLabel(db, id, TRIGGER_DELETED_LABEL);
+	}
+	return paused;
 }
 
 /**
@@ -155,24 +193,7 @@ export async function deleteGroups(db: D1Database, rawIds: unknown[], kind?: str
 	};
 	if (ids.length === 0) return result;
 
-	const autos = await triggeringAutomations(db, ids);
-	result.automationsPaused = autos.filter((a) => a.status === 'active').map((a) => ({ id: a.id, name: a.name }));
-	const autoIds = autos.map((a) => a.id);
-	for (const part of chunk(autoIds)) {
-		await db
-			.prepare(
-				`UPDATE automations
-				 SET status = CASE WHEN status = 'active' THEN 'paused' ELSE status END, trigger_list_id = NULL
-				 WHERE id IN (${ph(part.length)})`
-			)
-			.bind(...part)
-			.run();
-	}
-	for (const id of autoIds) {
-		// Best-effort note; an automation already at its label cap just doesn't get it.
-		await addLabel(db, id, TRIGGER_DELETED_LABEL);
-	}
-
+	result.automationsPaused = await releaseTriggerGroups(db, ids);
 	result.rulesInvalidated = await invalidateGroupRules(db, ids);
 
 	for (const part of chunk(ids)) {
@@ -670,11 +691,16 @@ export async function mergeGroups(db: D1Database, target: MergeTarget, rawFromId
 	const ids = sources.map((g) => g.id);
 	const totalMembers = sources.reduce((n, g) => n + g.members, 0);
 	let membersAdded = 0;
-	let automations = 0;
+	const automationIds = new Set<number>(); // #805: automations, not trigger rows
 	let branches = 0;
 	let campaigns = 0;
 	for (const part of chunk(ids)) {
 		const bind = ph(part.length);
+		const hit = await db
+			.prepare(`SELECT DISTINCT automation_id FROM automation_triggers WHERE trigger_list_id IN (${bind})`)
+			.bind(...part)
+			.all<{ automation_id: number }>();
+		for (const r of hit.results) automationIds.add(r.automation_id);
 		const res = await db.batch([
 			db
 				.prepare(
@@ -682,6 +708,8 @@ export async function mergeGroups(db: D1Database, target: MergeTarget, rawFromId
 					 SELECT ?, contact_id, MIN(added_at) FROM list_members WHERE list_id IN (${bind}) GROUP BY contact_id`
 				)
 				.bind(into.id, ...part),
+			// #805: every start trigger on a merged group, then the copy in the old column.
+			db.prepare(`UPDATE automation_triggers SET trigger_list_id = ? WHERE trigger_list_id IN (${bind})`).bind(into.id, ...part),
 			db.prepare(`UPDATE automations SET trigger_list_id = ? WHERE trigger_list_id IN (${bind})`).bind(into.id, ...part),
 			db
 				.prepare(`UPDATE automation_steps SET gate_ref_id = ? WHERE gate_kind = 'list-member' AND gate_ref_id IN (${bind})`)
@@ -694,9 +722,8 @@ export async function mergeGroups(db: D1Database, target: MergeTarget, rawFromId
 			db.prepare(`DELETE FROM lists WHERE id IN (${bind})`).bind(...part)
 		]);
 		membersAdded += res[0].meta.changes ?? 0;
-		automations += res[1].meta.changes ?? 0;
-		branches += res[2].meta.changes ?? 0;
-		campaigns += res[3].meta.changes ?? 0;
+		branches += res[3].meta.changes ?? 0;
+		campaigns += res[4].meta.changes ?? 0;
 	}
 
 	// Condition rule sets' list rules (#221) follow the merge like gate_ref_id above.
@@ -730,7 +757,7 @@ export async function mergeGroups(db: D1Database, target: MergeTarget, rawFromId
 		merged: sources.map((g) => ({ id: g.id, name: g.name })),
 		membersAdded,
 		duplicates: totalMembers - membersAdded,
-		automations,
+		automations: automationIds.size,
 		branches,
 		campaigns,
 		refs

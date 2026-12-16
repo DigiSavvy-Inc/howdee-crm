@@ -7,6 +7,7 @@ import { createThread } from '../src/lib/server/ai/threads';
 import { modelInfo } from '../src/lib/ai-models';
 import { bulkResubscribe, bulkUnsubscribe } from '../src/lib/server/contact-bulk';
 import { defaultSubscriptionConfig } from '../src/lib/subscription-trigger';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // #551: the assistant never enrolls. Its unsubscribe / resubscribe (and the unsubscribe's Undo)
 // pass `triggers: false`, so an active or paused "Subscription changes" automation gets no
@@ -38,6 +39,7 @@ async function subsAutomation(status: 'active' | 'paused'): Promise<number> {
 			JSON.stringify(cfg)
 		)
 	).id;
+	await syncLegacyTrigger(db, id);
 	// subject / body_md / from_email are NOT NULL with no default (0003); a tag step leaves them empty (as #444's tests do).
 	await db
 		.prepare(
@@ -149,6 +151,7 @@ describe('#551: assistant subscription writes never fire "Subscription changes"'
 		automations.push(
 			(await one<{ id: number }>(`INSERT INTO automations (name, status, trigger_type, trigger_list_id) VALUES (?, 'active', 'list_added', ?) RETURNING id`, `LA ${T}`, seg)).id
 		);
+		await syncLegacyTrigger(db, automations[automations.length - 1]);
 		const r = await call(c, 'unsubscribe_contacts', { contact_id: id });
 		expect(r.pending).toBe(true);
 		const notes = r.action!.scope!.notes!.filter((n) => n.includes(`Segment “Seg ${T}”`));

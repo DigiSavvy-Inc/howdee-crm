@@ -2,13 +2,16 @@
 // one — there are no list_members rows — so autoEnroll never fires for them. Instead the
 // heartbeat polls: for every active or paused `list_added` automation whose trigger list is a
 // dynamic segment, it compares the segment's current members with the stored snapshot
-// (`segment_trigger_members`, migration 0103). New entrants go through enroll() (re-entry and
+// (`segment_trigger_members`, migration 0103; per trigger since #805). New entrants go through enroll() (re-entry and
 // #412's entry conditions apply) or, for a paused automation, into automation_pending_triggers
 // (#397). Contacts who left are dropped from the snapshot, so coming back is a new entry.
 //
 // No snapshot yet for this segment (`segment_trigger_state`) = take a baseline and enroll
 // nobody: the people already in the segment were not "added". The activate action does this
 // up front and can offer to enroll them; the tick does it for any other activation path.
+//
+// #805: an automation may have several start triggers, so the snapshot and the baseline are kept
+// per trigger (`trigger_segment_members` / `trigger_segment_state`, migration 0144).
 //
 // At most SEGMENT_TRIGGER_CAP entrants per tick across all automations. Entrants over the cap
 // are left out of the snapshot, so the next tick sees them as new again and takes them then.
@@ -20,7 +23,7 @@ import { parseRules, segmentMembershipSql, type SegmentRules } from './segment-q
 export const SEGMENT_TRIGGER_CAP = 2000;
 const IN_CHUNK = 500;
 
-type Tracked = { id: number; status: string; list_id: number; rules: SegmentRules };
+type Tracked = { id: number; trigger_id: number; status: string; list_id: number; rules: SegmentRules };
 
 export type SegmentTriggerSummary = {
 	automations: number;
@@ -33,20 +36,24 @@ export type SegmentTriggerSummary = {
 	deferred: number;
 };
 
-/** The dynamic segment an automation's trigger points at, or null (any other trigger). */
-export async function segmentTriggerOf(
-	db: D1Database,
-	automationId: number
-): Promise<{ list_id: number; name: string; rules: SegmentRules } | null> {
-	const row = await db
+export type SegmentTrigger = { trigger_id: number; list_id: number; name: string; rules: SegmentRules };
+
+/** #805: the dynamic segments an automation's start triggers point at (none = no such trigger). */
+export async function segmentTriggersOf(db: D1Database, automationId: number): Promise<SegmentTrigger[]> {
+	const rows = await db
 		.prepare(
-			`SELECT l.id, l.name, l.rules FROM automations a JOIN lists l ON l.id = a.trigger_list_id
-			 WHERE a.id = ? AND a.trigger_type = 'list_added' AND l.kind = 'segment' AND l.rules IS NOT NULL`
+			`SELECT t.id AS trigger_id, l.id, l.name, l.rules FROM automation_triggers t JOIN lists l ON l.id = t.trigger_list_id
+			 WHERE t.automation_id = ? AND t.trigger_type = 'list_added' AND l.kind = 'segment' AND l.rules IS NOT NULL
+			 ORDER BY t.position, t.id`
 		)
 		.bind(automationId)
-		.first<{ id: number; name: string; rules: string }>();
-	const rules = parseRules(row?.rules);
-	return row && rules ? { list_id: row.id, name: row.name, rules } : null;
+		.all<{ trigger_id: number; id: number; name: string; rules: string }>();
+	const out: SegmentTrigger[] = [];
+	for (const r of rows.results) {
+		const rules = parseRules(r.rules);
+		if (rules) out.push({ trigger_id: r.trigger_id, list_id: r.id, name: r.name, rules });
+	}
+	return out;
 }
 
 function membersSql(rules: SegmentRules): { sql: string; params: unknown[] } {
@@ -64,11 +71,11 @@ export async function segmentEligibleCount(db: D1Database, rules: SegmentRules):
 	return row?.n ?? 0;
 }
 
-/** Whether a snapshot of this segment already exists (an earlier activation took one). */
-export async function segmentBaselineExists(db: D1Database, automationId: number, listId: number): Promise<boolean> {
+/** Whether this trigger already has a snapshot of this segment (an earlier activation took one). */
+export async function segmentBaselineExists(db: D1Database, triggerId: number, listId: number): Promise<boolean> {
 	const state = await db
-		.prepare('SELECT list_id FROM segment_trigger_state WHERE automation_id = ?')
-		.bind(automationId)
+		.prepare('SELECT list_id FROM trigger_segment_state WHERE trigger_id = ?')
+		.bind(triggerId)
 		.first<{ list_id: number }>();
 	return state?.list_id === listId;
 }
@@ -78,23 +85,23 @@ export async function segmentBaselineExists(db: D1Database, automationId: number
  *  true when a fresh baseline was taken. */
 export async function ensureSegmentBaseline(
 	db: D1Database,
-	automationId: number,
+	triggerId: number,
 	listId: number,
 	rules: SegmentRules
 ): Promise<boolean> {
-	if (await segmentBaselineExists(db, automationId, listId)) return false;
+	if (await segmentBaselineExists(db, triggerId, listId)) return false;
 	const m = membersSql(rules);
 	await db.batch([
-		db.prepare('DELETE FROM segment_trigger_members WHERE automation_id = ?').bind(automationId),
+		db.prepare('DELETE FROM trigger_segment_members WHERE trigger_id = ?').bind(triggerId),
 		db
-			.prepare(`INSERT OR IGNORE INTO segment_trigger_members (automation_id, contact_id) SELECT ?, id FROM (${m.sql})`)
-			.bind(automationId, ...m.params),
+			.prepare(`INSERT OR IGNORE INTO trigger_segment_members (trigger_id, contact_id) SELECT ?, id FROM (${m.sql})`)
+			.bind(triggerId, ...m.params),
 		db
 			.prepare(
-				`INSERT INTO segment_trigger_state (automation_id, list_id, baselined_at) VALUES (?, ?, datetime('now'))
-				 ON CONFLICT(automation_id) DO UPDATE SET list_id = excluded.list_id, baselined_at = excluded.baselined_at`
+				`INSERT INTO trigger_segment_state (trigger_id, list_id, baselined_at) VALUES (?, ?, datetime('now'))
+				 ON CONFLICT(trigger_id) DO UPDATE SET list_id = excluded.list_id, baselined_at = excluded.baselined_at`
 			)
-			.bind(automationId, listId)
+			.bind(triggerId, listId)
 	]);
 	return true;
 }
@@ -104,36 +111,37 @@ export async function processSegmentTriggers(db: D1Database): Promise<SegmentTri
 	const summary: SegmentTriggerSummary = { automations: 0, baselined: 0, entered: 0, enrolled: 0, pending: 0, left: 0, deferred: 0 };
 	const rows = await db
 		.prepare(
-			`SELECT a.id, a.status, l.id AS list_id, l.rules FROM automations a JOIN lists l ON l.id = a.trigger_list_id
-			 WHERE a.status IN ('active', 'paused') AND a.trigger_type = 'list_added' AND l.kind = 'segment' AND l.rules IS NOT NULL
-			 ORDER BY a.id`
+			`SELECT a.id, t.id AS trigger_id, a.status, l.id AS list_id, l.rules
+			 FROM automation_triggers t JOIN automations a ON a.id = t.automation_id JOIN lists l ON l.id = t.trigger_list_id
+			 WHERE a.status IN ('active', 'paused') AND t.trigger_type = 'list_added' AND l.kind = 'segment' AND l.rules IS NOT NULL
+			 ORDER BY a.id, t.position, t.id`
 		)
-		.all<{ id: number; status: string; list_id: number; rules: string }>();
+		.all<{ id: number; trigger_id: number; status: string; list_id: number; rules: string }>();
 	const tracked: Tracked[] = [];
 	for (const r of rows.results) {
 		const rules = parseRules(r.rules);
-		if (rules) tracked.push({ id: r.id, status: r.status, list_id: r.list_id, rules });
+		if (rules) tracked.push({ id: r.id, trigger_id: r.trigger_id, status: r.status, list_id: r.list_id, rules });
 	}
 
-	// Snapshots of automations no longer tracked (trigger changed, set back to draft) go, so a
-	// later switch back starts from a fresh baseline instead of a stale one.
-	const keep = JSON.stringify(tracked.map((t) => t.id));
+	// Snapshots of triggers no longer tracked (trigger changed or removed, set back to draft) go,
+	// so a later switch back starts from a fresh baseline instead of a stale one.
+	const keep = JSON.stringify(tracked.map((t) => t.trigger_id));
 	await db.batch([
-		db.prepare('DELETE FROM segment_trigger_members WHERE automation_id NOT IN (SELECT value FROM json_each(?))').bind(keep),
-		db.prepare('DELETE FROM segment_trigger_state WHERE automation_id NOT IN (SELECT value FROM json_each(?))').bind(keep)
+		db.prepare('DELETE FROM trigger_segment_members WHERE trigger_id NOT IN (SELECT value FROM json_each(?))').bind(keep),
+		db.prepare('DELETE FROM trigger_segment_state WHERE trigger_id NOT IN (SELECT value FROM json_each(?))').bind(keep)
 	]);
 
 	let budget = SEGMENT_TRIGGER_CAP;
 	for (const t of tracked) {
 		summary.automations++;
-		if (await ensureSegmentBaseline(db, t.id, t.list_id, t.rules)) {
+		if (await ensureSegmentBaseline(db, t.trigger_id, t.list_id, t.rules)) {
 			summary.baselined++;
 			continue;
 		}
 		const m = membersSql(t.rules);
 		const left = await db
-			.prepare(`DELETE FROM segment_trigger_members WHERE automation_id = ? AND contact_id NOT IN (${m.sql})`)
-			.bind(t.id, ...m.params)
+			.prepare(`DELETE FROM trigger_segment_members WHERE trigger_id = ? AND contact_id NOT IN (${m.sql})`)
+			.bind(t.trigger_id, ...m.params)
 			.run();
 		summary.left += left.meta.changes ?? 0;
 
@@ -141,10 +149,10 @@ export async function processSegmentTriggers(db: D1Database): Promise<SegmentTri
 		const entrants = (
 			await db
 				.prepare(
-					`SELECT id FROM (${m.sql}) WHERE id NOT IN (SELECT contact_id FROM segment_trigger_members WHERE automation_id = ?)
+					`SELECT id FROM (${m.sql}) WHERE id NOT IN (SELECT contact_id FROM trigger_segment_members WHERE trigger_id = ?)
 					 ORDER BY id LIMIT ?`
 				)
-				.bind(...m.params, t.id, Math.max(0, budget) + 1)
+				.bind(...m.params, t.trigger_id, Math.max(0, budget) + 1)
 				.all<{ id: number }>()
 		).results.map((r) => r.id);
 		const take = entrants.slice(0, Math.max(0, budget));
@@ -154,20 +162,20 @@ export async function processSegmentTriggers(db: D1Database): Promise<SegmentTri
 		summary.entered += take.length;
 
 		if (t.status === 'paused') {
-			await recordPendingTriggers(db, t.id, take, 'segment_entered');
+			await recordPendingTriggers(db, t.id, take, 'segment_entered', t.trigger_id);
 			summary.pending += take.length;
 		} else {
-			summary.enrolled += (await enroll(db, t.id, take)).enrolled;
+			summary.enrolled += (await enroll(db, t.id, take, { trigger: { id: t.trigger_id, type: 'list_added' } })).enrolled;
 		}
 		// Everyone taken is now "seen", whether enroll() took them or not (unsubscribed,
 		// entry conditions, re-entry) — same as a list add that enrolls nobody.
 		for (let i = 0; i < take.length; i += IN_CHUNK) {
 			await db
 				.prepare(
-					`INSERT OR IGNORE INTO segment_trigger_members (automation_id, contact_id)
+					`INSERT OR IGNORE INTO trigger_segment_members (trigger_id, contact_id)
 					 SELECT ?, value FROM json_each(?)`
 				)
-				.bind(t.id, JSON.stringify(take.slice(i, i + IN_CHUNK)))
+				.bind(t.trigger_id, JSON.stringify(take.slice(i, i + IN_CHUNK)))
 				.run();
 		}
 	}

@@ -145,7 +145,7 @@ export const formDraftTools: Tool[] = [
 			const used = await ctx.db
 				.prepare(
 					`SELECT (SELECT COUNT(*) FROM form_submissions WHERE form_id = ?1)
-					      + (SELECT COUNT(*) FROM automations WHERE trigger_type = 'form_submitted'
+					      + (SELECT COUNT(*) FROM automation_triggers WHERE trigger_type = 'form_submitted'
 					           AND json_valid(trigger_config) AND json_extract(trigger_config, '$.form_id') = ?1)
 					      + (SELECT COUNT(*) FROM score_rules WHERE event_type = 'crm_form_submit'
 					           AND json_valid(filter) AND json_extract(filter, '$.form_id') = ?1) AS n`

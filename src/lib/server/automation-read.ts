@@ -3,6 +3,7 @@
 // enrolls, ticks or writes — keep it that way (the assistant imports this module).
 
 import { labelsByAutomation } from './automation-labels';
+import { triggersByAutomation } from './automation-triggers';
 import { classifyProxyOpen } from './engagement';
 import { contactsMatchingRules } from './condition-eval';
 import { parseGateRules } from '$lib/condition-rules';
@@ -19,6 +20,8 @@ export type AutomationListRow = {
 	active_enrollments: number;
 	created_at: string;
 	labels: string[];
+	/** #805: every start trigger, in order (`trigger` / `trigger_list_id` = the first; none = manual). */
+	triggers: { id: number; type: string; list_id: number | null }[];
 };
 
 /** Automations by name (NOCASE), optionally one status and/or one (normalised) label. */
@@ -48,10 +51,15 @@ export async function listAutomations(
 			 ORDER BY a.name COLLATE NOCASE`
 		)
 		.bind(...binds)
-		.all<Omit<AutomationListRow, 'labels'>>();
+		.all<Omit<AutomationListRow, 'labels' | 'triggers'>>();
 
 	const labelMap = await labelsByAutomation(db, rows.results.map((r) => r.id));
-	return rows.results.map((r) => ({ ...r, labels: labelMap.get(r.id) ?? [] }));
+	const triggerMap = await triggersByAutomation(db, rows.results.map((r) => r.id));
+	return rows.results.map((r) => ({
+		...r,
+		labels: labelMap.get(r.id) ?? [],
+		triggers: (triggerMap.get(r.id) ?? []).map((t) => ({ id: t.id, type: t.trigger_type, list_id: t.trigger_list_id }))
+	}));
 }
 
 export type AutomationStepRow = {
@@ -231,6 +239,7 @@ export type EnrollmentRow = {
 	contact_id: number;
 	wait_started_at?: string | null; // #397
 	completed_reason?: string | null; // #397: 'goal:<kind>'
+	started_by?: string | null; // #805: what started the pass, in words; null = not recorded (before #805)
 };
 
 export const INSPECTOR_PAGE_SIZE = 50;
@@ -280,7 +289,8 @@ export async function enrollmentPage(
 	const rows = await db
 		.prepare(
 			`SELECT e.id, e.status, e.current_step_id, e.next_run_at, e.attempts, e.last_error,
-			        e.enrolled_at, e.last_step_at, e.ended_at, c.email, c.id AS contact_id, e.wait_started_at, e.completed_reason
+			        e.enrolled_at, e.last_step_at, e.ended_at, c.email, c.id AS contact_id, e.wait_started_at, e.completed_reason,
+			        e.started_by
 			 FROM automation_enrollments e
 			 JOIN contacts c ON c.id = e.contact_id
 			 WHERE ${sqlWhere}

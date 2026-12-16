@@ -27,9 +27,9 @@ export async function triggerSegments(db: D1Database): Promise<TriggerSegment[]>
 	const rows = await db
 		.prepare(
 			`SELECT a.id AS automation_id, a.name AS automation_name, a.status, l.id AS list_id, l.name AS segment_name, l.rules
-			 FROM automations a JOIN lists l ON l.id = a.trigger_list_id
-			 WHERE a.status IN ('active', 'paused') AND a.trigger_type = 'list_added' AND l.kind = 'segment' AND l.rules IS NOT NULL
-			 ORDER BY a.id`
+			 FROM automation_triggers t JOIN automations a ON a.id = t.automation_id JOIN lists l ON l.id = t.trigger_list_id
+			 WHERE a.status IN ('active', 'paused') AND t.trigger_type = 'list_added' AND l.kind = 'segment' AND l.rules IS NOT NULL
+			 ORDER BY a.id, t.position, t.id`
 		)
 		.all<Omit<TriggerSegment, 'rules'> & { rules: string }>();
 	const out: TriggerSegment[] = [];

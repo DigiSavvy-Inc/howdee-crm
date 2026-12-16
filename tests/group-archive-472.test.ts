@@ -11,6 +11,7 @@ import { load as listLoad } from '../src/routes/lists/[id]/+page.server';
 import { TOOLS, runTool } from '../src/lib/server/ai/tools';
 import { createThread } from '../src/lib/server/ai/threads';
 import { modelInfo } from '../src/lib/ai-models';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // #472: archive / restore lists and segments.
 const db = (env as any).DB as D1Database;
@@ -53,10 +54,12 @@ async function campaign(listId: number, status: string): Promise<void> {
 }
 
 async function automation(status: string, triggerListId: number | null): Promise<number> {
-	return (await db
+	const id = (await db
 		.prepare("INSERT INTO automations (name, status, trigger_type, trigger_list_id) VALUES (?, ?, 'list_added', ?) RETURNING id")
 		.bind(`Auto ${status}`, status, triggerListId)
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
+	return id;
 }
 
 async function archivedAt(id: number): Promise<string | null> {

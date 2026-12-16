@@ -13,6 +13,7 @@
 import { parseScoreTriggerConfig, scoreChangeMatches, type ScoreChange } from '$lib/score-trigger';
 import { enroll } from './automations';
 import { logEvent, recordPendingTriggers } from './automation-flow';
+import { liveTriggersOfType } from './automation-triggers';
 
 export const DRAIN_BATCH = 1000;
 
@@ -25,20 +26,19 @@ type EventRow = ScoreChange & { id: number; contact_id: number };
 export async function fireScoreTriggers(db: D1Database, events: EventRow[], now: Date = new Date()): Promise<ScoreTriggerSummary> {
 	const summary: ScoreTriggerSummary = { events: events.length, matched: 0, enrolled: 0, pending: 0 };
 	if (!events.length) return summary;
-	const autos = await db
-		.prepare(`SELECT id, status, trigger_config FROM automations WHERE status IN ('active', 'paused') AND trigger_type = 'score_changed' ORDER BY id`)
-		.all<{ id: number; status: string; trigger_config: string | null }>();
+	// #805: one row per "Score changes" trigger (an automation may have several).
+	const autos = { results: (await liveTriggersOfType(db, 'score_changed')).map((t) => ({ id: t.automation_id, status: t.status, trigger_config: t.trigger_config, trigger_id: t.id })) };
 	for (const a of autos.results) {
 		const cfg = parseScoreTriggerConfig(a.trigger_config);
 		const ids = [...new Set(events.filter((e) => scoreChangeMatches(cfg, e)).map((e) => e.contact_id))];
 		if (!ids.length) continue;
 		summary.matched += ids.length;
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, ids, `score:${cfg.score_id}`);
+			await recordPendingTriggers(db, a.id, ids, `score:${cfg.score_id}`, a.trigger_id);
 			summary.pending += ids.length;
 			continue;
 		}
-		const r = await enroll(db, a.id, ids, { now });
+		const r = await enroll(db, a.id, ids, { now, trigger: { id: a.trigger_id, type: 'score_changed' } });
 		summary.enrolled += r.enrolled;
 		if (!r.created.length) continue;
 		const passes = await db

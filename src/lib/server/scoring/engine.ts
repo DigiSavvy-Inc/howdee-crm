@@ -902,12 +902,13 @@ export async function computePairs(db: D1Database, pairs: Pair[], now: Date = ne
 	return updates.length;
 }
 
-/** Score ids an active or paused `score_changed` automation watches (#467). */
+/** Score ids an active or paused `score_changed` automation watches (#467; #805: any of its triggers). */
 async function watchedScoreIds(db: D1Database): Promise<Set<number>> {
 	const res = await db
 		.prepare(
-			`SELECT DISTINCT CAST(json_extract(trigger_config, '$.score_id') AS INTEGER) AS id FROM automations
-			 WHERE trigger_type = 'score_changed' AND status IN ('active', 'paused') AND json_valid(trigger_config)`
+			`SELECT DISTINCT CAST(json_extract(t.trigger_config, '$.score_id') AS INTEGER) AS id
+			 FROM automation_triggers t JOIN automations a ON a.id = t.automation_id
+			 WHERE t.trigger_type = 'score_changed' AND a.status IN ('active', 'paused') AND json_valid(t.trigger_config)`
 		)
 		.all<{ id: number | null }>();
 	return new Set(res.results.map((r) => r.id).filter((n): n is number => !!n));

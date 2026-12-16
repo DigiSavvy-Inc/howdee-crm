@@ -72,6 +72,20 @@ const email = (subject: string, extra: Partial<StepSpec> = {}): StepSpec => ({
 	...extra
 });
 
+/** #805: a read spec without the stored trigger ids, in the single-trigger form (`triggers`
+ *  checked to be just a copy of `trigger` first). */
+function withoutTriggerIds(spec: AutomationSpec): AutomationSpec {
+	const { triggers, trigger, ...rest } = spec;
+	const strip = (t: (typeof triggers & object)[number] | undefined) => {
+		if (!t) return t;
+		const { id: _id, ...plain } = t;
+		void _id;
+		return plain;
+	};
+	expect(triggers?.length ? strip(triggers[0]) : { type: 'manual' }).toEqual(strip(trigger));
+	return { ...rest, trigger: strip(trigger) } as AutomationSpec;
+}
+
 /** A spec with every step type, a nested branch and local refs — in readSpec's canonical form. */
 function fullSpec(): AutomationSpec {
 	return {
@@ -146,7 +160,7 @@ describe('whole-flow spec (#345)', () => {
 		const back = await readSpec(db, r.data.automation_id);
 		expect(back.ok).toBe(true);
 		if (!back.ok) return;
-		expect(back.data).toEqual(spec);
+		expect(withoutTriggerIds(back.data)).toEqual(spec);
 
 		// The refs resolved to real ids.
 		const goto = await db.prepare("SELECT target_step_id FROM automation_steps WHERE action_kind = 'goto_step' AND automation_id = ?").bind(r.data.automation_id).first<{ target_step_id: number }>();
@@ -161,7 +175,7 @@ describe('whole-flow spec (#345)', () => {
 		expect(again.ok).toBe(true);
 		if (!again.ok) return;
 		const third = await readSpec(db, again.data.automation_id);
-		expect(third.ok && third.data).toEqual(back.data);
+		expect(third.ok && withoutTriggerIds(third.data)).toEqual(withoutTriggerIds(back.data));
 	});
 
 	it('round-trips every trigger type and a blocks body', async () => {
@@ -178,7 +192,7 @@ describe('whole-flow spec (#345)', () => {
 			if (!r.ok) continue;
 			const back = await readSpec(db, r.data.automation_id);
 			if (!back.ok) throw new Error(back.error);
-			expect(back.data.trigger).toEqual(trigger);
+			expect(withoutTriggerIds(back.data).trigger).toEqual(trigger);
 			expect(back.data.reentry).toBe('once');
 			expect(back.data.labels).toEqual([]);
 			expect(back.data.steps[0].body_md).toBeUndefined();

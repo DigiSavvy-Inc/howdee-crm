@@ -3,6 +3,7 @@ import { env } from 'cloudflare:test';
 import { deleteGroups, emptyGroup, mergeGroups, renameGroup, TRIGGER_DELETED_LABEL } from '../src/lib/server/groups-bulk';
 import { listLabels } from '../src/lib/server/automation-labels';
 import { actions } from '../src/routes/groups/[kind]/+page.server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // #215: bulk management of lists / segments / tags on /groups/[kind].
 const db = (env as any).DB as D1Database;
@@ -43,10 +44,12 @@ async function add(listId: number, ...contactIds: number[]) {
 }
 
 async function automation(name: string, status: string, triggerListId: number | null): Promise<number> {
-	return (await db
+	const id = (await db
 		.prepare("INSERT INTO automations (name, status, trigger_type, trigger_list_id) VALUES (?, ?, 'list_added', ?) RETURNING id")
 		.bind(name, status, triggerListId)
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
+	return id;
 }
 
 async function members(listId: number): Promise<number[]> {

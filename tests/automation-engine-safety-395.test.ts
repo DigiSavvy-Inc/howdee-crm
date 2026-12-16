@@ -13,6 +13,7 @@ import { activationProblems, bulkSetStatus } from '../src/lib/server/automation-
 import { ENROLL_REQUEST_CAP, processEnrollQueue } from '../src/lib/server/automation-enroll';
 import { automationStepStats } from '../src/lib/server/automation-read';
 import { actions } from '../src/routes/automations/[id]/+page.server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const cfg = { token: 'x', secret: 's', baseUrl: 'https://app.test', stream: 'broadcast' };
@@ -42,10 +43,12 @@ beforeEach(async () => {
 });
 
 async function automation(opts: { status?: string; reentry?: string; trigger?: string; listId?: number | null } = {}): Promise<number> {
-	return (await db
+	const id = (await db
 		.prepare('INSERT INTO automations (name, status, reentry, trigger_type, trigger_list_id) VALUES (?, ?, ?, ?, ?) RETURNING id')
 		.bind('Flow', opts.status ?? 'active', opts.reentry ?? 'once', opts.trigger ?? 'manual', opts.listId ?? null)
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
+	return id;
 }
 
 type StepOpts = Record<string, string | number | null>;
@@ -280,6 +283,7 @@ describe('activation checks (#395 P1.3)', () => {
 		expect(await activationProblems(db, A)).toEqual([]);
 
 		await db.prepare(`UPDATE automations SET trigger_type = 'pipeline_stage_entered', trigger_stage_id = 999999 WHERE id = ?`).bind(A).run();
+		await syncLegacyTrigger(db, A);
 		expect((await activationProblems(db, A)).map((p) => p.step_id)).toEqual([null]);
 	});
 

@@ -12,6 +12,7 @@ import { POST as trackPOST } from '../src/routes/api/track/+server';
 import { POST as serverPOST } from '../src/routes/api/track/server/+server';
 import { GET as siteEventsGET } from '../src/routes/api/v1/site-events/+server';
 import { GET as contactActivityGET } from '../src/routes/api/v1/contacts/[id]/site-activity/+server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const SECRET = 'test-session-secret';
@@ -26,7 +27,7 @@ beforeEach(async () => {
 	resetRateLimits();
 	await db.batch([
 		db.prepare('DELETE FROM api_keys'),
-		db.prepare('DELETE FROM site_visit_fires'),
+		db.prepare('DELETE FROM trigger_site_fires'), // #805: per trigger
 		db.prepare('DELETE FROM automation_branch_hits'),
 		db.prepare('DELETE FROM automation_enrollments'),
 		db.prepare('UPDATE automation_steps SET parent_step_id = NULL'),
@@ -61,6 +62,7 @@ async function automation(o: {
 		)
 		.bind(o.status ?? 'active', o.site ?? null, o.op ?? 'contains', o.path ?? '/pricing', o.cooldown ?? null, o.reentry ?? 'once')
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
 	await db
 		.prepare(
 			`INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email, delay_before_seconds)

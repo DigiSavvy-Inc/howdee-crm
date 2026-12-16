@@ -6,13 +6,14 @@ import { env } from 'cloudflare:test';
 import { processSegmentTriggers, SEGMENT_TRIGGER_CAP } from '../src/lib/server/segment-trigger';
 import { triggerText, type TriggerFields } from '../src/lib/automation-trigger';
 import { actions } from '../src/routes/automations/[id]/+page.server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 
 beforeEach(async () => {
 	await db.batch([
-		db.prepare('DELETE FROM segment_trigger_members'),
-		db.prepare('DELETE FROM segment_trigger_state'),
+		db.prepare('DELETE FROM trigger_segment_members'), // #805: per trigger
+		db.prepare('DELETE FROM trigger_segment_state'),
 		db.prepare('DELETE FROM automation_pending_triggers'),
 		db.prepare('DELETE FROM automation_enrollment_events'),
 		db.prepare('DELETE FROM automation_branch_hits'),
@@ -53,6 +54,7 @@ async function flow(listId: number, o: { status?: string; reentry?: string } = {
 			o.reentry ?? 'once'
 		)
 	).id;
+	await syncLegacyTrigger(db, id);
 	await db
 		.prepare("INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email, delay_before_seconds) VALUES (?, 0, 'tag', 'add', 'x', '', '', '', 3600)")
 		.bind(id)
@@ -164,7 +166,8 @@ describe('segment entry polling (#413)', () => {
 		const A = await flow(seg, { status: 'draft' });
 
 		const ask: any = await actions.activate(ev(A, {}));
-		expect(ask.activateConfirm.segment).toEqual({ name: 'VIPs', members: 1 });
+		// #805: one line per new segment start, with its list id for the tick box.
+		expect(ask.activateConfirm.segments).toEqual([{ list_id: seg, name: 'VIPs', members: 1 }]);
 		expect((await one<{ status: string }>('SELECT status FROM automations WHERE id = ?', A)).status).toBe('draft');
 
 		const done: any = await actions.activate(ev(A, { confirm: '1' }));
@@ -175,7 +178,7 @@ describe('segment entry polling (#413)', () => {
 
 		// A second flow on the same segment, this time taking the offer.
 		const B = await flow(seg, { status: 'draft' });
-		const yes: any = await actions.activate(ev(B, { confirm: '1', enroll_existing: '1' }));
+		const yes: any = await actions.activate(ev(B, { confirm: '1', enroll_list: String(seg) }));
 		expect(yes.enrolled).toBe(1);
 		expect(await passes(B, a)).toBe(1);
 	});

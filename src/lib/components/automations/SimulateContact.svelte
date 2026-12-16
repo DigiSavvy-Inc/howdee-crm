@@ -5,9 +5,18 @@
 	// read-only — nothing is enrolled, sent or recorded.
 	type Hit = { id: number; email: string; name: string | null; subscribed: number };
 	type SimStep = { step_id: number; title: string; type: string; depth: number; wait: string | null; at: string; decision: string | null; note: string | null };
-	type SimResult = { contact: { id: number; email: string; name: string | null }; notes: string[]; path: SimStep[]; end: string };
+	type SimResult = { contact: { id: number; email: string; name: string | null }; started_by?: string; notes: string[]; path: SimStep[]; end: string };
 
-	let { automationId, onopen }: { automationId: number; onopen?: (stepId: number) => void } = $props();
+	// #805: `triggers` = the automation's start triggers in plain words; with more than one, a
+	// picker says which one to simulate (it changes "Started by" and, for "Subscription
+	// changes", whether an unsubscribed contact gets in).
+	let {
+		automationId,
+		triggers = [],
+		onopen
+	}: { automationId: number; triggers?: { id: number; text: string }[]; onopen?: (stepId: number) => void } = $props();
+	let triggerId = $state('');
+	let picked = $state<Hit | null>(null);
 
 	let q = $state('');
 	let hits = $state<Hit[]>([]);
@@ -36,11 +45,14 @@
 	async function simulate(h: Hit) {
 		hits = [];
 		q = h.email;
+		picked = h;
 		busy = true;
 		failed = '';
 		try {
 			const fd = new FormData();
 			fd.set('contact_id', String(h.id));
+			const tid = triggerId || (triggers.length === 1 ? String(triggers[0].id) : '');
+			if (tid) fd.set('trigger_id', tid);
 			const res = await fetch(`/automations/${automationId}/simulate`, { method: 'POST', body: fd });
 			if (!res.ok) throw new Error(String(res.status));
 			result = (await res.json()) as SimResult;
@@ -55,6 +67,15 @@
 <section class="card sim" aria-labelledby="sim-h">
 	<h2 id="sim-h">Simulate a contact</h2>
 	<p class="muted intro">See the path someone would take if they were enrolled today. Nothing is sent or recorded.</p>
+	{#if triggers.length > 1}
+		<label class="trig">
+			Started by
+			<select bind:value={triggerId} onchange={() => picked && simulate(picked)}>
+				<option value="">Added by hand</option>
+				{#each triggers as t (t.id)}<option value={String(t.id)}>{t.text}</option>{/each}
+			</select>
+		</label>
+	{/if}
 	<div class="picker">
 		<input
 			type="search"
@@ -81,6 +102,7 @@
 	{#if result && !busy}
 		<div class="out" role="status">
 			<p><strong>{result.contact.name ?? result.contact.email}</strong>{#if result.contact.name}<span class="muted"> · {result.contact.email}</span>{/if}</p>
+			{#if result.started_by}<p class="muted">{result.started_by}</p>{/if}
 			{#each result.notes as n (n)}<p class="warn">{n}</p>{/each}
 			{#if result.path.length}
 				<ol class="path">
@@ -105,6 +127,16 @@
 	}
 	.intro {
 		margin: var(--space-xs) 0;
+	}
+	.trig {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-xs);
+		margin-bottom: var(--space-xs);
+	}
+	.trig select {
+		max-width: 100%;
 	}
 	.picker {
 		position: relative;

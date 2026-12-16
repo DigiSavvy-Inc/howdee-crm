@@ -21,6 +21,7 @@ import {
 } from '../src/lib/company-metrics';
 import { GET as getMetricsApi } from '../src/routes/api/v1/companies/[id]/metrics/+server';
 import { GET as getContactApi } from '../src/routes/api/v1/contacts/[id]/+server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 
@@ -242,6 +243,7 @@ describe('"Company metric crossed" trigger', () => {
 			)
 			.bind(direction, threshold)
 			.first<{ id: number }>();
+		await syncLegacyTrigger(db, a!.id);
 		await db
 			.prepare(`INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email)
 			          VALUES (?, 0, 'tag', 'add', 'spike', '', '', '')`)

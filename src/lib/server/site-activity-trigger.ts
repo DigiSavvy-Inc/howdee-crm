@@ -9,7 +9,7 @@ import { recordPendingTriggers } from './automation-flow';
 
 export type SiteActivitySummary = { matched: number; enrolled: number; cooling: number };
 
-type TriggerRow = { id: number; status: string; trigger_config: string | null; last_fired: string | null };
+type TriggerRow = { id: number; trigger_id: number; status: string; trigger_config: string | null; last_fired: string | null };
 
 /**
  * The contact's count for one trigger: pageviews (`pages`) or visits (`visits`) on the
@@ -44,8 +44,8 @@ export async function siteActivityCount(
  * filter match this pageview, count the contact's activity in the window; at `threshold` or
  * more, enroll them unless the trigger enrolled them less than `cooldown_hours` ago. `enroll()`
  * applies the rest: unsubscribed / archived skipped, one active pass, the re-entry policy and
- * the automation's entry conditions (#412). Fires are stamped in `site_visit_fires` (keyed by
- * automation, so no clash with `site_visit`) only when a pass was created. A paused automation
+ * the automation's entry conditions (#412). Fires are stamped in `trigger_site_fires` (keyed by
+ * trigger since #805, so no clash with `site_visit` or another trigger) only when a pass was created. A paused automation
  * records the contact as a pending trigger instead (#397).
  */
 export async function fireSiteActivityTriggers(
@@ -56,10 +56,12 @@ export async function fireSiteActivityTriggers(
 	const summary: SiteActivitySummary = { matched: 0, enrolled: 0, cooling: 0 };
 	const autos = await db
 		.prepare(
-			`SELECT a.id, a.status, a.trigger_config, f.fired_at AS last_fired
-			 FROM automations a
-			 LEFT JOIN site_visit_fires f ON f.automation_id = a.id AND f.contact_id = ?
-			 WHERE a.status IN ('active', 'paused') AND a.trigger_type = 'site_activity'`
+			`SELECT a.id, t.id AS trigger_id, a.status, t.trigger_config, f.fired_at AS last_fired
+			 FROM automation_triggers t
+			 JOIN automations a ON a.id = t.automation_id
+			 LEFT JOIN trigger_site_fires f ON f.trigger_id = t.id AND f.contact_id = ?
+			 WHERE a.status IN ('active', 'paused') AND t.trigger_type = 'site_activity'
+			 ORDER BY a.id, t.position, t.id`
 		)
 		.bind(ev.contactId)
 		.all<TriggerRow>();
@@ -77,19 +79,19 @@ export async function fireSiteActivityTriggers(
 		}
 		if ((await siteActivityCount(db, ev.contactId, cfg, now)) < cfg.threshold) continue;
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, [ev.contactId], 'site_activity');
+			await recordPendingTriggers(db, a.id, [ev.contactId], 'site_activity', a.trigger_id);
 			continue;
 		}
 		summary.matched++;
-		const res = await enroll(db, a.id, [ev.contactId], { now });
+		const res = await enroll(db, a.id, [ev.contactId], { now, trigger: { id: a.trigger_id, type: 'site_activity' } });
 		if (res.enrolled === 0) continue;
 		summary.enrolled++;
 		await db
 			.prepare(
-				`INSERT INTO site_visit_fires (automation_id, contact_id, fired_at) VALUES (?, ?, ?)
-				 ON CONFLICT(automation_id, contact_id) DO UPDATE SET fired_at = excluded.fired_at`
+				`INSERT INTO trigger_site_fires (trigger_id, contact_id, fired_at) VALUES (?, ?, ?)
+				 ON CONFLICT(trigger_id, contact_id) DO UPDATE SET fired_at = excluded.fired_at`
 			)
-			.bind(a.id, ev.contactId, sqlTime(now.getTime()))
+			.bind(a.trigger_id, ev.contactId, sqlTime(now.getTime()))
 			.run();
 	}
 	return summary;

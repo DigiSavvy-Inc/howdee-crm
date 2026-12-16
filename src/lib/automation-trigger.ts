@@ -25,6 +25,15 @@ export type TriggerFields = {
 	reentry: string;
 };
 
+/** #805: one start trigger (an `automation_triggers` row): the trigger columns without re-entry. */
+export type TriggerRowFields = Omit<TriggerFields, 'reentry'> & { id?: number };
+
+/** #805: at most this many start triggers per automation. */
+export const MAX_TRIGGERS = 10;
+
+/** #805: what an automation with no start trigger says. */
+export const MANUAL_ONLY_TEXT = 'Only when someone is added by hand';
+
 export type TriggerContext = {
 	/** #413: `dynamic` = a rule-based segment (polled each heartbeat, not added to). */
 	lists: { id: number; name: string; kind: string; dynamic?: number | boolean }[];
@@ -69,7 +78,7 @@ export function reentryText(reentry: string): string {
 const PATH_VERB: Record<string, string> = { contains: 'containing', equals: 'exactly', wildcard: 'matching' };
 
 /** "When added to tag “opened-launch”", "Visits a page containing “/pricing” on any site · 24h cooldown", … */
-export function triggerText(a: TriggerFields, ctx: TriggerContext): string {
+export function triggerText(a: TriggerRowFields, ctx: TriggerContext): string {
 	if (isEngagementKind(a.trigger_type)) {
 		const cfg = parseEngagementConfig(a.trigger_type, a.trigger_config ?? null);
 		return engagementTriggerText(a.trigger_type, cfg, {
@@ -120,4 +129,110 @@ export function triggerText(a: TriggerFields, ctx: TriggerContext): string {
 /** The tile's one line: trigger text + re-entry policy. */
 export function triggerSummary(a: TriggerFields, ctx: TriggerContext): string {
 	return `${triggerText(a, ctx)} · ${reentryText(a.reentry)}`;
+}
+
+/** #805: every start trigger in plain words, joined with "or"; past `max` the rest are counted
+ *  ("… or 2 more"). None = `MANUAL_ONLY_TEXT`. Manual rows are left out. */
+export function triggersText(rows: TriggerRowFields[], ctx: TriggerContext, max = 3): string {
+	const real = rows.filter((r) => r.trigger_type && r.trigger_type !== 'manual');
+	if (real.length === 0) return MANUAL_ONLY_TEXT;
+	const shown = real.slice(0, Math.max(1, max)).map((r) => triggerText(r, ctx));
+	const more = real.length - shown.length;
+	return shown.join(' or ') + (more > 0 ? ` or ${more} more` : '');
+}
+
+/** #805: the tile's line for every trigger + the re-entry policy. */
+export function triggersSummary(rows: TriggerRowFields[], reentry: string, ctx: TriggerContext, max = 3): string {
+	return `${triggersText(rows, ctx, max)} · ${reentryText(reentry)}`;
+}
+
+/** #805: "When added to tag “x”" → "added to tag “x”": the words after "Started by:" on a
+ *  pass. Editor-only details are dropped: anything after " · " (a cooldown, "incl.
+ *  auto-opens") and a trailing note in brackets ("(checked every heartbeat)", "(2 answer
+ *  conditions)"). */
+export function startedByPhrase(text: string): string {
+	let t = text.trim().replace(/^when\s+/i, '');
+	const dot = t.indexOf(' · ');
+	if (dot >= 0) t = t.slice(0, dot);
+	t = t.replace(/\s*\((checked every heartbeat|\d+ answer conditions?)\)$/, '').trim();
+	return t ? t.charAt(0).toLowerCase() + t.slice(1) : t;
+}
+
+/** #805: the words after "Started by:" for a pass one start trigger created. Plain: what the
+ *  contact did, never how the trigger is checked. A rule-based segment reads like any other
+ *  group ("added to segment “Gold”"); an engagement trigger names only the email it watches. */
+export function triggerStartedBy(row: TriggerRowFields, ctx: TriggerContext): string {
+	if (row.trigger_type === 'list_added' && row.trigger_list_id) {
+		const l = ctx.lists.find((x) => x.id === row.trigger_list_id);
+		return l ? `added to ${l.kind} “${l.name}”` : 'added to a group that no longer exists';
+	}
+	if (isEngagementKind(row.trigger_type)) {
+		const cfg = { ...parseEngagementConfig(row.trigger_type, row.trigger_config ?? null), exclude: [], list_id: null, ignore_proxy_opens: true };
+		return startedByPhrase(
+			engagementTriggerText(row.trigger_type, cfg, {
+				campaign: (id) => ctx.emails?.campaigns.find((c) => c.id === id)?.subject ?? null,
+				step: (id) => ctx.emails?.steps.find((s) => s.id === id)?.label ?? null,
+				list: () => null
+			})
+		);
+	}
+	return startedByPhrase(triggerText(row, ctx));
+}
+
+/** #805: how a pass was started, when no start trigger did it (or a start trigger did). */
+export type StartSource =
+	| { kind: 'trigger'; id: number; type: string }
+	| { kind: 'manual' }
+	| { kind: 'bulk' }
+	| { kind: 'api' }
+	| { kind: 'automation'; automationId: number }
+	| { kind: 'form'; formId: number }
+	| { kind: 'activation'; listId: number }
+	| { kind: 'job' }
+	| { kind: 'restart' }
+	| { kind: 'pending' };
+
+export type StartSourceKind = StartSource['kind'];
+
+/** #805: the words after "Started by:" for the sources that need no lookup. `name` = the other
+ *  automation, the form or the segment for the three kinds that name one. */
+export function startSourceText(kind: Exclude<StartSourceKind, 'trigger'>, name: string | null = null): string {
+	switch (kind) {
+		case 'manual':
+			return 'added by hand';
+		case 'bulk':
+			return 'bulk enroll';
+		case 'api':
+			return 'the Data API';
+		case 'automation':
+			return name ? `the automation “${name}”` : 'another automation';
+		case 'form':
+			return name ? `the form “${name}”` : 'a form';
+		case 'activation':
+			return name ? `already in segment “${name}” when the automation was turned on` : 'already in the segment when the automation was turned on';
+		case 'job':
+			return 'bulk enroll (queued)';
+		case 'restart':
+			return 'restarted by hand';
+		case 'pending':
+			return 'a start trigger while the automation was paused';
+	}
+}
+
+/** #805: the inspector / timeline line for a pass, or null when the pass has no recorded
+ *  source (it was created before sources were recorded): then no line is shown at all. */
+export function startedByText(startedBy: string | null | undefined): string | null {
+	const s = startedBy?.trim();
+	return s ? `Started by: ${s}` : null;
+}
+
+/** #805: the question before a start is removed from an ACTIVE automation. `text` = the start in
+ *  plain words (triggerText); `last` = it is the only one left. */
+export function removeStartConfirm(text: string, last: boolean): string {
+	const what = startedByPhrase(text) || 'this start';
+	return (
+		`This automation is on. Remove this start: ${what}? From now on it will no longer enroll anyone this way. ` +
+		(last ? 'It will then only start when someone is added by hand. ' : '') +
+		'Contacts already in the automation carry on.'
+	);
 }

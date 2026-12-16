@@ -6,6 +6,7 @@ import { tick } from '$lib/server/automations';
 import { providerFor, resolveMailCredentials } from '$lib/server/mail';
 import { processEnrollQueue } from '$lib/server/automation-enroll';
 import { processSegmentTriggers } from '$lib/server/segment-trigger';
+import { runTriggerCatchup } from '$lib/server/automation-trigger-catchup';
 import { processScheduledCampaigns, processScheduledResends } from '$lib/server/scheduled';
 import { snapshot } from '$lib/server/snapshot';
 import { runEngagementJob } from '$lib/server/engagement';
@@ -134,6 +135,10 @@ export const POST: RequestHandler = async (event) => {
 			return { error: `${name} failed` };
 		}
 	};
+
+	// #805: for 15 minutes after this code first runs, copy what an old Worker still wrote in the
+	// old single-trigger shape between migration 0144 and the deploy (then never again).
+	const triggerCatchup = await guard('trigger catch-up', () => runTriggerCatchup(db));
 
 	const summary = await guard('automation tick', () => tick(db, cfg, { batchSize }));
 
@@ -375,5 +380,5 @@ export const POST: RequestHandler = async (event) => {
 		sendsOff ? db.prepare(upsert).bind(SENDS_SKIPPED_KEY, TICK_SKIPPED_NO_SENDING) : db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(SENDS_SKIPPED_KEY)
 	]);
 
-	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, enrollQueue, segmentTriggers, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
+	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
 };

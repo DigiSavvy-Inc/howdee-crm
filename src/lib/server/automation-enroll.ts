@@ -126,7 +126,9 @@ export async function enrollFromList(
 	db: D1Database,
 	automationId: number,
 	listId: number,
-	opts: { ignoreEntryRules?: boolean } = {}
+	// #805: `activation` = the "enroll the people already in it" offer when the automation is
+	// turned on; otherwise a bulk enroll. The queued rest is recorded as a queued enroll.
+	opts: { ignoreEntryRules?: boolean; activation?: boolean } = {}
 ): Promise<ListEnrollResult | EnrollProblem> {
 	const a = await readyAutomation(db, automationId);
 	if (!a.ok) return a;
@@ -134,7 +136,10 @@ export async function enrollFromList(
 	if (!list) return { ok: false, status: 400, error: 'Choose a list or segment to enroll.' };
 	const ids = await eligibleIds(db, list);
 	const batch = ids.slice(0, ENROLL_REQUEST_CAP);
-	const { enrolled, skipped } = await enroll(db, automationId, batch, { ignoreEntryRules: opts.ignoreEntryRules });
+	const { enrolled, skipped } = await enroll(db, automationId, batch, {
+		ignoreEntryRules: opts.ignoreEntryRules,
+		source: opts.activation ? { kind: 'activation', listId: list.id } : { kind: 'bulk' }
+	});
 	const queued = ids.length - batch.length;
 	if (queued > 0) {
 		const jobs = (await readQueue(db)).filter((j) => !(j.automation_id === automationId && j.list_id === list.id));
@@ -166,7 +171,7 @@ export async function processEnrollQueue(db: D1Database): Promise<EnrollQueueSum
 		const ids = (await eligibleIds(db, list)).filter((id) => id > job.after_id);
 		const batch = ids.slice(0, budget);
 		if (batch.length) {
-			const r = await enroll(db, job.automation_id, batch, { ignoreEntryRules: job.ignore_entry === true });
+			const r = await enroll(db, job.automation_id, batch, { ignoreEntryRules: job.ignore_entry === true, source: { kind: 'job' } });
 			summary.enrolled += r.enrolled;
 			summary.skipped += r.skipped;
 			budget -= batch.length;

@@ -26,7 +26,7 @@
 		statusTone as statusToneOf,
 		waitNodeText
 	} from '$lib/automation-editor';
-	import { TRIGGER_TYPES, reentryText, triggerIcon, triggerText } from '$lib/automation-trigger';
+	import { MANUAL_ONLY_TEXT, MAX_TRIGGERS, TRIGGER_TYPES, reentryText, removeStartConfirm, startedByText, triggerIcon, triggerText, type TriggerRowFields } from '$lib/automation-trigger';
 	import TriggerTypePicker from '$lib/components/automations/TriggerTypePicker.svelte';
 	import {
 		ZOOM_MAX,
@@ -382,8 +382,24 @@
 		}, 1600);
 	}
 
-	let triggerType = $state(data.automation.trigger_type);
-	let triggerMetric = $state(data.automation.trigger_metric ?? TRIGGER_METRICS[0].key);
+	// #805: the start trigger the drawer edits (`null` = adding a new one); its fields seed the form.
+	const BLANK_TRIGGER: TriggerRowFields = {
+		trigger_type: 'manual',
+		trigger_list_id: null,
+		trigger_metric: null,
+		trigger_direction: null,
+		trigger_threshold: null,
+		trigger_site_id: null,
+		trigger_path_op: null,
+		trigger_path: null,
+		trigger_cooldown_hours: null,
+		trigger_stage_id: null,
+		trigger_config: null
+	};
+	let editingTrigger = $state<(TriggerRowFields & { id: number }) | null>(null);
+	const et = $derived<TriggerRowFields>(editingTrigger ?? BLANK_TRIGGER);
+	let triggerType = $state('manual');
+	let triggerMetric = $state<string>(TRIGGER_METRICS[0].key);
 	// #445: the trigger's metric picker, grouped by source; Billing only with billing access.
 	const triggerMetricGroups = $derived(groupMetrics(visibleMetrics(data.billing).filter((m) => m.kind === 'number')));
 	const ruleMetrics = $derived(visibleMetrics(data.billing));
@@ -451,10 +467,14 @@
 	let triggerSaving = $state(false);
 	let triggerEditBtn = $state<HTMLButtonElement | undefined>();
 	let triggerDrawerEl = $state<HTMLElement | undefined>();
-	async function openTrigger() {
+	// #805: `t` = the start trigger to edit; none = add one ("Add another start"). The button that
+	// opened it gets focus back on close.
+	async function openTrigger(t: (TriggerRowFields & { id: number }) | null, from?: HTMLButtonElement) {
 		selectedId = null;
-		triggerType = a.trigger_type;
-		triggerMetric = a.trigger_metric ?? TRIGGER_METRICS[0].key;
+		editingTrigger = t;
+		triggerEditBtn = from;
+		triggerType = t ? t.trigger_type : data.triggers.length ? 'list_added' : 'manual';
+		triggerMetric = t?.trigger_metric ?? TRIGGER_METRICS[0].key;
 		reentryChoice = a.reentry;
 		topicChoice = a.topic_list_id ? String(a.topic_list_id) : '';
 		triggerError = null;
@@ -1975,12 +1995,17 @@
 			minutes of activating. Click <strong>Activate anyway</strong> to go ahead.
 		</p>
 	{/if}
-	{#if form.activateConfirm.segment}
+	{#if form.activateConfirm.segments?.length}
+		<!-- #805: one line per segment start that has no baseline yet; only the ticked ones are enrolled. -->
 		<p class="notice warn">
-			This automation enrolls contacts as they enter segment “{form.activateConfirm.segment.name}” (checked every heartbeat).
-			The {fmt(form.activateConfirm.segment.members)} already in it are not new entrants.
-			<label><input type="checkbox" name="enroll_existing" value="1" form="activate-form" /> Also enroll the
-				{fmt(form.activateConfirm.segment.members)} contact{form.activateConfirm.segment.members === 1 ? '' : 's'} already in this segment?</label>
+			This automation enrolls contacts as they enter {form.activateConfirm.segments.length === 1 ? 'this segment' : 'these segments'}.
+			The people already in {form.activateConfirm.segments.length === 1 ? 'it' : 'them'} now are not enrolled unless you tick them here.
+			{#each form.activateConfirm.segments as sg (sg.list_id)}
+				<label class="seg-offer"
+					><input type="checkbox" name="enroll_list" value={sg.list_id} form="activate-form" /> Also enroll the {fmt(sg.members)}
+					contact{sg.members === 1 ? '' : 's'} already in “{sg.name}”</label
+				>
+			{/each}
 			Click <strong>Activate anyway</strong> to go ahead.
 		</p>
 	{/if}
@@ -1988,17 +2013,55 @@
 {#if form?.labelError}<p class="err">{form.labelError}</p>{/if}
 
 <div class="summary">
-	<section class="tile" aria-labelledby="tile-trigger">
+	<!-- #805: every start trigger, one row each; any one of them enrolls a contact. -->
+	<section class="tile starts-tile" class:wide={data.triggers.length > 1} aria-labelledby="tile-trigger">
 		<div class="tile-head">
-			<h2 id="tile-trigger"><Icon name={triggerIcon(a.trigger_type)} size={16} /> Trigger</h2>
-			<button type="button" class="secondary sm" bind:this={triggerEditBtn} onclick={openTrigger} aria-haspopup="dialog">
-				<Icon name="edit" size={16} /> Edit
-			</button>
+			<h2 id="tile-trigger"><Icon name={triggerIcon(data.triggers[0]?.trigger_type ?? 'manual')} size={16} /> Starts when</h2>
 		</div>
-		<p class="tile-line" title="{triggerText(a, triggerCtx)} · {reentryText(a.reentry)}">
-			{triggerText(a, triggerCtx)} <span class="muted">· {reentryText(a.reentry)}</span>
-		</p>
-		{#if a.trigger_type === 'subscription_changed'}
+		<ul class="starts">
+			{#each data.triggers as t, i (t.id)}
+				{#if i > 0}<li class="or muted" aria-hidden="true">or</li>{/if}
+				<li class="start">
+					<Icon name={triggerIcon(t.trigger_type)} size={16} />
+					<span class="start-text" title={triggerText(t, triggerCtx)}>{#if i > 0}<span class="sr-only">or </span>{/if}{triggerText(t, triggerCtx)}</span>
+					<span class="start-actions">
+						<button type="button" class="secondary sm" onclick={(e) => openTrigger(t, e.currentTarget)} aria-haspopup="dialog" aria-label="Edit start: {triggerText(t, triggerCtx)}">
+							<Icon name="edit" size={16} /> Edit
+						</button>
+						<!-- #805: on an active automation, removing a start asks first. -->
+						<form
+							method="POST"
+							action="?/removeTrigger"
+							use:enhance
+							onsubmit={(ev) => {
+								if (a.status === 'active' && !confirm(removeStartConfirm(triggerText(t, triggerCtx), data.triggers.length === 1))) ev.preventDefault();
+							}}
+						>
+							<input type="hidden" name="trigger_id" value={t.id} />
+							<button type="submit" class="secondary sm" aria-label="Remove start: {triggerText(t, triggerCtx)}">Remove</button>
+						</form>
+					</span>
+				</li>
+			{:else}
+				<li class="start">
+					<span class="start-text">{MANUAL_ONLY_TEXT}</span>
+					<span class="start-actions">
+						<button type="button" class="secondary sm" onclick={(e) => openTrigger(null, e.currentTarget)} aria-haspopup="dialog" aria-label="Edit how it starts">
+							<Icon name="edit" size={16} /> Edit
+						</button>
+					</span>
+				</li>
+			{/each}
+		</ul>
+		<p class="tile-line muted">Contacts can go through it {reentryText(a.reentry)}.</p>
+		{#if data.triggers.length < MAX_TRIGGERS}
+			<button type="button" class="secondary sm add-start" onclick={(e) => openTrigger(null, e.currentTarget)} aria-haspopup="dialog">
+				<Icon name="add" size={16} /> {data.triggers.length ? 'Add another start' : 'Add a start'}
+			</button>
+		{:else}
+			<p class="muted">An automation can have at most {MAX_TRIGGERS} starts.</p>
+		{/if}
+		{#if data.triggers.some((t) => t.trigger_type === 'subscription_changed')}
 			<!-- #444: these passes may run for unsubscribed contacts; the engine never emails them. -->
 			<p class="muted">Email steps are skipped for unsubscribed contacts; use tags, pipeline moves or other automations here.</p>
 		{/if}
@@ -2896,22 +2959,28 @@
 	>
 		<header class="drawer-head">
 			<span class="glyph"><Icon name={triggerIcon(triggerType)} size={16} /></span>
-			<h3 id="trigger-drawer-title">Trigger</h3>
+			<h3 id="trigger-drawer-title">{editingTrigger ? 'Start trigger' : data.triggers.length ? 'Add another start' : 'Starts when'}</h3>
 			{@render drawerModeButtons()}
 			<button type="button" class="iconbtn drawer-close" onclick={closeTrigger} aria-label="Close trigger editor"><Icon name="close" size={16} /></button>
 		</header>
 
 		<form method="POST" action="?/setTrigger" use:enhance={saveTrigger} class="trigger step-edit">
+			<!-- #805: which start trigger this saves (none = a new one). Re-entry, conditions and the
+			     topic below are the automation's own and apply to every start trigger. -->
+			{#if editingTrigger}<input type="hidden" name="trigger_id" value={editingTrigger.id} />{:else}<input type="hidden" name="add" value="1" />{/if}
 			<TriggerTypePicker options={TRIGGER_TYPES} bind:value={triggerType} />
 
 			{#if triggerType === 'manual'}
-				<p class="hint muted">Contacts join only when you enroll them — the Enroll contacts button, a bulk bar, the API, or another automation's action step.</p>
+				<p class="hint muted">
+					Contacts join only when you enroll them — the Enroll contacts button, a bulk bar, the API, or another automation's action step.
+					{#if editingTrigger}Saving removes this start.{/if}
+				</p>
 			{:else if triggerType === 'list_added'}
 				<div class="field">
 					<span>When a contact is added to</span>
 					<SearchSelect
 						name="trigger_list_id"
-						value={a.trigger_list_id ?? ''}
+						value={et.trigger_list_id ?? ''}
 						options={groupOptions}
 						placeholder="Choose a list/segment/tag…"
 						ariaLabel="Trigger list"
@@ -2922,8 +2991,8 @@
 					<!-- #445: a billing trigger seen without billing access — kept as saved, read-only. -->
 					<div class="metric-trigger">
 						<input type="hidden" name="trigger_metric" value={triggerMetric} />
-						<input type="hidden" name="trigger_direction" value={a.trigger_direction === 'below' ? 'below' : 'above'} />
-						<input type="hidden" name="trigger_threshold" value={a.trigger_threshold ?? ''} />
+						<input type="hidden" name="trigger_direction" value={et.trigger_direction === 'below' ? 'below' : 'above'} />
+						<input type="hidden" name="trigger_threshold" value={et.trigger_threshold ?? ''} />
 						<span class="muted">{BILLING_HIDDEN_LABEL}</span>
 					</div>
 				{:else}
@@ -2934,35 +3003,35 @@
 							{/each}
 						</select>
 						<select name="trigger_direction" aria-label="Direction">
-							<option value="above" selected={a.trigger_direction !== 'below'}>crosses above</option>
-							<option value="below" selected={a.trigger_direction === 'below'}>crosses below</option>
+							<option value="above" selected={et.trigger_direction !== 'below'}>crosses above</option>
+							<option value="below" selected={et.trigger_direction === 'below'}>crosses below</option>
 						</select>
-						<input name="trigger_threshold" type="number" step="any" value={a.trigger_threshold ?? ''} placeholder="e.g. 10" aria-label="Threshold" />
+						<input name="trigger_threshold" type="number" step="any" value={et.trigger_threshold ?? ''} placeholder="e.g. 10" aria-label="Threshold" />
 					</div>
 				{/if}
 				<p class="hint muted">
 					Checked after each Timing / GitHub / Zoho Books sync: when a company's value crosses the threshold
 					since the previous sync, all of that company's contacts are enrolled (once — not on every sync). The
 					first sync after a company is attached only records a baseline.
-					{#if a.trigger_type === 'company_metric'}Now: {triggerLabel(a.trigger_metric, a.trigger_direction, a.trigger_threshold, { billing: data.billing })}.{/if}
+					{#if et.trigger_type === 'company_metric'}Now: {triggerLabel(et.trigger_metric, et.trigger_direction, et.trigger_threshold, { billing: data.billing })}.{/if}
 				</p>
 			{:else if triggerType === 'site_visit'}
 				<div class="metric-trigger">
 					<select name="trigger_site_id" aria-label="Tracking site">
-						<option value="" selected={a.trigger_site_id === null}>on any site</option>
+						<option value="" selected={et.trigger_site_id === null}>on any site</option>
 						{#each data.trackingSites as ts (ts.id)}
-							<option value={ts.id} selected={ts.id === a.trigger_site_id}>on {ts.name}{ts.enabled ? '' : ' (disabled)'}</option>
+							<option value={ts.id} selected={ts.id === et.trigger_site_id}>on {ts.name}{ts.enabled ? '' : ' (disabled)'}</option>
 						{/each}
 					</select>
 					<select name="trigger_path_op" aria-label="Path match">
 						{#each PATH_OPS as o (o.op)}
-							<option value={o.op} selected={(a.trigger_path_op ?? 'contains') === o.op}>{o.label}</option>
+							<option value={o.op} selected={(et.trigger_path_op ?? 'contains') === o.op}>{o.label}</option>
 						{/each}
 					</select>
-					<input class="path-input" name="trigger_path" value={a.trigger_path ?? ''} placeholder="/pricing" maxlength="300" aria-label="Page path" />
+					<input class="path-input" name="trigger_path" value={et.trigger_path ?? ''} placeholder="/pricing" maxlength="300" aria-label="Page path" />
 					<label class="cooldown">
 						cooldown
-						<input name="trigger_cooldown_hours" type="number" min="0" step="1" value={a.trigger_cooldown_hours ?? DEFAULT_COOLDOWN_HOURS} aria-label="Cooldown (hours)" />
+						<input name="trigger_cooldown_hours" type="number" min="0" step="1" value={et.trigger_cooldown_hours ?? DEFAULT_COOLDOWN_HOURS} aria-label="Cooldown (hours)" />
 						h
 					</label>
 				</div>
@@ -2972,7 +3041,7 @@
 					re-trigger; the re-entry setting below still applies. <code>*</code> matches anything, e.g.
 					<code>/blog/*</code>.
 					{#if !data.trackingSites.length}No tracking sites yet — add one in Settings → Tracking.{/if}
-					{#if a.trigger_type === 'site_visit'}Now: {siteTriggerLabel(a.trigger_path_op, a.trigger_path, data.trackingSites.find((ts) => ts.id === a.trigger_site_id)?.name ?? (a.trigger_site_id ? '(deleted site)' : null), a.trigger_cooldown_hours)}.{/if}
+					{#if et.trigger_type === 'site_visit'}Now: {siteTriggerLabel(et.trigger_path_op, et.trigger_path, data.trackingSites.find((ts) => ts.id === et.trigger_site_id)?.name ?? (et.trigger_site_id ? '(deleted site)' : null), et.trigger_cooldown_hours)}.{/if}
 				</p>
 			{:else if triggerType === 'pipeline_stage_entered'}
 				<label class="field">
@@ -2980,7 +3049,7 @@
 					<select name="trigger_stage_id" aria-label="Pipeline stage">
 						<option value="">Choose a stage…</option>
 						{#each data.pipelineStages as st (st.id)}
-							<option value={st.id} selected={st.id === a.trigger_stage_id}>{st.name}</option>
+							<option value={st.id} selected={st.id === et.trigger_stage_id}>{st.name}</option>
 						{/each}
 					</select>
 				</label>
@@ -2988,14 +3057,14 @@
 					Fires when a card is added to the stage or moved into it — by anyone: a drag on the board, the
 					contact page, the API, or another automation. A move made by this automation's own steps never
 					re-triggers it. The re-entry setting below still applies.
-					{#if a.trigger_type === 'pipeline_stage_entered'}Now: enters “{stageName(a.trigger_stage_id) ?? '(deleted stage)'}”.{/if}
+					{#if et.trigger_type === 'pipeline_stage_entered'}Now: enters “{stageName(et.trigger_stage_id) ?? '(deleted stage)'}”.{/if}
 				</p>
 			{:else if isEngagementKind(triggerType)}
 				<!-- #412: opens / clicks — one component, its config posted as trigger_config JSON. -->
 				<EngagementTriggerFields
 					automationId={a.id}
 					kind={triggerType}
-					config={isEngagementKind(a.trigger_type) ? parseEngagementConfig(a.trigger_type, a.trigger_config) : defaultEngagementConfig()}
+					config={isEngagementKind(et.trigger_type) ? parseEngagementConfig(et.trigger_type, et.trigger_config) : defaultEngagementConfig()}
 					names={data.triggerEmails}
 					lists={data.lists.filter((l) => l.kind !== 'company')}
 					entry={contactConditions}
@@ -3003,24 +3072,24 @@
 			{:else if triggerType === 'site_activity'}
 				<!-- #434: "Visits the site often" — its config posted as trigger_config JSON. -->
 				<SiteActivityTriggerFields
-					config={a.trigger_type === 'site_activity' ? parseSiteActivityConfig(a.trigger_config) : defaultSiteActivityConfig()}
+					config={et.trigger_type === 'site_activity' ? parseSiteActivityConfig(et.trigger_config) : defaultSiteActivityConfig()}
 					sites={data.trackingSites}
 				/>
 			{:else if triggerType === 'subscription_changed'}
 				<!-- #444: "Subscription changes" — its config posted as trigger_config JSON. -->
 				<SubscriptionTriggerFields
-					config={a.trigger_type === 'subscription_changed' ? parseSubscriptionConfig(a.trigger_config) : defaultSubscriptionConfig()}
+					config={et.trigger_type === 'subscription_changed' ? parseSubscriptionConfig(et.trigger_config) : defaultSubscriptionConfig()}
 					topics={data.lists.filter((l) => l.kind === 'list')}
 				/>
 			{:else if triggerType === 'score_changed'}
 				<!-- #467: "Score changes" — its config posted as trigger_config JSON. -->
 				<ScoreTriggerFields
-					config={a.trigger_type === 'score_changed' ? parseScoreTriggerConfig(a.trigger_config) : null}
+					config={et.trigger_type === 'score_changed' ? parseScoreTriggerConfig(et.trigger_config) : null}
 					scores={data.scores}
 				/>
 			{:else if triggerType === 'form_submitted'}
 				<!-- #516: "Form submitted" — its config posted as trigger_config JSON. -->
-				<FormTriggerFields config={parseFormTriggerConfig(a.trigger_type === 'form_submitted' ? a.trigger_config : null)} forms={data.forms} />
+				<FormTriggerFields config={parseFormTriggerConfig(et.trigger_type === 'form_submitted' ? et.trigger_config : null)} forms={data.forms} />
 			{/if}
 
 			{#if !isEngagementKind(triggerType)}
@@ -3790,7 +3859,7 @@
 	</div>
 {/if}
 
-<SimulateContact automationId={a.id} onopen={openStepById} />
+<SimulateContact automationId={a.id} triggers={data.triggers.map((t) => ({ id: t.id, text: triggerText(t, triggerCtx) }))} onopen={openStepById} />
 
 {#if showPerf || showInsp}
 <section class="card tabs-card">
@@ -3968,7 +4037,11 @@
 								<Icon name={inspExpanded.has(e.id) ? 'chevron-down' : 'chevron-right'} size={16} />
 							</button>
 						</td>
-						<td><a href="/contacts/{e.contact_id}">{e.email}</a></td>
+						<td>
+							<a href="/contacts/{e.contact_id}">{e.email}</a>
+							<!-- #805: what began this pass; a pass with no recorded source shows no line. -->
+							{#if startedByText(e.started_by)}<span class="muted insp-started">{startedByText(e.started_by)}</span>{/if}
+						</td>
 						<td>
 							<span class="badge {enrollBadge(e.status)}">{e.status}</span>
 							{#if e.completed_reason}<span class="muted insp-reason">{completedReasonText(e.completed_reason)}</span>{/if}
@@ -4256,6 +4329,83 @@
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+	/* #805: the "Starts when" list — one row per start trigger, "or" between them. It grows past
+	   the tiles' 96px, and with several starts takes the whole row. */
+	.starts-tile {
+		max-height: none;
+	}
+	.insp-started {
+		display: block;
+		font-size: var(--size-xs);
+		line-height: var(--line-xs);
+	}
+	.starts-tile.wide {
+		grid-column: 1 / -1;
+	}
+	.starts {
+		list-style: none;
+		margin: 0 0 var(--space-xxs);
+		padding: 0;
+		display: grid;
+		gap: var(--space-xxs);
+	}
+	.starts .start {
+		display: flex;
+		align-items: center;
+		gap: var(--space-xs);
+		min-width: 0;
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+	}
+	.starts .start-text {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.starts .start-actions {
+		display: inline-flex;
+		gap: var(--space-xxs);
+		flex-shrink: 0;
+	}
+	.starts .start-actions button {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-xxs);
+	}
+	.starts .or {
+		font-size: var(--size-xs);
+		line-height: var(--line-xs);
+		text-transform: uppercase;
+		letter-spacing: var(--tracking-xl);
+	}
+	.add-start {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-xxs);
+		margin-top: var(--space-xxs);
+	}
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
+	}
+	@media (max-width: 600px) {
+		.starts .start {
+			flex-wrap: wrap;
+		}
+		.starts .start-text {
+			flex-basis: 100%;
+			white-space: normal;
+		}
 	}
 	.tile .counts {
 		display: flex;
@@ -5338,6 +5488,10 @@
 	}
 	.notice .status-detail {
 		color: var(--muted);
+	}
+	.notice .seg-offer {
+		display: block;
+		margin: var(--space-xxs) 0;
 	}
 	.status-detail::before {
 		content: '· ';

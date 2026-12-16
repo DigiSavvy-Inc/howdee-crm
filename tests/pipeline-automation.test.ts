@@ -11,6 +11,7 @@ import { loadPipelineTile } from '../src/lib/server/dashboard';
 import { historyByText, historyMoveText } from '../src/lib/pipeline';
 import { pipelineActionTitle } from '../src/lib/automation-action-labels';
 import { actions } from '../src/routes/automations/[id]/+page.server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const cfg = { token: 'x', secret: 's', baseUrl: 'https://x', stream: 'broadcast' };
@@ -57,6 +58,7 @@ async function makeAutomation(
 		)
 		.bind(name, status, reentry, triggerStage ? 'pipeline_stage_entered' : 'manual', triggerStage)
 		.first<{ id: number }>();
+	await syncLegacyTrigger(db, a!.id);
 	return a!.id;
 }
 

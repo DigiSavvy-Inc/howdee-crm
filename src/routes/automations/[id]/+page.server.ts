@@ -7,7 +7,8 @@ import { enrollContactsInAutomation, restartEnrollment } from '$lib/server/autom
 import { enrollSkipText } from '$lib/server/contact-bulk';
 import { enrollSkipReason, enrollSkipRows } from '$lib/server/enroll-reason';
 import { enrollFromList, listEnrollPreview } from '$lib/server/automation-enroll';
-import { ensureSegmentBaseline, segmentBaselineExists, segmentEligibleCount, segmentTriggerOf } from '$lib/server/segment-trigger';
+import { ensureSegmentBaseline, segmentBaselineExists, segmentEligibleCount, segmentTriggersOf } from '$lib/server/segment-trigger';
+import { triggersOf, type TriggerRow } from '$lib/server/automation-triggers';
 import { fromAllowed, getSettings } from '$lib/server/settings';
 import { allLabelsWithCounts, listLabels } from '$lib/server/automation-labels';
 import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt } from '$lib/server/automation-bulk';
@@ -36,7 +37,8 @@ import {
 	funnelStats,
 	logStatusChanges,
 	pendingTriggerCount,
-	pendingTriggerIds,
+	pendingTriggerGroups,
+	clearPendingTriggerContacts,
 	predecessors,
 	statusHistory,
 	timelineFor
@@ -71,7 +73,10 @@ import {
 	setStepWait,
 	setEntryRules,
 	entryRulesProblem,
+	addTrigger,
+	removeTrigger,
 	setTrigger,
+	updateTrigger,
 	stepSnapshot,
 	updateStep,
 	type Actor
@@ -112,14 +117,19 @@ type Automation = {
  *  and exit rules, Condition steps — so an archived one stays in the pickers as "(archived)". */
 function automationListRefs(
 	a: Automation,
+	triggers: TriggerRow[],
 	steps: { gate_ref_id: number | null; gate_rules: string | null; wait_config?: string | null }[]
 ): number[] {
-	const out: (number | null)[] = [a.trigger_list_id, a.topic_list_id, ...ruleListIds(a.entry_rules)];
-	try {
-		const cfg = a.trigger_config ? JSON.parse(a.trigger_config) : null;
-		if (cfg && typeof cfg === 'object') out.push(Number(cfg.list_id) || null, Number(cfg.topic_list_id) || null);
-	} catch {
-		// unreadable config — nothing to keep
+	const out: (number | null)[] = [a.topic_list_id, ...ruleListIds(a.entry_rules)];
+	// #805: every start trigger.
+	for (const t of triggers) {
+		out.push(t.trigger_list_id);
+		try {
+			const cfg = t.trigger_config ? JSON.parse(t.trigger_config) : null;
+			if (cfg && typeof cfg === 'object') out.push(Number(cfg.list_id) || null, Number(cfg.topic_list_id) || null);
+		} catch {
+			// unreadable config — nothing to keep
+		}
 	}
 	for (const r of parseExitRules(a.exit_rules)) if (r.kind === 'segment') out.push(r.list_id);
 	for (const s of steps) {
@@ -146,6 +156,7 @@ export const load: PageServerLoad = async (event) => {
 	if (!id) throw error(404, 'Automation not found');
 
 	const automation = await getAutomation(db, id);
+	const triggers = await triggersOf(db, id); // #805: every start trigger, in order
 
 	const steps = await automationStepRows(db, id);
 
@@ -155,7 +166,7 @@ export const load: PageServerLoad = async (event) => {
 		.prepare(`SELECT id, name, kind, archived_at, (kind = 'segment' AND rules IS NOT NULL) AS dynamic FROM lists ORDER BY kind, name`)
 		.all<{ id: number; name: string; kind: string; archived_at: string | null; dynamic: number }>();
 	// #472: archived groups only where this automation already uses them (labelled "(archived)").
-	const lists = { results: forPicker(listRows.results, automationListRefs(automation, steps)) };
+	const lists = { results: forPicker(listRows.results, automationListRefs(automation, triggers, steps)) };
 
 	// Per-step funnel (#14) + branch yes/no counts.
 	const stepStats = await automationStepStats(db, id);
@@ -224,6 +235,7 @@ export const load: PageServerLoad = async (event) => {
 
 	return {
 		automation,
+		triggers,
 		// #254: blocks parsed + sanitised for the editor (NULL = a markdown step).
 		steps: steps.map((s) => ({ ...s, body_blocks: storedBlocks(s.body_blocks) })),
 		counts,
@@ -254,7 +266,7 @@ export const load: PageServerLoad = async (event) => {
 		funnel: { ...funnel, predecessors: Object.fromEntries(predecessors(steps)), range: perfRange },
 		exitRules: parseExitRules(automation.exit_rules),
 		// #412: titles of the emails the trigger names; the entry conditions.
-		triggerEmails: await triggerEmailNames(db, [automation]),
+		triggerEmails: await triggerEmailNames(db, triggers),
 		entryRules: parseGateRules(automation.entry_rules),
 		statusHistory: await statusHistory(db, id),
 		pendingTriggers: await pendingTriggerCount(db, id),
@@ -295,12 +307,33 @@ export const actions: Actions = {
 			const p = await entryRulesProblem(db, id, entry.set);
 			if (p) return fail(400, { error: p });
 		}
-		const r = await setTrigger(db, id, triggerFromForm(data), actorOf(event));
-		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
+		// #805: `trigger_id` = change that start trigger (manual removes it); `add=1` = add one
+		// more (manual adds nothing); neither = this becomes the only trigger (as before #805).
+		const triggerId = Number(data.get('trigger_id')) || 0;
+		const adding = String(data.get('add') ?? '') === '1';
+		const spec = triggerFromForm(data);
+		if (!(adding && spec.type === 'manual')) {
+			const r = triggerId
+				? await updateTrigger(db, id, { trigger_id: triggerId, trigger: spec }, actorOf(event))
+				: adding
+					? await addTrigger(db, id, spec, actorOf(event))
+					: await setTrigger(db, id, spec, actorOf(event));
+			if (!r.ok) return fail(r.status ?? 400, { error: r.error });
+		}
 		if (entry?.ok) {
 			const e = await setEntryRules(db, id, { rules: entry.set }, actorOf(event));
 			if (!e.ok) return fail(e.status ?? 400, { error: e.error });
 		}
+		return { ok: true };
+	},
+
+	// #805: remove one start trigger (the last one leaves "only when someone is added by hand").
+	removeTrigger: async (event) => {
+		const db = getDB(event);
+		const id = Number(event.params.id);
+		const triggerId = Number((await event.request.formData()).get('trigger_id')) || 0;
+		const r = await removeTrigger(db, id, { trigger_id: triggerId }, actorOf(event));
+		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
 		return { ok: true };
 	},
 
@@ -379,17 +412,26 @@ export const actions: Actions = {
 		}
 		// #413: a rule-based segment trigger only fires for contacts who enter after activation;
 		// the first activation offers to enroll the ones already in it.
-		const seg = automation.status !== 'active' ? await segmentTriggerOf(db, id) : null;
-		const firstSegment = seg && !(await segmentBaselineExists(db, id, seg.list_id)) ? seg : null;
+		// #805: each segment trigger keeps its own baseline. The offer lists every segment whose
+		// trigger has none yet (once per segment), each with its count; the user ticks which to
+		// enroll (`enroll_list`, a list id each). The rest are baselined silently.
+		const segs = automation.status !== 'active' ? await segmentTriggersOf(db, id) : [];
+		const fresh: typeof segs = [];
+		for (const sg of segs) {
+			if (fresh.some((f) => f.list_id === sg.list_id)) continue;
+			if (!(await segmentBaselineExists(db, sg.trigger_id, sg.list_id))) fresh.push(sg);
+		}
 		if (automation.status !== 'active' && !confirmed) {
 			const overdue = await overdueEnrollments(db, id);
-			const members = firstSegment ? await segmentEligibleCount(db, firstSegment.rules) : 0;
-			if (overdue > 0 || members > 0) {
-				// `segment` is only present when there's an offer to make, so the plain overdue
+			const segments: { list_id: number; name: string; members: number }[] = [];
+			for (const sg of fresh) {
+				const members = await segmentEligibleCount(db, sg.rules);
+				if (members > 0) segments.push({ list_id: sg.list_id, name: sg.name, members });
+			}
+			if (overdue > 0 || segments.length > 0) {
+				// `segments` is only present when there's an offer to make, so the plain overdue
 				// confirm keeps its #395 shape.
-				const segment: { name: string; members: number } | undefined =
-					members > 0 ? { name: firstSegment!.name, members } : undefined;
-				const activateConfirm = segment ? { overdue, segment } : { overdue };
+				const activateConfirm = segments.length ? { overdue, segments } : { overdue };
 				// checksOk rides along so the confirm post keeps "Activate anyway" past the checks.
 				return checksOk ? { activateConfirm, checksOk } : { activateConfirm };
 			}
@@ -399,12 +441,21 @@ export const actions: Actions = {
 			await noteStatusChange(db, [id]);
 			await logStatusChanges(db, [{ id, from: automation.status, to: 'active' }], null, event.locals?.user?.id ?? null);
 		}
-		if (seg) {
-			await ensureSegmentBaseline(db, id, seg.list_id, seg.rules);
-			if (firstSegment && String(data.get('enroll_existing') ?? '') === '1') {
-				const r = await enrollFromList(db, id, seg.list_id);
-				if (r.ok) return { ok: true, enrolled: r.enrolled, skipped: r.skipped, queued: r.queued, enrollDone: true };
+		for (const sg of segs) await ensureSegmentBaseline(db, sg.trigger_id, sg.list_id, sg.rules);
+		const ticked = new Set(data.getAll('enroll_list').map((v) => Number(v)));
+		const take = fresh.filter((sg) => ticked.has(sg.list_id));
+		if (take.length) {
+			let enrolled = 0;
+			let skipped = 0;
+			let queued = 0;
+			for (const sg of take) {
+				const r = await enrollFromList(db, id, sg.list_id, { activation: true });
+				if (!r.ok) continue;
+				enrolled += r.enrolled;
+				skipped += r.skipped;
+				queued += r.queued;
 			}
+			return { ok: true, enrolled, skipped, queued, enrollDone: true };
 		}
 		return { ok: true };
 	},
@@ -459,16 +510,36 @@ export const actions: Actions = {
 		const id = Number(event.params.id);
 		const automation = await getAutomation(db, id);
 		if (automation.status !== 'active') return fail(403, { error: 'Resume the automation before enrolling these contacts.' });
-		const ids = await pendingTriggerIds(db, id);
+		const groups = await pendingTriggerGroups(db, id);
 		if (String((await event.request.formData()).get('confirm') ?? '') !== '1') {
-			const { total, eligible } = await enrollPreviewCount(db, id, ids);
+			const { total, eligible } = await enrollPreviewCount(db, id, groups.flatMap((g) => g.contactIds));
 			return { pendingPreview: { total, eligible } };
 		}
+		// #805: each group as started by the trigger that fired (when it is still there).
 		// #444: "Subscription changes" contacts are often unsubscribed — let them in like the trigger does.
-		const r = await enrollContactsInAutomation(db, id, ids, { allowUnsubscribed: automation.trigger_type === 'subscription_changed' });
-		if (!r.ok) return fail(400, { error: r.error });
+		const triggers = await triggersOf(db, id);
+		let enrolled = 0;
+		let skipped = 0;
+		const done: number[] = [];
+		for (const g of groups) {
+			const t = triggers.find((x) => x.id === g.triggerId) ?? null;
+			const subscription = t ? t.trigger_type === 'subscription_changed' : triggers.some((x) => x.trigger_type === 'subscription_changed');
+			const r = await enrollContactsInAutomation(db, id, g.contactIds, {
+				allowUnsubscribed: subscription,
+				trigger: t ? { id: t.id, type: t.trigger_type } : null,
+				source: { kind: 'pending' }
+			});
+			if (!r.ok) {
+				// The groups already enrolled leave the list, so a retry never offers them again.
+				await clearPendingTriggerContacts(db, id, done);
+				return fail(400, { error: r.error });
+			}
+			done.push(...g.contactIds);
+			enrolled += r.enrolled;
+			skipped += r.skipped;
+		}
 		await clearPendingTriggers(db, id);
-		return { enrolled: r.enrolled, skipped: r.skipped, enrollDone: true, pendingDone: true };
+		return { enrolled, skipped, enrollDone: true, pendingDone: true };
 	},
 
 	discardPending: async (event) => {
@@ -615,7 +686,7 @@ export const actions: Actions = {
 			for (const k of Object.keys(skips) as (keyof typeof skips)[]) skips[k] += s[k];
 		};
 		if (plain.length > 0 || forcedAgain.length + forcedRestart.length === 0) {
-			const result = await enrollContactsInAutomation(db, id, plain, { ignoreEntryRules: ignoreEntry(data) });
+			const result = await enrollContactsInAutomation(db, id, plain, { ignoreEntryRules: ignoreEntry(data), source: { kind: 'manual' } });
 			if (!result.ok) return fail(400, { error: result.error });
 			enrolled += result.enrolled;
 			skipped += result.skipped;
@@ -623,15 +694,26 @@ export const actions: Actions = {
 		}
 		let restarted = 0;
 		if (forcedAgain.length + forcedRestart.length > 0) {
-			for (const cid of forcedRestart) if ((await restartEnrollment(db, id, cid)) > 0) restarted++;
-			const result = await enrollContactsInAutomation(db, id, [...forcedAgain, ...forcedRestart], {
-				ignoreEntryRules: true,
-				ignoreReentry: true
-			});
-			if (!result.ok) return fail(400, { error: result.error });
-			enrolled += result.enrolled;
-			skipped += result.skipped;
-			addSkips(result.skips);
+			const ended: number[] = [];
+			for (const cid of forcedRestart) {
+				if ((await restartEnrollment(db, id, cid)) > 0) {
+					restarted++;
+					ended.push(cid);
+				}
+			}
+			// #805: a contact whose pass was ended here is recorded as restarted; the rest by hand.
+			const again = [...forcedAgain, ...forcedRestart.filter((cid) => !ended.includes(cid))];
+			for (const [ids, kind] of [
+				[again, 'manual'],
+				[ended, 'restart']
+			] as const) {
+				if (ids.length === 0) continue;
+				const result = await enrollContactsInAutomation(db, id, [...ids], { ignoreEntryRules: true, ignoreReentry: true, source: { kind } });
+				if (!result.ok) return fail(400, { error: result.error });
+				enrolled += result.enrolled;
+				skipped += result.skipped;
+				addSkips(result.skips);
+			}
 		}
 		return { enrolled, restarted, skipped, skipText: enrollSkipText(skips).replace(/^ · /, ''), enrollDone: true };
 	},

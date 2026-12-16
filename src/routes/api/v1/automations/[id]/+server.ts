@@ -10,12 +10,14 @@ import {
 	setEntryRules,
 	setReentry,
 	setTrigger,
+	setTriggers,
 	type WriteFailure
 } from '$lib/server/automation-write';
 import { API_WRITE_OPTS, actorFor, automationRecord, baseUrl, failureResponse, parseId, readBody } from '$lib/server/automations-api';
-import type { TriggerSpec } from '$lib/automation-spec';
+import { triggerInputProblem, type TriggerSpec } from '$lib/automation-spec';
+import { triggersOf } from '$lib/server/automation-triggers';
 
-const PATCH_KEYS = ['name', 'trigger', 'reentry', 'labels', 'entry_rules'];
+const PATCH_KEYS = ['name', 'trigger', 'triggers', 'reentry', 'labels', 'entry_rules'];
 
 // GET /api/v1/automations/:id (#347, read) — the automation, its whole flow as `spec`, the
 // flat step list (real ids) and stats.
@@ -31,7 +33,11 @@ export const GET: RequestHandler = async (event) => {
 
 // PATCH /api/v1/automations/:id (#347, automations:draft or read_write) — key-present edits of
 // name / trigger / reentry / labels (labels = the whole new set) on a draft or paused
-// automation. `status` (or any other key) is 400; never activates, pauses or enrolls.
+// automation. #805: `triggers` = the whole new list of start triggers ([] = only by hand; each
+// may carry its `id` to keep that row). The single `trigger` still works and becomes the only one
+// while the automation has at most one; with several it is refused. Both together must agree
+// (`trigger` = `triggers[0]`, as a read returns them). See triggerInputProblem. `status` (or any
+// other key) is 400; never activates, pauses or enrolls.
 export const PATCH: RequestHandler = async (event) => {
 	const gate = await requireKey(event, 'automations:draft');
 	if ('response' in gate) return gate.response;
@@ -48,6 +54,11 @@ export const PATCH: RequestHandler = async (event) => {
 	if ('trigger' in body && (!body.trigger || typeof body.trigger !== 'object' || Array.isArray(body.trigger))) {
 		return apiError(400, 'trigger must be an object.');
 	}
+	if ('triggers' in body) {
+		if (!Array.isArray(body.triggers) || body.triggers.some((t) => !t || typeof t !== 'object' || Array.isArray(t))) {
+			return apiError(400, 'triggers must be a list of objects.');
+		}
+	}
 	let labels: string[] | null = null;
 	if ('labels' in body) {
 		if (!Array.isArray(body.labels)) return apiError(400, 'labels must be a list of strings.');
@@ -58,9 +69,19 @@ export const PATCH: RequestHandler = async (event) => {
 	}
 
 	const db = getDB(event);
+	if ('trigger' in body || 'triggers' in body) {
+		const problem = triggerInputProblem(body, (await triggersOf(db, id)).length);
+		if (problem) return apiError(400, problem);
+	}
 	const actor = actorFor(gate.key);
 	const steps: (() => Promise<{ ok: true } | WriteFailure>)[] = [];
-	if ('trigger' in body) steps.push(() => setTrigger(db, id, body.trigger as TriggerSpec, actor, API_WRITE_OPTS));
+	if ('trigger' in body && !('triggers' in body)) steps.push(() => setTrigger(db, id, body.trigger as TriggerSpec, actor, API_WRITE_OPTS));
+	if ('triggers' in body) {
+		steps.push(async () => {
+			const r = await setTriggers(db, id, { triggers: body.triggers as TriggerSpec[] }, actor, API_WRITE_OPTS);
+			return r.ok ? { ok: true as const } : r;
+		});
+	}
 	if ('reentry' in body) steps.push(() => setReentry(db, id, { reentry: String(body.reentry) }, actor, API_WRITE_OPTS));
 	// #412: entry conditions (null = none).
 	if ('entry_rules' in body) steps.push(() => setEntryRules(db, id, { rules: body.entry_rules }, actor, API_WRITE_OPTS));

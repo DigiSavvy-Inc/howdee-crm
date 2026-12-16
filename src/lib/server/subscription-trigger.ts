@@ -13,6 +13,7 @@ import {
 } from '$lib/subscription-trigger';
 import { enroll } from './automations';
 import { recordPendingTriggers } from './automation-flow';
+import { liveTriggersOfType } from './automation-triggers';
 import { computeEngagement, markDirty } from './engagement';
 import { saveTopicChanges } from './topics';
 
@@ -37,22 +38,18 @@ export async function fireSubscriptionTriggers(
 	const ids = [...new Set([...(ev.contactIds ?? []), ...(ev.contactId ? [ev.contactId] : [])])].filter((n) => Number.isInteger(n) && n > 0);
 	const summary: SubscriptionSummary = { matched: 0, enrolled: 0, pending: 0 };
 	if (!ids.length) return summary;
-	const autos = await db
-		.prepare(
-			`SELECT id, status, trigger_config FROM automations
-			 WHERE status IN ('active', 'paused') AND trigger_type = 'subscription_changed' ORDER BY id`
-		)
-		.all<{ id: number; status: string; trigger_config: string | null }>();
+	// #805: one row per "Subscription changes" trigger (an automation may have several).
+	const autos = { results: (await liveTriggersOfType(db, 'subscription_changed')).map((t) => ({ id: t.automation_id, status: t.status, trigger_config: t.trigger_config, trigger_id: t.id })) };
 	for (const a of autos.results) {
 		const cfg = parseSubscriptionConfig(a.trigger_config);
 		if (!subscriptionMatches(cfg, ev)) continue;
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, ids, `subscription:${ev.event}`);
+			await recordPendingTriggers(db, a.id, ids, `subscription:${ev.event}`, a.trigger_id);
 			summary.pending += ids.length;
 			continue;
 		}
 		summary.matched++;
-		const res = await enroll(db, a.id, ids, { now, allowUnsubscribed: true });
+		const res = await enroll(db, a.id, ids, { now, allowUnsubscribed: true, trigger: { id: a.trigger_id, type: 'subscription_changed' } });
 		summary.enrolled += res.enrolled;
 	}
 	return summary;

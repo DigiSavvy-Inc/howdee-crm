@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { env } from 'cloudflare:test';
 import { addTag, enroll } from '../src/lib/server/automations';
 import { syncCompanyMembership } from '../src/lib/server/companies';
+import { createAutomation } from '../src/lib/server/automation-write';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 
@@ -86,11 +88,27 @@ describe('syncCompanyMembership (many-to-one)', () => {
 			.prepare("INSERT INTO automations (name, status, trigger_type, trigger_list_id) VALUES ('Co flow', 'active', 'list_added', ?)")
 			.bind(co!.id)
 			.run();
+		await syncLegacyTrigger(db);
 		await syncCompanyMembership(db, cid, null); // Initech now empty but trigger-referenced
 		const kept = await db
 			.prepare("SELECT COUNT(*) AS n FROM lists WHERE name='Initech' AND kind='company'")
 			.first<{ n: number }>();
 		expect(kept?.n).toBe(1);
+	});
+
+	it('#805: keeps an empty company used by a second start trigger of an active automation', async () => {
+		const cid = await freshContact('trig2@x.example.net');
+		await syncCompanyMembership(db, cid, 'Hooli');
+		const co = (await db.prepare("SELECT id FROM lists WHERE name='Hooli' AND kind='company'").first<{ id: number }>())!.id;
+		const first = (await db.prepare("INSERT INTO lists (name, kind) VALUES ('First 805', 'list') RETURNING id").first<{ id: number }>())!.id;
+		const made = await createAutomation(db, { name: 'Two starts', triggers: [{ type: 'list_added', list_id: first }, { type: 'list_added', list_id: co }] }, { kind: 'user', id: 1 });
+		if (!made.ok) throw new Error(made.error);
+		await db.prepare("UPDATE automations SET status = 'active' WHERE id = ?").bind(made.data.automation_id).run();
+		await syncCompanyMembership(db, cid, null); // Hooli now empty, but the second start uses it
+		expect(await db.prepare('SELECT id FROM lists WHERE id = ?').bind(co).first()).not.toBeNull();
+		const rows = (await db.prepare('SELECT trigger_list_id FROM automation_triggers WHERE automation_id = ? ORDER BY position').bind(made.data.automation_id).all()).results;
+		expect(rows).toEqual([{ trigger_list_id: first }, { trigger_list_id: co }]);
+		expect((await db.prepare('SELECT status FROM automations WHERE id = ?').bind(made.data.automation_id).first<{ status: string }>())!.status).toBe('active');
 	});
 
 	async function memberships(cid: number): Promise<string[]> {

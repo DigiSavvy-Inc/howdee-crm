@@ -7,8 +7,8 @@
 // most recent record. Matching uses the escaped-LIKE convention of /api/contacts/search, so a
 // user's %, _ and \ are literal.
 
-import { triggerText, type TriggerContext, type TriggerFields } from '$lib/automation-trigger';
-import { triggerEmailNames } from '$lib/server/engagement-trigger-read';
+import { triggerText, triggersText, type TriggerFields } from '$lib/automation-trigger';
+import { triggerContextFor, triggersByAutomation } from '$lib/server/automation-triggers';
 import { SEARCH_TOTAL_CAP, type SearchResponse } from '$lib/site-search';
 import { visibleCampaignSql } from '$lib/server/system-mail';
 import { activeContactSql } from '$lib/server/active-audience';
@@ -181,40 +181,17 @@ export async function siteSearch(db: D1Database, q: string, limit = 5): Promise<
 	};
 }
 
-/** The list page's trigger line (`triggerText`) for a handful of automations — one extra
- *  batch, only when there are automations to describe. */
+/** The list page's trigger line for a handful of automations: #805 every start trigger ("A or
+ *  B or 1 more"), "Manual enrollment" when there is none. Only when there are automations. */
 async function automationTriggerTexts(db: D1Database, rows: AutomationRow[]): Promise<string[]> {
 	if (!rows.length) return [];
-	const listIds = new Set<number>();
-	for (const r of rows) {
-		if (r.trigger_list_id) listIds.add(r.trigger_list_id);
-		try {
-			const cfg = r.trigger_config ? JSON.parse(r.trigger_config) : null;
-			if (cfg && typeof cfg.list_id === 'number') listIds.add(cfg.list_id);
-			if (cfg && typeof cfg.topic_list_id === 'number') listIds.add(cfg.topic_list_id);
-		} catch {
-			// a junk config just names no list
-		}
-	}
 	try {
-		const [lists, sites, stages, scores] = await db.batch([
-			db
-				.prepare(`SELECT id, name, kind, (kind = 'segment' AND rules IS NOT NULL) AS dynamic FROM lists WHERE id IN (SELECT value FROM json_each(?))`)
-				.bind(JSON.stringify([...listIds])),
-			db.prepare('SELECT id, name FROM tracking_sites'),
-			db.prepare('SELECT id, name FROM pipeline_stages'),
-			db.prepare('SELECT id, name FROM score_defs')
-		]);
-		const ctx: TriggerContext = {
-			lists: (lists.results ?? []) as TriggerContext['lists'],
-			sites: (sites.results ?? []) as TriggerContext['sites'],
-			stages: (stages.results ?? []) as TriggerContext['stages'],
-			scores: (scores.results ?? []) as { id: number; name: string }[],
-			emails: await triggerEmailNames(db, rows)
-		};
+		const byAutomation = await triggersByAutomation(db, rows.map((r) => r.id));
+		const ctx = await triggerContextFor(db, [...byAutomation.values()].flat());
 		return rows.map((r) => {
 			try {
-				return triggerText(r, ctx);
+				const list = byAutomation.get(r.id) ?? [];
+				return list.length ? triggersText(list, ctx, 2) : triggerText({ ...r, trigger_type: 'manual' }, ctx);
 			} catch {
 				return '';
 			}

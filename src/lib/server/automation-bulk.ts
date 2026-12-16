@@ -7,6 +7,7 @@ import { STEP_COLS } from './automation-tree';
 import { storedStepProblem, storedTriggerProblem, type StoredStep } from './automation-write';
 import { numberedStepTitle, stepNumbers, stepShortTitle } from '$lib/automation-action-labels';
 import { logStatusChanges } from './automation-flow';
+import { triggersOf } from './automation-triggers';
 
 export const BULK_CHUNK = 40;
 
@@ -54,15 +55,10 @@ export type ActivationProblem = { step_id: number | null; message: string; code?
  * the editor can link to each).
  */
 export async function activationProblems(db: D1Database, automationId: number): Promise<ActivationProblem[]> {
-	const a = await db
-		.prepare(
-			`SELECT trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold, trigger_site_id,
-			        trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, trigger_config
-			 FROM automations WHERE id = ?`
-		)
-		.bind(automationId)
-		.first<Parameters<typeof storedTriggerProblem>[1]>();
+	const a = await db.prepare('SELECT id FROM automations WHERE id = ?').bind(automationId).first<{ id: number }>();
 	if (!a) return [{ step_id: null, message: 'Automation not found.' }];
+	// #805: every start trigger is checked (none = started only by hand, nothing to check).
+	const triggers = await triggersOf(db, automationId);
 	const steps = (
 		await db
 			.prepare(`SELECT ${STEP_COLS}, tag_on_open, tag_on_click FROM automation_steps WHERE automation_id = ?`)
@@ -71,13 +67,22 @@ export async function activationProblems(db: D1Database, automationId: number): 
 	).results;
 
 	const problems: ActivationProblem[] = [];
-	const shape = activationProblem(a, steps.length);
-	if (shape === 'no steps') return [{ step_id: null, code: shape, message: 'Add at least one step before activating.' }];
-	if (shape === 'no trigger list') {
-		problems.push({ step_id: null, code: shape, message: 'Set a trigger list before activating, or switch the trigger to Manual.' });
-	} else {
-		const t = await storedTriggerProblem(db, a);
-		if (t) problems.push({ step_id: null, message: `Trigger: ${t}` });
+	if (steps.length === 0) return [{ step_id: null, code: 'no steps', message: 'Add at least one step before activating.' }];
+	for (const [i, t] of triggers.entries()) {
+		const which = triggers.length > 1 ? `Trigger ${i + 1}` : 'Trigger';
+		if (activationProblem(t, steps.length) === 'no trigger list') {
+			problems.push({
+				step_id: null,
+				code: 'no trigger list',
+				message:
+					triggers.length > 1
+						? `${which}: set its list before activating, or remove it.`
+						: 'Set a trigger list before activating, or switch the trigger to Manual.'
+			});
+			continue;
+		}
+		const p = await storedTriggerProblem(db, t);
+		if (p) problems.push({ step_id: null, message: `${which}: ${p}` });
 	}
 
 	const numbers = stepNumbers(steps);

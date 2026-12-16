@@ -87,7 +87,7 @@ async function pruneEmptyCompanies(db: D1Database): Promise<void> {
 			`DELETE FROM lists
 			 WHERE kind = 'company'
 			   AND id NOT IN (SELECT DISTINCT list_id FROM list_members)
-			   AND id NOT IN (SELECT trigger_list_id FROM automations WHERE trigger_list_id IS NOT NULL)`
+			   AND id NOT IN (SELECT trigger_list_id FROM automation_triggers WHERE trigger_list_id IS NOT NULL)`
 		)
 		.run();
 }

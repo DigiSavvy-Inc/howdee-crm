@@ -5,6 +5,7 @@
 // apply here since this never touches `lists`).
 
 import { containsSql } from './sql-match';
+import { triggersByAutomation, type TriggerRow } from './automation-triggers';
 
 export const MAX_LABELS_PER_AUTOMATION = 10;
 
@@ -147,6 +148,8 @@ export type AutomationListRow = {
 	/** #396: newest enrolment / step / end time across its passes (UTC), null = never ran. */
 	last_activity_at: string | null;
 	campaign_count: number; // > 0 = has sent; delete refuses it (#164)
+	/** #805: every start trigger, in order (the trigger_* columns above are the first one). */
+	triggers: TriggerRow[];
 };
 
 export type AutomationsListResult = {
@@ -235,12 +238,13 @@ export async function automationsListQuery(
 			 ORDER BY a.created_at DESC, a.id DESC`
 		)
 		.bind(...binds)
-		.all<AutomationListRow>();
+		.all<Omit<AutomationListRow, 'triggers'>>();
+	const triggers = await triggersByAutomation(db, rows.results.map((r) => r.id));
 
 	const totalRow = await db.prepare('SELECT COUNT(*) AS n FROM automations').first<{ n: number }>();
 
 	return {
-		automations: rows.results,
+		automations: rows.results.map((r) => ({ ...r, triggers: triggers.get(r.id) ?? [] })),
 		total: totalRow?.n ?? 0,
 		matched: rows.results.length,
 		statusCounts

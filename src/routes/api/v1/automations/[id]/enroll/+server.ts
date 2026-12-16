@@ -103,7 +103,7 @@ export const POST: RequestHandler = async (event) => {
 		});
 	}
 
-	const result = await enrollContactsInAutomation(db, id, combinedIds);
+	const result = await enrollContactsInAutomation(db, id, combinedIds, { source: { kind: 'api' } });
 	if (!result.ok) return apiError(409, result.error);
 
 	return apiData({

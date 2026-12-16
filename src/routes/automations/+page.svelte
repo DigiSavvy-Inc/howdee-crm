@@ -5,7 +5,7 @@
 	import RecipeCards from '$lib/components/automations/RecipeCards.svelte';
 	import { page } from '$app/state';
 	import type { SubmitFunction } from '$app/forms';
-	import { triggerSummary } from '$lib/automation-trigger';
+	import { triggersSummary } from '$lib/automation-trigger';
 	import { shortDate } from '$lib/automation-editor';
 	import { goto } from '$app/navigation';
 	import Icon from '$lib/components/Icon.svelte';
@@ -246,7 +246,8 @@
 								{:else}<span class="muted">—</span>{/if}
 							</td>
 							<td><span class="badge {badgeClass(a.status)}">{delayless(a.status)}</span></td>
-							<td class="muted">{triggerSummary(a, data.triggerCtx)}</td>
+							<!-- #805: every start trigger, "… or 2 more" past two; the full list in the tooltip. -->
+							<td class="muted" title={triggersSummary(a.triggers, a.reentry, data.triggerCtx, 10)}>{triggersSummary(a.triggers, a.reentry, data.triggerCtx, 2)}</td>
 							<td>{a.step_count}</td>
 							<td>{a.active_count}</td>
 							<td class="muted">{a.completed_count}</td>

@@ -22,7 +22,8 @@ export const POST: RequestHandler = async (event) => {
 	}
 	const contactId = positiveInt(data.get('contact_id'));
 	if (!contactId) throw error(400, 'Pick a contact.');
-	const result = await simulateContact(getDB(event), automationId, contactId);
+	// #805: optional `trigger_id` = which start trigger to simulate (one of this automation's).
+	const result = await simulateContact(getDB(event), automationId, contactId, new Date(), { triggerId: positiveInt(data.get('trigger_id')) });
 	if (!result) throw error(404, 'Automation or contact not found.');
 	return json(result, { headers: { 'cache-control': 'no-store' } });
 };

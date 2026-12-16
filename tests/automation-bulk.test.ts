@@ -4,6 +4,7 @@ import { bulkLabel, bulkSetStatus, deleteAutomations } from '../src/lib/server/a
 import { MAX_LABELS_PER_AUTOMATION, listLabels } from '../src/lib/server/automation-labels';
 import { actions } from '../src/routes/automations/+page.server';
 import { actions as detailActions } from '../src/routes/automations/[id]/+page.server';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // #164: bulk status / labels / delete on the /automations list.
 const db = (env as any).DB as D1Database;
@@ -31,6 +32,7 @@ async function makeAutomation(
 		.prepare('INSERT INTO automations (name, status, trigger_type) VALUES (?, ?, ?) RETURNING id')
 		.bind(name, opts.status ?? 'draft', opts.trigger ?? 'manual')
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
 	for (let i = 0; i < (opts.steps ?? 1); i++) {
 		await db
 			.prepare(

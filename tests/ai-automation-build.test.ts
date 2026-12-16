@@ -155,7 +155,7 @@ describe('build_automation', () => {
 		const spec = await call(ctx, 'get_automation_spec', { automation_id: id });
 		expect(spec.ok).toBe(true);
 		const v = JSON.parse(spec.content);
-		expect(v.spec.trigger).toEqual({ type: 'list_added', list_id: callBooked });
+		expect(v.spec.trigger).toEqual({ id: expect.any(Number), type: 'list_added', list_id: callBooked }); // #805: reads carry the trigger id
 		expect(v.spec.steps[1].yes[1].yes[0].action).toMatchObject({ kind: 'pipeline_move', stage_id: stage });
 		expect(v.spec.steps[0].body_md).toContain('a few questions');
 		expect(v.steps.map((s: any) => s.step_id).sort()).toEqual(steps.map((s) => s.id).sort());

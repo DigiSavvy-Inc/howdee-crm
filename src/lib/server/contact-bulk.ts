@@ -347,7 +347,7 @@ export async function bulkEnroll(db: D1Database, sel: Selection & { ok: true }, 
 	let name = '';
 	const skips = { unsubscribed: 0, pending: 0, archived: 0, already: 0, entry: 0 };
 	for (const part of chunk(sel.ids, BULK_CHUNK)) {
-		const res = await enrollContactsInAutomation(db, automationId, part);
+		const res = await enrollContactsInAutomation(db, automationId, part, { source: { kind: 'bulk' } });
 		if (!res.ok) return { ok: false, status: 400, error: res.error };
 		enrolled += res.enrolled;
 		skipped += res.skipped;
@@ -486,11 +486,15 @@ export async function unsubscribeIds(
 					 SELECT id, NULL, email, ?, ? FROM contacts WHERE id IN ${IDS}`
 				)
 				.bind(reason, detail, JSON.stringify(res.results.map((r) => r.id))),
+			// #805: passes started by "Subscription changes" (or, with no trigger, in an automation
+			// that has it) keep running; the engine never emails them.
 			db
 				.prepare(
 					`UPDATE automation_enrollments SET status='cancelled', next_run_at=NULL, ended_at=datetime('now')
 					 WHERE status = 'active' AND contact_id IN ${IDS}
-					   AND automation_id NOT IN (SELECT id FROM automations WHERE trigger_type = 'subscription_changed')`
+					   AND COALESCE(trigger_type, CASE WHEN trigger_id IS NULL AND automation_id IN (
+					         SELECT automation_id FROM automation_triggers WHERE trigger_type = 'subscription_changed')
+					       THEN 'subscription_changed' END, '') != 'subscription_changed'`
 				)
 				.bind(json),
 			db.prepare(`SELECT email FROM contacts WHERE id IN ${IDS}`).bind(json)

@@ -14,6 +14,7 @@ import { TRIGGER_TYPES, triggerText, type TriggerFields } from '../src/lib/autom
 import { fireSiteActivityTriggers } from '../src/lib/server/site-activity-trigger';
 import { sqlTime } from '../src/lib/server/site-tracking';
 import { readSpec, setTrigger, storedTriggerProblem } from '../src/lib/server/automation-write';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const MIN = 60_000;
@@ -121,7 +122,7 @@ let contactId: number;
 beforeEach(async () => {
 	await db.batch([
 		db.prepare('DELETE FROM automation_pending_triggers'),
-		db.prepare('DELETE FROM site_visit_fires'),
+		db.prepare('DELETE FROM trigger_site_fires'), // #805: per trigger
 		db.prepare('DELETE FROM automation_enrollment_events'),
 		db.prepare('DELETE FROM automation_enrollments'),
 		db.prepare('UPDATE automation_steps SET parent_step_id = NULL'),
@@ -147,6 +148,7 @@ async function automation(cfg: Partial<SiteActivityConfig>, o: { status?: string
 		.prepare(`INSERT INTO automations (name, status, trigger_type, trigger_config, reentry) VALUES ('Often', ?, 'site_activity', ?, ?) RETURNING id`)
 		.bind(o.status ?? 'active', JSON.stringify(config), o.reentry ?? 'once')
 		.first<{ id: number }>())!.id;
+	await syncLegacyTrigger(db, id);
 	await db
 		.prepare(
 			`INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email, delay_before_seconds)

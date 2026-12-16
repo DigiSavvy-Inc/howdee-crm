@@ -27,13 +27,14 @@ import { triggerSummary, triggerText, type TriggerFields } from '../src/lib/auto
 import { timelineText } from '../src/lib/automation-flow';
 import { actions } from '../src/routes/automations/[id]/+page.server';
 import type { AutomationSpec } from '../src/lib/automation-spec';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 const db = (env as any).DB as D1Database;
 const actor: Actor = { kind: 'system' };
 
 beforeEach(async () => {
 	await db.batch([
-		db.prepare('DELETE FROM engagement_trigger_fires'),
+		db.prepare('DELETE FROM trigger_engagement_fires'), // #805: per trigger
 		db.prepare('DELETE FROM automation_pending_triggers'),
 		db.prepare('DELETE FROM automation_enrollment_events'),
 		db.prepare('DELETE FROM events'),
@@ -87,6 +88,7 @@ async function flow(o: { type: string; config?: unknown; status?: string; reentr
 			o.listId ?? null
 		)
 	).id;
+	await syncLegacyTrigger(db, id);
 	await db
 		.prepare(
 			"INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, delay_before_seconds, subject, body_md, from_email) VALUES (?, 0, 'tag', 'add', 'x', 3600, '', '', '')"
@@ -252,7 +254,7 @@ describe('firing through the webhook', () => {
 		const aid = await flow({ type: 'email_opened', config: { email: 'any' } });
 		await open(await sendTo(c1, cid));
 		expect(await passes(aid, cid)).toBe(1);
-		expect((await one<{ n: number }>('SELECT COUNT(*) AS n FROM engagement_trigger_fires WHERE automation_id = ?', aid)).n).toBe(1);
+		expect((await one<{ n: number }>('SELECT COUNT(*) AS n FROM trigger_engagement_fires f JOIN automation_triggers t ON t.id = f.trigger_id WHERE t.automation_id = ?', aid)).n).toBe(1);
 		const ev = await one<{ detail: string }>("SELECT detail FROM automation_enrollment_events WHERE kind = 'trigger:email_opened'");
 		expect(ev.detail).toBe('opened “Spring promo”');
 	});
@@ -469,7 +471,9 @@ describe('spec round-trip', () => {
 		const read = await readSpec(db, made.data.automation_id);
 		expect(read.ok).toBe(true);
 		if (!read.ok) return;
+		// #805: reads carry the stored trigger's id.
 		expect(read.data.trigger).toEqual({
+			id: expect.any(Number),
 			type: 'email_clicked',
 			email: { step_ref: 's1' },
 			list_id: null,
@@ -482,7 +486,7 @@ describe('spec round-trip', () => {
 		expect(again.ok).toBe(true);
 		if (!again.ok) return;
 		const reread = await readSpec(db, again.data.automation_id);
-		expect(reread.ok && reread.data.trigger).toEqual(read.data.trigger);
+		expect(reread.ok && reread.data.trigger).toEqual({ ...read.data.trigger, id: expect.any(Number) });
 		expect(reread.ok && reread.data.entry_rules).toEqual(read.data.entry_rules);
 
 		const dup = await duplicateAutomation(db, made.data.automation_id, actor);

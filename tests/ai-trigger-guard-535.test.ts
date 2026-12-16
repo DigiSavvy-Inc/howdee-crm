@@ -5,6 +5,7 @@ import { APPROVE_OVER, type ToolContext, type WriteTool } from '../src/lib/serve
 import { actionForUser, resolvePending } from '../src/lib/server/ai/actions';
 import { createThread } from '../src/lib/server/ai/threads';
 import { modelInfo } from '../src/lib/ai-models';
+import { syncLegacyTrigger } from './legacy-trigger'; // #805: rows written the old way
 
 // #535: the assistant never enrolls anyone, but a dynamic segment that is the `list_added`
 // trigger of an active / paused automation is polled by the heartbeat (#413). So a write that
@@ -61,6 +62,7 @@ async function automation(listId: number, status: 'active' | 'paused' | 'draft' 
 		status,
 		listId
 	);
+	await syncLegacyTrigger(db, id);
 	automations.push(id);
 	return id;
 }

@@ -76,6 +76,8 @@ import { abVariantFor } from '$lib/automation-ab';
 import { applyWeekdayOnly, sqliteUtc } from './businessdays';
 import { contactOptedOut } from './topics';
 import { SKIPPED_EMAIL_UNSUBSCRIBED, SUBSCRIPTION_KIND } from '$lib/subscription-trigger';
+import { startedByText, type StartSource } from '$lib/automation-trigger';
+import { liveTriggersOfType, startedByOf } from './automation-triggers';
 
 // #345: the step-tree helpers live in automation-tree.ts (engine-free, so the builder's
 // write layer can use them without importing the engine); re-exported for existing callers.
@@ -169,7 +171,7 @@ type DueRow = {
 	last_error?: string | null;
 	wait_started_at?: string | null; // #397: when the pass started waiting at its current wait step
 	exit_rules?: string | null; // #397: the automation's exit goals (JSON)
-	trigger_type?: string | null; // #444: `subscription_changed` passes may run for unsubscribed contacts
+	trigger_type?: string | null; // #444: `subscription_changed` passes may run for unsubscribed contacts (#805: the pass's trigger)
 };
 
 /** #397: per-tick state shared by every enrollment processed in one tick. */
@@ -245,6 +247,12 @@ export async function enroll(
 		ignoreReentry?: boolean;
 		allowUnsubscribed?: boolean;
 		formSubmissionId?: number | null;
+		// #805: what started the pass: the start trigger that fired (`trigger`), else `source` (by
+		// hand, bulk, the API, another automation, a form, …). Stored on each new pass with its
+		// plain words ("Started by: …") and in its `enrolled` timeline event. Every caller in the
+		// app passes one; neither = no recorded source (no "Started by" line).
+		trigger?: { id: number; type: string } | null;
+		source?: StartSource | null;
 	} = {}
 ): Promise<{ enrolled: number; skipped: number; created: number[]; entryBlocked: number }> {
 	if (contactIds.length === 0) return { enrolled: 0, skipped: 0, created: [], entryBlocked: 0 };
@@ -297,22 +305,25 @@ export async function enroll(
 		dueParam = `+${Math.max(0, first.delay_before_seconds)} seconds`;
 	}
 
-	// #395: one INSERT OR IGNORE per batch of ENROLL_BATCH ids (≤ 94 bound variables, under
-	// D1's 100 cap) instead of one statement per contact. OR IGNORE covers the partial unique
+	// #395: one INSERT OR IGNORE per batch of ENROLL_BATCH ids (≤ 97 bound variables: 6 fixed
+	// + 90 ids + the once-only automation id, under D1's 100 cap) instead of one statement per contact. OR IGNORE covers the partial unique
 	// index ux_enrollments_active (one ACTIVE pass per contact per automation).
 	const once = multiple ? '' : 'AND NOT EXISTS (SELECT 1 FROM automation_enrollments p WHERE p.automation_id = ? AND p.contact_id = c.id)';
 	const subscribedSql = opts.allowUnsubscribed ? '' : 'AND c.subscribed = 1';
+	const source: StartSource | null = opts.trigger ? { kind: 'trigger', id: opts.trigger.id, type: opts.trigger.type } : (opts.source ?? null);
+	const triggerId = source?.kind === 'trigger' ? source.id : null;
+	const triggerType = source?.kind === 'trigger' ? source.type : null;
 	const stmts = chunkArr(ids, ENROLL_BATCH).map((part) =>
 		db
 			.prepare(
-				`INSERT OR IGNORE INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status)
-				 SELECT ?, c.id, ?, ${dueExpr}, 'active'
+				`INSERT OR IGNORE INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, start_source, trigger_id, trigger_type)
+				 SELECT ?, c.id, ?, ${dueExpr}, 'active', ?, ?, ?
 				 FROM contacts c
 				 WHERE c.id IN (${part.map(() => '?').join(', ')}) ${subscribedSql} AND c.archived_at IS NULL
 				   ${once}
 				 RETURNING id`
 			)
-			.bind(automationId, first.id, dueParam, ...part, ...(multiple ? [] : [automationId]))
+			.bind(automationId, first.id, dueParam, source?.kind ?? null, triggerId, triggerType, ...part, ...(multiple ? [] : [automationId]))
 	);
 
 	let enrolled = 0;
@@ -328,8 +339,23 @@ export async function enroll(
 			.bind(opts.formSubmissionId, JSON.stringify(created))
 			.run();
 	}
+	// #805: what started it, in plain words (best-effort: the pass already exists).
+	let startedBy: string | null = null;
+	if (source && created.length) {
+		try {
+			startedBy = await startedByOf(db, source);
+			if (startedBy) {
+				await db
+					.prepare('UPDATE automation_enrollments SET started_by = ? WHERE id IN (SELECT value FROM json_each(?))')
+					.bind(startedBy, JSON.stringify(created))
+					.run();
+			}
+		} catch (e) {
+			console.error('started-by text failed:', e);
+		}
+	}
 	// #397: each new pass starts its timeline at the entry step.
-	await logEnrolled(db, created);
+	await logEnrolled(db, created, startedByText(startedBy));
 	return { enrolled, skipped: contactIds.length - enrolled, created, entryBlocked };
 }
 
@@ -351,7 +377,14 @@ export async function enrollContactsInAutomation(
 	db: D1Database,
 	automationId: number,
 	contactIds: number[],
-	opts: { ignoreEntryRules?: boolean; ignoreReentry?: boolean; allowUnsubscribed?: boolean } = {}
+	// #805: `source` = how the caller enrolls (by hand, bulk, the API, a form, …), stored on the pass.
+	opts: {
+		ignoreEntryRules?: boolean;
+		ignoreReentry?: boolean;
+		allowUnsubscribed?: boolean;
+		trigger?: { id: number; type: string } | null;
+		source?: StartSource;
+	} = {}
 ): Promise<EnrollResult> {
 	const ids = [...new Set(contactIds.filter((n) => Number.isInteger(n) && n > 0))];
 	if (ids.length === 0) return { ok: false, error: 'Select at least one contact.' };
@@ -381,7 +414,9 @@ export async function enrollContactsInAutomation(
 	const { enrolled, skipped, entryBlocked } = await enroll(db, automationId, ids, {
 		ignoreEntryRules: opts.ignoreEntryRules,
 		ignoreReentry: opts.ignoreReentry,
-		allowUnsubscribed: opts.allowUnsubscribed
+		allowUnsubscribed: opts.allowUnsubscribed,
+		trigger: opts.trigger,
+		source: opts.source
 	});
 	// Whatever enroll() skipped beyond those reasons is the contact conditions (entry rules).
 	const entryOnly = Math.max(0, skipped - skips.unsubscribed - skips.pending - skips.archived - skips.already);
@@ -497,10 +532,15 @@ export async function tick(
 	// jumps per enrollment per tick (the per-pass cap lives in automation_enrollments.jump_count).
 	const jumpGuard = opts.jumpGuard ?? new Map<number, number>();
 
+	// #805: `trigger_type` is the pass's own trigger. A pass with none (added by hand, or from
+	// before #805) counts as a "Subscription changes" pass when the automation has that trigger.
 	const due = await db
 		.prepare(
 			`SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count,
-			        e.enrolled_at, e.last_error, e.wait_started_at, a.exit_rules, a.trigger_type
+			        e.enrolled_at, e.last_error, e.wait_started_at, a.exit_rules,
+			        COALESCE(e.trigger_type, CASE WHEN e.trigger_id IS NULL AND EXISTS (
+			          SELECT 1 FROM automation_triggers t WHERE t.automation_id = a.id AND t.trigger_type = 'subscription_changed')
+			          THEN 'subscription_changed' END) AS trigger_type
 			 FROM automation_enrollments e
 			 JOIN automations a ON a.id = e.automation_id
 			 WHERE e.status = 'active'
@@ -1258,7 +1298,7 @@ async function runActionStep(
 	const guardCount = actionEnrollGuard.get(e.contact_id) ?? 0;
 	if (guardCount >= 5) return 'skipped: loop guard';
 
-	const { enrolled } = await enroll(db, target.id, [e.contact_id]);
+	const { enrolled } = await enroll(db, target.id, [e.contact_id], { source: { kind: 'automation', automationId: e.automation_id } });
 	if (enrolled === 1) {
 		actionEnrollGuard.set(e.contact_id, guardCount + 1);
 		return 'enrolled';
@@ -1755,15 +1795,10 @@ function chunkArr<T>(arr: T[], size: number): T[][] {
 	return out;
 }
 
-async function listAddedAutomations(db: D1Database, listId: number): Promise<{ id: number; status: string }[]> {
-	const rows = await db
-		.prepare(
-			`SELECT id, status FROM automations
-			 WHERE status IN ('active', 'paused') AND trigger_type = 'list_added' AND trigger_list_id = ?`
-		)
-		.bind(listId)
-		.all<{ id: number; status: string }>();
-	return rows.results;
+/** #805: every list_added trigger on `listId` (one automation may have several). */
+async function listAddedAutomations(db: D1Database, listId: number): Promise<{ id: number; status: string; trigger_id: number }[]> {
+	const rows = await liveTriggersOfType(db, 'list_added', 't.trigger_list_id = ?', [listId]);
+	return rows.map((t) => ({ id: t.automation_id, status: t.status, trigger_id: t.id }));
 }
 
 /** Enroll the given contact ids into any active list_added automation on `listId`. #397: a
@@ -1773,8 +1808,8 @@ export async function autoEnroll(db: D1Database, listId: number, contactIds: num
 	const autos = await listAddedAutomations(db, listId);
 	if (autos.length === 0) return;
 	for (const a of autos) {
-		if (a.status === 'paused') await recordPendingTriggers(db, a.id, contactIds, 'list_added');
-		else await enroll(db, a.id, contactIds);
+		if (a.status === 'paused') await recordPendingTriggers(db, a.id, contactIds, 'list_added', a.trigger_id);
+		else await enroll(db, a.id, contactIds, { trigger: { id: a.trigger_id, type: 'list_added' } });
 	}
 }
 
@@ -1795,8 +1830,8 @@ export async function autoEnrollByEmails(db: D1Database, listId: number, emails:
 		ids.push(...rows.results.map((r) => r.id));
 	}
 	for (const a of autos) {
-		if (a.status === 'paused') await recordPendingTriggers(db, a.id, ids, 'list_added');
-		else await enroll(db, a.id, ids);
+		if (a.status === 'paused') await recordPendingTriggers(db, a.id, ids, 'list_added', a.trigger_id);
+		else await enroll(db, a.id, ids, { trigger: { id: a.trigger_id, type: 'list_added' } });
 	}
 }
 

@@ -9,12 +9,12 @@
 
 import { getSettings } from '../../settings';
 import { validateSpec } from '../../automation-write';
-import { triggerSummary } from '$lib/automation-trigger';
+import { triggerSummary, triggersSummary, type TriggerRowFields } from '$lib/automation-trigger';
 import { isEngagementKind } from '$lib/engagement-trigger';
 import { triggerEmailNames } from '../../engagement-trigger-read';
 import { ruleText, tierActionTitle } from '$lib/automation-action-labels';
 import { DEFAULT_WAIT, waitText as flowWaitText, type WaitSpec } from '$lib/automation-flow';
-import { specHasLanes, walkSpec, type ActionSpec, type AutomationSpec, type BranchCondition, type SpecProblem, type StepSpec, type TriggerSpec } from '$lib/automation-spec';
+import { specHasLanes, specTriggers, walkSpec, type ActionSpec, type AutomationSpec, type BranchCondition, type SpecProblem, type StepSpec, type TriggerSpec } from '$lib/automation-spec';
 import type { ConditionRule } from '$lib/condition-rules';
 import { blocksArg, bodyOf } from './draft-body';
 import { ToolInputError } from './types';
@@ -132,7 +132,7 @@ export class AutomationInput {
 		return null;
 	}
 
-	async trigger(raw: unknown, legacy: Record<string, unknown> = {}): Promise<TriggerSpec> {
+	async trigger(raw: unknown, legacy: Record<string, unknown> = {}, base = 'trigger'): Promise<TriggerSpec> {
 		const t: Record<string, unknown> = isObj(raw)
 			? { ...raw }
 			: legacy.trigger_type !== undefined
@@ -142,11 +142,11 @@ export class AutomationInput {
 		delete out.list;
 		delete out.stage;
 		delete out.site;
-		if (t.type === 'list_added') out.list_id = await this.ref('trigger.list', GROUPS, t.list_id ?? t.list);
-		if (t.type === 'pipeline_stage_entered') out.stage_id = await this.ref('trigger.stage', STAGES, t.stage_id ?? t.stage);
+		if (t.type === 'list_added') out.list_id = await this.ref(`${base}.list`, GROUPS, t.list_id ?? t.list);
+		if (t.type === 'pipeline_stage_entered') out.stage_id = await this.ref(`${base}.stage`, STAGES, t.stage_id ?? t.stage);
 		// #412: opens / clicks — the optional list by id or name; emails stay ids (campaign_id / step_id / step_ref).
 		if ((t.type === 'email_opened' || t.type === 'email_clicked') && (t.list_id ?? t.list) !== undefined && (t.list_id ?? t.list) !== null) {
-			out.list_id = await this.ref('trigger.list', GROUPS, t.list_id ?? t.list);
+			out.list_id = await this.ref(`${base}.list`, GROUPS, t.list_id ?? t.list);
 		}
 		// #444: the optional topic of a "Subscription changes" trigger, by id or name.
 		if (t.type === 'subscription_changed') {
@@ -271,14 +271,21 @@ export class AutomationInput {
 		return out;
 	}
 
-	/** A whole flow: `{ name, trigger, reentry, labels, steps }` (plus the older
-	 *  `trigger_type` / `trigger_list_id` of create_automation_draft). */
+	/** A whole flow: `{ name, triggers | trigger, reentry, labels, steps }` (plus the older
+	 *  `trigger_type` / `trigger_list_id` of create_automation_draft). #805: `triggers` (a list
+	 *  of start triggers) wins; a single `trigger` is read as a list of one. */
 	async spec(input: Record<string, unknown>): Promise<AutomationSpec> {
 		const spec: AutomationSpec = {
 			name: typeof input.name === 'string' ? input.name.trim() : '',
-			trigger: await this.trigger(input.trigger, input),
 			steps: Array.isArray(input.steps) ? await this.steps(input.steps, 'steps') : (input.steps as StepSpec[])
 		};
+		// #805: both kept when both are given, so validateSpec applies the same rule as the API
+		// (they must agree; `triggers` is used).
+		if (Array.isArray(input.triggers)) {
+			spec.triggers = [];
+			for (const [i, raw] of input.triggers.entries()) spec.triggers.push(await this.trigger(raw, {}, `triggers[${i}]`));
+			if (input.trigger !== undefined) spec.trigger = await this.trigger(input.trigger, {});
+		} else spec.trigger = await this.trigger(input.trigger, input);
 		if (input.reentry !== undefined) spec.reentry = input.reentry as AutomationSpec['reentry'];
 		if (input.labels !== undefined) spec.labels = input.labels as string[];
 		if (input.entry_rules !== undefined) spec.entry_rules = input.entry_rules as AutomationSpec['entry_rules']; // #412
@@ -360,6 +367,21 @@ async function namesFor(db: D1Database, ids: { lists: number[]; stages: number[]
 	};
 }
 
+/** #805: a flow with no start trigger reads as manual on the plan card. */
+const MANUAL_ROW: TriggerRowFields = {
+	trigger_type: 'manual',
+	trigger_list_id: null,
+	trigger_metric: null,
+	trigger_direction: null,
+	trigger_threshold: null,
+	trigger_site_id: null,
+	trigger_path_op: null,
+	trigger_path: null,
+	trigger_cooldown_hours: null,
+	trigger_stage_id: null,
+	trigger_config: null
+};
+
 function stepTitle(s: StepSpec): string {
 	if (s.type === 'email') return `Email “${s.subject ?? ''}”`;
 	if (s.type === 'tag') return `${s.tag_action === 'remove' ? 'Remove' : 'Add'} tag “${s.tag_name ?? ''}”`;
@@ -376,10 +398,12 @@ function stepTitle(s: StepSpec): string {
 export async function outlineLines(db: D1Database, spec: AutomationSpec): Promise<string[]> {
 	const all = walkSpec(spec.steps);
 	const ids = { lists: [] as number[], stages: [] as number[], sites: [] as number[], automations: [] as number[] };
-	const t = spec.trigger;
-	if (t.list_id) ids.lists.push(Number(t.list_id));
-	if (t.stage_id) ids.stages.push(Number(t.stage_id));
-	if (t.site_id) ids.sites.push(Number(t.site_id));
+	const triggers = specTriggers(spec).map((x) => x.trigger); // #805
+	for (const t of triggers) {
+		if (t.list_id) ids.lists.push(Number(t.list_id));
+		if (t.stage_id) ids.stages.push(Number(t.stage_id));
+		if (t.site_id) ids.sites.push(Number(t.site_id));
+	}
 	for (const { step } of all) {
 		const c = step.condition;
 		if (c?.list_id) ids.lists.push(Number(c.list_id));
@@ -484,33 +508,34 @@ export async function outlineLines(db: D1Database, spec: AutomationSpec): Promis
 
 	const lines: string[] = [];
 	const lists = [...names.lists.values()].map((l) => ({ id: l.id, name: l.name, kind: l.kind ?? 'list' }));
+	const rows = triggers.map((t) => ({
+		trigger_type: t.type,
+		trigger_list_id: t.list_id ?? null,
+		trigger_metric: t.metric ?? null,
+		trigger_direction: t.direction ?? null,
+		trigger_threshold: t.threshold ?? null,
+		trigger_site_id: t.site_id ?? null,
+		trigger_path_op: t.path_op ?? null,
+		trigger_path: t.path ?? null,
+		trigger_cooldown_hours: t.cooldown_hours ?? null,
+		trigger_stage_id: t.stage_id ?? null,
+		// #412: the engagement kinds' fields, as stored.
+		trigger_config:
+			isEngagementKind(t.type) || t.type === 'site_activity' || t.type === 'subscription_changed' || t.type === 'score_changed' || t.type === 'form_submitted'
+				? JSON.stringify(t)
+				: null
+	}));
+	const ctx = {
+		lists,
+		sites: [...names.sites].map(([id, name]) => ({ id, name })),
+		stages: [...names.stages].map(([id, name]) => ({ id, name })),
+		emails: await triggerEmailNames(db, rows)
+	};
+	// #805: one line for one trigger (as before); several are joined with "or".
 	lines.push(
-		`Trigger: ${triggerSummary(
-			{
-				trigger_type: t.type,
-				trigger_list_id: t.list_id ?? null,
-				trigger_metric: t.metric ?? null,
-				trigger_direction: t.direction ?? null,
-				trigger_threshold: t.threshold ?? null,
-				trigger_site_id: t.site_id ?? null,
-				trigger_path_op: t.path_op ?? null,
-				trigger_path: t.path ?? null,
-				trigger_cooldown_hours: t.cooldown_hours ?? null,
-				trigger_stage_id: t.stage_id ?? null,
-				// #412: the engagement kinds' fields, as stored.
-				trigger_config:
-					isEngagementKind(t.type) || t.type === 'site_activity' || t.type === 'subscription_changed' || t.type === 'score_changed' || t.type === 'form_submitted'
-						? JSON.stringify(t)
-						: null,
-				reentry: spec.reentry ?? 'once'
-			},
-			{
-				lists,
-				sites: [...names.sites].map(([id, name]) => ({ id, name })),
-				stages: [...names.stages].map(([id, name]) => ({ id, name })),
-				emails: await triggerEmailNames(db, [{ trigger_type: t.type, trigger_config: isEngagementKind(t.type) ? JSON.stringify(t) : null }])
-			}
-		)}`
+		rows.length > 1
+			? `Starts when: ${triggersSummary(rows, spec.reentry ?? 'once', ctx, rows.length)}`
+			: `Trigger: ${triggerSummary({ ...(rows[0] ?? MANUAL_ROW), reentry: spec.reentry ?? 'once' }, ctx)}`
 	);
 	const pad = (level: number) => '  '.repeat(level);
 	const lane = (steps: StepSpec[] | undefined, level: number) => {
