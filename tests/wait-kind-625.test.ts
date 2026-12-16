@@ -107,7 +107,7 @@ describe('delay wait: config + text', () => {
 		expect(normalizeWait({ mode: 'delay', seconds: 300, weekdays_only: false })).toEqual({ ok: true, wait: { mode: 'delay', seconds: 300 } });
 		expect(stepHasLanes({ type: 'wait', wait_config: JSON.stringify({ mode: 'delay', seconds: 300 }) })).toBe(false);
 		expect(DEFAULT_WAIT).toEqual({ mode: 'delay', seconds: 86400 });
-		expect(WAIT_KIND_CHOICES.map((k) => k.mode)).toEqual(['delay', 'date', 'event', 'window', 'field_date', 'rules']); // #627 field_date, #626 rules
+		expect(WAIT_KIND_CHOICES.map((k) => k.mode)).toEqual(['delay', 'date', 'event', 'window', 'field_date', 'rules', 'activity']); // #627 field_date, #626 rules, #809 activity
 	});
 
 	it('units and plain-words summaries', () => {

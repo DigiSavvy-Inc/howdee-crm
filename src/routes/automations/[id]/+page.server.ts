@@ -15,6 +15,7 @@ import { dismissFailingTriggers, failingTriggers } from '$lib/server/contact-tri
 import { allLabelsWithCounts, listLabels } from '$lib/server/automation-labels';
 import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt } from '$lib/server/automation-bulk';
 import { tagLoopFor, tagLoopWarning } from '$lib/server/automation-tag-loops';
+import { GOTO_MAX_JUMPS_PER_PASS, gotoLoopWarnings } from '$lib/automation-action-labels';
 import { listStages } from '$lib/server/pipeline';
 import {
 	INSPECTOR_PAGE_SIZE,
@@ -146,6 +147,15 @@ function automationListRefs(
 		if (w?.mode === 'rules' && w.rules) out.push(...ruleListIds(JSON.stringify(w.rules)));
 	}
 	return out.filter((n): n is number => typeof n === 'number');
+}
+
+/** #809: the activation confirm's go-to warnings (a go-to pointing back with no wait in between). */
+async function gotoLoopWarningsFor(db: D1Database, id: number): Promise<string[]> {
+	const rows = await db
+		.prepare('SELECT id, position, type, parent_step_id, branch_label, action_kind, target_step_id, delay_before_seconds FROM automation_steps WHERE automation_id = ?')
+		.bind(id)
+		.all<{ id: number; position: number; type: string; parent_step_id: number | null; branch_label: string | null; action_kind: string | null; target_step_id: number | null; delay_before_seconds: number | null }>();
+	return gotoLoopWarnings(rows.results, GOTO_MAX_JUMPS_PER_PASS);
 }
 
 async function getAutomation(db: D1Database, id: number): Promise<Automation> {
@@ -461,13 +471,16 @@ export const actions: Actions = {
 			// #807: a loop of automations starting each other through tag changes is a warning
 			// in the confirm, never a block.
 			const loop = await tagLoopFor(db, id);
-			if (overdue > 0 || segments.length > 0 || loop) {
-				// `segments` / `loop` are only present when there's something to say, so the plain
-				// overdue confirm keeps its #395 shape.
+			// #809: a go-to pointing back with no wait in between (a warning, never a block).
+			const gotoWarnings = await gotoLoopWarningsFor(db, id);
+			if (overdue > 0 || segments.length > 0 || loop || gotoWarnings.length) {
+				// `segments` / `loop` / `gotoWarnings` are only present when there's something to say,
+				// so the plain overdue confirm keeps its #395 shape.
 				const activateConfirm = {
 					overdue,
 					...(segments.length ? { segments } : {}),
-					...(loop ? { loopWarning: tagLoopWarning(loop) } : {})
+					...(loop ? { loopWarning: tagLoopWarning(loop) } : {}),
+					...(gotoWarnings.length ? { gotoWarnings } : {})
 				};
 				// checksOk rides along so the confirm post keeps "Activate anyway" past the checks.
 				return checksOk ? { activateConfirm, checksOk } : { activateConfirm };
@@ -821,7 +834,9 @@ export const actions: Actions = {
 			.first<{ id: number; type: string }>();
 		if (!step) return fail(404, { error: 'Step not found.' });
 
-		const r = await updateStep(db, id, { step_id: stepId, fields: stepFieldsFromForm(step.type, data) }, actorOf(event));
+		// #809: a wait's new length for the contacts already waiting there (the save dialog's choice).
+		const waiting = String(data.get('waiting') ?? '') === 'apply' ? 'apply' : 'keep';
+		const r = await updateStep(db, id, { step_id: stepId, fields: stepFieldsFromForm(step.type, data), waiting }, actorOf(event));
 		if (!r.ok) return r.status === 404 ? fail(404, { error: r.error }) : fail(r.status ?? 400, { error: r.error, stepId });
 		return { ok: true, savedStep: stepId };
 	},
@@ -1259,12 +1274,23 @@ function waitFromForm(data: FormData): WaitSpec {
 		} catch {
 			rules = null;
 		}
+		// #809: the drawer always posts the switch ("1" = on / "0" = off); a form without it leaves it
+		// to the write layer (kept on an edit, on for a new rules wait).
 		const wait: WaitSpec = { mode, rules: rules as WaitSpec['rules'] };
+		if (data.has('wait_since_start')) wait.since_start = String(data.get('wait_since_start')) === '1';
 		if (data.get('wait_limit')) {
 			// A ticked limit of 0 is refused by the write layer (0 alone would read as "no limit").
 			wait.timeout_seconds = toSeconds(Number(data.get('wait_timeout_value')), String(data.get('wait_timeout_unit') ?? 'days')) || 1;
 		}
 		return wait;
+	}
+	// #809: until they do any of the ticked things, or the time limit passes.
+	if (mode === 'activity') {
+		return {
+			mode,
+			activities: data.getAll('wait_activity').map((v) => String(v)) as WaitSpec['activities'],
+			timeout_seconds: toSeconds(Number(data.get('wait_timeout_value')), String(data.get('wait_timeout_unit') ?? 'days'))
+		};
 	}
 	if (mode === 'date') {
 		return String(data.get('wait_date_kind') ?? 'at') === 'at'

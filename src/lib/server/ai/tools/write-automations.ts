@@ -303,7 +303,9 @@ const SPEC_DOC = [
 	'end: stops the flow for the contact.',
 	'wait: wait = { mode: "delay", seconds (60–31536000), weekdays_only? } (the usual choice: a set period of time) | { mode: "event", event: opened|clicked (the previous email — needs an email step before it)|replied|visited, path? (visited), timeout_seconds (3600–7776000) } + yes: Step[] (did it) + no: Step[] (timed out) |',
 	'{ mode: "date", at: "YYYY-MM-DDTHH:MM" } or { mode: "date", day: weekday|mon…sun, time: "HH:MM" } | { mode: "window", start, end ("HH:MM"), days: weekdays|every } | { mode: "field_date", field (key of a defined custom field of type date), relation: on|before|after, offset + unit (hours|days|weeks; before / after only), time ("HH:MM", default 09:00), if_passed: continue|exit } |',
-	'{ mode: "rules", rules: { match: all|any, rules: [{ field, op, value?, value2? }] } (the Condition rule shape, no email-step rules), timeout_seconds? (3600–7776000; omit = no time limit, waits until they match) } + yes: Step[] (matched) + no: Step[] (timed out).'
+	'{ mode: "rules", rules: { match: all|any, rules: [{ field, op, value?, value2? }] } (the Condition rule shape, no email-step rules), timeout_seconds? (3600–7776000; omit = no time limit, waits until they match), since_start? (true = "did X" rules, like opened, clicked, replied, submitted a form or visited, only count activity after the wait starts; "did not" rules are never limited; omit = true for a new wait, the stored value when editing one) } + yes: Step[] (matched) + no: Step[] (timed out) |',
+	'{ mode: "activity", activities: [opened|clicked|visited|form|replied] (any of them, only after the wait starts, real people only), timeout_seconds (3600–7776000) } + yes: Step[] (Did something) + no: Step[] (Did nothing).',
+	'Editing a wait’s length or kind here always keeps contacts already waiting on their original wait.'
 ].join(' ');
 
 const SPEC_SCHEMA = {

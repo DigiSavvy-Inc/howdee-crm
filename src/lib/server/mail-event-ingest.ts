@@ -16,6 +16,7 @@ import { compactEventDetail } from './event-detail';
 import { subscriptionChanged } from './subscription-trigger';
 import { webhookDedupeKey } from './webhook-dedupe';
 import { getClickSettleMinutes } from './click-settle';
+import { wakeActivityWaits, wakeActivityWaitsForClick } from './activity-wait';
 import { sqliteUtc } from './businessdays';
 
 export type EventRecipient = { id: number; campaign_id: number; contact_id: number | null; email: string };
@@ -180,6 +181,18 @@ export async function processEvent(
 				.prepare('INSERT OR IGNORE INTO pending_click_events (event_id, due_at, queued_at) VALUES (?, ?, ?)')
 				.bind(ctx.eventId, sqliteUtc(new Date(now.getTime() + settle * 60_000)), sqliteUtc(now))
 				.run();
+		}
+	}
+
+	// #809: wake this contact's passes waiting "until they do anything" for an open / click. The
+	// engine still judges it (an auto-open parks the pass again); a click is due once it settled.
+	if ((type === 'open' || (type === 'click' && isRealClick)) && recipient?.contact_id) {
+		step.name = 'activity wait wake';
+		try {
+			if (type === 'open') await wakeActivityWaits(db, recipient.contact_id, 'opened', ctx.now ?? new Date());
+			else await wakeActivityWaitsForClick(db, recipient.contact_id, ctx.now ?? new Date());
+		} catch (e) {
+			console.error('activity wait wake failed:', e);
 		}
 	}
 

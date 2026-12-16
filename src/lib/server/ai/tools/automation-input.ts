@@ -14,7 +14,7 @@ import { isEngagementKind } from '$lib/engagement-trigger';
 import { STANDARD_WATCH_FIELDS } from '$lib/contact-triggers';
 import { triggerEmailNames } from '../../engagement-trigger-read';
 import { ruleText, tierActionTitle } from '$lib/automation-action-labels';
-import { DEFAULT_WAIT, waitText as flowWaitText, type WaitSpec } from '$lib/automation-flow';
+import { DEFAULT_WAIT, waitLaneLabels, waitText as flowWaitText, type WaitSpec } from '$lib/automation-flow';
 import { specHasLanes, specTriggers, walkSpec, type ActionSpec, type AutomationSpec, type BranchCondition, type SpecProblem, type StepSpec, type TriggerSpec } from '$lib/automation-spec';
 import type { ConditionRule } from '$lib/condition-rules';
 import { fieldsTagChanges, tagChangesText, tagListProblem } from '$lib/automation-tags';
@@ -265,7 +265,7 @@ export class AutomationInput {
 		}
 		if (raw.yes !== undefined || raw.no !== undefined) {
 			if (!lanes) this.problem(path, 'Add the branch first, then add steps to its lanes with parent_step_id + branch_label.');
-			else if (!specHasLanes(out)) this.problem(path, 'Only a branch step or an event / rules wait has yes / no lanes.');
+			else if (!specHasLanes(out)) this.problem(path, 'Only a branch step, or a wait for an event, for conditions or for any activity, has yes / no lanes.');
 			else {
 				for (const lane of ['yes', 'no'] as const) {
 					const steps = raw[lane];
@@ -602,7 +602,7 @@ export async function outlineLines(db: D1Database, spec: AutomationSpec): Promis
 			lines.push(`${pad(level)}${number.get(s)}. ${wait}${what}`);
 			if (specHasLanes(s)) {
 				for (const l of ['yes', 'no'] as const) {
-					lines.push(`${pad(level + 1)}${s.type === 'wait' ? (l === 'yes' ? 'DID IT' : 'TIMED OUT') : l.toUpperCase()}:`);
+					lines.push(`${pad(level + 1)}${s.type === 'wait' ? waitLaneLabels(s.wait?.mode)[l].toUpperCase() : l.toUpperCase()}:`);
 					if (!s[l]?.length) lines.push(`${pad(level + 2)}(continues below)`);
 					lane(s[l], level + 2);
 				}

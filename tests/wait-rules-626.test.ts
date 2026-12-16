@@ -214,7 +214,8 @@ describe('rules wait: save, activation, spec', () => {
 		expect(gone).toMatchObject({ ok: false, error: expect.stringContaining('no longer exists') });
 		expect((await updateStep(db, aid, { step_id: wid, fields: { wait: { mode: 'rules', rules: CUSTOMER, timeout_seconds: 86400 } } }, actor)).ok).toBe(true);
 		const row = await one<{ wait_config: string; ready: number }>('SELECT wait_config, ready FROM automation_steps WHERE id = ?', wid);
-		expect(parseWait(row.wait_config)).toEqual({ mode: 'rules', rules: CUSTOMER, timeout_seconds: 86400 });
+		// #809: a new rules wait gets "Only count what happens after the wait starts" on.
+		expect(parseWait(row.wait_config)).toEqual({ mode: 'rules', rules: CUSTOMER, timeout_seconds: 86400, since_start: true });
 		expect(row.ready).toBe(1);
 
 		// A step in its lane: switching to an event wait is fine, to a delay isn't.
@@ -225,7 +226,8 @@ describe('rules wait: save, activation, spec', () => {
 		await db.prepare(`INSERT OR IGNORE INTO custom_fields (key, label, type, options, position) VALUES ('renewal', 'Renewal', 'date', '[]', 0)`).run();
 		expect(await updateStep(db, aid, { step_id: wid, fields: { wait: { mode: 'field_date', field: 'renewal', relation: 'on' } } }, actor)).toMatchObject({
 			ok: false,
-			error: expect.stringContaining('“Did it” and “Timed out” paths')
+			// #809: the refusal names the three kinds with paths.
+			error: expect.stringContaining('This wait has steps in its two paths, and only three kinds of wait have paths')
 		});
 	});
 
@@ -293,9 +295,10 @@ describe('rules wait: save, activation, spec', () => {
 		const base = { step_id: String(wid), wait_mode: 'rules', wait_rules: JSON.stringify(CUSTOMER), wait_timeout_value: '2', wait_timeout_unit: 'days', delay_value: '0', delay_unit: 'hours' };
 		await post(base);
 		let row = await one<{ wait_config: string }>('SELECT wait_config FROM automation_steps WHERE id = ?', wid);
-		expect(JSON.parse(row.wait_config)).toEqual({ mode: 'rules', rules: CUSTOMER });
+		// #809: the step was a delay wait, so the new rules wait gets the switch on.
+		expect(JSON.parse(row.wait_config)).toEqual({ mode: 'rules', rules: CUSTOMER, since_start: true });
 		await post({ ...base, wait_limit: '1' });
 		row = await one<{ wait_config: string }>('SELECT wait_config FROM automation_steps WHERE id = ?', wid);
-		expect(JSON.parse(row.wait_config)).toEqual({ mode: 'rules', rules: CUSTOMER, timeout_seconds: 2 * 86400 });
+		expect(JSON.parse(row.wait_config)).toEqual({ mode: 'rules', rules: CUSTOMER, timeout_seconds: 2 * 86400, since_start: true });
 	});
 });

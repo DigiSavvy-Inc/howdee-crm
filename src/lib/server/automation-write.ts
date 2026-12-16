@@ -38,9 +38,13 @@ import {
 	parseWait,
 	previousEmailStep,
 	stepHasLanes,
+	WAIT_RELEASE_PER_TICK,
+	waitLengthSeconds,
 	waitModeHasLanes,
 	waitNeedsEmail,
-	type FlowStepRef
+	type FlowStepRef,
+	type WaitingChoice,
+	type WaitSpec
 } from '$lib/automation-flow';
 import {
 	ACTION_KINDS,
@@ -120,7 +124,7 @@ export type WriteFailure = {
 	ok: false;
 	error: string;
 	/** 404 = the automation / step doesn't exist; 409 = draftOnly and it isn't draft or paused. */
-	status?: 400 | 404 | 409;
+	status?: 400 | 404 | 409 | 500;
 	/** draftOnly: paused with active enrollments — nothing written; repeat with `approved`. */
 	needsApproval?: true;
 	activeEnrollments?: number;
@@ -130,7 +134,7 @@ export type WriteFailure = {
 
 export type WriteResult<T = null> = { ok: true; data: T } | WriteFailure;
 
-const fail = (error: string, status?: 400 | 404 | 409): WriteFailure => (status ? { ok: false, error, status } : { ok: false, error });
+const fail = (error: string, status?: 400 | 404 | 409 | 500): WriteFailure => (status ? { ok: false, error, status } : { ok: false, error });
 
 type AutomationRow = { id: number; name: string; status: string };
 
@@ -994,7 +998,7 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 			const child = await db.prepare('SELECT 1 FROM automation_steps WHERE parent_step_id = ? LIMIT 1').bind(ctx.stepId).first();
 			if (child) {
 				return fail(
-					'Only “Until they do something” and “Until specific conditions are met” have “Did it” and “Timed out” paths, and this wait has steps in them. Empty both paths before changing the kind of wait.'
+					'This wait has steps in its two paths, and only three kinds of wait have paths: “Until they do one chosen thing”, “Until specific conditions are met” and “Until they do any of several things”. Pick one of those, or empty both paths first.'
 				);
 			}
 		}
@@ -1003,6 +1007,14 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 		if (w.wait.mode === 'rules') {
 			const problem = await conditionRulesProblem(db, ctx.automationId, w.wait.rules ?? null);
 			if (problem) return fail(`Wait conditions: ${problem}`);
+			// #809: "Only count what happens after the wait starts". Left out = the stored rules
+			// wait's value on an edit (off for waits made before the switch), on for a new one.
+			if (w.wait.since_start === undefined) {
+				const stored = ctx.stepId && !spec
+					? parseWait((await db.prepare('SELECT wait_config FROM automation_steps WHERE id = ?').bind(ctx.stepId).first<{ wait_config: string | null }>())?.wait_config ?? null)
+					: null;
+				w.wait.since_start = stored?.mode === 'rules' ? stored.since_start === true : true;
+			}
 		}
 		// #625: opens / clicks "the previous email" needs an email step before this one. A spec's
 		// tree is checked as a whole in specStructureProblems (no ids yet).
@@ -1259,13 +1271,17 @@ const WRITABLE = new Set([
 	'wait_config'
 ]);
 
-async function writeCols(db: D1Database, automationId: number, stepId: number, cols: Cols): Promise<void> {
+function colsStatement(db: D1Database, automationId: number, stepId: number, cols: Cols): D1PreparedStatement | null {
 	const keys = Object.keys(cols).filter((k) => WRITABLE.has(k));
-	if (!keys.length) return;
-	await db
+	if (!keys.length) return null;
+	return db
 		.prepare(`UPDATE automation_steps SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ? AND automation_id = ?`)
-		.bind(...keys.map((k) => cols[k]), stepId, automationId)
-		.run();
+		.bind(...keys.map((k) => cols[k]), stepId, automationId);
+}
+
+async function writeCols(db: D1Database, automationId: number, stepId: number, cols: Cols): Promise<void> {
+	const stmt = colsStatement(db, automationId, stepId, cols);
+	if (stmt) await stmt.run();
 }
 
 // ── Step edits ───────────────────────────────────────────────────────────────────────────
@@ -1475,7 +1491,11 @@ async function syncStepCampaign(db: D1Database, stepId: number, cols: Cols): Pro
 export async function updateStep(
 	db: D1Database,
 	automationId: number,
-	input: { step_id: number; fields: StepFields },
+	// #809: `waiting` = what a new wait length or kind means for the contacts already waiting at
+	// this wait step: `keep` (default — their original wait) or `apply` (the new length from when
+	// each one started waiting). `now` = the clock for the release, `releasePerTick` = how many are
+	// released per heartbeat minute (tests; default WAIT_RELEASE_PER_TICK).
+	input: { step_id: number; fields: StepFields; waiting?: WaitingChoice; now?: Date; releasePerTick?: number },
 	actor: Actor,
 	opts: WriteOpts = {}
 ): Promise<WriteResult> {
@@ -1483,12 +1503,132 @@ export async function updateStep(
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
 	const step = await db
-		.prepare('SELECT id, type FROM automation_steps WHERE id = ? AND automation_id = ?')
+		.prepare('SELECT id, type, wait_config FROM automation_steps WHERE id = ? AND automation_id = ?')
 		.bind(input.step_id, automationId)
-		.first<{ id: number; type: string }>();
+		.first<{ id: number; type: string; wait_config: string | null }>();
 	if (!step) return fail('Step not found.', 404);
 	if (step.type === 'end') return fail('End steps have nothing to edit.');
-	return configure(db, automationId, step.id, step.type, input.fields ?? {});
+	if (step.type !== 'wait') return await configure(db, automationId, step.id, step.type, input.fields ?? {});
+	// #809: a wait's new configuration and what it means for the contacts already waiting there
+	// are written in one batch (one transaction): if the second part fails, nothing is saved.
+	const c = await stepColumns(db, 'wait', input.fields ?? {}, { automationId, stepId: step.id });
+	if (!c.ok) return c;
+	const write = colsStatement(db, automationId, step.id, c.cols);
+	const after = typeof c.cols.wait_config === 'string' ? parseWait(c.cols.wait_config) : null;
+	const waiting = waitChangeStatements(db, automationId, step.id, parseWait(step.wait_config), after, input.waiting ?? 'keep', input.now ?? new Date(), input.releasePerTick);
+	const stmts = [...(write ? [write] : []), ...waiting];
+	if (stmts.length) {
+		try {
+			await db.batch(stmts);
+		} catch (e) {
+			console.error('wait save failed:', e);
+			return fail(WAIT_SAVE_FAILED, 500);
+		}
+	}
+	await markReady(db, automationId, step.id);
+	return { ok: true, data: null };
+}
+
+/** #809: the wait and its waiting contacts are saved together; this is said when that fails. */
+export const WAIT_SAVE_FAILED =
+	'Couldn’t update the contacts waiting at this step, so the wait was not saved. Nothing changed. Try again in a minute.';
+
+/**
+ * #809: how many contacts are waiting at this step: every active pass whose current step it is,
+ * the same count as the canvas pill, the popover, Performance and the delete dialog
+ * (`automationStepStats`). It includes passes still parked by an earlier kind of wait after a
+ * "keep" (no wait start yet).
+ */
+export async function waitingAtStep(db: D1Database, automationId: number, stepId: number): Promise<number> {
+	const row = await db
+		.prepare(`SELECT COUNT(*) AS n FROM automation_enrollments WHERE automation_id = ? AND current_step_id = ? AND status = 'active'`)
+		.bind(automationId, stepId)
+		.first<{ n: number }>();
+	return row?.n ?? 0;
+}
+
+/**
+ * #809: the statements that settle what a saved wait means for the contacts waiting at it (run in
+ * the same batch as the step's own write). "Waiting" = every active pass at the step (as counted
+ * by `waitingAtStep`); "started" = those that have started this wait (a wait start stamp). A pass
+ * without one is either just arriving (due now) or still parked by an earlier kind of wait after a
+ * "keep"; it starts the wait fresh when it next runs.
+ * - Same kind, same length (or a kind without a length): nothing.
+ * - Same kind, `keep`: each started pass keeps the length it started with (passes from before
+ *   #809 get the old length stamped now). No wake time changes.
+ * - Same kind, `apply`: each started pass gets the new length from when it started waiting. Ends
+ *   still ahead move their wake up when sooner; ends already passed are released through the
+ *   spread, oldest first, and so are passes parked without a start (they start the wait then).
+ * - Another kind: `keep` changes no wake time — each pass stays parked until its current wait
+ *   wakes it, then meets the new kind as a contact arriving at the step at that moment (its wait
+ *   start and stamped length are cleared now; that moves nobody). `apply` re-wakes everyone
+ *   through the spread, and the new kind starts fresh for each of them then.
+ * The spread releases at most `perTick` (WAIT_RELEASE_PER_TICK) per heartbeat minute. It numbers
+ * the rows once and joins (linear, not a lookup per row). Passes being worked on right now
+ * (`claimed_until` set) keep their wake; their stamp is updated.
+ */
+function waitChangeStatements(
+	db: D1Database,
+	automationId: number,
+	stepId: number,
+	before: WaitSpec | null,
+	after: WaitSpec | null,
+	choice: WaitingChoice,
+	now: Date,
+	perTick: number = WAIT_RELEASE_PER_TICK
+): D1PreparedStatement[] {
+	if (!before || !after) return [];
+	const here = `automation_id = ? AND current_step_id = ? AND status = 'active'`;
+	const started = `${here} AND wait_started_at IS NOT NULL`;
+	const oldLen = waitLengthSeconds(before);
+	const newLen = waitLengthSeconds(after);
+	const nowText = sqliteUtc(now);
+	const per = Math.max(1, Math.floor(Number(perTick) || WAIT_RELEASE_PER_TICK));
+	// Released `per` per minute from now, in `order`; `extra` narrows who (SQL over the table).
+	const spread = (order: string, extra: string, extraBinds: unknown[]) =>
+		db
+			.prepare(
+				`UPDATE automation_enrollments
+				 SET next_run_at = datetime(?, '+' || (((d.rn - 1) / ${per}) * 60) || ' seconds')
+				 FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY ${order}) AS rn FROM automation_enrollments
+				       WHERE ${here} AND claimed_until IS NULL${extra}) AS d
+				 WHERE automation_enrollments.id = d.id AND automation_enrollments.status = 'active'
+				   AND automation_enrollments.claimed_until IS NULL AND automation_enrollments.current_step_id = ?`
+			)
+			.bind(nowText, automationId, stepId, ...extraBinds, stepId);
+
+	if (before.mode !== after.mode) {
+		// Their wait start and stamped length are cleared, so the new kind measures from the moment
+		// it first runs for them, never looking back over the old wait. Keep writes nothing else:
+		// each pass stays parked until its own wake time. Apply first re-wakes everyone through the
+		// spread.
+		const clear = db.prepare(`UPDATE automation_enrollments SET wait_started_at = NULL, wait_length_seconds = NULL WHERE ${started}`).bind(automationId, stepId);
+		return choice === 'apply' ? [spread('next_run_at, id', '', []), clear] : [clear];
+	}
+
+	if (oldLen === null || newLen === null || oldLen === newLen) return [];
+	if (choice !== 'apply') {
+		return [db.prepare(`UPDATE automation_enrollments SET wait_length_seconds = ? WHERE ${started} AND wait_length_seconds IS NULL`).bind(oldLen, automationId, stepId)];
+	}
+	const plus = `+${newLen} seconds`;
+	const stmts = [db.prepare(`UPDATE automation_enrollments SET wait_length_seconds = ? WHERE ${started}`).bind(newLen, automationId, stepId)];
+	// Parked without a start (an earlier kind's wake): moved now, to start this wait fresh.
+	const parked = 'wait_started_at IS NULL AND next_run_at > ?';
+	if (newLen > 0) {
+		// A conditions wait with no time limit (0) has no end: nothing to bring forward or release.
+		stmts.push(
+			db
+				.prepare(
+					`UPDATE automation_enrollments SET next_run_at = datetime(wait_started_at, ?)
+					 WHERE ${started} AND claimed_until IS NULL AND datetime(wait_started_at, ?) > ? AND next_run_at > datetime(wait_started_at, ?)`
+				)
+				.bind(plus, automationId, stepId, plus, nowText, plus),
+			spread('wait_started_at IS NULL, wait_started_at, id', ` AND ((${parked}) OR (wait_started_at IS NOT NULL AND datetime(wait_started_at, ?) <= ?))`, [nowText, plus, nowText])
+		);
+	} else {
+		stmts.push(spread('next_run_at, id', ` AND ${parked}`, [nowText]));
+	}
+	return stmts;
 }
 
 /** #398: the A/B test's variant B on an email step. */
@@ -2561,6 +2701,8 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 		} else if (s.type === 'wait') {
 			// #397: an unreadable config reads as the bare default (re-import then validates it).
 			out.wait = parseWait(s.wait_config) ?? { ...DEFAULT_WAIT };
+			// #809: always said for a rules wait, so a re-import (left out = on) keeps an older wait off.
+			if (out.wait.mode === 'rules') out.wait.since_start = out.wait.since_start === true;
 			if (waitModeHasLanes(out.wait.mode)) {
 				out.yes = lane(s.id, 'yes').map(toSpec);
 				out.no = lane(s.id, 'no').map(toSpec);

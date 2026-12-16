@@ -21,22 +21,25 @@ export function tierClause(tier: TierName, idExpr: string, negate = false): Clau
 }
 
 /** Opened any email in the last `days` days (`negate`: not in that window). */
-export function openedWithinClause(days: number, idExpr: string, negate = false): Clause {
+export function openedWithinClause(days: number, idExpr: string, negate = false, since?: string): Clause {
+	// #809: `since` = a rules wait's "Only count what happens after the wait starts".
 	const inner = `SELECT 1 FROM events eo WHERE eo.contact_id = ${idExpr} AND eo.type = 'open'
-		AND eo.recorded_at >= datetime('now', ?)`;
-	return { clause: negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`, binds: [`-${days} days`] };
+		AND eo.recorded_at >= datetime('now', ?)${since ? ' AND eo.recorded_at > ?' : ''}`;
+	return { clause: negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`, binds: since ? [`-${days} days`, since] : [`-${days} days`] };
 }
 
 /**
  * Never opened: was sent at least one email (an accepted recipient row) and has no open
  * event at all. `negate` = has opened at least once. A contact never mailed matches neither.
  */
-export function neverOpenedClause(idExpr: string, negate = false): Clause {
-	const opened = `EXISTS (SELECT 1 FROM events eo WHERE eo.contact_id = ${idExpr} AND eo.type = 'open')`;
-	if (negate) return { clause: opened, binds: [] };
+export function neverOpenedClause(idExpr: string, negate = false, since?: string): Clause {
+	// #809: with `since`, "opened" = opened strictly after that moment.
+	const opened = `EXISTS (SELECT 1 FROM events eo WHERE eo.contact_id = ${idExpr} AND eo.type = 'open'${since ? ' AND eo.recorded_at > ?' : ''})`;
+	const sinceBinds = since ? [since] : [];
+	if (negate) return { clause: opened, binds: sinceBinds };
 	return {
 		clause: `EXISTS (SELECT 1 FROM recipients rs WHERE rs.contact_id = ${idExpr} AND rs.status = 'accepted') AND NOT ${opened}`,
-		binds: []
+		binds: sinceBinds
 	};
 }
 
@@ -44,13 +47,13 @@ const COUNT_OPS: Record<string, string> = { gte: '>=', gt: '>', lte: '<=', lt: '
 export const COUNT_OP_KEYS = Object.keys(COUNT_OPS);
 
 /** Number of open events in the last `days` days compared with `n` (`op` ∈ COUNT_OPS). */
-export function opensInWindowClause(op: string, n: number, days: number, idExpr: string): Clause | null {
+export function opensInWindowClause(op: string, n: number, days: number, idExpr: string, since?: string): Clause | null {
 	const sql = COUNT_OPS[op];
 	if (!sql) return null;
 	return {
 		clause: `(SELECT COUNT(*) FROM events eo WHERE eo.contact_id = ${idExpr} AND eo.type = 'open'
-			AND eo.recorded_at >= datetime('now', ?)) ${sql} ?`,
-		binds: [`-${days} days`, n]
+			AND eo.recorded_at >= datetime('now', ?)${since ? ' AND eo.recorded_at > ?' : ''}) ${sql} ?`,
+		binds: since ? [`-${days} days`, since, n] : [`-${days} days`, n]
 	};
 }
 

@@ -35,10 +35,12 @@ export function deleteMessage(type: string, waiting: number): string {
 		return 'Delete this condition AND every step inside its YES/NO paths? Contacts inside move to the step after it. You can undo for 10 seconds.';
 	}
 	if (type === 'wait') {
-		return 'Delete this wait AND every step inside its “Did it” / “Timed out” paths? Contacts inside move to the step after it. You can undo for 10 seconds.';
+		// #809: say how many are waiting here and where they go.
+		const here = waiting > 0 ? `${waiting} contact${waiting === 1 ? ' is' : 's are'} waiting here. ` : '';
+		return `${here}Delete this wait AND every step inside its paths? Contacts inside move to the step after it (or finish the automation if it was the last). You can undo for 10 seconds.`;
 	}
 	if (waiting > 0) {
-		return `${waiting} contact${waiting === 1 ? ' is' : 's are'} waiting on this step. Deleting it moves them to the following step (or completes them if this is the last). Delete? You can undo for 10 seconds.`;
+		return `${waiting} contact${waiting === 1 ? ' is' : 's are'} waiting on this step. Deleting it moves them to the following step (or finishes the automation for them if this is the last). Delete? You can undo for 10 seconds.`;
 	}
 	return 'Delete this step? You can undo for 10 seconds.';
 }

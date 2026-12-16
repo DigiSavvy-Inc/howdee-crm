@@ -302,8 +302,10 @@ export const AUTOMATION_VOCABULARY = {
 		end: [],
 		wait: [
 			'wait (use mode delay for a plain timed wait; leave wait_seconds 0 on a wait step)',
-			'yes (steps, event mode: it happened; rules mode: they matched)',
-			'no (steps, event / rules mode: timed out)'
+			'yes (steps, event mode: it happened; rules mode: they matched; activity mode: did something)',
+			'no (steps, event / rules mode: timed out; activity mode: did nothing)',
+			// #809
+			'editing a wait while contacts wait there: through the API and MCP a new length or kind always keeps the contacts already waiting on their original wait (only the app’s editor offers to apply it)'
 		]
 	},
 	// #397: wait-until steps.
@@ -324,7 +326,15 @@ export const AUTOMATION_VOCABULARY = {
 		// #626: until the contact matches the rules (checked every few minutes).
 		rules: [
 			'rules ({ match: all|any, rules: [{ field, op, value?, value2? }] } — the Condition rule shape, no email-step rules)',
-			'timeout_seconds? (3600–7776000; omit = no time limit: waits until they match)'
+			'timeout_seconds? (3600–7776000; omit = no time limit: waits until they match)',
+			// #809
+			'since_start? (true = rules about what the contact did, like opened, clicked, replied, submitted a form or visited, only count activity after the wait starts; "did not" rules such as not opened, replied no or never opened are never limited this way; omitted = true for a new wait, kept on an edit)'
+		],
+		// #809: until they do any of these after the wait starts (real people only), or the limit passes.
+		activity: [
+			'activities (any of opened|clicked|visited|form|replied; only what happens after the wait starts and before its time limit, real people only: no auto-opens, security scanners or automatic replies; a click or page view counts once the click settle time has passed)',
+			'timeout_seconds (3600–7776000)',
+			'lanes: yes = Did something, no = Did nothing'
 		]
 	},
 	condition_kinds: ['rules', ...GATE_KINDS],

@@ -143,6 +143,54 @@ export function numberedStepTitle(n: number | undefined, title: string): string 
 	return n ? `${n}. ${title}` : title;
 }
 
+/** #146: a go-to jumps at most this many times in one pass (the engine's per-pass cap). */
+export const GOTO_MAX_JUMPS_PER_PASS = 25;
+
+/**
+ * #809: go-to steps that point back to themselves or an earlier step (in canvas order) with no
+ * wait on the way round: no wait step and no step delay on a step every contact must pass between
+ * the target and the go-to. A step only counts when it sits in the lane of the go-to or of the
+ * target, or in a lane around either; a wait inside another branch lane may be skipped, so it
+ * doesn't. The engine runs one step of a pass per heartbeat, so such a loop goes round the
+ * per-pass limit's times (one step about every minute, repeating each step every time) and then
+ * the contact carries on past the go-to. One warning per go-to, for the activation confirm.
+ */
+export function gotoLoopWarnings(
+	steps: (NumberableStep & { action_kind?: string | null; target_step_id?: number | null; delay_before_seconds?: number | null })[],
+	limit: number
+): string[] {
+	const n = stepNumbers(steps);
+	const byId = new Map(steps.map((s) => [s.id, s]));
+	const laneOf = (s: NumberableStep) => `${s.parent_step_id ?? 0}:${s.parent_step_id ? (s.branch_label ?? '') : ''}`;
+	// The lane a step sits in and every lane around it.
+	const lanesAround = (id: number): Set<string> => {
+		const out = new Set<string>();
+		let cur = byId.get(id);
+		for (let guard = 0; cur && guard < 100; guard++) {
+			out.add(laneOf(cur));
+			cur = cur.parent_step_id ? byId.get(cur.parent_step_id) : undefined;
+		}
+		return out;
+	};
+	const out: string[] = [];
+	for (const s of steps) {
+		if (s.type !== 'action' || s.action_kind !== 'goto_step' || !s.target_step_id) continue;
+		const from = n.get(s.id);
+		const to = n.get(s.target_step_id);
+		if (!from || !to || to > from) continue;
+		const onPath = new Set([...lanesAround(s.id), ...lanesAround(s.target_step_id)]);
+		const spaced = steps.some((x) => {
+			const k = n.get(x.id);
+			return !!k && k >= to && k <= from && onPath.has(laneOf(x)) && (x.type === 'wait' || (x.delay_before_seconds ?? 0) > 0);
+		});
+		if (spaced) continue;
+		out.push(
+			`Step ${from} goes back to step ${to} with no wait in between. A contact would go round this loop ${limit} times, one step about every minute, repeating every step in it each time, and then carry on past step ${from}. Add a wait inside the loop to space it out.`
+		);
+	}
+	return out;
+}
+
 /** True for a stored goto decision label (`jumped to «…»`). */
 export function isJumpLabel(label: string): boolean {
 	return label.startsWith('jumped to ');

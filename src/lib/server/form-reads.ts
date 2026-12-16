@@ -9,6 +9,22 @@ import { answerText, isAnswerType, normalizeFormSpec, type AnswerValue, type For
 /** Submissions that resolved to a contact (the others have no contact_id anyway). */
 export const CONTACT_SUBMISSION_STATUSES = "('added', 'updated')";
 
+/**
+ * #809: "this submission happened after `from` (and no later than `until`)" for a wait that only
+ * counts what happens after it started. A submission that waited on a double opt-in confirmation
+ * happened when it was confirmed (never, while unconfirmed); any other when it was made. Shared by
+ * the activity wait and a rules wait's "Submitted form" rule, so the two agree.
+ */
+export function submissionAfterSql(fs: string, from: string, until?: string): { sql: string; binds: string[] } {
+	const tied = `SELECT 1 FROM subscription_confirmations sc WHERE sc.contact_id = ${fs}.contact_id
+	                AND json_valid(sc.intent) AND json_extract(sc.intent, '$.form_submission_id') = ${fs}.id`;
+	return {
+		sql: `CASE WHEN EXISTS (${tied}) THEN EXISTS (${tied} AND sc.confirmed_at > ?${until ? ' AND sc.confirmed_at <= ?' : ''})
+		      ELSE ${fs}.created_at > ?${until ? ` AND ${fs}.created_at <= ?` : ''} END`,
+		binds: until ? [from, until, from, until] : [from, from]
+	};
+}
+
 export type FormQuestion = { key: string; label: string; type: string; options: { value: string; label: string }[] };
 export type FormPickerRow = { id: number; name: string; status: string; enroll: boolean; questions: FormQuestion[] };
 
@@ -43,7 +59,8 @@ export function formSubmittedClause(
 	idExpr: string,
 	formId: number | null,
 	days: number | null,
-	negate = false
+	negate = false,
+	since?: string // #809: only submissions strictly after this moment
 ): { clause: string; binds: (string | number)[] } {
 	const parts = [`fs.contact_id = ${idExpr}`, `fs.status IN ${CONTACT_SUBMISSION_STATUSES}`];
 	const binds: (string | number)[] = [];
@@ -54,6 +71,11 @@ export function formSubmittedClause(
 	if (days) {
 		parts.push("fs.created_at >= datetime('now', ?)");
 		binds.push(`-${days} days`);
+	}
+	if (since) {
+		const after = submissionAfterSql('fs', since);
+		parts.push(after.sql);
+		binds.push(...after.binds);
 	}
 	const inner = `SELECT 1 FROM form_submissions fs WHERE ${parts.join(' AND ')}`;
 	return { clause: negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`, binds };

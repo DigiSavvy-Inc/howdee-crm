@@ -38,6 +38,7 @@ import type { LegacySend } from './reply-forward';
 import { formatAddress, forwardFallbackAddress, forwardSenderAddress, sendReplyForward } from './reply-forward';
 import { attachFormSubmission, needsConfirmation, requestConfirmation, sqlTime, type DeliveryResult } from './double-optin';
 import { fireFormTriggers } from './form-trigger';
+import { wakeActivityWaits } from './activity-wait';
 import { formWebhookSecret, pageUrl, sendFormWebhook } from './form-webhook';
 
 /** Per visitor (hashed IP) and per form, in a 10-minute window. */
@@ -823,6 +824,12 @@ async function afterSubmissionRow(
 			await fireFormTriggers(db, { form: { id: form.id, name: form.name, enroll: spec.settings.enroll }, submissionId: id, contactId, answers }, ctx.now);
 		} catch (e) {
 			console.error('form_submitted trigger failed:', e);
+		}
+		// #809: wake this contact's passes waiting "until they do anything" for a form.
+		try {
+			await wakeActivityWaits(db, contactId, 'form', ctx.now ?? new Date());
+		} catch (e) {
+			console.error('activity wait wake failed:', e);
 		}
 	} else if (p.confirmationId !== null && contactId !== null) {
 		try {

@@ -46,27 +46,76 @@ function tagExists(negate: boolean): string {
 
 // #412: an "opened" rule ignores Apple Mail / prefetch auto-opens (proxyOpenSql — the same
 // rule as classifyProxyOpen); "clicked" counts every click.
-function eventInWindow(type: 'open' | 'click', negate: boolean): string {
-	const inner = `SELECT 1 FROM events ev WHERE ev.contact_id = c.id AND ev.type = '${type}'
-		AND ev.recorded_at >= datetime('now', ?)${type === 'open' ? ` AND NOT ${proxyOpenSql('ev')}` : ''}`;
-	return negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`;
+function eventInWindow(type: 'open' | 'click', negate: boolean, days: number, since?: string): { clause: string; binds: unknown[] } {
+	const bound = timeBound('ev.recorded_at', days, since, true);
+	const inner = `SELECT 1 FROM events ev WHERE ev.contact_id = c.id AND ev.type = '${type}'${bound.sql}${type === 'open' ? ` AND NOT ${proxyOpenSql('ev')}` : ''}`;
+	return { clause: negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`, binds: bound.binds };
+}
+
+/**
+ * #809: the lower time bound of a rule about what the contact did: its "last N days" window
+ * (`days`; `always` keeps a 0-day window as before), and with `since` (a rules wait's "Only count
+ * what happens after the wait starts") only what came strictly after that moment.
+ */
+export function timeBound(col: string, days: number | null, since?: string, always = false): { sql: string; binds: unknown[] } {
+	const sql: string[] = [];
+	const binds: unknown[] = [];
+	if (days || always) {
+		sql.push(` AND ${col} >= datetime('now', ?)`);
+		binds.push(`-${days ?? 0} days`);
+	}
+	if (since) {
+		sql.push(` AND ${col} > ?`);
+		binds.push(since);
+	}
+	return { sql: sql.join(''), binds };
 }
 
 // Site tracking (#153): a pageview whose path contains `value`, or a named custom event,
 // optionally within the last N days. The path match is instr, not LIKE (#485: D1 caps LIKE
 // patterns at 50 bytes, and paths run long); `%` / `_` in the text are literal.
-function siteActivity(kind: 'pageview' | 'event', negate: boolean, windowed: boolean): string {
+function siteActivity(kind: 'pageview' | 'event', negate: boolean, days: number, since?: string): { sql: string; binds: unknown[] } {
 	const match = kind === 'pageview' ? containsSql("COALESCE(se.path, '')") : 'se.name = ?';
-	const inner = `SELECT 1 FROM site_events se WHERE se.contact_id = c.id AND se.kind = '${kind}' AND ${match}${
-		windowed ? ` AND se.occurred_at >= datetime('now', ?)` : ''
-	}`;
-	return negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`;
+	const bound = timeBound('se.occurred_at', days || null, since);
+	const inner = `SELECT 1 FROM site_events se WHERE se.contact_id = c.id AND se.kind = '${kind}' AND ${match}${bound.sql}`;
+	return { sql: negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`, binds: bound.binds };
+}
+
+/**
+ * #809: a rule that is true because the contact did NOT do something (opened / clicked "not",
+ * replied or submitted a form "no", visited / did an event "not", never opened, at most / fewer
+ * than N opens — or exactly 0 —, no open within N days). With a rules wait's "Only count what
+ * happens after the wait starts" these would be true the instant the wait starts, so they are left
+ * unbounded: evaluated exactly as with the switch off. Only "did X" rules get the bound.
+ */
+export function isAbsenceRule(r: Pick<SegmentRule, 'field' | 'op' | 'value'>): boolean {
+	switch (r.field) {
+		case 'opened':
+		case 'clicked':
+		case 'visited':
+		case 'event':
+		case 'last_open_within_days':
+			return r.op === 'not';
+		case 'replied':
+		case 'form_submitted':
+			return r.op === 'no';
+		case 'never_opened':
+			return r.op !== 'no';
+		case 'opens_last_90d':
+			return r.op === 'lte' || r.op === 'lt' || (r.op === 'eq' && Number((r.value ?? '').trim()) === 0);
+		default:
+			return false;
+	}
 }
 
 /** One rule → { clause, binds } over the alias `c` (contacts). Returns null for an
- *  unrecognized/empty rule (skipped). Also used per rule by Condition steps (#221). */
-export function compileRule(r: SegmentRule): { clause: string; binds: unknown[] } | null {
+ *  unrecognized/empty rule (skipped). Also used per rule by Condition steps (#221).
+ *  #809: `since` = only count activity strictly after that moment (rules about what the contact
+ *  did; state rules ignore it). */
+export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { clause: string; binds: unknown[] } | null {
 	if (r.invalid) return null; // #228: a rule marked invalid (deleted list) is ignored
+	// #809: "did not" rules stay unbounded (isAbsenceRule).
+	const since = opts.since && !isAbsenceRule(r) ? opts.since : undefined;
 	const v = (r.value ?? '').trim();
 	const days = Math.max(0, Math.floor(Number(v) || 0));
 
@@ -109,8 +158,9 @@ export function compileRule(r: SegmentRule): { clause: string; binds: unknown[] 
 			if (r.op !== 'yes' && r.op !== 'no') return null;
 			const n = v ? Number(v) : null;
 			if (n !== null && !(Number.isInteger(n) && n > 0)) return null;
-			const inner = `SELECT 1 FROM replies rp WHERE rp.contact_id = c.id AND lower(trim(rp.from_email)) = lower(trim(c.email)) AND COALESCE(rp.auto_reply, 0) = 0${n ? " AND rp.received_at >= datetime('now', ?)" : ''}`;
-			return { clause: `${r.op === 'no' ? 'NOT ' : ''}EXISTS (${inner})`, binds: n ? [`-${Math.min(n, 3650)} days`] : [] };
+			const bound = timeBound('rp.received_at', n ? Math.min(n, 3650) : null, since);
+			const inner = `SELECT 1 FROM replies rp WHERE rp.contact_id = c.id AND lower(trim(rp.from_email)) = lower(trim(c.email)) AND COALESCE(rp.auto_reply, 0) = 0${bound.sql}`;
+			return { clause: `${r.op === 'no' ? 'NOT ' : ''}EXISTS (${inner})`, binds: bound.binds };
 		}
 
 		// #516: submitted a form (value = form id, blank = any form; value2 = last N days, blank = ever).
@@ -121,7 +171,7 @@ export function compileRule(r: SegmentRule): { clause: string; binds: unknown[] 
 			const w = (r.value2 ?? '').trim();
 			const days = w ? Number(w) : null;
 			if (days !== null && !(Number.isInteger(days) && days > 0)) return null;
-			return formSubmittedClause('c.id', formId, days ? Math.min(days, 3650) : null, r.op === 'no');
+			return formSubmittedClause('c.id', formId, days ? Math.min(days, 3650) : null, r.op === 'no', since);
 		}
 
 		case 'source':
@@ -154,16 +204,16 @@ export function compileRule(r: SegmentRule): { clause: string; binds: unknown[] 
 
 		case 'last_open_within_days':
 			if (days <= 0) return null;
-			return openedWithinClause(days, 'c.id', r.op === 'not');
+			return openedWithinClause(days, 'c.id', r.op === 'not', since);
 
 		case 'opens_last_90d': {
 			const n = Number(v);
 			if (v === '' || !Number.isFinite(n) || n < 0) return null;
-			return opensInWindowClause(r.op, Math.floor(n), 90, 'c.id');
+			return opensInWindowClause(r.op, Math.floor(n), 90, 'c.id', since);
 		}
 
 		case 'never_opened':
-			return neverOpenedClause('c.id', r.op === 'no');
+			return neverOpenedClause('c.id', r.op === 'no', since);
 
 		// Scores (#467) — shared with the /contacts score / band filters (scoreValueClause).
 		case 'score_value': {
@@ -199,10 +249,10 @@ export function compileRule(r: SegmentRule): { clause: string; binds: unknown[] 
 			return spamClause('c.id', r.op === 'no');
 
 		case 'opened':
-			return { clause: eventInWindow('open', r.op === 'not'), binds: [`-${days} days`] };
+			return eventInWindow('open', r.op === 'not', days, since);
 
 		case 'clicked':
-			return { clause: eventInWindow('click', r.op === 'not'), binds: [`-${days} days`] };
+			return eventInWindow('click', r.op === 'not', days, since);
 
 		case 'created':
 			if (r.op === 'within') return { clause: "c.created_at >= datetime('now', ?)", binds: [`-${days} days`] };
@@ -214,10 +264,8 @@ export function compileRule(r: SegmentRule): { clause: string; binds: unknown[] 
 		case 'event': {
 			if (!v) return null;
 			const n = Math.floor(Number((r.value2 ?? '').trim()) || 0);
-			const windowed = n > 0;
-			const binds: unknown[] = [v];
-			if (windowed) binds.push(`-${n} days`);
-			return { clause: siteActivity(r.field === 'visited' ? 'pageview' : 'event', r.op === 'not', windowed), binds };
+			const act = siteActivity(r.field === 'visited' ? 'pageview' : 'event', r.op === 'not', n > 0 ? n : 0, since);
+			return { clause: act.sql, binds: [v, ...act.binds] };
 		}
 
 		// Substring of a custom field, case-insensitive (the legacy field-contains gate; #448: in

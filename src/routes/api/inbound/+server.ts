@@ -28,6 +28,7 @@ import { getBranding } from '$lib/server/branding';
 import { snapshot } from '$lib/server/snapshot';
 import { loadInternalSet } from '$lib/server/mail-sync';
 import { isInternal } from '$lib/mail-filter';
+import { wakeActivityWaits } from '$lib/server/activity-wait';
 
 /**
  * Postmark Inbound webhook (#39). Captures a reply, stores it, and forwards a copy to
@@ -219,6 +220,15 @@ export const POST: RequestHandler = async (event) => {
 		// #808: the "Contact replies" start trigger (best-effort inside). Only a reply that is not
 		// automatic (out of office, an auto-responder) and comes from the contact's own address.
 		if (!autoReply) triggersOk = !(await fireReplyTriggers(db, { contactId, campaignId, fromEmail })).failed;
+		// #809: wake this contact's passes waiting "until they do anything" for a reply (the engine
+		// still checks it came from their own address). Best-effort.
+		if (!autoReply) {
+			try {
+				await wakeActivityWaits(db, contactId, 'replied');
+			} catch (e) {
+				console.error('activity wait wake failed:', e);
+			}
+		}
 		// Snapshot feature (#190): a real reply tags snapshot:replied; an auto-reply doesn't.
 		if (snapshots && !reviewThread) {
 			try {

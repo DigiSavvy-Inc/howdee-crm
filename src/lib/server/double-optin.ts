@@ -27,6 +27,7 @@ import { subscriptionChanged } from './subscription-trigger';
 import { credentialError, getMailProvider, isHardSuppression, mailSetup } from './mail';
 import { RESUB_REFUSED } from './unsubscribe-page';
 import { fireFormTriggersForSubmission } from './form-trigger';
+import { wakeActivityWaits } from './activity-wait';
 import { b64urlEncode } from './token';
 import { parseMarkdownPreservingMergeTags } from '$lib/merge-tags';
 import { isEmail, isStoredEmail } from '$lib/csv';
@@ -646,6 +647,12 @@ export async function confirmSubscription(
 			await fireFormTriggersForSubmission(db, intent.form_submission_id, contact.id, now);
 		} catch (e) {
 			console.error('double opt-in form_submitted trigger failed:', e);
+		}
+		// #809: the confirmed submission now counts for "Until they do any of several things".
+		try {
+			await wakeActivityWaits(db, contact.id, 'form', now);
+		} catch (e) {
+			console.error('activity wait wake failed:', e);
 		}
 	}
 	if (manualStream && mail?.suppressions) {

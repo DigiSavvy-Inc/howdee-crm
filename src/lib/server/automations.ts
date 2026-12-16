@@ -42,6 +42,7 @@ import { withActorScoreSources } from './scoring/engine';
 import { adjustedLabel, parseAdjustScore } from '$lib/score-trigger';
 import {
 	BRANCH_NOT_CONFIGURED,
+	GOTO_MAX_JUMPS_PER_PASS,
 	PIPELINE_REMOVED_LABEL,
 	STEP_NOT_FINISHED,
 	TIER_CLEARED_LABEL,
@@ -71,7 +72,8 @@ import {
 	latestPassEmail,
 	windowNextOpen
 } from './automation-flow';
-import { FIELD_DATE_EXIT_REASON, FIELD_DATE_RECHECK_SECONDS, FREQUENCY_CAP_PREFIX, parseExitRules, parseWait, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, type FrequencyCap } from '$lib/automation-flow';
+import { FIELD_DATE_EXIT_REASON, FIELD_DATE_RECHECK_SECONDS, FREQUENCY_CAP_PREFIX, jumpLimitText, parseExitRules, parseWait, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, waitLengthSeconds, type FrequencyCap } from '$lib/automation-flow';
+import { activityWaitCheck } from './activity-wait';
 import { getSettings, getTimezone } from './settings';
 import { FINISH_SETUP_FROM, FINISH_SETUP_SENDING, isFinishSetupMessage } from '$lib/finish-setup';
 import { abVariantFor } from '$lib/automation-ab';
@@ -134,7 +136,7 @@ const MAX_BATCH = 200;
 
 // #146 goto_step loop guards: jumps per enrollment per tick, and per pass (jump_count).
 const MAX_JUMPS_PER_TICK = 3;
-const MAX_JUMPS_PER_PASS = 25;
+const MAX_JUMPS_PER_PASS = GOTO_MAX_JUMPS_PER_PASS;
 
 // #395: a contact held at an unfinished step is re-checked this often (saving the step
 // releases them immediately; this is the backstop).
@@ -196,6 +198,7 @@ type DueRow = {
 	enrolled_at?: string; // #397: exit goals count replies / stage moves after this
 	last_error?: string | null;
 	wait_started_at?: string | null; // #397: when the pass started waiting at its current wait step
+	wait_length_seconds?: number | null; // #809: that wait's length when it started (NULL = the step's)
 	exit_rules?: string | null; // #397: the automation's exit goals (JSON)
 	trigger_type?: string | null; // #444: `subscription_changed` passes may run for unsubscribed contacts (#805: the pass's trigger)
 	reentry?: string | null; // #806: the automation's re-entry choice
@@ -1200,7 +1203,7 @@ export async function tick(
 	const due = await db
 		.prepare(
 			`SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count, e.chain_hops, e.chain_started_at,
-			        e.enrolled_at, e.last_error, e.wait_started_at, a.exit_rules, a.reentry, a.resend_guard_days,
+			        e.enrolled_at, e.last_error, e.wait_started_at, e.wait_length_seconds, a.exit_rules, a.reentry, a.resend_guard_days,
 			        COALESCE(e.trigger_type, CASE WHEN e.trigger_id IS NULL AND EXISTS (
 			          SELECT 1 FROM automation_triggers t WHERE t.automation_id = a.id AND t.trigger_type = 'subscription_changed')
 			          THEN 'subscription_changed' END) AS trigger_type
@@ -1460,7 +1463,8 @@ async function processEnrollment(
 		if (step.action_kind === 'goto_step') {
 			const jump = await runGotoStep(db, step, e, jumpGuard);
 			if (jump.lost) return { outcome: 'lost', sent: false };
-			await recordDecision(db, step.id, e, jump.label);
+			// #809: the limit is said in the contact's path (the stored decision label stays the same).
+			await recordDecision(db, step.id, e, jump.label, jump.limit ? jumpLimitText(jump.limit === 'pass', jump.limit === 'pass' ? MAX_JUMPS_PER_PASS : MAX_JUMPS_PER_TICK) : undefined);
 			if (jump.target) return { outcome: 'advanced', sent: false, action: 'jumped' };
 			return { outcome: await advance(db, e, step), sent: false, action: 'skipped' };
 		}
@@ -1804,9 +1808,17 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 	}
 	const now = stepNow(ctx); // #806: the real time at this step, unless a caller injected a clock
 	let started = e.wait_started_at ?? null;
+	// #809: the length this contact waits. Stamped when the wait starts, so an edit of the step's
+	// length later leaves them on theirs ("Keep their original wait") unless the editor applies
+	// the new one. NULL (a pass that started waiting before #809) = the step's own length.
+	let length = e.wait_length_seconds ?? waitLengthSeconds(w);
 	if (!started) {
 		started = sqliteUtc(now);
-		await db.prepare('UPDATE automation_enrollments SET wait_started_at = ? WHERE id = ?').bind(started, e.id).run();
+		length = waitLengthSeconds(w);
+		const stamp = db
+			.prepare(`UPDATE automation_enrollments SET wait_started_at = ?, wait_length_seconds = ? WHERE id = ? AND status = 'active'`)
+			.bind(started, length, e.id);
+		if (!(await changedRow(stamp))) return { outcome: 'lost', sent: false };
 	}
 	const park = async (until: Date) => {
 		const write = db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ? WHERE id = ? AND status = 'active'`).bind(sqliteUtc(until), e.id);
@@ -1816,7 +1828,7 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 	if (w.mode === 'delay') {
 		// #625: a set period of time from when the contact reached the step; weekdays_only moves a
 		// Saturday / Sunday result to Monday at the same local time.
-		let target = new Date(sqlMs(started) + (w.seconds ?? WAIT_DELAY_DEFAULT) * 1000);
+		let target = new Date(sqlMs(started) + (length ?? w.seconds ?? WAIT_DELAY_DEFAULT) * 1000);
 		if (w.weekdays_only) {
 			ctx.tz ??= await getTimezone(db);
 			target = applyWeekdayOnly(target, ctx.tz);
@@ -1842,15 +1854,19 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		// #626: until the contact matches the rule set (the Condition step's evaluator; a rule that
 		// can't compile counts false). Time limit set → "Timed out" at the deadline; none → wait
 		// until they match, re-checked every WAIT_POLL_SECONDS.
-		const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id }) : { pass: false };
+		// #809: with "Only count what happens after the wait starts", rules about what the contact
+		// did only see activity after `started`.
+		const since = w.since_start === true ? started : undefined;
+		const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id, since }) : { pass: false };
 		if (pass) {
 			await hit('yes');
 			await logEvent(db, e, step.id, 'wait', 'conditions met');
 			return { outcome: await enterLane(db, e, step, 'yes'), sent: false };
 		}
 		const next = now.getTime() + WAIT_POLL_SECONDS * 1000;
-		if (!w.timeout_seconds) return park(new Date(next));
-		const deadline = sqlMs(started) + w.timeout_seconds * 1000;
+		const limit = length ?? w.timeout_seconds ?? 0; // 0 = no time limit
+		if (!limit) return park(new Date(next));
+		const deadline = sqlMs(started) + limit * 1000;
 		if (now.getTime() >= deadline) {
 			await hit('no');
 			await logEvent(db, e, step.id, 'wait', 'timed out');
@@ -1876,13 +1892,38 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 			await logEvent(db, e, step.id, 'wait', `${w.event}`);
 			return { outcome: await enterLane(db, e, step, 'yes'), sent: false };
 		}
-		const deadline = sqlMs(started) + (w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT) * 1000;
+		const deadline = sqlMs(started) + (length ?? w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT) * 1000;
 		if (now.getTime() >= deadline) {
 			await hit('no');
 			await logEvent(db, e, step.id, 'wait', 'timed out');
 			return { outcome: await enterLane(db, e, step, 'no'), sent: false };
 		}
 		return park(new Date(Math.min(deadline, now.getTime() + WAIT_POLL_SECONDS * 1000)));
+	}
+
+	if (w.mode === 'activity') {
+		// #809: any of the ticked activities after the wait started and no later than its deadline
+		// (real people only) → "Did something"; the time limit passed → "Did nothing". A counted
+		// event wakes the pass at once (wakeActivityWaits); this poll is the fallback. A click or page
+		// view still inside its settle time that came before the deadline parks the pass until it
+		// settles, even past the deadline, so a real click in the last minutes never times out.
+		const deadline = sqlMs(started) + (length ?? w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT) * 1000;
+		const check = await activityWaitCheck(db, w, e.contact_id, started, now, new Date(deadline));
+		if (check.did) {
+			await hit('yes');
+			await logEvent(db, e, step.id, 'wait', `did something (${check.did})`);
+			return { outcome: await enterLane(db, e, step, 'yes'), sent: false };
+		}
+		const settleAt = check.recheckAt ? Math.max(check.recheckAt.getTime(), now.getTime() + 1000) : null;
+		if (now.getTime() >= deadline) {
+			if (settleAt !== null) return await park(new Date(settleAt));
+			await hit('no');
+			await logEvent(db, e, step.id, 'wait', 'did nothing in time');
+			return { outcome: await enterLane(db, e, step, 'no'), sent: false };
+		}
+		let wake = Math.min(deadline, now.getTime() + WAIT_POLL_SECONDS * 1000);
+		if (settleAt !== null) wake = Math.min(wake, settleAt);
+		return await park(new Date(wake));
 	}
 
 	ctx.tz ??= await getTimezone(db);
@@ -2124,7 +2165,7 @@ async function runAdjustScoreStep(db: D1Database, step: StepRow, e: DueRow): Pro
 /** Record an action-step decision in automation_branch_hits (one row per step+enrollment;
  *  a repeat hit overwrites the label and time — kept for the existing stats) and append it to
  *  the pass's timeline (#397, never overwritten). */
-async function recordDecision(db: D1Database, stepId: number, e: DueRow, label: string): Promise<void> {
+async function recordDecision(db: D1Database, stepId: number, e: DueRow, label: string, timelineDetail?: string): Promise<void> {
 	await db
 		.prepare(
 			`INSERT INTO automation_branch_hits (step_id, enrollment_id, label) VALUES (?, ?, ?)
@@ -2132,7 +2173,7 @@ async function recordDecision(db: D1Database, stepId: number, e: DueRow, label: 
 		)
 		.bind(stepId, e.id, label)
 		.run();
-	await logEvent(db, e, stepId, 'action', label);
+	await logEvent(db, e, stepId, 'action', timelineDetail ?? label);
 }
 
 /**
@@ -2153,7 +2194,7 @@ async function runGotoStep(
 	step: StepRow,
 	e: DueRow,
 	jumpGuard: Map<number, number>
-): Promise<{ label: string; target: StepRow | null; lost?: true }> {
+): Promise<{ label: string; target: StepRow | null; lost?: true; limit?: 'pass' | 'tick' }> {
 	const target = step.target_step_id
 		? await db
 				.prepare(`SELECT ${STEP_COLS} FROM automation_steps WHERE id = ? AND automation_id = ?`)
@@ -2165,7 +2206,7 @@ async function runGotoStep(
 
 	const tickJumps = jumpGuard.get(e.id) ?? 0;
 	if (tickJumps >= MAX_JUMPS_PER_TICK || (e.jump_count ?? 0) >= MAX_JUMPS_PER_PASS) {
-		return { label: 'skipped: jump limit', target: null };
+		return { label: 'skipped: jump limit', target: null, limit: (e.jump_count ?? 0) >= MAX_JUMPS_PER_PASS ? 'pass' : 'tick' };
 	}
 
 	// Count the jump first (#395: the target's already-sent guard is keyed on jump_count, so a

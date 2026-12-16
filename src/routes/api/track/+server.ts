@@ -5,6 +5,7 @@ import { verifyVisitorId } from '$lib/server/track-token';
 import { markDirty } from '$lib/server/engagement';
 import { fireSiteVisitTriggers } from '$lib/server/site-trigger';
 import { fireSiteActivityTriggers } from '$lib/server/site-activity-trigger';
+import { wakeActivityWaitsSettled } from '$lib/server/activity-wait';
 import {
 	corsHeaders,
 	findSiteByKey,
@@ -125,6 +126,13 @@ export const POST: RequestHandler = async (event) => {
 			await fireSiteActivityTriggers(db, { siteId: site.id, contactId: visitor.c, path: input.path });
 		} catch (e) {
 			console.error('site_activity trigger failed:', e);
+		}
+		// #809: wake this contact's passes waiting for any activity, once the visit has settled
+		// (a security scanner's click next to it is recognised first).
+		try {
+			await wakeActivityWaitsSettled(db, visitor.c, 'visited');
+		} catch (e) {
+			console.error('activity wait wake failed:', e);
 		}
 	}
 	return done();

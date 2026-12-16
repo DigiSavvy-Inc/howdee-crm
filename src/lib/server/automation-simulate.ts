@@ -8,8 +8,8 @@
 
 import { reentersAfterFinish, RESEND_GUARD_DEFAULT, resendSkippedText, RESTART_WINDOW_DEFAULT, windowText } from '$lib/automation-reentry';
 import { sqliteUtc } from './businessdays';
-import { stepNumbers, numberedStepTitle, stepShortTitle } from '$lib/automation-action-labels';
-import { durationText, parseExitRules, parseWait, waitText, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, WAIT_LANE_LABELS } from '$lib/automation-flow';
+import { GOTO_MAX_JUMPS_PER_PASS, stepNumbers, numberedStepTitle, stepShortTitle } from '$lib/automation-action-labels';
+import { ACTIVITY_LANE_LABELS, durationText, jumpLimitText, parseExitRules, parseWait, waitText, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, WAIT_LANE_LABELS } from '$lib/automation-flow';
 import { applyWeekdayOnly } from './businessdays';
 import { abVariantFor } from '$lib/automation-ab';
 import { STEP_COLS, nextStep, type StepRow } from './automation-tree';
@@ -51,7 +51,7 @@ export type SimResult = {
 };
 
 const MAX_VISITS = 200;
-const MAX_JUMPS = 25;
+const MAX_JUMPS = GOTO_MAX_JUMPS_PER_PASS; // #809: the engine's per-pass limit
 
 function atText(seconds: number): string {
 	return seconds <= 0 ? 'right away' : `after ${durationText(seconds)}`;
@@ -241,7 +241,9 @@ export async function simulateContact(
 				row.decision = waitText(w);
 			} else if (w?.mode === 'rules') {
 				// #626: today's data — a match goes "Did it" now; else the time limit, or no limit.
-				const { pass } = w.rules ? await evaluateRules(db, contactId, w.rules, { stepId: s.id, enrollmentId: passId || null }) : { pass: false };
+				// #809: "Only count what happens after the wait starts" — nothing has happened after it yet.
+				const since = w.since_start === true ? sqliteUtc(new Date(now.getTime() + elapsed * 1000)) : undefined;
+				const { pass } = w.rules ? await evaluateRules(db, contactId, w.rules, { stepId: s.id, enrollmentId: passId || null, since }) : { pass: false };
 				if (pass) {
 					row.decision = `${WAIT_LANE_LABELS.yes} — matches the conditions today`;
 					next = firstLane(s.id, 'yes');
@@ -260,6 +262,14 @@ export async function simulateContact(
 				row.decision = `${WAIT_LANE_LABELS.yes} right away`;
 				row.note = `The email before it would be skipped; they already ${w.event} its earlier send.`;
 				next = firstLane(s.id, 'yes');
+				decided = !!next;
+			} else if (w?.mode === 'activity') {
+				// #809: only what they do after the wait starts counts, and that isn't known yet.
+				const timeout = w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT;
+				elapsed += timeout;
+				row.decision = `${ACTIVITY_LANE_LABELS.no} after ${durationText(timeout)}`;
+				row.note = `${waitText(w)} — the preview assumes they do none of it in time.`;
+				next = firstLane(s.id, 'no');
 				decided = !!next;
 			} else if (w?.mode === 'event') {
 				const timeout = w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT;
@@ -305,7 +315,7 @@ export async function simulateContact(
 			if (s.action_kind === 'goto_step') {
 				const target = s.target_step_id ? byId.get(s.target_step_id) : undefined;
 				if (!target || target.id === s.id) row.decision = 'Skipped: no valid target step';
-				else if (++jumps > MAX_JUMPS) row.decision = 'Skipped: jump limit';
+				else if (++jumps > MAX_JUMPS) row.decision = jumpLimitText(true, MAX_JUMPS); // #809: the engine's wording
 				else {
 					row.decision = `Jumps to ${title(target)}`;
 					next = target;

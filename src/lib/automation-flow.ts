@@ -9,13 +9,32 @@ import { normalizeRuleSet, type ConditionRuleSet } from './condition-rules';
 // #625: `delay` (a set period of time) is the default kind for a new wait step.
 // #627: `field_date` = until a date custom field matches.
 // #626: `rules` = until the contact matches a condition rule set.
-export const WAIT_MODES = ['delay', 'event', 'date', 'window', 'field_date', 'rules'] as const;
+// #809: `activity` = until the contact does any of the ticked things, or the time limit passes.
+export const WAIT_MODES = ['delay', 'event', 'date', 'window', 'field_date', 'rules', 'activity'] as const;
 export type WaitMode = (typeof WAIT_MODES)[number];
 export const WAIT_EVENTS = ['opened', 'clicked', 'replied', 'visited'] as const;
 export type WaitEvent = (typeof WAIT_EVENTS)[number];
 /** `weekday` = the next Mon–Fri; the rest a day of the week. */
 export const WAIT_DAYS = ['weekday', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
 export type WaitDay = (typeof WAIT_DAYS)[number];
+
+/** #809: what an `activity` wait can count, in the editor's order. */
+export const WAIT_ACTIVITIES = ['opened', 'clicked', 'visited', 'form', 'replied'] as const;
+export type WaitActivity = (typeof WAIT_ACTIVITIES)[number];
+export const WAIT_ACTIVITY_LABELS: Record<WaitActivity, string> = {
+	opened: 'Opens an email',
+	clicked: 'Clicks a link',
+	visited: 'Visits the site',
+	form: 'Submits a form',
+	replied: 'Replies'
+};
+const ACTIVITY_SHORT: Record<WaitActivity, string> = {
+	opened: 'open an email',
+	clicked: 'click a link',
+	visited: 'visit the site',
+	form: 'submit a form',
+	replied: 'reply'
+};
 
 export const WAIT_TIMEOUT_MIN = 3600; // 1 hour
 export const WAIT_TIMEOUT_MAX = 90 * 86400; // 90 days
@@ -35,10 +54,11 @@ export const NO_PREVIOUS_EMAIL =
 export const WAIT_KIND_CHOICES: { mode: WaitMode; title: string; example: string }[] = [
 	{ mode: 'delay', title: 'A set period of time', example: 'e.g. 5 minutes, 6 hours, 2 days' },
 	{ mode: 'date', title: 'Until a day or time', example: 'e.g. next weekday at 9:00, or a fixed date' },
-	{ mode: 'event', title: 'Until they do something', example: 'opens or clicks an email, replies, visits a page' },
+	{ mode: 'event', title: 'Until they do one chosen thing', example: 'one of: opens or clicks the email before it, replies, visits a page' },
 	{ mode: 'window', title: 'Only inside a send window', example: 'e.g. weekdays 9:00 to 17:00' },
 	{ mode: 'field_date', title: 'Until a date field matches', example: 'e.g. 3 days before Webinar date, or on Renewal date' },
-	{ mode: 'rules', title: 'Until specific conditions are met', example: 'e.g. tag is customer, or score is at least 50' }
+	{ mode: 'rules', title: 'Until specific conditions are met', example: 'e.g. tag is customer, or score is at least 50' },
+	{ mode: 'activity', title: 'Until they do any of several things', example: 'any you tick: opens, clicks, visits, a form, a reply; or N days pass' }
 ];
 
 /** #627: `field_date` — relation to the contact's date field, offset units, and the "already passed" choice. */
@@ -53,9 +73,9 @@ export const FIELD_DATE_OFFSET_MAX = 3650;
 export const FIELD_DATE_RECHECK_SECONDS = 6 * 3600;
 export const FIELD_DATE_EXIT_REASON = 'wait:field_date_passed';
 
-/** #626: a `rules` wait can't use email-step rules ("Until they do something" covers opens / clicks). */
+/** #626: a `rules` wait can't use email-step rules ("Until they do one chosen thing" covers opens / clicks). */
 export const WAIT_RULES_NO_STEP =
-	'A wait’s conditions can’t use “opened / clicked email step” rules — choose “Until they do something” to wait for an open or a click.';
+	'A wait’s conditions can’t use “opened / clicked email step” rules — choose “Until they do one chosen thing” to wait for an open or a click.';
 
 /**
  * A wait step's configuration (`automation_steps.wait_config`):
@@ -76,6 +96,10 @@ export const WAIT_RULES_NO_STEP =
  * - `rules` (#626): wait until the contact matches `rules` (a Condition step's rule set, no
  *   email-step rules), checked every poll. Lanes like `event`: YES = matched, NO = the optional
  *   `timeout_seconds` (1 hour – 90 days) passed. No `timeout_seconds` = wait until they match.
+ *   #809: `since_start` true = rules about what the contact did only see activity after the wait
+ *   started. Missing (waits made before #809) = off; the write layer gives a new wait `true`.
+ * - `activity` (#809): wait until the contact does any of `activities` after the wait started
+ *   (real people only), at most `timeout_seconds`. Lanes: YES = did something, NO = did nothing.
  */
 export type WaitSpec = {
 	mode: WaitMode;
@@ -96,6 +120,8 @@ export type WaitSpec = {
 	unit?: FieldDateUnit;
 	if_passed?: FieldDateIfPassed;
 	rules?: ConditionRuleSet;
+	since_start?: boolean;
+	activities?: WaitActivity[];
 };
 
 const HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -134,6 +160,10 @@ export function normalizeWait(raw: unknown): { ok: true; wait: WaitSpec } | { ok
 		if (!set) return { ok: false, error: 'Add at least one condition to wait for.' };
 		if (set.rules.some((x) => x.field === 'step_opened' || x.field === 'step_clicked')) return { ok: false, error: WAIT_RULES_NO_STEP };
 		const wait: WaitSpec = { mode, rules: set };
+		// #809: kept only when given (true / false); missing = a wait made before the switch (off).
+		const ss = r.since_start;
+		if (ss === true || ss === 1 || ss === '1' || ss === 'true') wait.since_start = true;
+		else if (ss === false || ss === 0 || ss === '0' || ss === 'false') wait.since_start = false;
 		const t = r.timeout_seconds;
 		if (t !== undefined && t !== null && t !== '' && t !== 0 && t !== '0' && t !== false) {
 			const timeout = Math.floor(Number(t));
@@ -143,6 +173,18 @@ export function normalizeWait(raw: unknown): { ok: true; wait: WaitSpec } | { ok
 			wait.timeout_seconds = timeout;
 		}
 		return { ok: true, wait };
+	}
+	if (mode === 'activity') {
+		const raw = Array.isArray(r.activities) ? r.activities.map((x) => String(x)) : [];
+		const bad = raw.find((x) => !(WAIT_ACTIVITIES as readonly string[]).includes(x));
+		if (bad) return { ok: false, error: `Unknown activity “${bad.slice(0, 40)}”. Choose from: ${WAIT_ACTIVITIES.join(', ')}.` };
+		const activities = WAIT_ACTIVITIES.filter((a) => raw.includes(a));
+		if (!activities.length) return { ok: false, error: 'Tick at least one thing the contact can do.' };
+		const timeout = Math.floor(Number(r.timeout_seconds));
+		if (!Number.isFinite(timeout) || timeout < WAIT_TIMEOUT_MIN || timeout > WAIT_TIMEOUT_MAX) {
+			return { ok: false, error: 'Set a time limit between 1 hour and 90 days.' };
+		}
+		return { ok: true, wait: { mode, activities, timeout_seconds: timeout } };
 	}
 	if (mode === 'event') {
 		const event = String(r.event ?? '');
@@ -211,8 +253,8 @@ export function parseWait(raw: string | null | undefined): WaitSpec | null {
 	}
 }
 
-/** Wait modes with "Did it" / "Timed out" lanes: `event` and (#626) `rules`. */
-export const LANE_WAIT_MODES: readonly string[] = ['event', 'rules'];
+/** Wait modes with YES / NO lanes: `event`, (#626) `rules` and (#809) `activity`. */
+export const LANE_WAIT_MODES: readonly string[] = ['event', 'rules', 'activity'];
 
 /** Does a wait of this mode carry YES / NO lanes? */
 export function waitModeHasLanes(mode: unknown): boolean {
@@ -339,6 +381,7 @@ export function waitText(
 	opts: { emailSubject?: string | null; fieldLabel?: string | null; rulesText?: string | null } = {}
 ): string {
 	if (!w) return 'Wait…';
+	if (w.mode === 'activity') return `Wait until they ${activityListText(w.activities)}, up to ${durationText(w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT)}`;
 	if (w.mode === 'rules') {
 		// #626: `rulesText` = the conditions in words (the caller has the names); else a count.
 		const n = w.rules?.rules.length ?? 0;
@@ -372,6 +415,87 @@ export function waitText(
 
 /** The lane captions of an event / rules wait. */
 export const WAIT_LANE_LABELS = { yes: 'Did it', no: 'Timed out' } as const;
+/** #809: the lane captions of an activity wait. */
+export const ACTIVITY_LANE_LABELS = { yes: 'Did something', no: 'Did nothing' } as const;
+
+/** The lane captions for a wait of this mode. */
+export function waitLaneLabels(mode: unknown): { yes: string; no: string } {
+	return mode === 'activity' ? ACTIVITY_LANE_LABELS : WAIT_LANE_LABELS;
+}
+
+/** #809: "open an email, click a link or reply". */
+export function activityListText(list: readonly WaitActivity[] | undefined): string {
+	const items = (list ?? []).filter((a) => a in ACTIVITY_SHORT).map((a) => ACTIVITY_SHORT[a]);
+	if (!items.length) return 'do something';
+	if (items.length === 1) return items[0];
+	return `${items.slice(0, -1).join(', ')} or ${items[items.length - 1]}`;
+}
+
+/**
+ * #809: a wait's length, the part a contact already waiting can keep: a delay's period, the time
+ * limit of an event / activity wait, or a rules wait's limit (0 = no time limit). Null for the
+ * kinds without one (date, window, date field).
+ */
+export function waitLengthSeconds(w: WaitSpec | null | undefined): number | null {
+	if (!w) return null;
+	if (w.mode === 'delay') return w.seconds ?? WAIT_DELAY_DEFAULT;
+	if (w.mode === 'event' || w.mode === 'activity') return w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT;
+	if (w.mode === 'rules') return w.timeout_seconds ?? 0;
+	return null;
+}
+
+/** #809: at most this many waiting contacts are released per heartbeat minute when a shorter
+ *  length is applied to contacts already waiting. */
+export const WAIT_RELEASE_PER_TICK = 200;
+
+/** #809: the save dialog's choice for contacts already waiting at a wait whose length changed. */
+export const WAITING_CHOICES = ['keep', 'apply'] as const;
+export type WaitingChoice = (typeof WAITING_CHOICES)[number];
+export function waitingQuestion(n: number): string {
+	return `${n} contact${n === 1 ? ' is' : 's are'} waiting here. Keep their original wait, or apply the new length from when each one started waiting?`;
+}
+/** #809: the same question when the kind of wait changes. */
+export function waitingKindQuestion(n: number): string {
+	return `${n} contact${n === 1 ? ' is' : 's are'} waiting here and the kind of wait is changing. Keep them where they are until their current wait ends, or move them to the new wait now?`;
+}
+
+/** #809: what a saved wait changes for the contacts already waiting there. */
+export type WaitingChange = 'longer' | 'shorter' | 'kind';
+
+/** #809: the save dialog's second choice, in the words of the change. */
+export function waitingApplyLabel(change: WaitingChange): string {
+	return change === 'kind' ? 'Move them to the new wait now' : 'Apply the new length from when each one started waiting';
+}
+
+/** #809: exactly what each choice does, under the save dialog's question. */
+export function waitingChoiceHint(change: WaitingChange, perTick: number = WAIT_RELEASE_PER_TICK): string {
+	if (change === 'longer') return 'Keep: they move on when their original wait ends. Apply: they wait the new, longer time, counted from when each one started waiting.';
+	if (change === 'shorter') {
+		return `Keep: they move on when their original wait ends. Apply: their wait ends sooner, counted from when each one started waiting; anyone whose new end has already passed moves on spread out, at most ${perTick} per minute, oldest first.`;
+	}
+	return `Keep: they stay where they are until their current wait ends, then this new wait starts for them. Apply: they move to the new wait now, spread out at most ${perTick} per minute, and it starts for each of them then.`;
+}
+
+/**
+ * #809: how a saved wait changes things for contacts already waiting: another kind, or a longer
+ * or shorter length of the same kind (a conditions wait with no time limit, 0, is the longest).
+ * Null = nothing to ask (same kind, same length, or a kind without a length).
+ */
+export function waitingChange(before: WaitSpec | null, after: { mode: string; length: number | null }): WaitingChange | null {
+	if (!before) return null;
+	if (before.mode !== after.mode) return 'kind';
+	const was = waitLengthSeconds(before);
+	if (was === null || after.length === null || was === after.length) return null;
+	const inf = (n: number) => (n === 0 && before.mode === 'rules' ? Infinity : n);
+	return inf(after.length) > inf(was) ? 'longer' : 'shorter';
+}
+
+/** #809: the timeline line when a go-to stops jumping. */
+export function jumpLimitText(perPass: boolean, limit: number): string {
+	return perPass
+		? `Go-to limit reached (${limit} jumps in this pass), continued to the next step`
+		: `Go-to limit reached (${limit} jumps in one run), continued to the next step`;
+}
 
 const WAITING_NOUN: Record<WaitEvent, string> = { opened: 'open', clicked: 'click', replied: 'reply', visited: 'page visit' };
 
@@ -388,6 +512,12 @@ function sqlMs(s: string | null | undefined): number {
 export function waitingText(w: WaitSpec | null, startedAt: string | null, nextRunAt: string | null, nowIso: string): string | null {
 	if (!w) return null;
 	if (w.mode === 'delay') return nextRunAt ? `Waiting until ${nextRunAt.slice(0, 16)} UTC` : `Waiting ${delayText(w.seconds ?? WAIT_DELAY_DEFAULT)}`;
+	if (w.mode === 'activity') {
+		const start = sqlMs(startedAt);
+		if (!Number.isFinite(start)) return 'Waiting for any activity';
+		const left = start + (w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT) * 1000 - sqlMs(nowIso);
+		return left > 0 ? `Waiting for any activity (${durationText(left / 1000)} left)` : 'Waiting for any activity (timing out)';
+	}
 	if (w.mode === 'rules') {
 		if (!w.timeout_seconds) return 'Waiting until they match the conditions (no time limit)';
 		const start = sqlMs(startedAt);

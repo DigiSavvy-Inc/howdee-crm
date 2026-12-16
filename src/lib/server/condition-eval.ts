@@ -27,7 +27,7 @@ function positiveId(v: string | undefined): number | null {
  * One rule → clause, or null when it can't be built. `lists` holds the list/segment rows the
  * set references (a dynamic segment compiles through its own rules); a missing id = deleted.
  */
-export function compileConditionRule(r: ConditionRule, lists: Map<number, ListInfo>): CompiledRule | null {
+export function compileConditionRule(r: ConditionRule, lists: Map<number, ListInfo>, opts: { since?: string } = {}): CompiledRule | null {
 	if (r.invalid) return null; // #228: deleted list → counts as false
 	const v = (r.value ?? '').trim();
 	switch (r.field) {
@@ -89,7 +89,7 @@ export function compileConditionRule(r: ConditionRule, lists: Map<number, ListIn
 			return null;
 
 		default:
-			return compileRule(r);
+			return compileRule(r, opts);
 	}
 }
 
@@ -222,7 +222,8 @@ export async function evaluateRules(
 	contactId: number,
 	set: ConditionRuleSet,
 	// #516: `enrollmentId` = the pass, so a `form_answer` rule reads the submission that started it.
-	opts: { stepId?: number; enrollmentId?: number | null } = {}
+	// #809: `since` = a rules wait's "Only count what happens after the wait starts" (its start).
+	opts: { stepId?: number; enrollmentId?: number | null; since?: string } = {}
 ): Promise<{ pass: boolean; results: boolean[] }> {
 	const lists = await loadRuleLists(db, set);
 	const results: boolean[] = set.rules.map(() => false);
@@ -237,7 +238,7 @@ export async function evaluateRules(
 	}
 	set.rules.forEach((r, i) => {
 		if (r.field === 'form_answer') return;
-		const c = compileConditionRule(r, lists);
+		const c = compileConditionRule(r, lists, { since: opts.since });
 		if (!c) {
 			warnOnce(opts.stepId, i, r, "can't be compiled");
 			return;

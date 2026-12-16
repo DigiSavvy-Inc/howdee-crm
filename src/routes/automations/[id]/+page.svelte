@@ -110,7 +110,16 @@
 	} from '$lib/company-metrics';
 	import { DEFAULT_COOLDOWN_HOURS, SITE_VISIT_PATH_OPS, decodeVisited, siteTriggerLabel, siteVisitRealPeople, visitedLabel } from '$lib/site-trigger';
 	import {
+		ACTIVITY_LANE_LABELS,
 		NO_PREVIOUS_EMAIL,
+		WAIT_ACTIVITIES,
+		WAIT_ACTIVITY_LABELS,
+		waitingApplyLabel,
+		waitingChange,
+		waitingChoiceHint,
+		waitLaneLabels,
+		waitingKindQuestion,
+		waitingQuestion,
 		WAIT_DAYS,
 		WAIT_DELAY_DEFAULT,
 		WAIT_KIND_CHOICES,
@@ -1082,6 +1091,26 @@
 	// (the limit's value / unit reuse the event wait's timeout fields).
 	let editWaitRules = $state<ConditionRuleSet>({ match: 'all', rules: [{ field: 'tag', op: 'has', value: '' }] });
 	let editWaitLimitOn = $state(false);
+	// #809: "Only count what happens after the wait starts" (rules waits) and the activity wait's
+	// ticked activities (its time limit reuses the event wait's timeout fields).
+	let editWaitSinceStart = $state(true);
+	let editWaitActivities = $state<string[]>(['opened', 'clicked', 'replied']);
+	// #809: the save dialog's choice for contacts already waiting when the wait's length changes.
+	let waitingChoice = $state<'keep' | 'apply'>('keep');
+	const unitSeconds = (u: string) => (u === 'weeks' ? 604800 : u === 'days' ? 86400 : u === 'hours' ? 3600 : 60);
+	// The length the drawer would save, in the write layer's terms (waitLengthSeconds).
+	const editedLength = $derived.by(() => {
+		if (editWaitMode === 'delay') return editWaitDelayValue * unitSeconds(editWaitDelayUnit);
+		if (editWaitMode === 'event' || editWaitMode === 'activity') return editWaitTimeoutValue * unitSeconds(editWaitTimeoutUnit);
+		if (editWaitMode === 'rules') return editWaitLimitOn ? editWaitTimeoutValue * unitSeconds(editWaitTimeoutUnit) : 0;
+		return null;
+	});
+	// #809: the same count as the step's "N waiting here" pill and the delete dialog (stepStats).
+	const waitingHere = $derived(selected && selected.type === 'wait' ? (waitingByStep.get(selected.id) ?? 0) : 0);
+	// #809: what the save changes for contacts already waiting: a longer / shorter length or the kind.
+	const waitChange = $derived(
+		selected && selected.type === 'wait' ? waitingChange(parseWait(selected.wait_config), { mode: editWaitMode, length: editedLength }) : null
+	);
 	let editWaitRulesProblem = $derived(editWaitMode === 'rules' ? ruleSetProblem(editWaitRules) : null);
 	const WAIT_DAY_LABELS: Record<string, string> = {
 		weekday: 'weekday (Mon–Fri)', mon: 'Monday', tue: 'Tuesday', wed: 'Wednesday', thu: 'Thursday', fri: 'Friday', sat: 'Saturday', sun: 'Sunday'
@@ -1116,7 +1145,7 @@
 			wm: editWaitMode, wdv: editWaitDelayValue, wdu: editWaitDelayUnit, wwo: editWaitWeekdaysOnly, we: editWaitEvent, wp: editWaitPath, wtv: editWaitTimeoutValue, wtu: editWaitTimeoutUnit, wdk: editWaitDateKind,
 			wa: editWaitAt, wd: editWaitDay, wt: editWaitTime, ws: editWaitStart, wn: editWaitEnd, wds: editWaitDays,
 			wf: editWaitField, wr: editWaitRelation, wo: editWaitOffset, wou: editWaitOffsetUnit, wft: editWaitFieldTime, wip: editWaitIfPassed,
-			wru: editWaitRules, wlo: editWaitLimitOn
+			wru: editWaitRules, wlo: editWaitLimitOn, wss: editWaitSinceStart, wac: editWaitActivities
 		});
 	}
 	let baseRest = $state<string | null>(null);
@@ -1596,6 +1625,10 @@
 		if (parent.type === 'wait') {
 			// #626: a rules wait's lanes; without a time limit "Timed out" is never taken.
 			const w = parseWait(parent.wait_config);
+			// #809: an activity wait's lanes.
+			if (w?.mode === 'activity') {
+				return lane === 'yes' ? `${ACTIVITY_LANE_LABELS.yes} — they did one of the ticked things` : `${ACTIVITY_LANE_LABELS.no} — nothing in time`;
+			}
 			if (w?.mode === 'rules') {
 				if (lane === 'yes') return `${WAIT_LANE_LABELS.yes} — they matched`;
 				return w.timeout_seconds ? `${WAIT_LANE_LABELS.no} — no match in time` : `${WAIT_LANE_LABELS.no} — not used (no time limit)`;
@@ -1714,6 +1747,10 @@
 		editWaitIfPassed = w?.if_passed ?? 'continue';
 		editWaitRules = w?.mode === 'rules' && w.rules ? w.rules : { match: 'all', rules: [{ field: 'tag', op: 'has', value: '' }] };
 		editWaitLimitOn = w?.mode === 'rules' ? !!w.timeout_seconds : false;
+		// #809: a saved rules wait shows its stored switch (off for waits made before it); new: on.
+		editWaitSinceStart = w?.mode === 'rules' ? w.since_start === true : true;
+		editWaitActivities = w?.mode === 'activity' && w.activities?.length ? [...w.activities] : ['opened', 'clicked', 'replied'];
+		waitingChoice = 'keep';
 		baseBlocks = fingerprint(editBlocks);
 		baseRest = null;
 		await tick(); // let the drawer's widgets settle (rule builder, effects) before the baseline
@@ -2087,6 +2124,12 @@
 	{/if}
 	{#if form.activateConfirm.loopWarning}
 		<p class="notice warn tag-loop">{form.activateConfirm.loopWarning} Click <strong>Activate anyway</strong> to go ahead.</p>
+	{/if}
+	{#if form.activateConfirm.gotoWarnings?.length}
+		<!-- #809: a go-to pointing back with no wait in between (a warning, never a block). -->
+		{#each form.activateConfirm.gotoWarnings as gw (gw)}
+			<p class="notice warn goto-loop">{gw} Click <strong>Activate anyway</strong> to go ahead.</p>
+		{/each}
 	{/if}
 {/if}
 <!-- #807: tag-change loops and chain-limit stops (warnings only). -->
@@ -3489,7 +3532,7 @@
 							{/each}
 							{#if waitKindLocked}
 								<p class="hint muted">
-									Only “Until they do something” and “Until specific conditions are met” have “Did it” and “Timed out”
+									Only “Until they do one chosen thing”, “Until specific conditions are met” and “Until they do any of several things” have two
 									paths, and this wait has steps in them. Empty both paths to pick another kind.
 								</p>
 							{/if}
@@ -3560,6 +3603,33 @@
 							“Timed out”. Either path can stay empty — then the flow simply continues after this step. Opens and
 							clicks count on the last email this contact got in this pass ({prevEmailName} on the usual path); Apple
 							Mail auto-opens don't count. If no email was sent in this pass, the contact goes down “Timed out” at once.
+						</p>
+					{:else if editWaitMode === 'activity'}
+						<!-- #809: until they do any of the ticked things, or the time limit passes. -->
+						<fieldset class="field">
+							<legend>Counts when the contact</legend>
+							{#each WAIT_ACTIVITIES as a (a)}
+								<label class="check"><input type="checkbox" name="wait_activity" value={a} bind:group={editWaitActivities} /> {WAIT_ACTIVITY_LABELS[a]}</label>
+							{/each}
+						</fieldset>
+						{#if editWaitActivities.length === 0}<p class="err">Tick at least one thing the contact can do.</p>{/if}
+						<label class="field delay-field">
+							<span>Give up after</span>
+							<span class="delay-inputs">
+								<input type="number" name="wait_timeout_value" min="1" bind:value={editWaitTimeoutValue} />
+								<select name="wait_timeout_unit" bind:value={editWaitTimeoutUnit}>
+									<option value="hours">hours</option>
+									<option value="days">days</option>
+								</select>
+							</span>
+						</label>
+						<p class="hint muted">
+							Only what they do after reaching this wait and before the time limit counts, so the open or click that
+							started the automation never does. Auto-opens, security scanners and automatic replies don't count, and
+							nothing this automation changes itself does. A click or a page visit counts once the click settle time
+							(Settings → Automations) has passed, so a security scanner can be recognised first; a real click just before
+							the time limit still counts. When they do one of the ticked things they go down “Did something” at the next
+							heartbeat; after the time limit (1 hour to 90 days) they go down “Did nothing”. Either path can stay empty.
 						</p>
 					{:else if editWaitMode === 'date'}
 						<div class="row">
@@ -3669,6 +3739,19 @@
 								</span>
 							{/if}
 						</div>
+						<!-- #809: always posted ("1" = on), so an edit states it. -->
+						<input type="hidden" name="wait_since_start" value={editWaitSinceStart ? '1' : '0'} />
+						<div class="row">
+							<label class="check">
+								<input type="checkbox" bind:checked={editWaitSinceStart} />
+								Only count what happens after the wait starts
+							</label>
+							<span class="hint muted">
+								Rules about something they did (opened, clicked, replied, submitted a form, visited a page) only see activity after
+								they reach this wait. Rules about something they did not do (not opened, did not reply, never opened, at most N
+								opens) always look at all their activity, as if this were off, so they don't match the moment the wait starts.
+							</span>
+						</div>
 						<p class="hint muted">
 							Checked every few minutes. When the contact matches they go down “Did it”.
 							{#if editWaitLimitOn}
@@ -3677,7 +3760,7 @@
 								<strong>No time limit:</strong> a contact who never matches waits here for good — “Timed out” is never used.
 							{/if}
 							Either path can stay empty — then the flow simply continues after this step. To wait for an open or a
-							click, choose “Until they do something”.
+							click, choose “Until they do one chosen thing”.
 						</p>
 					{:else}
 						<div class="row two">
@@ -3700,6 +3783,15 @@
 						<p class="hint muted">Contacts who get here outside the window wait until it opens (Settings → Timezone time).</p>
 					{/if}
 					</div>
+					{#if waitingHere > 0 && waitChange}
+						<!-- #809: contacts already waiting here when the wait's length or kind changes (default: keep). -->
+						<fieldset class="field waiting-choice notice warn">
+							<legend>{waitChange === 'kind' ? waitingKindQuestion(waitingHere) : waitingQuestion(waitingHere)}</legend>
+							<label class="radio"><input type="radio" name="waiting" value="keep" bind:group={waitingChoice} /> Keep their original wait</label>
+							<label class="radio"><input type="radio" name="waiting" value="apply" bind:group={waitingChoice} /> {waitingApplyLabel(waitChange)}</label>
+							<span class="hint muted">{waitingChoiceHint(waitChange)}</span>
+						</fieldset>
+					{/if}
 				{:else if selected.type === 'tag'}
 					<div class="field">
 						<span>Add these tags</span>
@@ -4119,8 +4211,9 @@
 							{:else if st.type === 'wait'}
 								<td class="muted" colspan="4">
 									{#if st.went_yes + st.went_no > 0}
-										did it {st.went_yes} <span class="muted">({pctOf(st.went_yes, st.went_yes + st.went_no)})</span>
-										· timed out {st.went_no}
+										{@const lanes = waitLaneLabels(parseWait(step?.wait_config ?? null)?.mode)}
+										{lanes.yes.toLowerCase()} {st.went_yes} <span class="muted">({pctOf(st.went_yes, st.went_yes + st.went_no)})</span>
+										· {lanes.no.toLowerCase()} {st.went_no}
 									{:else}
 										wait step
 									{/if}
