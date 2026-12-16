@@ -8,9 +8,10 @@ import { wakeActivityWaits } from './activity-wait';
 
 export async function replyReactions(
 	db: D1Database,
-	reply: { contactId: number; campaignId: number | null; fromEmail: string; autoReply: boolean }
+	reply: { contactId: number; campaignId: number | null; fromEmail: string; autoReply: boolean; now?: Date }
 ): Promise<{ failed: boolean }> {
-	const { contactId, campaignId, fromEmail, autoReply } = reply;
+	// `now`: the test tools pass their fixed clock; the inbound webhook passes nothing (real time).
+	const { contactId, campaignId, fromEmail, autoReply, now } = reply;
 	// Contact engagement rollup (#111/#113): a reply is a strong engagement signal — flag the
 	// contact for recompute on the next heartbeat tick. Best-effort.
 	try {
@@ -21,11 +22,11 @@ export async function replyReactions(
 	if (autoReply) return { failed: false };
 	// #808: the "Contact replies" start trigger (best-effort inside). Only a reply that is not
 	// automatic (out of office, an auto-responder) and comes from the contact's own address.
-	const failed = !!(await fireReplyTriggers(db, { contactId, campaignId, fromEmail })).failed;
+	const failed = !!(await fireReplyTriggers(db, { contactId, campaignId, fromEmail, now })).failed;
 	// #809: wake this contact's passes waiting "until they do anything" for a reply (the engine
 	// still checks it came from their own address). Best-effort.
 	try {
-		await wakeActivityWaits(db, contactId, 'replied');
+		await wakeActivityWaits(db, contactId, 'replied', now ?? new Date());
 	} catch (e) {
 		console.error('activity wait wake failed:', e);
 	}

@@ -1,0 +1,71 @@
+{
+	"key": "inquiry-follow-up",
+	"order": 4,
+	"name": "New inquiry follow-up",
+	"summary": "Tells your team about a new inquiry, thanks the person and checks in if they go quiet.",
+	"about": "When someone submits your inquiry form, a team member gets an email about it straight away and the person gets a thank-you. Two days later, on a weekday (a Saturday or Sunday moves it to Monday), if they haven't replied, they get one short check-in (any reply in the last 7 days counts, so a reply in the week before the inquiry also skips it) that makes no assumption about whether you have answered yet. The form must have its “Enrol in automations” switch on (the form’s Settings tab), which is off by default.",
+	"settings": [
+		{
+			"key": "form",
+			"label": "The inquiry form",
+			"type": "form",
+			"trigger": true,
+			"help": "The form needs its “Enrol in automations” switch on (the form’s Settings tab). It is off by default.",
+			"if_empty": { "to_finish": "Choose the form that starts it: open the draft, edit Starts when and pick the form. It can't be switched on until you do." }
+		},
+		{
+			"key": "notify_user",
+			"label": "Who to notify",
+			"type": "user",
+			"default": "me",
+			"help": "A team member with a verified email address.",
+			"if_empty": { "to_finish": "Choose who gets the new inquiry email: open the step “Notify” and pick a team member.", "steps": ["notify"] }
+		}
+	],
+	"to_finish": [{ "text": "Turn on “Enrol in automations” on the form (its Settings tab). It is off by default, and without it a submission starts nothing." }],
+	"spec": {
+		"name": "New inquiry follow-up",
+		"triggers": [{ "$when": "form", "then": { "type": "form_submitted", "form_id": { "$setting": "form" } }, "else": null }],
+		"reentry": "multiple",
+		"labels": ["template", "sales"],
+		"steps": [
+			{
+				"type": "action",
+				"ref": "notify",
+				"action": {
+					"kind": "notify",
+					"notify": {
+						"user_ids": { "$user_ids": "notify_user" },
+						"emails": [],
+						"subject": "New inquiry from {{email}}",
+						"body": "{{email}} just sent an inquiry. Their answers are on their contact page."
+					}
+				}
+			},
+			{
+				"type": "email",
+				"ref": "thanks",
+				"subject": "We got your message",
+				"preheader": "Here is what happens next",
+				"body_md": "Hi {{first_name}},\n\nThanks for getting in touch. We read every message ourselves and will answer within [[EDIT ME: how soon you answer, for example one working day]].\n\nIf it's urgent, just reply to this email."
+			},
+			{
+				"type": "branch",
+				"ref": "replied_check",
+				"wait_seconds": 172800,
+				"weekday_only": true,
+				"condition": { "kind": "rules", "match": "all", "rules": [{ "field": "replied", "op": "yes", "value": "7" }] },
+				"yes": [],
+				"no": [
+					{
+						"type": "email",
+						"ref": "check_in",
+						"subject": "Checking in on your message",
+						"preheader": "Do you have what you need?",
+						"body_md": "Hi {{first_name}},\n\nWe got your message and wanted to make sure you have what you need. If anything is still open, just reply to this email and we'll pick it up."
+					}
+				]
+			}
+		]
+	}
+}

@@ -19,7 +19,7 @@
 //    ignores them, a condition counts them false, the builders show "Deleted list").
 //    Tag names are rewritten (below).
 //  - tag NAMES (segment `tag` rules, tag / gate / tag-on-open|click steps, campaign
-//    tag-on-open|click, webhook key default tags) and list NAMES (webhook key default
+//    tag-on-open|click, webhook key default tags, #812 exit goals' tag name and id) and list NAMES (webhook key default
 //    list, the Luma list setting) → merge and rename rewrite them to the new name.
 
 import { addLabel } from './automation-labels';
@@ -29,6 +29,7 @@ import { compileSegment, parseRules, type SegmentRules } from './segment-query';
 import { segmentAudienceSql } from './active-audience';
 import { snapshot } from './snapshot';
 import { cleanTagNames, legacyTagColumns, stepTagChanges } from '$lib/automation-tags';
+import { parseExitRules } from '$lib/automation-flow';
 
 /** The snapshot feature's release tag (#608: via the feature seam; null when not installed). */
 const APPROVED_TAG = snapshot.protectedTag;
@@ -41,6 +42,8 @@ export const MERGEABLE_KINDS: readonly string[] = ['list', 'tag'];
 export const MAX_GROUP_NAME = 60;
 /** Label put on an automation whose trigger group was deleted. */
 export const TRIGGER_DELETED_LABEL = 'trigger deleted';
+/** #812: label put on an automation whose exit goal's tag was deleted. */
+export const GOAL_TAG_DELETED_LABEL = 'goal tag deleted';
 
 export function isManageableKind(k: string): k is ManageableKind {
 	return (MANAGEABLE_KINDS as readonly string[]).includes(k);
@@ -141,6 +144,7 @@ export function deleteProblem(g: Pick<GroupInfo, 'kind' | 'campaigns'>): string 
  * Used by every group delete (Groups pages, the Contacts page's segment delete).
  */
 export async function releaseTriggerGroups(db: D1Database, ids: number[]): Promise<{ id: number; name: string }[]> {
+	const goalPaused = await releaseGoalTags(db, ids);
 	const autos = await triggeringAutomations(db, ids);
 	const autoIds = [...new Set(autos.map((a) => a.id))];
 	const paused = autoIds
@@ -164,6 +168,37 @@ export async function releaseTriggerGroups(db: D1Database, ids: number[]): Promi
 	for (const id of autoIds) {
 		// Best-effort note; an automation already at its label cap just doesn't get it.
 		await addLabel(db, id, TRIGGER_DELETED_LABEL);
+	}
+	return [...paused, ...goalPaused.filter((g) => !paused.some((p) => p.id === g.id))];
+}
+
+/**
+ * #812: tags about to be deleted that an exit goal names ("Tag is added" / "Tag is removed"): the
+ * goal stays (inert: a deleted tag is never matched, so nobody is ended by it), each such
+ * automation that was active is paused, and every one gets the "goal tag deleted" label; the
+ * builder warns and the activation check names the tag. Returns the paused ones.
+ */
+async function releaseGoalTags(db: D1Database, ids: number[]): Promise<{ id: number; name: string }[]> {
+	if (!ids.length) return [];
+	const tags = new Map<number, string>();
+	for (const part of chunk(ids)) {
+		const rows = await db.prepare(`SELECT id, name FROM lists WHERE kind = 'tag' AND id IN (${ph(part.length)})`).bind(...part).all<{ id: number; name: string }>();
+		for (const r of rows.results) tags.set(r.id, r.name.trim().toLowerCase());
+	}
+	if (!tags.size) return [];
+	const names = new Set(tags.values());
+	const autos = await db
+		.prepare('SELECT id, name, status, exit_rules FROM automations WHERE exit_rules IS NOT NULL')
+		.all<{ id: number; name: string; status: string; exit_rules: string }>();
+	const hit = autos.results.filter((a) =>
+		parseExitRules(a.exit_rules).some(
+			(r) => (r.kind === 'tag' || r.kind === 'no_tag') && (r.tag_id ? tags.has(r.tag_id) : names.has(r.tag.trim().toLowerCase()))
+		)
+	);
+	const paused = hit.filter((a) => a.status === 'active').map((a) => ({ id: a.id, name: a.name }));
+	for (const a of hit) {
+		if (a.status === 'active') await db.prepare("UPDATE automations SET status = 'paused' WHERE id = ? AND status = 'active'").bind(a.id).run();
+		await addLabel(db, a.id, GOAL_TAG_DELETED_LABEL);
 	}
 	return paused;
 }
@@ -581,6 +616,24 @@ export async function rewriteTagRefs(db: D1Database, fromNames: string[], toName
 	refs.steps += await rewriteGateRules(db, (r) =>
 		r.field === 'tag' && from.has((r.value ?? '').trim().toLowerCase()) ? { ...r, value: toName } : null
 	);
+
+	// #812: exit goals naming the tag ("Tag is added" / "Tag is removed"): the new name, and the id
+	// of the tag it now is (a merge's target; a rename keeps its id).
+	const into = await db.prepare("SELECT id FROM lists WHERE kind = 'tag' AND name = ? COLLATE NOCASE ORDER BY id LIMIT 1").bind(toName).first<{ id: number }>();
+	const goals = await db.prepare('SELECT id, exit_rules FROM automations WHERE exit_rules IS NOT NULL').all<{ id: number; exit_rules: string }>();
+	for (const a of goals.results) {
+		let changed = false;
+		const rules = parseExitRules(a.exit_rules).map((r) => {
+			if ((r.kind === 'tag' || r.kind === 'no_tag') && from.has(r.tag.trim().toLowerCase())) {
+				changed = true;
+				return { ...r, tag: toName, ...(into ? { tag_id: into.id } : {}) };
+			}
+			return r;
+		});
+		if (!changed) continue;
+		await db.prepare('UPDATE automations SET exit_rules = ? WHERE id = ?').bind(JSON.stringify(rules), a.id).run();
+		refs.steps++;
+	}
 
 	// Webhook keys' comma-separated default tags (same normalisation as /settings/webhooks).
 	const keys = await db

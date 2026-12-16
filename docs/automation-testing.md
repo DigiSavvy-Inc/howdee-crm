@@ -116,8 +116,9 @@ check, exactly as when its time runs out:
   that is still inside its settle time holds them until it settles, then decides (a security
   scanner's click doesn't count). Meanwhile their path says **Skip is waiting for a recent click to
   be checked**, and so does the button.
-- **Date field wait**: they continue. If the date is now missing or unreadable, the wait's "if the
-  date has passed" choice applies (continue, or end their path).
+- **Date field wait**: they continue (a wait with the "Too late" path takes **On time**). If the date
+  is now missing or unreadable, the wait's "if the date has passed" choice applies (continue, end
+  their path, or take **Too late**).
 - **Set period, fixed date, day and time, send window**: they continue.
 
 The contact's path says who pressed it (`Skip this wait pressed by @jdoe`) and then which lane they

@@ -10,10 +10,9 @@ import {
 	STATUS_COOKIE
 } from '$lib/server/automation-labels';
 import { bulkLabel, bulkSetStatus, deleteAutomations, type BulkResult } from '$lib/server/automation-bulk';
-import { createAutomation, createFromSpec } from '$lib/server/automation-write';
+import { createAutomation } from '$lib/server/automation-write';
 import { triggerContextFor } from '$lib/server/automation-triggers';
-import { defaultFrom } from '$lib/server/automations-api';
-import { RECIPES, recipeByKey, recipeStepCount } from '$lib/automation-recipes';
+import { TEMPLATES } from '$lib/automation-templates';
 import { tagParam } from '$lib/automations-filter';
 
 // #164 result banner: "Paused 3 of 3 selected", "… · skipped 1 (Welcome v2: no steps)".
@@ -80,15 +79,8 @@ export const load: PageServerLoad = async (event) => {
 	// #805: every start trigger of every listed automation.
 	const triggerCtx = await triggerContextFor(db, automations.flatMap((a) => a.triggers));
 
-	// #398: "Start from a recipe" cards + their pickers.
-	const recipes = RECIPES.map((r) => ({ key: r.key, name: r.name, description: r.description, needs: r.needs, needsLabel: r.needsLabel, steps: recipeStepCount(r) }));
-	const recipeLists = (
-		// #472: archived lists / segments are not offered.
-		await db
-			.prepare("SELECT id, name, kind FROM lists WHERE kind IN ('list', 'segment', 'tag') AND archived_at IS NULL ORDER BY name COLLATE NOCASE")
-			.all<{ id: number; name: string; kind: string }>()
-	).results;
-	const recipeStages = (await db.prepare('SELECT id, name FROM pipeline_stages ORDER BY position').all<{ id: number; name: string }>()).results;
+	// #812: "Start from a template" (the gallery replaced #398's recipe cards).
+	const templates = TEMPLATES.map((t) => ({ key: t.key, name: t.name }));
 
 	// #714: a suggestion's "Move to an automation" step (`?enroll_list=<group>`): pick an active
 	// automation, then its Enroll contacts dialog opens with the group picked. Nothing enrolls here.
@@ -113,9 +105,7 @@ export const load: PageServerLoad = async (event) => {
 
 	return {
 		enrollPick,
-		recipes,
-		recipeLists,
-		recipeStages,
+		templates,
 		triggerCtx,
 		automations: automations.map((a) => ({ ...a, labels: labelMap.get(a.id) ?? [], chainCapped: chainCapped.has(a.id) })),
 		tickLog: tickLog.results,
@@ -136,23 +126,6 @@ export const actions: Actions = {
 		// #345: the shared write layer — a manual-trigger draft.
 		const created = await createAutomation(db, { name }, { kind: 'user', id: event.locals?.user?.id ?? null });
 		if (!created.ok) return fail(400, { error: created.error });
-		throw redirect(303, `/automations/${created.data.automation_id}`);
-	},
-
-	// #398: a draft from a recipe's spec (the same createFromSpec the assistant / API use).
-	fromRecipe: async (event) => {
-		const db = getDB(event);
-		const data = await event.request.formData();
-		const key = String(data.get('recipe') ?? '');
-		const recipe = recipeByKey(key);
-		if (!recipe) return fail(400, { recipeError: 'Unknown recipe.', recipeKey: key });
-		const posInt = (v: FormDataEntryValue | null) => {
-			const n = Number(v);
-			return Number.isInteger(n) && n > 0 ? n : null;
-		};
-		const spec = recipe.spec({ list_id: posInt(data.get('list_id')), stage_id: posInt(data.get('stage_id')) });
-		const created = await createFromSpec(db, spec, { kind: 'user', id: event.locals?.user?.id ?? null }, { defaultFrom: await defaultFrom(event, db) });
-		if (!created.ok) return fail(400, { recipeError: created.error, recipeKey: key });
 		throw redirect(303, `/automations/${created.data.automation_id}`);
 	},
 

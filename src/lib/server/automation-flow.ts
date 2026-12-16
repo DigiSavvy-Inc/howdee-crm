@@ -3,6 +3,7 @@
 // No engine / send / enroll imports here, so the write layer and read paths can use it.
 
 import { localParts, localToUtc, sqliteUtc } from './businessdays';
+import { foldedRestarts } from './restart-prune';
 import type { IgnoredReason } from '$lib/automation-reentry';
 import { compileSegment, parseRules } from './segment-query';
 import { classifyProxyOpen } from './engagement';
@@ -217,6 +218,8 @@ export async function funnelStats(
 		.prepare(`SELECT COUNT(DISTINCT enrollment_id) AS n FROM automation_enrollment_events WHERE ${w} AND kind = 'cancelled' AND detail = 'restarted'`)
 		.bind(...binds)
 		.first<{ n: number }>();
+	// #812: plus the restarted passes the heartbeat pruned (counted per day before they went).
+	const folded = await foldedRestarts(db, automationId, { from, to });
 	const dayWhere = ['automation_id = ?'];
 	const dayBinds: unknown[] = [automationId];
 	if (from) {
@@ -234,7 +237,7 @@ export async function funnelStats(
 	const ignoredBy: Record<IgnoredReason, number> = { window: 0, own_change: 0, too_many: 0, lost: 0, daily_limit: 0 };
 	for (const r of ignored.results) if (r.reason in ignoredBy) ignoredBy[r.reason] = r.n;
 	const restartsIgnored = Object.values(ignoredBy).reduce((a, b) => a + b, 0);
-	return { steps: rows.results, goals: goals.results, restarts: restarts?.n ?? 0, restartsIgnored, ignoredBy };
+	return { steps: rows.results, goals: goals.results, restarts: (restarts?.n ?? 0) + folded, restartsIgnored, ignoredBy };
 }
 
 /**
@@ -395,7 +398,13 @@ export async function waitEventHappened(db: D1Database, w: WaitSpec, e: PassRef,
 	const upBind = until ? [until] : [];
 	if (w.event === 'replied') {
 		return !!(await db
-			.prepare(`SELECT 1 FROM replies WHERE contact_id = ? AND received_at >= ?${upTo.replace('{col}', 'received_at')} LIMIT 1`)
+			// #812: like the reply trigger and the Replied rule: only a reply that is not automatic,
+			// from the contact's own address, counts.
+			.prepare(
+				`SELECT 1 FROM replies rp JOIN contacts c ON c.id = rp.contact_id
+				 WHERE rp.contact_id = ? AND rp.received_at >= ?${upTo.replace('{col}', 'rp.received_at')}
+				   AND COALESCE(rp.auto_reply, 0) = 0 AND lower(trim(rp.from_email)) = lower(trim(c.email)) LIMIT 1`
+			)
 			.bind(e.contact_id, since, ...upBind)
 			.first());
 	}
@@ -412,8 +421,20 @@ export async function waitEventHappened(db: D1Database, w: WaitSpec, e: PassRef,
 
 // ── Exit goals ────────────────────────────────────────────────────────────────────────────
 
+/** #812: a tag goal's tag id: the stored one, else (a goal stored before #812, name only) the tag
+ *  of that name, resolved when read. Null = no such tag (deleted). */
+export async function goalTagId(db: D1Database, rule: { tag: string; tag_id?: number }): Promise<number | null> {
+	if (rule.tag_id) {
+		const row = await db.prepare("SELECT id FROM lists WHERE id = ? AND kind = 'tag'").bind(rule.tag_id).first<{ id: number }>();
+		return row?.id ?? null;
+	}
+	const row = await db.prepare("SELECT id FROM lists WHERE kind = 'tag' AND name = ? COLLATE NOCASE ORDER BY id LIMIT 1").bind(rule.tag).first<{ id: number }>();
+	return row?.id ?? null;
+}
+
 /** The first exit rule this pass meets, or null. Reply and stage count only after enrollment;
- *  tag and segment are the contact's state right now. A deleted list / stage never matches. */
+ *  tag and segment are the contact's state right now. A deleted list / stage never matches; a tag
+ *  goal whose tag was deleted is inert (never true), by id, so a rename or merge changes nothing. */
 export async function goalHit(
 	db: D1Database,
 	rules: ExitRule[],
@@ -421,20 +442,23 @@ export async function goalHit(
 ): Promise<ExitKind | null> {
 	for (const rule of rules) {
 		if (rule.kind === 'reply') {
+			// #812: the same test as the reply trigger, the Replied rule and the "they reply" wait:
+			// not an automatic reply, and from the contact's own address.
 			const hit = await db
-				.prepare('SELECT 1 FROM replies WHERE contact_id = ? AND received_at >= ? LIMIT 1')
+				.prepare(
+					`SELECT 1 FROM replies rp JOIN contacts c ON c.id = rp.contact_id
+					 WHERE rp.contact_id = ? AND rp.received_at >= ?
+					   AND COALESCE(rp.auto_reply, 0) = 0 AND lower(trim(rp.from_email)) = lower(trim(c.email)) LIMIT 1`
+				)
 				.bind(e.contact_id, e.enrolled_at)
 				.first();
 			if (hit) return 'reply';
-		} else if (rule.kind === 'tag') {
-			const hit = await db
-				.prepare(
-					`SELECT 1 FROM list_members lm JOIN lists l ON l.id = lm.list_id
-					 WHERE lm.contact_id = ? AND l.kind = 'tag' AND l.name = ? COLLATE NOCASE LIMIT 1`
-				)
-				.bind(e.contact_id, rule.tag)
-				.first();
-			if (hit) return 'tag';
+		} else if (rule.kind === 'tag' || rule.kind === 'no_tag') {
+			const tagId = await goalTagId(db, rule);
+			if (tagId === null) continue; // deleted: inert
+			const has = await db.prepare('SELECT 1 FROM list_members WHERE contact_id = ? AND list_id = ? LIMIT 1').bind(e.contact_id, tagId).first();
+			if (rule.kind === 'tag' && has) return 'tag';
+			if (rule.kind === 'no_tag' && !has) return 'no_tag';
 		} else if (rule.kind === 'segment') {
 			const list = await db.prepare('SELECT id, kind, rules FROM lists WHERE id = ?').bind(rule.list_id).first<{ id: number; kind: string; rules: string | null }>();
 			if (!list) continue;

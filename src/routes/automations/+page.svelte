@@ -2,7 +2,6 @@
 	import { enhance } from '$app/forms';
 	import Modal from '$lib/components/Modal.svelte';
 	import BulkBar from '$lib/components/BulkBar.svelte';
-	import RecipeCards from '$lib/components/automations/RecipeCards.svelte';
 	import { page } from '$app/state';
 	import type { SubmitFunction } from '$app/forms';
 	import { triggersSummary } from '$lib/automation-trigger';
@@ -91,7 +90,10 @@
 			<span class="muted">{data.total}</span>
 		{/if}
 	</h1>
-	<button type="button" onclick={() => (createOpen = true)}>+ New automation</button>
+	<div class="head-actions">
+		<a href="/automations/templates">Templates</a>
+		<button type="button" onclick={() => (createOpen = true)}>+ New automation</button>
+	</div>
 </div>
 
 <Modal title="New automation" bind:open={createOpen}>
@@ -110,6 +112,8 @@
 		<button type="submit">Create</button>
 	</form>
 	{#if form?.error}<p class="err">{form.error}</p>{/if}
+	<!-- #812: the gallery is offered when creating a new automation too. -->
+	<p class="muted small">Or <a href="/automations/templates">start from a template</a>: a ready-made flow, created as a draft.</p>
 </Modal>
 
 {#if data.enrollPick}
@@ -127,19 +131,26 @@
 				{/each}
 			</ul>
 		{:else}
-			<p class="muted small">No automation is active yet. Activate one (or start from a recipe below), then come back.</p>
+			<p class="muted small">No automation is active yet. Activate one (or <a href="/automations/templates">start from a template</a>), then come back.</p>
 		{/if}
 		<p class="small"><a href="/automations">Close</a></p>
 	</section>
 {/if}
 
-<RecipeCards
-	recipes={data.recipes}
-	lists={data.recipeLists}
-	stages={data.recipeStages}
-	error={form?.recipeError ?? null}
-	errorKey={form?.recipeKey ?? null}
-/>
+<!-- #812: the template gallery replaced the recipe cards. -->
+<section class="card templates" aria-labelledby="templates-h">
+	<h2 id="templates-h">Start from a template</h2>
+	<p class="muted small">
+		{data.templates.length} ready-made flows, from an engagement lifecycle to onboarding and win-back. Each creates a draft
+		you finish and activate yourself.
+	</p>
+	<ul class="template-links">
+		{#each data.templates.slice(0, 4) as t (t.key)}
+			<li><a href="/automations/templates/{t.key}">{t.name}</a></li>
+		{/each}
+		<li><a href="/automations/templates">See all templates</a></li>
+	</ul>
+</section>
 
 {#if data.q}
 	<!-- #477: arrived from the search palette's "See all N automations". -->
@@ -369,6 +380,25 @@
 		justify-content: space-between;
 		gap: var(--space-s);
 		margin-bottom: var(--space-m);
+	}
+	.head-actions {
+		display: flex;
+		align-items: center;
+		gap: var(--space-s);
+	}
+	.templates {
+		margin-bottom: var(--space-m);
+	}
+	.templates h2 {
+		margin: 0;
+	}
+	.template-links {
+		list-style: none;
+		margin: var(--space-xs) 0 0;
+		padding: 0;
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-xs) var(--space-m);
 	}
 	.newform {
 		display: flex;

@@ -1,0 +1,70 @@
+{
+	"key": "win-back",
+	"order": 9,
+	"name": "Win-back for Disengaged contacts",
+	"summary": "Asks Disengaged contacts whether they still want email, and tags the ones who never answer.",
+	"about": "Starts once each time the Disengaged tag is really added (a contact who already has it doesn't start it again). They get a short email asking them to click or reply if they still want to hear from you. Any activity within a week and they're done: the Engagement lifecycle moves them back to Engaged. Otherwise one more email asks the same, and after another silent week they get a stop tag. Nothing stops email to them by itself: leave the stop tag out of your campaigns and segments.",
+	"companion": "Built to sit beside Engagement lifecycle: it starts when that flow adds Disengaged.",
+	"after_on": [
+		"It only starts when something adds the Disengaged tag, normally the Engagement lifecycle.",
+		"Leave the stop tag out of your sends: when you send a campaign, exclude that tag in the audience, and add “does not have the tag” to the segments you send to."
+	],
+	"settings": [
+		{
+			"key": "disengaged_tag",
+			"label": "Starts when this tag is added",
+			"type": "tag",
+			"default": "Disengaged",
+			"prefill": { "template": "engagement-lifecycle", "setting": "disengaged_tag" },
+			"needs_adder": true
+		},
+		{
+			"key": "stop_tag",
+			"label": "Stop tag for contacts who never answer",
+			"type": "tag",
+			"default": "Win-back: no answer",
+			"help": "Leave this tag out of your campaigns and segments. In the Engagement lifecycle, “Also remove this tag when they come back” takes it off again."
+		}
+	],
+	"to_finish": [
+		{ "text": "Leave “{stop_tag}” out of your sends: exclude it in each campaign’s audience, and add “does not have the tag {stop_tag}” to the segments you send to. Nothing stops email to these contacts by itself." },
+		{ "text": "So a contact who comes back loses “{stop_tag}”: in your Engagement lifecycle’s first step (the one that adds Engaged), add “{stop_tag}” to the tags it removes. An Engagement lifecycle created from its template after this one has it filled in for you." }
+	],
+	"spec": {
+		"name": "Win-back for Disengaged contacts",
+		"triggers": [{ "type": "list_added", "list_id": { "$tag_id": "disengaged_tag" } }],
+		"reentry": "multiple",
+		"labels": ["template", "lifecycle"],
+		"steps": [
+			{
+				"type": "email",
+				"ref": "miss_you",
+				"subject": "Do you still want to hear from us?",
+				"preheader": "One click or a reply is all it takes",
+				"body_md": "Hi {{first_name}},\n\nWe haven't heard from you in a while, and that's fine. If our emails are still useful to you, click the link below or reply with a quick “yes”, so we know: [[EDIT ME: a link to a page on your site worth visiting]]\n\nIf not, no hard feelings: you can unsubscribe with the link at the bottom."
+			},
+			{
+				"type": "wait",
+				"ref": "wait_1",
+				"wait": { "mode": "activity", "activities": ["opened", "clicked", "visited", "form", "replied"], "timeout_seconds": 604800 },
+				"yes": [{ "type": "end" }],
+				"no": [
+					{
+						"type": "email",
+						"ref": "last_call",
+						"subject": "Should we keep emailing you?",
+						"preheader": "Click or reply to stay in touch",
+						"body_md": "Hi {{first_name}},\n\nWe'd rather not fill your inbox with email you don't want. If you'd like to keep hearing from us, click the link below or reply with a quick “yes”: [[EDIT ME: a link to a page on your site worth visiting]]\n\nThanks for reading all this time."
+					},
+					{
+						"type": "wait",
+						"ref": "wait_2",
+						"wait": { "mode": "activity", "activities": ["opened", "clicked", "visited", "form", "replied"], "timeout_seconds": 604800 },
+						"yes": [{ "type": "end" }],
+						"no": [{ "type": "tag", "ref": "stop", "tag_add": [{ "$setting": "stop_tag" }], "tag_fires_triggers": true }]
+					}
+				]
+			}
+		]
+	}
+}

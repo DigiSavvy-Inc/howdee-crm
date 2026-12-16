@@ -1,0 +1,65 @@
+{
+	"key": "welcome-series",
+	"order": 2,
+	"name": "Welcome series",
+	"summary": "Two emails over a week for new subscribers, then a short second try for the quiet ones.",
+	"about": "Welcomes a new subscriber the moment they join and follows up two days later with the one thing worth reading first. Three days after that it checks whether they clicked either email or replied: those get a tag, the rest get a short second try. Opens don't decide it, because many mail apps open every email by themselves.",
+	"settings": [
+		{
+			"key": "group",
+			"label": "Starts when someone joins",
+			"type": "group",
+			"trigger": true,
+			"help": "The list, segment or tag new subscribers are added to.",
+			"if_empty": { "to_finish": "Choose what starts it: open the draft, edit Starts when and pick the list, segment or tag new subscribers join. It can't be switched on until you do." }
+		}
+	],
+	"to_finish": [{ "text": "Add the link to your best piece to “The one thing to read first”.", "steps": ["first_read"] }],
+	"spec": {
+		"name": "Welcome series",
+		"triggers": [{ "$when": "group", "then": { "type": "list_added", "list_id": { "$setting": "group" } }, "else": null }],
+		"reentry": "once",
+		"labels": ["template"],
+		"steps": [
+			{
+				"type": "email",
+				"ref": "welcome",
+				"subject": "Welcome! Here is what happens next",
+				"preheader": "What to expect from us",
+				"body_md": "Hi {{first_name}},\n\nThanks for signing up. Here is what to expect from us: [[EDIT ME: how often you write and what about, in one sentence]].\n\nIf you ever have a question, just reply. A real person reads every answer.\n\nTalk soon,"
+			},
+			{
+				"type": "email",
+				"ref": "first_read",
+				"wait_seconds": 172800,
+				"subject": "The one thing to read first",
+				"preheader": "Our most useful piece, in two minutes",
+				"body_md": "Hi {{first_name}},\n\nIf you only read one thing from us, make it this: [[EDIT ME: two or three sentences on what it is and why it matters]]\n\nRead it here: [[EDIT ME: the link to your best piece]]"
+			},
+			{
+				"type": "branch",
+				"ref": "engaged_check",
+				"wait_seconds": 259200,
+				"condition": {
+					"kind": "rules",
+					"match": "any",
+					"rules": [
+						{ "field": "step_clicked", "op": "yes", "value": "welcome" },
+						{ "field": "step_clicked", "op": "yes", "value": "first_read" },
+						{ "field": "replied", "op": "yes", "value": "7" }
+					]
+				},
+				"yes": [{ "type": "tag", "tag_add": ["welcome:engaged"], "tag_fires_triggers": true }],
+				"no": [
+					{
+						"type": "email",
+						"ref": "buried",
+						"subject": "Did this get buried?",
+						"preheader": "The short version of our welcome",
+						"body_md": "Hi {{first_name}},\n\nJust making sure our welcome reached you. The short version: [[EDIT ME: what you send and why it is worth reading, in one sentence]]\n\nReply any time, we read every answer.\n\nGlad you're here."
+					}
+				]
+			}
+		]
+	}
+}

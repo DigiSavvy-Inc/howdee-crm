@@ -497,6 +497,6 @@ async function runSimulation(
 			sqliteUtc(now)
 		)
 		.first<{ id: number }>();
-	await replyReactions(db, { contactId: contact.id, campaignId, fromEmail, autoReply });
+	await replyReactions(db, { contactId: contact.id, campaignId, fromEmail, autoReply, now });
 	return { ok: true, type, detail: `reply ${row?.id ?? ''}${autoReply ? ' (automatic)' : ''}${fromEmail !== own ? ' (another address)' : ''}`.trim() };
 }

@@ -16,6 +16,7 @@ import { runEngagementJob } from '$lib/server/engagement';
 import { runScoringJob } from '$lib/server/scoring/engine';
 import { processScoreTriggers } from '$lib/server/score-trigger';
 import { pruneSiteEvents } from '$lib/server/site-tracking';
+import { pruneRestartedPasses } from '$lib/server/restart-prune';
 import { pruneLoginAttempts } from '$lib/server/login-attempts';
 import { pruneBreakGlassEvents } from '$lib/server/break-glass';
 import { pruneSubmissions } from '$lib/server/forms';
@@ -253,6 +254,18 @@ export const POST: RequestHandler = async (event) => {
 		loginAttempts = { error: 'login attempts prune failed' };
 	}
 
+	// #812: once a day (a failed run retries at most every 10 minutes), in restart-mode automations
+	// only: passes a restart ended, older than 30 days, beyond the 5 newest ended passes of each
+	// contact and automation, counted per day, then deleted with their timeline: up to 5 batches of
+	// 1,000 per run, the rest the next day.
+	let restartedPasses;
+	try {
+		restartedPasses = await pruneRestartedPasses(db);
+	} catch (e) {
+		console.error('restarted passes prune failed:', (e instanceof Error ? e.message : String(e)).slice(0, 200));
+		restartedPasses = { error: 'restarted passes prune failed' };
+	}
+
 	// #810: automation step-run claims older than 2 days whose pass moved on, ≤ 1,000 per tick.
 	let stepRuns;
 	try {
@@ -417,5 +430,5 @@ export const POST: RequestHandler = async (event) => {
 		sendsOff ? db.prepare(upsert).bind(SENDS_SKIPPED_KEY, TICK_SKIPPED_NO_SENDING) : db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(SENDS_SKIPPED_KEY)
 	]);
 
-	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, contactTriggers, settledClicks, triggerFiresPruned, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, stepRuns, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
+	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, contactTriggers, settledClicks, triggerFiresPruned, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, stepRuns, restartedPasses, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
 };

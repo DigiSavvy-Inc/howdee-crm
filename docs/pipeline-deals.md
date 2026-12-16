@@ -115,7 +115,7 @@ code finds the card with `WHERE contact_id = ?` and expects at most one row.
 | `src/lib/server/automation-flow.ts` exit goal `stage` | `pipeline_history WHERE contact_id = ? AND to_stage_id = ?` since enrollment | With a pass deal: that deal's history (`card_id = ?`). Without: any deal of the contact (today's query). |
 | `src/lib/server/automation-write.ts`, `automation-spec.ts`, `automations-api.ts`, `automation-labels.ts`, `src/lib/automation-action-labels.ts`, `src/lib/automation-trigger.ts` | Vocabulary, validation, titles | No new fields in phase 1. Help and descriptions say "the deal" instead of "the card". `pipelineActionTitle` unchanged. |
 | `src/lib/server/automation-simulate.ts` | Shows the move step's title | Simulate states which deal the step would act on (or that it would skip / create). |
-| `src/lib/automation-recipes.ts` "Pipeline stage nudge" | `pipeline-stage` condition `in` / `any` | Works as is with the "any deal" meaning; the recipe's trigger gives its passes a deal, so its move steps act on that deal. |
+| Template "Proposal sent follow-up" (`src/lib/automation-templates/templates/06-proposal-follow-up.json`, was the "Pipeline stage nudge" recipe) | `pipeline-stage` condition `in` / `any` | Works as is with the "any deal" meaning; the recipe's trigger gives its passes a deal, so its move steps act on that deal. |
 | `src/lib/server/automations.ts` `enroll()` | One active pass per contact per automation (`ux_enrollments_active`) | Unchanged. A second deal entering the trigger stage while the contact has an active pass is skipped like any other re-trigger; `reentry = 'multiple'` lets a later deal start a new pass once the first ends. Documented as a known limit (open question 5). |
 
 ### Filters, segments, conditions

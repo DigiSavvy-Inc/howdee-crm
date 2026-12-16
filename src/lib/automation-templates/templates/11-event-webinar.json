@@ -1,0 +1,287 @@
+{
+	"key": "event-webinar",
+	"order": 11,
+	"name": "Event or webinar",
+	"summary": "Registration confirmation, two reminders only while they are still on time, and the replay afterwards.",
+	"about": "Starts when the Event registered tag is added. It reads the event date from a date custom field and the start time from its settings. If the date isn't there yet it waits up to a day for it; if it never comes, or the date can't be read or the event has already started, it tells your team why, removes the tag and ends without emailing the contact (so importing past registrants sends them nothing). Otherwise it confirms the registration, reminds the person the day before at the start time and an hour before the start, and the day after (only if the event date didn't change) sends the replay with the resources, tagging the people who click it as hot. A reminder whose time has passed is skipped, never sent late. Removing the Event registered tag (a cancelled registration) ends it at the next heartbeat, about a minute later, and no email is sent in between. Right after the replay it removes the Event registered tag, so a registration for the next event starts it again.",
+	"after_on": [
+		"Whatever registers people (your event tool, a form, the API) must set the event date field and then add the Event registered tag. The date is a calendar date; the start time is in your workspace timezone (Settings → Timezone).",
+		"To cancel a registration, remove the Event registered tag: the flow ends at the next heartbeat (about a minute) and no email is sent in between. A contact enrolled by hand or through the API without the tag is ended at once, for the same reason. If a contact cancels and books again before that heartbeat, the same pass carries on with the new date: no new confirmation is sent.",
+		"A contact is in this automation once at a time. For a weekly series, the tag comes off right after the replay, so registering them for next week's event (setting the new date, then adding the tag again) starts a new pass.",
+		"In a weekly series, a sign-up for the next event made between this event’s start and its replay is not picked up (the contact is still in this pass and still has the tag). Add the tag for the next event after the replay has gone out."
+	],
+	"settings": [
+		{
+			"key": "registered_tag",
+			"label": "Starts when this tag is added",
+			"type": "tag",
+			"default": "Event registered"
+		},
+		{
+			"key": "event_date",
+			"label": "The date field holding the event date",
+			"type": "date_field",
+			"create_label": "Event date",
+			"help": "Leave it to use a date field named “Event date” (created if you have none)."
+		},
+		{
+			"key": "start_time",
+			"label": "Event start time",
+			"type": "time",
+			"default": "10:00",
+			"help": "The time of day it starts, in your workspace timezone (Settings → Timezone)."
+		},
+		{
+			"key": "notify_user",
+			"label": "Who to tell when a registration can't go ahead",
+			"type": "user",
+			"default": "me",
+			"help": "A team member with a verified email address.",
+			"if_empty": {
+				"to_finish": "Choose who hears about a registration without a usable date: open the two “Notify” steps and pick a team member.",
+				"steps": [
+					"no_date_notify",
+					"passed_notify"
+				]
+			}
+		}
+	],
+	"to_finish": [
+		{
+			"text": "Add the event link to “You're registered”, “Tomorrow: see you there” and “Starting in an hour”.",
+			"steps": [
+				"confirm",
+				"remind_day",
+				"remind_hour"
+			]
+		},
+		{
+			"text": "Add the replay link to “The replay and resources”.",
+			"steps": [
+				"replay"
+			]
+		},
+		{
+			"text": "The start time {start_time} is in your workspace timezone, {timezone} (Settings → Timezone). Change it there if your event runs in another one."
+		}
+	],
+	"spec": {
+		"name": "Event or webinar",
+		"triggers": [
+			{
+				"type": "list_added",
+				"list_id": {
+					"$tag_id": "registered_tag"
+				}
+			}
+		],
+		"reentry": "multiple",
+		"labels": [
+			"template",
+			"events"
+		],
+		"steps": [
+			{
+				"type": "wait",
+				"ref": "has_date",
+				"wait": {
+					"mode": "rules",
+					"rules": {
+						"match": "all",
+						"rules": [
+							{
+								"field": "field",
+								"op": "exists",
+								"value2": {
+									"$setting": "event_date"
+								}
+							}
+						]
+					},
+					"since_start": false,
+					"timeout_seconds": 86400
+				},
+				"yes": [
+					{
+						"type": "wait",
+						"ref": "still_ahead",
+						"wait": {
+							"mode": "field_date",
+							"field": {
+								"$setting": "event_date"
+							},
+							"if_passed": "lane",
+							"relation": "on",
+							"time": {
+								"$setting": "start_time"
+							},
+							"check_only": true
+						},
+						"yes": [
+							{
+								"type": "email",
+								"ref": "confirm",
+								"subject": "You're registered",
+								"preheader": "Save the date",
+								"body_md": "Hi {{first_name}},\n\nYou're in. Here is the link to join; save it somewhere handy: [[EDIT ME: the link to join the event]]\n\nWe'll send a reminder the day before."
+							},
+							{
+								"type": "wait",
+								"ref": "day_before",
+								"wait": {
+									"mode": "field_date",
+									"field": {
+										"$setting": "event_date"
+									},
+									"if_passed": "lane",
+									"relation": "before",
+									"offset": 1,
+									"unit": "days",
+									"time": {
+										"$setting": "start_time"
+									}
+								},
+								"yes": [
+									{
+										"type": "email",
+										"ref": "remind_day",
+										"subject": "Tomorrow: see you there",
+										"preheader": "Your link to join",
+										"body_md": "Hi {{first_name}},\n\nA quick reminder that the event is tomorrow. Here is your link to join: [[EDIT ME: the link to join the event]]"
+									}
+								],
+								"no": []
+							},
+							{
+								"type": "wait",
+								"ref": "hour_before",
+								"wait": {
+									"mode": "field_date",
+									"field": {
+										"$setting": "event_date"
+									},
+									"if_passed": "lane",
+									"relation": "before",
+									"offset": 1,
+									"unit": "hours",
+									"time": {
+										"$setting": "start_time"
+									}
+								},
+								"yes": [
+									{
+										"type": "email",
+										"ref": "remind_hour",
+										"subject": "Starting in an hour",
+										"preheader": "Grab a coffee and join us",
+										"body_md": "Hi {{first_name}},\n\nWe start in about an hour: [[EDIT ME: the link to join the event]]"
+									}
+								],
+								"no": []
+							},
+							{
+								"type": "wait",
+								"ref": "day_after",
+								"wait": {
+									"mode": "field_date",
+									"field": {
+										"$setting": "event_date"
+									},
+									"if_passed": "lane",
+									"relation": "after",
+									"offset": 1,
+									"unit": "days",
+									"time": "10:00",
+									"same_date": true
+								},
+								"yes": [
+									{
+										"type": "email",
+										"ref": "replay",
+										"subject": "The replay and resources",
+										"preheader": "Watch it whenever suits you",
+										"body_md": "Hi {{first_name}},\n\nThanks for registering. Whether you made it or not, here is the replay and everything we mentioned: [[EDIT ME: the replay link]]",
+										"tag_on_click": "event:hot"
+									}
+								],
+								"no": []
+							},
+							{
+								"type": "tag",
+								"ref": "clear",
+								"tag_remove": [
+									{
+										"$setting": "registered_tag"
+									}
+								],
+								"tag_fires_triggers": false
+							}
+						],
+						"no": [
+							{
+								"type": "action",
+								"ref": "passed_notify",
+								"action": {
+									"kind": "notify",
+									"notify": {
+										"user_ids": {
+											"$user_ids": "notify_user"
+										},
+										"emails": [],
+										"subject": "Event registration with a past or unreadable date: {{email}}",
+										"body": "{{email}} was tagged as registered for the event, but the event has already started or their event date can't be read as a date. Nothing was sent to them and the tag was removed. Fix the date and add the tag again to start the emails."
+									}
+								}
+							},
+							{
+								"type": "tag",
+								"ref": "passed_clear",
+								"tag_remove": [
+									{
+										"$setting": "registered_tag"
+									}
+								],
+								"tag_fires_triggers": false
+							}
+						]
+					}
+				],
+				"no": [
+					{
+						"type": "action",
+						"ref": "no_date_notify",
+						"action": {
+							"kind": "notify",
+							"notify": {
+								"user_ids": {
+									"$user_ids": "notify_user"
+								},
+								"emails": [],
+								"subject": "Event registration without a date: {{email}}",
+								"body": "{{email}} was tagged as registered for the event, but their event date was still empty a day later. Nothing was sent to them and the tag was removed. Set the date and add the tag again to start the emails."
+							}
+						}
+					},
+					{
+						"type": "tag",
+						"ref": "no_date_clear",
+						"tag_remove": [
+							{
+								"$setting": "registered_tag"
+							}
+						],
+						"tag_fires_triggers": false
+					}
+				]
+			}
+		]
+	},
+	"exit_rules": [
+		{
+			"kind": "no_tag",
+			"tag": {
+				"$setting": "registered_tag"
+			}
+		}
+	]
+}

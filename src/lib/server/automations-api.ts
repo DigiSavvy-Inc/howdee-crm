@@ -324,7 +324,7 @@ export const AUTOMATION_VOCABULARY = {
 			'relation (on|before|after)',
 			'offset (1–3650) + unit (hours|days|weeks), before / after only',
 			'time (HH:MM, default 09:00, operator time)',
-			'if_passed (continue|exit: the date is already past, or the field is empty, when the contact arrives)'
+			'if_passed (continue|exit|lane: the date is already past, or the field is empty, when the contact arrives; lane = the wait gets yes / no lanes, yes = "On time", no = "Too late", also taken at a wake once the target passed more than 15 minutes (hour offsets) or 2 hours ago), check_only (lane only: decide now, no wait), same_date (lane only: Too late when the date changed since the pass\'s previous date wait)'
 		],
 		// #626: until the contact matches the rules (checked every few minutes).
 		rules: [

@@ -51,7 +51,9 @@ export function adminOnlyStepError(s: { action_kind: string | null; action_confi
 	return null;
 }
 
-export function normalizeNotify(raw: unknown): { ok: true; value: NotifyConfig } | { ok: false; error: string } {
+/** #812: `allowEmpty` = no recipient yet, only for a step created unfinished (a template draft
+ *  whose team member is still to choose); saving it later needs one. */
+export function normalizeNotify(raw: unknown, opts: { allowEmpty?: boolean } = {}): { ok: true; value: NotifyConfig } | { ok: false; error: string } {
 	const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
 	const ids = Array.isArray(r.user_ids) ? r.user_ids : [];
 	const user_ids = [...new Set(ids.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))];
@@ -66,7 +68,7 @@ export function normalizeNotify(raw: unknown): { ok: true; value: NotifyConfig }
 	}
 	if (user_ids.length > NOTIFY_LIMITS.users) return { ok: false, error: `Choose at most ${NOTIFY_LIMITS.users} team members.` };
 	if (emails.length > NOTIFY_LIMITS.emails) return { ok: false, error: `Type at most ${NOTIFY_LIMITS.emails} addresses.` };
-	if (!user_ids.length && !emails.length) return { ok: false, error: 'Choose who to notify: a team member or an address.' };
+	if (!user_ids.length && !emails.length && !opts.allowEmpty) return { ok: false, error: 'Choose who to notify: a team member or an address.' };
 	const subject = String(r.subject ?? '').trim();
 	const body = String(r.body ?? '').trim();
 	if (!subject) return { ok: false, error: 'Give the notification a subject.' };
@@ -108,6 +110,8 @@ export function addressList(emails: string[], max = Infinity): string {
 /** Who a notify step emails, in words. "the team" only when every address is a team member's;
  *  otherwise "email to" and the addresses. `max` shortens the list (the canvas shows 3). */
 export function notifyWho(c: NotifyConfig, people: NotifyPerson[], max = Infinity): string {
+	// #812: a step created with no recipient yet (a template draft): the operator chooses.
+	if (!c.user_ids.length && !c.emails.length) return NOTIFY_CHOOSE_TEXT;
 	const all = notifyAddresses(c, people);
 	const list = addressList(
 		all.map((a) => a.email),
@@ -118,8 +122,11 @@ export function notifyWho(c: NotifyConfig, people: NotifyPerson[], max = Infinit
 }
 
 /** The step's title. Without `people` (no team list to hand) the chosen members are counted. */
+export const NOTIFY_CHOOSE_TEXT = 'Notify the person you choose';
+
 export function notifyTitle(c: NotifyConfig | null, people?: NotifyPerson[], max = 3): string {
 	if (!c) return 'Notify someone';
+	if (!c.user_ids.length && !c.emails.length) return `${NOTIFY_CHOOSE_TEXT} · ${c.subject}`;
 	if (people) return `${notifyWho(c, people, max)} · ${c.subject}`;
 	const parts: string[] = [];
 	if (c.user_ids.length) parts.push(`${c.user_ids.length} team member${c.user_ids.length === 1 ? '' : 's'}`);
@@ -327,9 +334,9 @@ function parseJson(json: string | null | undefined): Record<string, unknown> | n
 	}
 }
 
-export function parseNotify(json: string | null | undefined): NotifyConfig | null {
+export function parseNotify(json: string | null | undefined, opts: { allowEmpty?: boolean } = {}): NotifyConfig | null {
 	const v = parseJson(json);
-	const n = normalizeNotify(v);
+	const n = normalizeNotify(v, opts);
 	return n.ok ? { ...n.value, ...(v?.admin_saved === true ? { admin_saved: true } : {}) } : null;
 }
 

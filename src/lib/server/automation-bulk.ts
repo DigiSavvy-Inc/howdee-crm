@@ -11,6 +11,10 @@ import { actionTitles, notifyOutsideWarnings, notifyUnverifiedWarnings } from '.
 import { segmentBaselineExists, segmentEligibleCount, segmentTriggersOf } from './segment-trigger';
 import { parseWebhook, webhookHost } from '$lib/automation-actions';
 import { tagLoopFor } from './automation-tag-loops';
+import { templateStartProblem } from './automation-templates';
+import { goalTagId } from './automation-flow';
+import { parseExitRules, parseWait } from '$lib/automation-flow';
+import { windowText } from '$lib/automation-reentry';
 
 /** #810: said for an automation Bulk Activate leaves alone because the builder's Activate would ask first. */
 export const BULK_ACTIVATE_CHECK = 'Open it to check and activate';
@@ -29,6 +33,8 @@ export async function activationConfirmReason(db: D1Database, automationId: numb
 	if ((await notifyOutsideWarnings(db, automationId)).length) return 'it emails an address outside your team';
 	if ((await notifyUnverifiedWarnings(db, automationId)).length) return 'some team members it emails have no confirmed address';
 	if ((await overdueEnrollments(db, automationId)) > 0) return 'contacts in it are overdue and would get email within minutes';
+	const restart = await restartWindowWarning(db, automationId);
+	if (restart) return restart;
 	const seen = new Set<number>();
 	for (const sg of await segmentTriggersOf(db, automationId)) {
 		if (seen.has(sg.list_id)) continue;
@@ -38,6 +44,35 @@ export async function activationConfirmReason(db: D1Database, automationId: numb
 		}
 	}
 	return null;
+}
+
+/**
+ * #812: a restart automation whose restart window is at least as long as its shortest set-period
+ * wait: a contact who comes back during that time would be missed (they could move on to the next
+ * tag change without the restart). A question at Activate, never a refusal. Null = fine.
+ */
+export async function restartWindowWarning(db: D1Database, automationId: number): Promise<string | null> {
+	const a = await db.prepare('SELECT reentry, restart_window_seconds FROM automations WHERE id = ?').bind(automationId).first<{ reentry: string; restart_window_seconds: number | null }>();
+	if (!a || a.reentry !== 'restart') return null;
+	const window = a.restart_window_seconds ?? 3600;
+	const waits = (await db.prepare("SELECT wait_config FROM automation_steps WHERE automation_id = ? AND type = 'wait'").bind(automationId).all<{ wait_config: string | null }>()).results
+		.map((r) => parseWait(r.wait_config))
+		.filter((w) => w?.mode === 'delay')
+		.map((w) => w!.seconds ?? 0)
+		.filter((n) => n > 0);
+	if (!waits.length) return null;
+	const shortest = Math.min(...waits);
+	if (window < shortest) return null;
+	return `its restart window (${windowText(window)}) is at least as long as its shortest wait (${windowText(shortest)}): a contact who comes back during that time would be missed`;
+}
+
+/** #812: exit goals naming a tag that was deleted (inert until fixed): the goal texts. */
+export async function deletedGoalTags(db: D1Database, exitRules: string | null): Promise<string[]> {
+	const out: string[] = [];
+	for (const r of parseExitRules(exitRules)) {
+		if ((r.kind === 'tag' || r.kind === 'no_tag') && (await goalTagId(db, r)) === null) out.push(r.tag);
+	}
+	return out;
 }
 
 /** #810: "This automation sends contact data to <host>" for each webhook step (information shown
@@ -90,7 +125,7 @@ export function activationProblem(
 
 /** One reason an automation can't go live. `step_id` = the step to open (null = the
  *  automation itself: no steps, the trigger). `code` keeps #164's short bulk reasons. */
-export type ActivationProblem = { step_id: number | null; message: string; code?: 'no steps' | 'no trigger list' };
+export type ActivationProblem = { step_id: number | null; message: string; code?: 'no steps' | 'no trigger list' | 'no trigger' };
 
 /**
  * #395: everything that must be true before an automation is activated — the single
@@ -103,9 +138,9 @@ export type ActivationProblem = { step_id: number | null; message: string; code?
  */
 export async function activationProblems(db: D1Database, automationId: number): Promise<ActivationProblem[]> {
 	const a = await db
-		.prepare('SELECT id, reentry, restart_window_seconds, resend_guard_days FROM automations WHERE id = ?')
+		.prepare('SELECT id, reentry, restart_window_seconds, resend_guard_days, template_key, template_settings, exit_rules FROM automations WHERE id = ?')
 		.bind(automationId)
-		.first<{ id: number; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null }>();
+		.first<{ id: number; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null; template_key: string | null; template_settings: string | null; exit_rules: string | null }>();
 	if (!a) return [{ step_id: null, message: 'Automation not found.' }];
 	// #805: every start trigger is checked (none = started only by hand, nothing to check).
 	const triggers = await triggersOf(db, automationId);
@@ -133,6 +168,15 @@ export async function activationProblems(db: D1Database, automationId: number): 
 		}
 		const p = await storedTriggerProblem(db, t);
 		if (p) problems.push({ step_id: null, message: `${which}: ${p}` });
+	}
+
+	// #812: a draft from a template whose start was left to choose stays off until one is chosen.
+	const startProblem = templateStartProblem(a.template_key, a.template_settings, triggers.filter((t) => t.trigger_type && t.trigger_type !== 'manual').length);
+	if (startProblem) problems.push({ step_id: null, code: 'no trigger', message: startProblem });
+
+	// #812: an exit goal whose tag was deleted is inert: name it.
+	for (const tag of await deletedGoalTags(db, a.exit_rules)) {
+		problems.push({ step_id: null, message: `Exit goal: the tag “${tag}” was deleted, so the goal can never be met. Pick another tag in Exit goals, or remove the goal.` });
 	}
 
 	// #806: "restart if they are already in it" only happens when a start trigger fires.

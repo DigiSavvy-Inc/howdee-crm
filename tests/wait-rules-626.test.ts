@@ -227,7 +227,7 @@ describe('rules wait: save, activation, spec', () => {
 		expect(await updateStep(db, aid, { step_id: wid, fields: { wait: { mode: 'field_date', field: 'renewal', relation: 'on' } } }, actor)).toMatchObject({
 			ok: false,
 			// #809: the refusal names the three kinds with paths.
-			error: expect.stringContaining('This wait has steps in its two paths, and only three kinds of wait have paths')
+			error: expect.stringContaining('This wait has steps in its two paths, and only these waits have paths')
 		});
 	});
 

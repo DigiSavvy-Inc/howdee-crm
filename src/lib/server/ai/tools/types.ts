@@ -25,6 +25,8 @@ export type ToolContext = {
 	postmark?: PostmarkCreds;
 	/** #322: MX lookup for the hygiene checks (tests pass a stub; default = DoH). */
 	mxLookup?: MxLookup;
+	/** #812: the POSTMARK_FROM variable (a template draft's From falls back to it, as in the gallery). */
+	envFrom?: string;
 	/** #389: the chat's provider + model, for suggest_report's own model call. Unset in jobs. */
 	ai?: { provider: AiProvider; model: ModelInfo; effort: Effort | null };
 };

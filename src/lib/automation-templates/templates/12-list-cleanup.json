@@ -1,0 +1,132 @@
+{
+	"key": "list-cleanup",
+	"order": 12,
+	"name": "List clean-up",
+	"summary": "After an unsubscribe, a hard bounce or a spam complaint: ends every other flow, tags the contact and takes the lifecycle tags off.",
+	"about": "Starts when a contact unsubscribes, hard-bounces or marks an email as spam. It ends every other automation they are in, adds a tag so you can see at a glance who no longer gets email, and removes the Engaged, Stale and Disengaged tags, so those tags only ever count people you can still email. When the contact subscribes again, it removes the “email stopped” tag; the Engagement lifecycle gives them one of its tags again at their next activity. It never emails anyone.",
+	"companion": "Keeps the Engagement lifecycle’s tags true: set its three tag names here.",
+	"settings": [
+		{
+			"key": "stopped_tag",
+			"label": "Tag to add",
+			"type": "tag",
+			"default": "email stopped"
+		},
+		{
+			"key": "engaged_tag",
+			"label": "Engaged tag to remove",
+			"type": "tag",
+			"optional": true,
+			"default": "Engaged",
+			"prefill": {
+				"template": "engagement-lifecycle",
+				"setting": "engaged_tag"
+			},
+			"help": "The Engagement lifecycle’s tag names (filled in from yours when you have one). Leave empty to keep it."
+		},
+		{
+			"key": "stale_tag",
+			"label": "Stale tag to remove",
+			"type": "tag",
+			"optional": true,
+			"default": "Stale",
+			"prefill": {
+				"template": "engagement-lifecycle",
+				"setting": "stale_tag"
+			}
+		},
+		{
+			"key": "disengaged_tag",
+			"label": "Disengaged tag to remove",
+			"type": "tag",
+			"optional": true,
+			"default": "Disengaged",
+			"prefill": {
+				"template": "engagement-lifecycle",
+				"setting": "disengaged_tag"
+			}
+		}
+	],
+	"to_finish": [],
+	"spec": {
+		"name": "List clean-up",
+		"triggers": [
+			{
+				"type": "subscription_changed",
+				"events": [
+					"unsubscribed",
+					"bounced",
+					"complained",
+					"resubscribed"
+				],
+				"sources": []
+			}
+		],
+		"reentry": "multiple",
+		"labels": [
+			"template",
+			"hygiene"
+		],
+		"steps": [
+			{
+				"type": "branch",
+				"ref": "still_subscribed",
+				"condition": {
+					"kind": "rules",
+					"match": "all",
+					"rules": [
+						{
+							"field": "subscribed",
+							"op": "yes"
+						}
+					]
+				},
+				"yes": [
+					{
+						"type": "tag",
+						"ref": "back",
+						"tag_remove": [
+							{
+								"$setting": "stopped_tag"
+							}
+						],
+						"tag_fires_triggers": false
+					}
+				],
+				"no": [
+					{
+						"type": "action",
+						"ref": "end_all",
+						"action": {
+							"kind": "end_all_automations"
+						}
+					},
+					{
+						"type": "tag",
+						"ref": "tag",
+						"tag_add": [
+							{
+								"$setting": "stopped_tag"
+							}
+						],
+						"tag_remove": [
+							{
+								"$setting": "engaged_tag"
+							},
+							{
+								"$setting": "stale_tag"
+							},
+							{
+								"$setting": "disengaged_tag"
+							}
+						],
+						"tag_fires_triggers": false
+					}
+				]
+			}
+		]
+	},
+	"after_on": [
+		"After a contact subscribes again, they get no lifecycle tag until their next activity (an open, a click, a visit, a form or a reply): the lifecycle’s tags cover the people who have done something or been added since it was switched on."
+	]
+}

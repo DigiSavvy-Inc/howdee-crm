@@ -1,22 +1,20 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { env } from 'cloudflare:test';
 
-// #398: recipes (starter flows as specs → drafts), simulate a contact (read-only path),
+// #398: simulate a contact (read-only path),
 // subject / content A/B on an email step (variant per pass, stats, manual winner) and the
 // pre-activation pre-send checks on every email step.
 const spies = vi.hoisted(() => ({ sendBatch: vi.fn() }));
 vi.mock('../src/lib/server/postmark', async (orig) => ({ ...(await orig<object>()), sendBatch: spies.sendBatch }));
 
 import { enroll, tick } from '../src/lib/server/automations';
-import { createFromSpec, pickVariantWinner, readSpec, setStepVariant, validateSpec, type Actor } from '../src/lib/server/automation-write';
-import { RECIPES, recipeByKey, recipeStepCount } from '../src/lib/automation-recipes';
+import { createFromSpec, pickVariantWinner, setStepVariant, type Actor } from '../src/lib/server/automation-write';
 import { abLeader, abStats, abVariantFor } from '../src/lib/automation-ab';
 import { simulateContact } from '../src/lib/server/automation-simulate';
 import { automationPresendChecks } from '../src/lib/server/automation-checks';
 import { abTestsFor } from '../src/lib/server/automation-ab';
 import { activationProblems } from '../src/lib/server/automation-bulk';
 import { actions } from '../src/routes/automations/[id]/+page.server';
-import { actions as listActions } from '../src/routes/automations/+page.server';
 
 const db = (env as any).DB as D1Database;
 const cfg = { token: 'x', secret: 's', baseUrl: 'https://app.test', stream: 'broadcast' };
@@ -75,38 +73,7 @@ async function simpleFlow(steps: Parameters<typeof createFromSpec>[1]['steps'], 
 	return { id: r.data.automation_id, refs: r.data.step_ids };
 }
 
-describe('recipes', () => {
-	it('every recipe is a valid spec, with and without its list / stage', async () => {
-		const list = await one<{ id: number }>("INSERT INTO lists (name, kind) VALUES ('News', 'list') RETURNING id");
-		const stage = await one<{ id: number }>("INSERT INTO pipeline_stages (name, color, position, kind) VALUES ('Won-398', 'success', 99, 'won') RETURNING id");
-		expect(RECIPES.map((r) => r.key)).toEqual(['welcome-series', 'post-webinar', 're-engagement', 'lead-magnet', 'pipeline-nudge', 'review-request']);
-		for (const r of RECIPES) {
-			expect(await validateSpec(db, r.spec({}), { defaultFrom: FROM })).toEqual([]);
-			expect(await validateSpec(db, r.spec({ list_id: list.id, stage_id: stage.id }), { defaultFrom: FROM })).toEqual([]);
-			expect(recipeStepCount(r)).toBeGreaterThan(1);
-		}
-		expect(recipeByKey('welcome-series')!.spec({ list_id: list.id }).trigger).toEqual({ type: 'list_added', list_id: list.id });
-		expect(recipeByKey('welcome-series')!.spec({}).trigger).toEqual({ type: 'manual' });
-		expect(recipeByKey('nope')).toBeNull();
-		await db.prepare('DELETE FROM pipeline_stages WHERE id = ?').bind(stage.id).run();
-	});
-
-	it('?/fromRecipe creates a draft (never active, nobody enrolled) and opens it', async () => {
-		const list = await one<{ id: number }>("INSERT INTO lists (name, kind) VALUES ('Signups', 'list') RETURNING id");
-		await expect(listActions.fromRecipe(ev('/automations', {}, { recipe: 'welcome-series', list_id: String(list.id) }))).rejects.toMatchObject({
-			status: 303
-		});
-		const a = await one<{ id: number; status: string; trigger_type: string; trigger_list_id: number }>(
-			'SELECT id, status, trigger_type, trigger_list_id FROM automations ORDER BY id DESC LIMIT 1'
-		);
-		expect(a).toMatchObject({ status: 'draft', trigger_type: 'list_added', trigger_list_id: list.id });
-		const spec = await readSpec(db, a.id);
-		expect(spec.ok && spec.data.steps.length).toBe(3);
-		expect((await one<{ n: number }>('SELECT COUNT(*) AS n FROM automation_enrollments')).n).toBe(0);
-		const bad = (await listActions.fromRecipe(ev('/automations', {}, { recipe: 'nope' }))) as { status: number; data: { recipeError: string } };
-		expect(bad.status).toBe(400);
-	});
-});
+// #812: the recipes became the template gallery (tests/automation-templates-812.test.ts).
 
 describe('simulate a contact', () => {
 	it('walks the path with live branch decisions and waits as durations, without writing anything', async () => {

@@ -138,6 +138,13 @@ export async function fireTagRemovedTriggers(db: D1Database, tagId: number, cont
 	const out: FireSummary = { enrolled: 0, pending: 0 };
 	const ids = [...new Set(contactIds.filter((n) => Number.isInteger(n) && n > 0))];
 	if (!tagId || !ids.length) return out;
+	// #812: passes of these contacts in automations with a "Tag is removed" exit goal on this tag
+	// come due now, so the goal check ends them at the next heartbeat (a cancelled booking).
+	try {
+		await wakeTagRemovedGoals(db, tagId, ids, opts.now ?? new Date());
+	} catch (e) {
+		console.error('tag removed goal wake failed:', e instanceof Error ? e.message : e);
+	}
 	try {
 		for (const t of await liveTriggersOfType(db, 'tag_removed', 't.trigger_list_id = ?', [tagId])) {
 			if (opts.actorAutomationId && t.automation_id === opts.actorAutomationId) continue;
@@ -149,6 +156,31 @@ export async function fireTagRemovedTriggers(db: D1Database, tagId: number, cont
 		console.error('tag removed trigger failed:', e instanceof Error ? e.message : e);
 	}
 	return out;
+}
+
+/**
+ * #812: one conditional UPDATE: the active, unclaimed passes of these contacts in automations with
+ * a "Tag is removed" exit goal on this tag (by id, or by name for a goal stored without one) come
+ * due at `now`. Nothing else changes; the engine's goal check does the rest. Returns how many.
+ */
+export async function wakeTagRemovedGoals(db: D1Database, tagId: number, contactIds: number[], now: Date): Promise<number> {
+	if (!tagId || !contactIds.length) return 0;
+	const at = sqliteUtc(now);
+	const res = await db
+		.prepare(
+			`UPDATE automation_enrollments SET next_run_at = ?1
+			 WHERE contact_id IN (SELECT value FROM json_each(?2)) AND status = 'active' AND claimed_until IS NULL
+			   AND (next_run_at IS NULL OR next_run_at > ?1)
+			   AND automation_id IN (
+			     SELECT a.id FROM automations a, json_each(a.exit_rules) g
+			     WHERE a.exit_rules IS NOT NULL AND json_valid(a.exit_rules) AND json_extract(g.value, '$.kind') = 'no_tag'
+			       AND (json_extract(g.value, '$.tag_id') = ?3
+			            OR (json_extract(g.value, '$.tag_id') IS NULL
+			                AND lower(json_extract(g.value, '$.tag')) = (SELECT lower(name) FROM lists WHERE id = ?3))))`
+		)
+		.bind(at, JSON.stringify(contactIds), tagId)
+		.run();
+	return res.meta?.changes ?? 0;
 }
 
 /** Take a tag (by name, any case) off one contact and fire "Tag is removed" when it was there.

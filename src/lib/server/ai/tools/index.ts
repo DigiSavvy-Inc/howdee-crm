@@ -39,6 +39,7 @@ import { reportTools } from './reports';
 import { skillTools } from './skills';
 import { scoreTools } from './scores';
 import { automationDraftTools } from './write-automations';
+import { automationTemplateTools } from './automation-templates';
 import { campaignDraftTools } from './write-campaigns';
 import { companyWriteTools } from './write-companies';
 import { contactManageTools } from './write-contact-manage';
@@ -71,6 +72,7 @@ export const TOOLS: Tool[] = [
 	// #309 drafting — campaignDraftTools also holds two read tools (sections, subject checks).
 	...campaignDraftTools,
 	...automationDraftTools,
+	...automationTemplateTools, // #812: list_automation_templates (read), create_automation_from_template (approve; a draft)
 	...formDraftTools // #517: create_form_draft, update_form (approve; drafts only)
 ];
 

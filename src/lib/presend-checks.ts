@@ -5,6 +5,7 @@
 import { isMergeToken, parseCompanyToken } from '$lib/merge-tags';
 import { unsubscribeProblems, type MailHeader } from '$lib/list-unsubscribe';
 import { isFormTagToken } from '$lib/form-embed';
+import { findEditMarker, htmlText } from '$lib/edit-marker';
 
 export type CheckLevel = 'block' | 'warn' | 'pass';
 export type CheckCategory = 'links' | 'images' | 'content' | 'audience';
@@ -510,6 +511,18 @@ export function contentChecks(input: ContentInput): Check[] {
 				? { id: 'content.address', category: 'content', level: 'pass', title: 'A postal address appears in the email' }
 				: { id: 'content.address', category: 'content', level: 'warn', title: 'No physical address found', detail: 'CAN-SPAM needs a postal address in marketing email. Set one in Settings → General and add it to your footer.', href: '/settings' }
 		);
+	}
+
+	// #812: starter copy with an instruction to the author still in it is never sent.
+	const marker = findEditMarker(subject, input.preheader, input.contentText, htmlText(input.html));
+	if (marker) {
+		out.push({
+			id: 'content.edit_marker',
+			category: 'content',
+			level: 'block',
+			title: 'Starter text to replace is still in the email',
+			detail: `Replace ${marker} with your own words or link first.`
+		});
 	}
 
 	const spam = spamPhrases(`${subject}\n${input.preheader}\n${input.contentText}`);

@@ -1,0 +1,68 @@
+{
+	"key": "lead-magnet",
+	"order": 3,
+	"name": "Lead magnet delivery",
+	"summary": "Delivers a download, sends one tip, then offers help to the ones who clicked.",
+	"about": "Sends the download right after someone submits your form, follows up two days later with one tip for getting the most out of it, then four days later offers a short call to the people who clicked the download and a reminder to the ones who didn't. The form must have its “Enrol in automations” switch on (the form’s Settings tab), which is off by default.",
+	"settings": [
+		{
+			"key": "form",
+			"label": "The form people submit",
+			"type": "form",
+			"trigger": true,
+			"help": "The form needs its “Enrol in automations” switch on (the form’s Settings tab). It is off by default.",
+			"if_empty": { "to_finish": "Choose the form that starts it: open the draft, edit Starts when and pick the form. It can't be switched on until you do." }
+		}
+	],
+	"to_finish": [
+		{ "text": "Add the download link to “Your download is ready” and “In case you missed it”.", "steps": ["deliver", "remind"] },
+		{ "text": "Add your booking link to “Want help putting it to work?”.", "steps": ["offer"] },
+		{ "text": "Turn on “Enrol in automations” on the form (its Settings tab). It is off by default, and without it a submission starts nothing." }
+	],
+	"spec": {
+		"name": "Lead magnet delivery",
+		"triggers": [{ "$when": "form", "then": { "type": "form_submitted", "form_id": { "$setting": "form" } }, "else": null }],
+		"reentry": "once",
+		"labels": ["template", "lead-magnet"],
+		"steps": [
+			{
+				"type": "email",
+				"ref": "deliver",
+				"subject": "Your download is ready",
+				"preheader": "The link is inside",
+				"body_md": "Hi {{first_name}},\n\nHere it is, as promised: [[EDIT ME: the link to your download]]\n\nIt takes about ten minutes to read. Reply if anything in it raises a question."
+			},
+			{
+				"type": "email",
+				"ref": "tip",
+				"wait_seconds": 172800,
+				"subject": "How to get the most out of it",
+				"preheader": "One tip, two minutes",
+				"body_md": "Hi {{first_name}},\n\nOne tip that makes the biggest difference: [[EDIT ME: the tip in three or four sentences, with one concrete example]]\n\nThat's it. Try it this week and tell me how it went."
+			},
+			{
+				"type": "branch",
+				"wait_seconds": 345600,
+				"condition": { "kind": "clicked", "step_ref": "deliver" },
+				"yes": [
+					{
+						"type": "email",
+						"ref": "offer",
+						"subject": "Want help putting it to work?",
+						"preheader": "A short call, if it helps",
+						"body_md": "Hi {{first_name}},\n\nIf you'd like a second pair of eyes on how this applies to you, pick a time that suits you: [[EDIT ME: your booking link]]\n\nNo pitch, just answers."
+					}
+				],
+				"no": [
+					{
+						"type": "email",
+						"ref": "remind",
+						"subject": "In case you missed it",
+						"preheader": "Your download is still here",
+						"body_md": "Hi {{first_name}},\n\nYour download is still waiting for you: [[EDIT ME: the link to your download]]"
+					}
+				]
+			}
+		]
+	}
+}

@@ -66,12 +66,25 @@ export const FIELD_DATE_RELATIONS = ['on', 'before', 'after'] as const;
 export type FieldDateRelation = (typeof FIELD_DATE_RELATIONS)[number];
 export const FIELD_DATE_UNITS = ['hours', 'days', 'weeks'] as const;
 export type FieldDateUnit = (typeof FIELD_DATE_UNITS)[number];
-export const FIELD_DATE_IF_PASSED = ['continue', 'exit'] as const;
+// #812: 'lane' = the wait has two lanes: "On time" (the date was reached) and "Too late" (the date
+// had already passed, or was missing, when the contact arrived).
+export const FIELD_DATE_IF_PASSED = ['continue', 'exit', 'lane'] as const;
 export type FieldDateIfPassed = (typeof FIELD_DATE_IF_PASSED)[number];
 export const FIELD_DATE_OFFSET_MAX = 3650;
 /** How often a parked field-date wait re-reads the contact's field (a changed date moves the wait). */
 export const FIELD_DATE_RECHECK_SECONDS = 6 * 3600;
 export const FIELD_DATE_EXIT_REASON = 'wait:field_date_passed';
+/**
+ * #812: with the "Too late" lane, a contact already waiting whose target has passed by more than
+ * this when they wake takes "Too late" (a heartbeat that ran late, or a date moved into the past
+ * while they waited): a reminder is never sent long after its time. An hour-based target ("1 hour
+ * before the start") gets 15 minutes; a day-based one (a time of day on or around the date) 2 hours.
+ */
+export const FIELD_DATE_GRACE_HOURS_SECONDS = 15 * 60;
+export const FIELD_DATE_GRACE_DAYS_SECONDS = 2 * 3600;
+export function fieldDateGraceSeconds(w: { unit?: string | null; relation?: string | null }): number {
+	return w.relation !== 'on' && w.unit === 'hours' ? FIELD_DATE_GRACE_HOURS_SECONDS : FIELD_DATE_GRACE_DAYS_SECONDS;
+}
 
 /** #626: a `rules` wait can't use email-step rules ("Until they do one chosen thing" covers opens / clicks). */
 export const WAIT_RULES_NO_STEP =
@@ -89,8 +102,12 @@ export const WAIT_RULES_NO_STEP =
  * - `field_date` (#627): wait until the contact's date custom field `field` (key), `relation`
  *   `on` / `before` / `after` it (`offset` × `unit` for before / after), at `time` ('HH:MM',
  *   operator time; default 09:00). `if_passed`: the target is already past (or the field is
- *   missing / unreadable) when the contact arrives → `continue` to the next step, or `exit` (end
- *   the pass).
+ *   missing / unreadable) when the contact arrives → `continue` to the next step, `exit` (end
+ *   the pass), or (#812) `lane`: the wait gets lanes like an event wait, YES = "On time" (the date
+ *   was reached), NO = "Too late" (passed or missing on arrival, cleared or unreadable later, or
+ *   passed by more than the grace period when the contact wakes). With `lane` only: `check_only`
+ *   = don't wait, decide now (On time = the target is still ahead); `same_date` = Too late when
+ *   the date is not the one the pass's previous date wait saw.
  * - `window`: only continue between `start` and `end` ('HH:MM', operator time) on `days`
  *   (`weekdays` = Mon–Fri, `every` = every day); otherwise hold until the window opens.
  * - `rules` (#626): wait until the contact matches `rules` (a Condition step's rule set, no
@@ -119,6 +136,8 @@ export type WaitSpec = {
 	offset?: number;
 	unit?: FieldDateUnit;
 	if_passed?: FieldDateIfPassed;
+	check_only?: boolean;
+	same_date?: boolean;
 	rules?: ConditionRuleSet;
 	since_start?: boolean;
 	activities?: WaitActivity[];
@@ -223,6 +242,10 @@ export function normalizeWait(raw: unknown): { ok: true; wait: WaitSpec } | { ok
 		const ifPassed = String(r.if_passed ?? 'continue');
 		if (!(FIELD_DATE_IF_PASSED as readonly string[]).includes(ifPassed)) return { ok: false, error: 'Choose what happens if the date has already passed.' };
 		const wait: WaitSpec = { mode, field, relation: relation as FieldDateRelation, time, if_passed: ifPassed as FieldDateIfPassed };
+		// #812: the two "Too late" lane options, kept only with that choice.
+		const on = (v: unknown) => v === true || v === 1 || v === '1' || v === 'true';
+		if (ifPassed === 'lane' && on(r.check_only)) wait.check_only = true;
+		if (ifPassed === 'lane' && on(r.same_date)) wait.same_date = true;
 		if (relation !== 'on') {
 			const offset = Math.floor(Number(r.offset));
 			if (!Number.isFinite(offset) || offset < 1 || offset > FIELD_DATE_OFFSET_MAX) return { ok: false, error: `Set an offset between 1 and ${FIELD_DATE_OFFSET_MAX}.` };
@@ -259,14 +282,22 @@ export const SKIP_SETTLING_TEXT = 'Skip is waiting for a recent click to be chec
 /** Wait modes with YES / NO lanes: `event`, (#626) `rules` and (#809) `activity`. */
 export const LANE_WAIT_MODES: readonly string[] = ['event', 'rules', 'activity'];
 
-/** Does a wait of this mode carry YES / NO lanes? */
+/** Does a wait of this mode always carry YES / NO lanes? (#812: a date field wait has them only
+ *  with "Take the Too late lane"; see waitHasLanes.) */
 export function waitModeHasLanes(mode: unknown): boolean {
 	return LANE_WAIT_MODES.includes(String(mode ?? ''));
 }
 
-/** Does a step of this shape carry YES / NO lanes? Branches always; a wait in event / rules mode. */
+/** #812: does this wait carry YES / NO lanes? An event / rules / activity wait, or a date field
+ *  wait whose passed or missing date takes the "Too late" lane. */
+export function waitHasLanes(w: { mode?: unknown; if_passed?: unknown } | null | undefined): boolean {
+	if (!w || typeof w !== 'object') return false;
+	return waitModeHasLanes(w.mode) || (w.mode === 'field_date' && w.if_passed === 'lane');
+}
+
+/** Does a step of this shape carry YES / NO lanes? Branches always; a wait with lanes. */
 export function stepHasLanes(s: { type: string; wait_config?: string | null }): boolean {
-	return s.type === 'branch' || (s.type === 'wait' && waitModeHasLanes(parseWait(s.wait_config ?? null)?.mode));
+	return s.type === 'branch' || (s.type === 'wait' && waitHasLanes(parseWait(s.wait_config ?? null)));
 }
 
 /** #625: what `addStep` stores for a new, unconfigured wait step — "A set period of time", 1 day. */
@@ -411,7 +442,10 @@ export function waitText(
 	if (w.mode === 'field_date') {
 		const label = opts.fieldLabel || w.field || 'date field';
 		const rel = w.relation === 'on' ? '' : `${w.offset ?? 1} ${unitText(w.unit ?? 'days', w.offset ?? 1)} ${w.relation} `;
-		return `Wait until ${rel}${label}${w.if_passed === 'exit' ? ' · exit if passed' : ''}`;
+		const passed = w.if_passed === 'exit' ? ' · exit if passed' : w.if_passed === 'lane' ? ' · too late if passed or missing' : '';
+		const same = w.same_date ? ' or changed' : '';
+		if (w.check_only) return `Check that ${rel}${label}${w.time ? ` at ${w.time}` : ''} is still ahead (no wait)`;
+		return `Wait until ${rel}${label}${passed}${same}`;
 	}
 	return `Wait for the send window: ${w.days === 'every' ? 'every day' : 'Mon–Fri'} ${w.start}–${w.end}`;
 }
@@ -421,9 +455,15 @@ export const WAIT_LANE_LABELS = { yes: 'Did it', no: 'Timed out' } as const;
 /** #809: the lane captions of an activity wait. */
 export const ACTIVITY_LANE_LABELS = { yes: 'Did something', no: 'Did nothing' } as const;
 
-/** The lane captions for a wait of this mode. */
-export function waitLaneLabels(mode: unknown): { yes: string; no: string } {
-	return mode === 'activity' ? ACTIVITY_LANE_LABELS : WAIT_LANE_LABELS;
+/** #812: the lane captions of a date field wait that takes the "Too late" lane. */
+export const FIELD_DATE_LANE_LABELS = { yes: 'On time', no: 'Too late' } as const;
+
+/** The lane captions for a wait of this mode (a mode, or the wait itself). */
+export function waitLaneLabels(modeOrWait: unknown): { yes: string; no: string } {
+	const mode = modeOrWait && typeof modeOrWait === 'object' ? (modeOrWait as { mode?: unknown }).mode : modeOrWait;
+	if (mode === 'activity') return ACTIVITY_LANE_LABELS;
+	if (mode === 'field_date') return FIELD_DATE_LANE_LABELS;
+	return WAIT_LANE_LABELS;
 }
 
 /** #809: "open an email, click a link or reply". */
@@ -543,11 +583,16 @@ export function waitingText(w: WaitSpec | null, startedAt: string | null, nextRu
 
 // ── Exit conditions (goals) ────────────────────────────────────────────────────────────────
 
-export const EXIT_KINDS = ['reply', 'tag', 'segment', 'stage'] as const;
+export const EXIT_KINDS = ['reply', 'tag', 'no_tag', 'segment', 'stage'] as const;
 export type ExitKind = (typeof EXIT_KINDS)[number];
 export type ExitRule =
 	| { kind: 'reply' }
-	| { kind: 'tag'; tag: string }
+	/** #812: `tag_id` = the tag's id (goals are evaluated by it, so a rename or merge never changes
+	 *  what they mean); `tag` = its name for display. Goals stored before #812 have only the name,
+	 *  resolved to an id when read. */
+	| { kind: 'tag'; tag: string; tag_id?: number }
+	/** #812: the contact doesn't have the tag (it was removed: a cancelled booking). */
+	| { kind: 'no_tag'; tag: string; tag_id?: number }
 	| { kind: 'segment'; list_id: number }
 	| { kind: 'stage'; stage_id: number };
 
@@ -567,7 +612,11 @@ export function normalizeExitRules(raw: unknown): { ok: true; rules: ExitRule[] 
 		else if (r.kind === 'tag') {
 			const tag = String(r.tag ?? '').trim();
 			if (!tag || tag.length > 60) return { ok: false, error: 'Set the tag for the “tag added” exit (60 characters max).' };
-			rule = { kind: 'tag', tag };
+			rule = { kind: 'tag', tag, ...tagIdOf(r) };
+		} else if (r.kind === 'no_tag') {
+			const tag = String(r.tag ?? '').trim();
+			if (!tag || tag.length > 60) return { ok: false, error: 'Set the tag for the “tag removed” exit (60 characters max).' };
+			rule = { kind: 'no_tag', tag, ...tagIdOf(r) };
 		} else if (r.kind === 'segment') {
 			const id = Math.floor(Number(r.list_id));
 			if (!(id > 0)) return { ok: false, error: 'Choose a list or segment for the “matches” exit.' };
@@ -577,12 +626,17 @@ export function normalizeExitRules(raw: unknown): { ok: true; rules: ExitRule[] 
 			if (!(id > 0)) return { ok: false, error: 'Choose a pipeline stage for the “stage entered” exit.' };
 			rule = { kind: 'stage', stage_id: id };
 		} else return { ok: false, error: 'Unknown exit rule.' };
-		const key = JSON.stringify(rule).toLowerCase();
+		const key = JSON.stringify(rule.kind === 'tag' || rule.kind === 'no_tag' ? { kind: rule.kind, tag: rule.tag } : rule).toLowerCase();
 		if (seen.has(key)) continue;
 		seen.add(key);
 		out.push(rule);
 	}
 	return { ok: true, rules: out };
+}
+
+function tagIdOf(r: Record<string, unknown>): { tag_id?: number } {
+	const id = Math.floor(Number(r.tag_id));
+	return Number.isInteger(id) && id > 0 ? { tag_id: id } : {};
 }
 
 export function parseExitRules(raw: string | null | undefined): ExitRule[] {
@@ -599,6 +653,7 @@ export function parseExitRules(raw: string | null | undefined): ExitRule[] {
 export function exitRuleText(rule: ExitRule, names: { lists?: Map<number, string>; stages?: Map<number, string> } = {}): string {
 	if (rule.kind === 'reply') return 'Replies to an email';
 	if (rule.kind === 'tag') return `Tag “${rule.tag}” is added`;
+	if (rule.kind === 'no_tag') return `Tag “${rule.tag}” is removed (they no longer have it)`;
 	if (rule.kind === 'segment') return `Matches «${names.lists?.get(rule.list_id) ?? `deleted list #${rule.list_id}`}»`;
 	return `Enters pipeline stage «${names.stages?.get(rule.stage_id) ?? `deleted stage #${rule.stage_id}`}»`;
 }
@@ -609,7 +664,7 @@ export function completedReasonText(reason: string | null | undefined): string |
 	if (reason === 'restarted') return 'Restarted from the first step'; // #806
 	if (!reason.startsWith('goal:')) return reason;
 	const kind = reason.slice(5);
-	const what: Record<string, string> = { reply: 'replied', tag: 'tag added', segment: 'matched segment', stage: 'entered stage' };
+	const what: Record<string, string> = { reply: 'replied', tag: 'tag added', no_tag: 'tag removed', segment: 'matched segment', stage: 'entered stage' };
 	return `Exited by goal: ${what[kind] ?? kind}`;
 }
 

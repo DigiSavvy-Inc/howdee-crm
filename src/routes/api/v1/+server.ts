@@ -78,6 +78,8 @@ export const GET: RequestHandler = async (event) => {
 				enroll: gate.key.scope === 'read_write',
 				delete: gate.key.scope === 'read_write',
 				note: 'Drafts only. Activate in the app (open editor_url).',
+				// #812: GET /api/v1/automation-templates(/:key); POST /:key { settings, name } → a draft.
+				templates: { read: true, create: gate.key.scope === 'read_write' || gate.key.scope === 'automations:draft' ? 'draft' : false },
 				vocabulary: AUTOMATION_VOCABULARY
 			},
 			// #207: GET /api/v1/pipeline/stages, /pipeline/cards; GET/POST/DELETE /contacts/:id/pipeline

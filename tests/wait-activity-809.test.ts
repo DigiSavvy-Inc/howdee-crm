@@ -743,7 +743,7 @@ describe('changing the kind of a wait with contacts in it (#809 review)', () => 
 
 describe('lane names of an activity wait (#809 review)', () => {
 	it('the Performance tab reads the lane names from the wait', () => {
-		expect(editor).toContain('{@const lanes = waitLaneLabels(parseWait(step?.wait_config ?? null)?.mode)}');
+		expect(editor).toContain('{@const lanes = waitLaneLabels(parseWait(step?.wait_config ?? null))}'); // #812: the wait itself (a date field wait's Too late lane)
 		expect(editor).not.toMatch(/did it \{st\.went_yes\}/);
 	});
 

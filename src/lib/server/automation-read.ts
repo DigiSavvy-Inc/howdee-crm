@@ -136,15 +136,18 @@ export const RESTARTED_PASS_SQL = "(e.status = 'cancelled' AND e.completed_reaso
 export const CANCELLED_PASS_SQL = "(e.status = 'cancelled' AND COALESCE(e.completed_reason, '') != 'restarted')";
 
 export async function enrollmentCounts(db: D1Database, automationId: number): Promise<EnrollmentCounts> {
+	// #812: restarted passes the heartbeat pruned are counted in automation_restart_daily, read in
+	// the same statement as the live passes.
 	const counts = await db
 		.prepare(
 			`SELECT
 			   COALESCE(SUM(e.status = 'active'), 0)    AS active,
 			   COALESCE(SUM(e.status = 'completed'), 0) AS completed,
 			   COALESCE(SUM(${CANCELLED_PASS_SQL}), 0) AS cancelled,
-			   COALESCE(SUM(${RESTARTED_PASS_SQL}), 0) AS restarted,
+			   COALESCE(SUM(${RESTARTED_PASS_SQL}), 0)
+			     + (SELECT COALESCE(SUM(d.n), 0) FROM automation_restart_daily d WHERE d.automation_id = ?1) AS restarted,
 			   COALESCE(SUM(e.status = 'failed'), 0)    AS failed
-			 FROM automation_enrollments e WHERE e.automation_id = ?`
+			 FROM automation_enrollments e WHERE e.automation_id = ?1`
 		)
 		.bind(automationId)
 		.first<EnrollmentCounts>();

@@ -40,6 +40,9 @@ import { POST as stepsPOST } from '../../../routes/api/v1/automations/[id]/steps
 import { PATCH as stepPATCH, DELETE as stepDELETE } from '../../../routes/api/v1/automations/[id]/steps/[stepId]/+server';
 import { POST as reorderPOST } from '../../../routes/api/v1/automations/[id]/steps/reorder/+server';
 import { POST as duplicatePOST } from '../../../routes/api/v1/automations/[id]/duplicate/+server';
+import { GET as templateGET, POST as templatePOST } from '../../../routes/api/v1/automation-templates/[key]/+server';
+import { TEMPLATES, templateByKey } from '$lib/automation-templates';
+import { templateSummary } from '$lib/server/automation-templates';
 
 /**
  * Which keys get a tool: `read` = read and read_write keys; a draft group = that draft scope or
@@ -597,6 +600,41 @@ export const MCP_TOOLS: McpToolDef[] = [
 		run: (call) => {
 			const id = intArg(call.args, 'automation_id');
 			return callApi(call, duplicatePOST, 'POST', `/api/v1/automations/${id}/duplicate`, { id: String(id) });
+		}
+	},
+	// #812: the template gallery. The list is reference material (no CRM data), so an
+	// automations:draft key gets it too; creating a draft calls POST /api/v1/automation-templates/:key.
+	{
+		name: 'list_automation_templates',
+		group: 'read',
+		alsoFor: ['automations:draft'],
+		description:
+			'The automation template gallery: key, name, one-line summary, step count, what starts it and the settings each asks for (with defaults). With `key`: one template in full (the flow in words, what it needs, what is left to finish); a read key also gets this install\'s choices for each setting, a read_write key also the team members. Create a draft from one with create_automation_from_template.',
+		inputSchema: obj({ key: { type: 'string', description: 'A template key for the full detail.' } }),
+		run: async (call) => {
+			if (call.args.key === undefined) return TEMPLATES.map(templateSummary);
+			const key = String(call.args.key ?? '');
+			if (!templateByKey(key)) throw new McpToolError('No template with that key. Call list_automation_templates.');
+			return callApi(call, templateGET, 'GET', `/api/v1/automation-templates/${encodeURIComponent(key)}`, { key });
+		}
+	},
+	{
+		name: 'create_automation_from_template',
+		group: 'automations:draft',
+		description:
+			'Create a DRAFT automation from a template (never active, nobody enrolled). settings = { <setting key>: value } (left out = the default; days / hours / ids are whole numbers, tags / times / choices / date field keys are text, null = choose later; an unknown key or a wrong type is refused). Returns the record, editor_url, created_tags, warnings and to_finish: what a person must finish in the app (those steps are marked unfinished, so it can\'t be activated until they are done).',
+		inputSchema: obj(
+			{
+				key: { type: 'string', description: 'The template key (list_automation_templates).' },
+				settings: { type: 'object', additionalProperties: true },
+				name: { type: 'string', description: 'The draft’s name (default: the template’s).' }
+			},
+			['key']
+		),
+		run: (call) => {
+			const key = String(call.args.key ?? '');
+			if (!templateByKey(key)) throw new McpToolError('No template with that key. Call list_automation_templates.');
+			return callApi(call, templatePOST, 'POST', `/api/v1/automation-templates/${encodeURIComponent(key)}`, { key }, pick(call.args, ['settings', 'name']));
 		}
 	}
 ];

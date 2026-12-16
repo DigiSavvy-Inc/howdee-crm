@@ -197,6 +197,8 @@ export const TOOL_LABELS: Record<string, string> = {
 	delete_automation_step: 'Deleted a step', // #346
 	build_automation: 'Built an automation',
 	get_automation_spec: 'Read an automation flow',
+	list_automation_templates: 'Looked up automation templates', // #812
+	create_automation_from_template: 'Drafted an automation from a template',
 	// #358 reports
 	list_reports: 'Looked up reports',
 	get_report_results: 'Ran a report',

@@ -1,0 +1,99 @@
+{
+	"key": "engagement-lifecycle",
+	"order": 1,
+	"name": "Engagement lifecycle",
+	"summary": "Tags each subscribed contact Engaged, Stale or Disengaged from what they last did.",
+	"about": "Starts whenever a real person does something: is added, opens or clicks any email, visits your site, submits a form or replies. It tags them Engaged and starts a clock. With no activity for N days they become Stale, and M days later Disengaged. Any activity, even after the flow has ended, starts it again from the top. So every subscribed contact who has done something or been added since you switched this on holds exactly one of the three tags. Automatic opens and security scanner clicks don't count. A form submission only counts when that form has its “Enrol in automations” switch on (the form’s Settings tab), which is off by default.",
+	"companion": "Pairs with Win-back for Disengaged contacts, Re-engage Stale contacts and List clean-up.",
+	"after_on": [
+		"Contacts already in the CRM get a tag only when they next do something, or when you enroll them. To start a whole list as Engaged now: open the list, tick the box above the rows, choose “Select all … matching”, pick Enroll in the Action menu and choose this automation.",
+		"Someone who only ever opens in Apple Mail and never clicks, visits or replies drifts to Stale: Apple Mail opens every email by itself, so their opens can’t be told from automatic ones and don't count. That is the safe default: an automatic open never keeps someone Engaged.",
+		"Unsubscribed and archived contacts stop here and keep their last tag. List clean-up, with these three tag names, takes the tags off whoever unsubscribes, bounces or complains.",
+		"A form submission only counts when that form has its “Enrol in automations” switch on (the form’s Settings tab). It is off by default."
+	],
+	"settings": [
+		{ "key": "stale_days", "label": "Days without activity before Stale", "type": "days", "default": 30, "min": 1, "max": 365 },
+		{ "key": "disengaged_days", "label": "More days before Disengaged", "type": "days", "default": 60, "min": 1, "max": 365 },
+		{
+			"key": "restart_hours",
+			"label": "How long to ignore repeat activity",
+			"type": "hours",
+			"default": 24,
+			"min": 1,
+			"max": 168,
+			"below_days": ["stale_days", "disengaged_days"],
+			"help": "After someone comes back, more activity within this time doesn't start the flow again. From 1 hour to 7 days (168 hours), and shorter than both waits: with a 1 day wait, at most 23 hours (left out, it is set to that)."
+		},
+		{
+			"key": "new_contacts",
+			"label": "Which new contacts start as Engaged",
+			"type": "choice",
+			"default": "everyone",
+			"options": [
+				{ "value": "everyone", "label": "Everyone who is added" },
+				{ "value": "no_imports", "label": "Everyone except imports" }
+			]
+		},
+		{ "key": "engaged_tag", "label": "Engaged tag", "type": "tag", "default": "Engaged" },
+		{ "key": "stale_tag", "label": "Stale tag", "type": "tag", "default": "Stale" },
+		{ "key": "disengaged_tag", "label": "Disengaged tag", "type": "tag", "default": "Disengaged" },
+		{
+			"key": "comeback_tag",
+			"label": "Also remove this tag when they come back",
+			"type": "tag",
+			"optional": true,
+			"default": "",
+			"prefill": { "template": "win-back", "setting": "stop_tag" },
+			"help": "For example the tag Win-back adds to people who never answered. Leave it empty for none."
+		}
+	],
+	"to_finish": [
+		{
+			"text": "A form submission only starts this when that form has its “Enrol in automations” switch on (the form’s Settings tab). It is off by default: turn it on for each form that should count."
+		}
+	],
+	"spec": {
+		"name": "Engagement lifecycle",
+		"triggers": [
+			{
+				"type": "contact_added",
+				"added_via": { "$choice": "new_contacts", "cases": { "everyone": [], "no_imports": ["form", "api", "manual", "integration"] } }
+			},
+			{ "type": "email_opened", "email": "any", "real_people": true, "once_per_email": false },
+			{ "type": "email_clicked", "email": "any", "link": "any", "real_people": true, "once_per_email": false },
+			{ "type": "site_visit", "site_id": null, "path_op": "any", "path": "", "cooldown_hours": 0, "real_people": true },
+			{ "type": "form_submitted", "form_id": null },
+			{ "type": "replied", "email": "any" }
+		],
+		"reentry": "restart",
+		"restart_window_seconds": { "$seconds": "restart_hours" },
+		"resend_guard_days": 0,
+		"labels": ["template", "lifecycle"],
+		"steps": [
+			{
+				"type": "tag",
+				"ref": "engaged",
+				"tag_add": [{ "$setting": "engaged_tag" }],
+				"tag_remove": [{ "$setting": "stale_tag" }, { "$setting": "disengaged_tag" }, { "$setting": "comeback_tag" }],
+				"tag_fires_triggers": true
+			},
+			{ "type": "wait", "ref": "wait_stale", "wait": { "mode": "delay", "seconds": { "$seconds": "stale_days" } } },
+			{
+				"type": "tag",
+				"ref": "stale",
+				"tag_add": [{ "$setting": "stale_tag" }],
+				"tag_remove": [{ "$setting": "engaged_tag" }],
+				"tag_fires_triggers": true
+			},
+			{ "type": "wait", "ref": "wait_disengaged", "wait": { "mode": "delay", "seconds": { "$seconds": "disengaged_days" } } },
+			{
+				"type": "tag",
+				"ref": "disengaged",
+				"tag_add": [{ "$setting": "disengaged_tag" }],
+				"tag_remove": [{ "$setting": "stale_tag" }],
+				"tag_fires_triggers": true
+			},
+			{ "type": "end" }
+		]
+	}
+}

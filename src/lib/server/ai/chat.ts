@@ -45,6 +45,11 @@ async function postmarkOf(event: RequestEvent): Promise<ToolContext['postmark']>
 	return resolvePostmarkCreds(event.platform?.env?.DB, event.platform?.env);
 }
 
+/** #812: the POSTMARK_FROM variable: the last fallback for a template draft's From, as in the gallery. */
+function envFromOf(event: RequestEvent): string {
+	return String((event.platform?.env as Record<string, unknown> | undefined)?.POSTMARK_FROM ?? '');
+}
+
 function todayIn(tz: string, now: Date): string {
 	try {
 		return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long' }).format(now);
@@ -101,7 +106,7 @@ async function streamTurn(
 				messages: history,
 				// #322 addendum: delete_contacts only while Settings → Assistant → Permissions allows it.
 				tools: chatTools(cfg),
-				ctx: { db, user, baseUrl, now, threadId, postmark: await postmarkOf(event), ai: { provider, model, effort } },
+				ctx: { db, user, baseUrl, now, threadId, postmark: await postmarkOf(event), envFrom: envFromOf(event), ai: { provider, model, effort } },
 				emit: send,
 				signal: abort.signal,
 				persist: async (m) => {
@@ -214,7 +219,8 @@ export async function handleAction(event: RequestEvent, opts: { fetch?: typeof f
 		now: new Date(),
 		threadId: row.thread_id,
 		messageId: row.message_id,
-		postmark: await postmarkOf(event)
+		postmark: await postmarkOf(event),
+		envFrom: envFromOf(event)
 	};
 
 	if (op === 'undo') {

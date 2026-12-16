@@ -44,6 +44,8 @@ export type ActionConfigCtx = {
 	mailKey?: string;
 	/** Re-checking a stored step (activation): nothing is written, no permission applies. */
 	check?: boolean;
+	/** #812: a step created unfinished: a notify step may have no recipient yet. */
+	unfinished?: boolean;
 	/** The app's own hosts (a webhook may not call them). */
 	ownHosts?: string[];
 };
@@ -98,7 +100,7 @@ export async function updatableFieldProblem(db: D1Database, key: string): Promis
 
 export async function actionConfigColumns(db: D1Database, a: ActionSpec, ctx: ActionConfigCtx): Promise<Out> {
 	if (a.kind === 'notify') {
-		const n = normalizeNotify(a.notify);
+		const n = normalizeNotify(a.notify, { allowEmpty: ctx.unfinished === true });
 		if (!n.ok) return n;
 		if (n.value.user_ids.length) {
 			const rows = await db
@@ -194,7 +196,7 @@ export async function actionTitles(db: D1Database, rows: TitleRow[], max = Infin
 	if (!mine.length) return out;
 	const people = mine.some((r) => r.action_kind === 'notify') ? await notifyPeople(db) : [];
 	for (const r of mine) {
-		if (r.action_kind === 'notify') out.set(r.id, notifyTitle(parseNotify(r.action_config), people, max));
+		if (r.action_kind === 'notify') out.set(r.id, notifyTitle(parseNotify(r.action_config, { allowEmpty: true }), people, max));
 		else if (r.action_kind === 'webhook') out.set(r.id, webhookTitle(parseWebhook(r.action_config)));
 		else {
 			const c = parseUpdateField(r.action_config);

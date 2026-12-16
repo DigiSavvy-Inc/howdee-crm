@@ -1,0 +1,82 @@
+{
+	"key": "after-project",
+	"order": 8,
+	"name": "After the project",
+	"summary": "A check-in a week after the work ends; a review request only if they didn't reply to it.",
+	"about": "A week after you tag a contact Project complete, they get a check-in asking how everything is working, and the flow waits up to five days for a reply. If they reply, a team member is told and the flow ends there, so a person decides whether to ask for a review. If they don't, they get a request for a short review and, five days later, one gentle reminder if they haven't clicked the review link. At the end the Project complete tag is removed, so the next project starts it again.",
+	"settings": [
+		{ "key": "done_tag", "label": "Starts when this tag is added", "type": "tag", "default": "Project complete" },
+		{
+			"key": "notify_user",
+			"label": "Who to tell when they reply",
+			"type": "user",
+			"default": "me",
+			"help": "A team member with a verified email address.",
+			"if_empty": { "to_finish": "Choose who hears about a reply to the check-in: open the step “Notify” and pick a team member.", "steps": ["replied_notify"] }
+		}
+	],
+	"to_finish": [{ "text": "Add your review link to “Would you share a quick review?” and “A gentle reminder”.", "steps": ["ask", "reminder"] }],
+	"spec": {
+		"name": "After the project",
+		"triggers": [{ "type": "list_added", "list_id": { "$tag_id": "done_tag" } }],
+		"reentry": "multiple",
+		"labels": ["template", "clients"],
+		"steps": [
+			{
+				"type": "email",
+				"ref": "check_in",
+				"wait_seconds": 604800,
+				"subject": "How is everything working?",
+				"preheader": "A quick check-in",
+				"body_md": "Hi {{first_name}},\n\nIt's been a week since we wrapped up. Is everything working the way you hoped? If anything needs a tweak, reply and we'll sort it out."
+			},
+			{
+				"type": "wait",
+				"ref": "wait_reply",
+				"wait": { "mode": "event", "event": "replied", "timeout_seconds": 432000 },
+				"yes": [
+					{
+						"type": "action",
+						"ref": "replied_notify",
+						"action": {
+							"kind": "notify",
+							"notify": {
+								"user_ids": { "$user_ids": "notify_user" },
+								"emails": [],
+								"subject": "{{email}} replied to the after-project check-in",
+								"body": "{{email}} replied to the check-in a week after the project. Read the reply in Conversations and decide whether to ask for a review. No review request was sent."
+							}
+						}
+					},
+					{ "type": "tag", "ref": "replied_clear", "tag_remove": [{ "$setting": "done_tag" }], "tag_fires_triggers": false },
+					{ "type": "end" }
+				],
+				"no": [
+					{
+						"type": "email",
+						"ref": "ask",
+						"subject": "Would you share a quick review?",
+						"preheader": "Two minutes, and it helps a lot",
+						"body_md": "Hi {{first_name}},\n\nIt was great working with you. If you were happy with the result, would you leave a short review? It takes two minutes and helps others find us: [[EDIT ME: your review link]]"
+					},
+					{
+						"type": "branch",
+						"wait_seconds": 432000,
+						"condition": { "kind": "clicked", "step_ref": "ask" },
+						"yes": [{ "type": "tag", "tag_add": ["review:clicked"], "tag_fires_triggers": true }],
+						"no": [
+							{
+								"type": "email",
+								"ref": "reminder",
+								"subject": "A gentle reminder",
+								"preheader": "Only if you have two minutes",
+								"body_md": "Hi {{first_name}},\n\nNo pressure at all. If you have two minutes, a review would mean a lot to us: [[EDIT ME: your review link]]"
+							}
+						]
+					}
+				]
+			},
+			{ "type": "tag", "ref": "clear", "tag_remove": [{ "$setting": "done_tag" }], "tag_fires_triggers": false }
+		]
+	}
+}

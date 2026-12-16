@@ -1,0 +1,55 @@
+{
+	"key": "proposal-follow-up",
+	"order": 6,
+	"name": "Proposal sent follow-up",
+	"summary": "Checks in when a deal sits in the proposal stage, and flags it when it stalls.",
+	"about": "When a deal enters your proposal stage, it waits three days. If the deal is still there, the contact gets a friendly check-in; four days later, if it still hasn't moved, the contact is tagged as stalled so you can follow up in person. Both checks happen on weekdays only: one that falls on a Saturday or Sunday moves to Monday.",
+	"settings": [
+		{
+			"key": "stage",
+			"label": "The proposal stage",
+			"type": "stage",
+			"trigger": true,
+			"default_match": "Proposal",
+			"if_empty": {
+				"to_finish": "Choose the proposal stage: open the draft, edit Starts when and both conditions, and pick the stage. It can't be switched on until you do.",
+				"steps": ["still_1", "still_2"]
+			}
+		}
+	],
+	"to_finish": [],
+	"spec": {
+		"name": "Proposal sent follow-up",
+		"triggers": [{ "$when": "stage", "then": { "type": "pipeline_stage_entered", "stage_id": { "$setting": "stage" } }, "else": null }],
+		"reentry": "multiple",
+		"labels": ["template", "pipeline"],
+		"steps": [
+			{
+				"type": "branch",
+				"ref": "still_1",
+				"wait_seconds": 259200,
+				"weekday_only": true,
+				"condition": { "$when": "stage", "then": { "kind": "pipeline-stage", "mode": "in", "stage_id": { "$setting": "stage" } }, "else": { "kind": "pipeline-stage", "mode": "any" } },
+				"yes": [
+					{
+						"type": "email",
+						"ref": "check_in",
+						"subject": "Any questions about the proposal?",
+						"preheader": "Happy to walk through it",
+						"body_md": "Hi {{first_name}},\n\nI wanted to check in on the proposal. Is there anything I can answer, or anything you'd like changed, to help you decide?\n\nHappy to walk through it on a short call if that's easier."
+					},
+					{
+						"type": "branch",
+						"ref": "still_2",
+						"wait_seconds": 345600,
+						"weekday_only": true,
+						"condition": { "$when": "stage", "then": { "kind": "pipeline-stage", "mode": "in", "stage_id": { "$setting": "stage" } }, "else": { "kind": "pipeline-stage", "mode": "any" } },
+						"yes": [{ "type": "tag", "tag_add": ["proposal:stalled"], "tag_fires_triggers": true }],
+						"no": []
+					}
+				],
+				"no": []
+			}
+		]
+	}
+}

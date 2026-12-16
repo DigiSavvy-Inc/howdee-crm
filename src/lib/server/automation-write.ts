@@ -17,6 +17,8 @@
 // `actor` says who made the edit (the builder passes the signed-in user). Nothing records it
 // yet; it is in the signatures so the audit trail can be added without changing callers.
 
+import { EDIT_MARKER_HOLD, editMarkerProblem } from '$lib/edit-marker';
+import { emailStepMarker } from './edit-marker-check';
 import { customFieldByKey } from './custom-fields';
 import { actionConfigColumns } from './automation-action-config';
 import {
@@ -46,12 +48,14 @@ import {
 	NO_PREVIOUS_EMAIL,
 	normalizeExitRules,
 	normalizeWait,
+	parseExitRules,
+	type ExitRule,
 	parseWait,
 	previousEmailStep,
 	stepHasLanes,
 	WAIT_RELEASE_PER_TICK,
 	waitLengthSeconds,
-	waitModeHasLanes,
+	waitHasLanes,
 	waitNeedsEmail,
 	type FlowStepRef,
 	type WaitingChoice,
@@ -464,6 +468,10 @@ async function triggerColumns(
 
 /** Create a draft automation (never active). Triggers default to none (manual only), re-entry
  *  to once. #805: `triggers` (a list) wins over the single `trigger`. */
+/** #812: columns a template draft sets in the same INSERT as the automation (its template, the
+ *  settings it was made with, and its exit goals, already validated). */
+export type AutomationExtra = { template_key?: string | null; template_settings?: string | null; exit_rules?: string | null };
+
 export async function createAutomation(
 	db: D1Database,
 	input: {
@@ -475,7 +483,7 @@ export async function createAutomation(
 		resend_guard_days?: number;
 	},
 	actor: Actor,
-	opts: { refs?: Map<string, StepType> } = {}
+	opts: { refs?: Map<string, StepType>; extra?: AutomationExtra } = {}
 ): Promise<WriteResult<{ automation_id: number }>> {
 	void actor;
 	const name = String(input.name ?? '').trim();
@@ -492,9 +500,10 @@ export async function createAutomation(
 	// Inserted as manual, then the trigger rows, then the copy of the first one (#805).
 	const row = await db
 		.prepare(
-			`INSERT INTO automations (name, status, trigger_type, reentry, restart_window_seconds, resend_guard_days) VALUES (?, 'draft', 'manual', ?, ?, ?) RETURNING id`
+			`INSERT INTO automations (name, status, trigger_type, reentry, restart_window_seconds, resend_guard_days, template_key, template_settings, exit_rules)
+			 VALUES (?, 'draft', 'manual', ?, ?, ?, ?, ?, ?) RETURNING id`
 		)
-		.bind(name, input.reentry ?? 'once', window, resend)
+		.bind(name, input.reentry ?? 'once', window, resend, opts.extra?.template_key ?? null, opts.extra?.template_settings ?? null, opts.extra?.exit_rules ?? null)
 		.first<{ id: number }>();
 	await writeTriggerRows(db, row!.id, t.cols.map((c) => ({ cols: c.cols })));
 	return { ok: true, data: { automation_id: row!.id } };
@@ -855,28 +864,74 @@ export async function setReentry(
 	return { ok: true, data: null };
 }
 
-/** #397: exit conditions (goals) — the whole list, replaced (empty = none). A list / segment
- *  and a stage must exist when saved; the engine checks them before every step. */
+/**
+ * #397 / #812: exit goals checked and resolved for saving. A list / segment and a stage must
+ * exist. A tag goal ("Tag is added" / "Tag is removed") must name a tag that exists (by its id,
+ * or by name, any case): it is stored with the tag's id and current name, so a rename or merge
+ * never changes what it means. A typo is refused; `createTags` (the builder, when the operator
+ * picked "Create" in the tag picker, marked `create: true` on the goal) creates the missing tag.
+ */
+export async function resolveExitRules(
+	db: D1Database,
+	raw: unknown,
+	opts: { createTags?: boolean } = {}
+): Promise<{ ok: true; rules: ExitRule[] } | { ok: false; error: string }> {
+	const r = normalizeExitRules(raw);
+	if (!r.ok) return r;
+	const wantsCreate = (i: number) => opts.createTags === true && Array.isArray(raw) && (raw[i] as { create?: unknown } | null)?.create === true;
+	const out: ExitRule[] = [];
+	for (const [i, rule] of r.rules.entries()) {
+		if (rule.kind === 'segment' && !(await db.prepare('SELECT id FROM lists WHERE id = ?').bind(rule.list_id).first())) {
+			return { ok: false, error: 'That list or segment no longer exists.' };
+		}
+		if (rule.kind === 'stage' && !(await db.prepare('SELECT id FROM pipeline_stages WHERE id = ?').bind(rule.stage_id).first())) {
+			return { ok: false, error: 'That pipeline stage no longer exists.' };
+		}
+		if (rule.kind === 'tag' || rule.kind === 'no_tag') {
+			let tag = rule.tag_id
+				? await db.prepare("SELECT id, name FROM lists WHERE id = ? AND kind = 'tag'").bind(rule.tag_id).first<{ id: number; name: string }>()
+				: null;
+			tag ??= await db.prepare("SELECT id, name FROM lists WHERE kind = 'tag' AND name = ? COLLATE NOCASE ORDER BY id LIMIT 1").bind(rule.tag).first<{ id: number; name: string }>();
+			if (!tag && wantsCreate(i)) tag = await db.prepare("INSERT INTO lists (name, kind) VALUES (?, 'tag') RETURNING id, name").bind(rule.tag).first<{ id: number; name: string }>();
+			if (!tag) return { ok: false, error: `There is no tag “${rule.tag}”. Pick a tag from the list (or create it there on purpose).` };
+			out.push({ kind: rule.kind, tag: tag.name, tag_id: tag.id });
+			continue;
+		}
+		out.push(rule);
+	}
+	return { ok: true, rules: out };
+}
+
+/** #812: the stored exit goals for a spec read (none: no key). A tag goal reads with the tag's
+ *  current name; one whose tag was deleted keeps its stored name and id (inert until fixed). */
+async function exitRulesRead(db: D1Database, json: string | null): Promise<{ exit_rules?: ExitRule[] }> {
+	const rules = parseExitRules(json);
+	if (!rules.length) return {};
+	const out: ExitRule[] = [];
+	for (const r of rules) {
+		if ((r.kind === 'tag' || r.kind === 'no_tag') && r.tag_id) {
+			const t = await db.prepare("SELECT name FROM lists WHERE id = ? AND kind = 'tag'").bind(r.tag_id).first<{ name: string }>();
+			out.push(t ? { ...r, tag: t.name } : r);
+		} else out.push(r);
+	}
+	return { exit_rules: out };
+}
+
+/** #397: exit conditions (goals) — the whole list, replaced (empty = none). See resolveExitRules. */
 export async function setExitRules(
 	db: D1Database,
 	automationId: number,
-	input: { rules: unknown },
+	input: { rules: unknown; createTags?: boolean },
 	actor: Actor,
 	opts: WriteOpts = {}
 ): Promise<WriteResult<{ count: number }>> {
 	void actor;
-	const r = normalizeExitRules(input.rules);
-	if (!r.ok) return fail(r.error);
+	const n = normalizeExitRules(input.rules);
+	if (!n.ok) return fail(n.error);
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
-	for (const rule of r.rules) {
-		if (rule.kind === 'segment' && !(await db.prepare('SELECT id FROM lists WHERE id = ?').bind(rule.list_id).first())) {
-			return fail('That list or segment no longer exists.');
-		}
-		if (rule.kind === 'stage' && !(await db.prepare('SELECT id FROM pipeline_stages WHERE id = ?').bind(rule.stage_id).first())) {
-			return fail('That pipeline stage no longer exists.');
-		}
-	}
+	const r = await resolveExitRules(db, input.rules, { createTags: input.createTags });
+	if (!r.ok) return fail(r.error);
 	await db
 		.prepare('UPDATE automations SET exit_rules = ? WHERE id = ?')
 		.bind(r.rules.length ? JSON.stringify(r.rules) : null, automationId)
@@ -932,6 +987,8 @@ type StepCtx = {
 	refs?: Map<string, StepType>;
 	selfRef?: string;
 	defaultFrom?: string;
+	/** #812: the step is created unfinished (a notify step may have no recipient yet). */
+	unfinished?: boolean;
 };
 
 type Cols = Record<string, string | number | null>;
@@ -1024,11 +1081,11 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 			if (cf.type !== 'date') return fail(`“${cf.label}” is not a date field. Choose a custom field of type Date.`);
 			if (cf.archived_at) return fail(`“${cf.label}” is archived. Choose an active date field.`);
 		}
-		if (!waitModeHasLanes(w.wait.mode) && ctx.stepId) {
+		if (!waitHasLanes(w.wait) && ctx.stepId) {
 			const child = await db.prepare('SELECT 1 FROM automation_steps WHERE parent_step_id = ? LIMIT 1').bind(ctx.stepId).first();
 			if (child) {
 				return fail(
-					'This wait has steps in its two paths, and only three kinds of wait have paths: “Until they do one chosen thing”, “Until specific conditions are met” and “Until they do any of several things”. Pick one of those, or empty both paths first.'
+					'This wait has steps in its two paths, and only these waits have paths: “Until they do one chosen thing”, “Until specific conditions are met”, “Until they do any of several things”, and a date field wait that takes the “Too late” path. Pick one of those, or empty both paths first.'
 				);
 			}
 		}
@@ -1090,7 +1147,7 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 			};
 		}
 		if (a.kind === 'notify' || a.kind === 'update_field' || a.kind === 'webhook') {
-			const t = await actionConfigColumns(db, a, { stepId: ctx.stepId, admin: ctx.admin, builder: ctx.builder, mailKey: ctx.mailKey, check: ctx.check, ownHosts: ctx.ownHosts });
+			const t = await actionConfigColumns(db, a, { stepId: ctx.stepId, admin: ctx.admin, builder: ctx.builder, mailKey: ctx.mailKey, check: ctx.check, ownHosts: ctx.ownHosts, unfinished: ctx.unfinished });
 			if (!t.ok) return fail(t.error);
 			return {
 				ok: true,
@@ -1524,9 +1581,9 @@ async function markReady(db: D1Database, automationId: number, stepId: number): 
 		db
 			.prepare(
 				`UPDATE automation_enrollments SET next_run_at = datetime('now'), last_error = NULL
-				 WHERE automation_id = ? AND current_step_id = ? AND status = 'active' AND last_error = ?`
+				 WHERE automation_id = ? AND current_step_id = ? AND status = 'active' AND last_error IN (?, ?)`
 			)
-			.bind(automationId, stepId, STEP_NOT_FINISHED)
+			.bind(automationId, stepId, STEP_NOT_FINISHED, EDIT_MARKER_HOLD)
 	]);
 }
 
@@ -2436,6 +2493,12 @@ export type SpecOpts = {
 	admin?: boolean;
 	/** #810: set by replaceSpec: opaque webhook entries keep that automation's stored steps. */
 	replaceOf?: number;
+	/** #812: steps for which this is true are created unfinished (`ready = 0`) in their own
+	 *  INSERT, so a draft is never ready for a moment (a template's starter emails, the steps
+	 *  that wait for something the operator must finish). */
+	unfinished?: (step: StepSpec) => boolean;
+	/** #812: see AutomationExtra (createFromSpec only). */
+	extra?: AutomationExtra;
 };
 
 /** #810: the webhook part of a spec write's step context. */
@@ -2495,6 +2558,11 @@ export async function validateSpec(db: D1Database, spec: AutomationSpec, opts: S
 			if (p) problems.push({ path: 'entry_rules', message: p });
 		}
 	}
+	// #812: exit goals (tags must exist; see resolveExitRules).
+	if (spec.exit_rules !== undefined && spec.exit_rules !== null) {
+		const x = await resolveExitRules(db, spec.exit_rules);
+		if (!x.ok) problems.push({ path: 'exit_rules', message: x.error });
+	}
 	if (Array.isArray(spec.labels)) {
 		const seen = new Set<string>();
 		spec.labels.forEach((raw, i) => {
@@ -2509,7 +2577,7 @@ export async function validateSpec(db: D1Database, spec: AutomationSpec, opts: S
 	const settled = new Set(problems.map((p) => p.path));
 	for (const { step, path } of walkSpec(spec.steps)) {
 		if (!step || typeof step !== 'object' || !(STEP_TYPES as readonly string[]).includes(step.type) || settled.has(path)) continue;
-		const r = await stepColumns(db, step.type, step, { automationId: 0, stepId: null, refs, selfRef: step.ref, defaultFrom: opts.defaultFrom, ...specWebhookCtx(opts) });
+		const r = await stepColumns(db, step.type, step, { automationId: 0, stepId: null, refs, selfRef: step.ref, defaultFrom: opts.defaultFrom, unfinished: opts.unfinished?.(step) === true, ...specWebhookCtx(opts) });
 		if (!r.ok) problems.push({ path, message: r.error });
 	}
 	// #810: one stored webhook step can stand in one place only.
@@ -2535,8 +2603,13 @@ export async function createFromSpec(
 		const first = problems[0];
 		return { ok: false, error: `${first.path ? `${first.path}: ` : ''}${first.message}${problems.length > 1 ? ` (+${problems.length - 1} more)` : ''}`, problems };
 	}
+	// #812: exit goals, resolved (tag ids), go in the automation's own INSERT.
+	const exits = spec.exit_rules ? await resolveExitRules(db, spec.exit_rules) : null;
+	if (exits && !exits.ok) return fail(exits.error);
+	const extra: AutomationExtra = { ...opts.extra, ...(exits?.ok && exits.rules.length ? { exit_rules: JSON.stringify(exits.rules) } : {}) };
 	const created = await createAutomation(db, { name: spec.name, triggers: specTriggers(spec).map((t) => t.trigger), reentry: spec.reentry, restart_window_seconds: spec.restart_window_seconds, resend_guard_days: spec.resend_guard_days }, actor, {
-		refs: specRefs(spec)
+		refs: specRefs(spec),
+		extra
 	});
 	if (!created.ok) return created;
 	const id = created.data.automation_id;
@@ -2605,7 +2678,8 @@ async function insertSpecSteps(
 	const insertLane = async (steps: StepSpec[], parentId: number | null, label: string | null): Promise<string | null> => {
 		for (let i = 0; i < steps.length; i++) {
 			const s = steps[i];
-			const r = await stepColumns(db, s.type, s, { automationId, stepId: null, refs, selfRef: s.ref, defaultFrom: opts.defaultFrom, ...specWebhookCtx(opts) });
+			const unfinished = opts.unfinished?.(s) === true;
+			const r = await stepColumns(db, s.type, s, { automationId, stepId: null, refs, selfRef: s.ref, defaultFrom: opts.defaultFrom, unfinished, ...specWebhookCtx(opts) });
 			if (!r.ok) return r.error;
 			const row: Cols = {
 				automation_id: automationId,
@@ -2616,9 +2690,11 @@ async function insertSpecSteps(
 				subject: '',
 				body_md: '',
 				from_email: '',
-				...r.cols
+				...r.cols,
+				...(unfinished ? { ready: 0 } : {})
 			};
-			// #810: `ready` comes only from an opaque webhook entry (a kept step, or an unfinished copy).
+			// #810: `ready` comes only from an opaque webhook entry (a kept step, or an unfinished copy),
+			// and (#812) from `opts.unfinished`.
 			const keys = Object.keys(row).filter((k) => WRITABLE.has(k) || ['automation_id', 'position', 'type', 'parent_step_id', 'branch_label', 'ready'].includes(k));
 			const ins = await db
 				.prepare(`INSERT INTO automation_steps (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')}) RETURNING id`)
@@ -2747,6 +2823,12 @@ export async function replaceSpec(
 		)
 		.bind(spec.name.trim(), spec.reentry ?? 'once', spec.restart_window_seconds ?? null, spec.resend_guard_days ?? null, automationId)
 		.run();
+	// #812: exit goals only when the spec has the key (null or [] clears them).
+	if (spec.exit_rules !== undefined) {
+		const x = spec.exit_rules ? await resolveExitRules(db, spec.exit_rules) : { ok: true as const, rules: [] };
+		if (!x.ok) return fail(x.error);
+		await db.prepare('UPDATE automations SET exit_rules = ? WHERE id = ?').bind(x.rules.length ? JSON.stringify(x.rules) : null, automationId).run();
+	}
 	// #412: entry conditions only when the spec has the key (null clears them).
 	if (spec.entry_rules !== undefined) {
 		const set = spec.entry_rules ? normalizeRuleSet(spec.entry_rules) : null;
@@ -2951,10 +3033,10 @@ type SpecRow = StepRow & { tag_on_open: string | null; tag_on_click: string | nu
 export async function readSpec(db: D1Database, automationId: number): Promise<WriteResult<AutomationSpec>> {
 	const a = await db
 		.prepare(
-			`SELECT name, reentry, restart_window_seconds, resend_guard_days, entry_rules FROM automations WHERE id = ?`
+			`SELECT name, reentry, restart_window_seconds, resend_guard_days, entry_rules, exit_rules FROM automations WHERE id = ?`
 		)
 		.bind(automationId)
-		.first<{ name: string; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null; entry_rules: string | null }>();
+		.first<{ name: string; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null; entry_rules: string | null; exit_rules: string | null }>();
 	if (!a) return fail('Automation not found.', 404);
 	const stored = await triggerCols(db, automationId); // #805
 	const triggers = stored.map((t) => t.cols);
@@ -3051,7 +3133,7 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 			out.wait = parseWait(s.wait_config) ?? { ...DEFAULT_WAIT };
 			// #809: always said for a rules wait, so a re-import (left out = on) keeps an older wait off.
 			if (out.wait.mode === 'rules') out.wait.since_start = out.wait.since_start === true;
-			if (waitModeHasLanes(out.wait.mode)) {
+			if (waitHasLanes(out.wait)) {
 				out.yes = lane(s.id, 'yes').map(toSpec);
 				out.no = lane(s.id, 'no').map(toSpec);
 			}
@@ -3079,6 +3161,8 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 			labels: await listLabels(db, automationId),
 			// #412: only when set, so a flow without entry conditions reads back unchanged.
 			...(a.entry_rules && parseGateRules(a.entry_rules) ? { entry_rules: parseGateRules(a.entry_rules) } : {}),
+			// #812: exit goals (a tag goal with its id and the tag's current name).
+			...(await exitRulesRead(db, a.exit_rules)),
 			steps: lane(null, null).map(toSpec)
 		}
 	};
@@ -3104,6 +3188,11 @@ export async function storedTriggerProblem(db: D1Database, a: TriggerCols): Prom
 
 /** Why one stored step isn't complete, or null. Real ids, not spec refs. */
 export async function storedStepProblem(db: D1Database, automationId: number, s: StoredStep): Promise<string | null> {
+	// #812: starter copy with an instruction to the author still in it (the templates' marker).
+	if (s.type === 'email') {
+		const marker = emailStepMarker(s);
+		if (marker) return editMarkerProblem(marker);
+	}
 	if (s.ready === 0) return 'This step isn’t finished — open it and save it.';
 	if (s.type === 'end') return null;
 	const fields: StepFields = { wait_seconds: s.delay_before_seconds ?? 0, weekday_only: !!s.weekday_only };
@@ -3279,7 +3368,7 @@ function actionSpec(s: SpecRow, ref: (id: number | null) => string | null): Acti
 		case 'notify': {
 			// An outside address makes it an admin-only step: an opaque entry, like a webhook step.
 			if (notifyHasOutside(s.action_config)) return { kind: 'notify', id: s.id };
-			const c = parseNotify(s.action_config ?? null);
+			const c = parseNotify(s.action_config ?? null, { allowEmpty: true });
 			return c ? { kind: 'notify', notify: { user_ids: c.user_ids, emails: c.emails, subject: c.subject, body: c.body } } : { kind: 'notify' };
 		}
 		case 'update_field': {

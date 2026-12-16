@@ -92,7 +92,9 @@ import {
 	latestPassEmail,
 	windowNextOpen
 } from './automation-flow';
-import { FIELD_DATE_EXIT_REASON, FIELD_DATE_RECHECK_SECONDS, FREQUENCY_CAP_PREFIX, jumpLimitText, SKIP_SETTLING_TEXT, parseExitRules, parseWait, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, waitLaneLabels, waitLengthSeconds, type FrequencyCap } from '$lib/automation-flow';
+import { EDIT_MARKER_FAILED, EDIT_MARKER_HOLD } from '$lib/edit-marker';
+import { emailStepMarker } from './edit-marker-check';
+import { fieldDateGraceSeconds, FIELD_DATE_EXIT_REASON, FIELD_DATE_RECHECK_SECONDS, FREQUENCY_CAP_PREFIX, jumpLimitText, SKIP_SETTLING_TEXT, parseExitRules, parseWait, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, waitLaneLabels, waitLengthSeconds, type FrequencyCap } from '$lib/automation-flow';
 import { activityWaitCheck } from './activity-wait';
 import { getSettings, getTimezone } from './settings';
 import { HELD_TIMELINE_TEXT, isHeldMessageId } from '$lib/recipient-allowlist';
@@ -1636,6 +1638,36 @@ async function processEnrollment(
 		}
 	}
 
+	// 5'. #812: an email that still holds starter text marked for the author (`[[EDIT ME: …]]`, read
+	//     in the rendered text) is never sent: the pass is held here with its own reason, one timeline
+	//     line, re-checked like a setup hold, and failed after SETUP_HOLD_MAX_HOURS of it. Saving the
+	//     step releases the pass (markReady).
+	if (emailStepMarker(step)) {
+		const at = stepNow(ctx);
+		const since = await db
+			.prepare(
+				`SELECT (julianday(?) - julianday(MIN(at))) * 24 AS hours FROM automation_enrollment_events
+				 WHERE enrollment_id = ? AND step_id = ? AND kind = 'held' AND detail = ?
+				   AND id > COALESCE((SELECT MAX(id) FROM automation_enrollment_events WHERE enrollment_id = ? AND NOT (kind = 'held' AND COALESCE(detail, '') = ?)), 0)`
+			)
+			.bind(sqliteUtc(at), e.id, step.id, EDIT_MARKER_HOLD, e.id, EDIT_MARKER_HOLD)
+			.first<{ hours: number | null }>();
+		if (since?.hours == null) await logEvent(db, e, step.id, 'held', EDIT_MARKER_HOLD, { at: sqliteUtc(at) });
+		else if (since.hours >= SETUP_HOLD_MAX_HOURS) {
+			const write = db
+				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.bind(EDIT_MARKER_FAILED, e.id);
+			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
+			await logEvent(db, e, step.id, 'failed', EDIT_MARKER_FAILED, { at: sqliteUtc(at) });
+			return { outcome: 'failed', sent: false };
+		}
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = datetime('now', ?), last_error = ? WHERE id = ? AND status = 'active'`)
+			.bind(`+${HOLD_RECHECK_SECONDS} seconds`, EDIT_MARKER_HOLD, e.id);
+		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
+		return { outcome: 'held', sent: false };
+	}
+
 	// 5''. #731: "Finish setup" holds. No sending provider configured yet, or no From for this
 	//      step (its own, else Settings → General → Default From, else POSTMARK_FROM): nothing is
 	//      sent and the pass is held at this step like an unfinished step (3a) — re-checked every
@@ -1930,7 +1962,7 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 	if (e.wait_started_at && e.wait_skip_by) {
 		const who = e.wait_skip_by;
 		const skipAt = e.wait_skip_at ? new Date(sqlMs(e.wait_skip_at)) : now;
-		const lanes = waitLaneLabels(w.mode);
+		const lanes = waitLaneLabels(w);
 		let decision: { lane: 'yes' | 'no'; why: string } | { lane: 'continue'; why: string } | { lane: 'exit'; why: string } | null = null;
 		if (w.mode === 'rules') {
 			const since = w.since_start === true ? started : undefined;
@@ -1963,7 +1995,9 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 				/* malformed meta — missing */
 			}
 			const missing = !fieldDateTarget(w, value, ctx.tz);
-			decision = missing && w.if_passed === 'exit' ? { lane: 'exit', why: 'date missing or unreadable' } : { lane: 'continue', why: missing ? 'date missing or unreadable' : 'date treated as reached' };
+			// #812: with the "Too late" lane, a missing date takes it; else the skip counts as on time.
+			if (w.if_passed === 'lane') decision = missing ? { lane: 'no', why: 'date missing or unreadable' } : { lane: 'yes', why: 'date treated as reached' };
+			else decision = missing && w.if_passed === 'exit' ? { lane: 'exit', why: 'date missing or unreadable' } : { lane: 'continue', why: missing ? 'date missing or unreadable' : 'date treated as reached' };
 		} else {
 			decision = { lane: 'continue', why: w.mode === 'window' ? 'send window not waited for' : 'time treated as passed' };
 		}
@@ -2094,6 +2128,8 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		}
 		const target = fieldDateTarget(w, value, ctx.tz);
 		const arrived = !e.wait_started_at;
+		// #812: the "Too late" lane is decided at every wake, not only on arrival.
+		if (w.if_passed === 'lane') return await fieldDateLane(db, e, step, w, value, target, arrived, now, hit, park);
 		if (!target || (arrived && now.getTime() >= target.getTime())) {
 			const why = target ? 'date already passed' : 'date missing or unreadable';
 			if (w.if_passed === 'exit') {
@@ -2127,6 +2163,55 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		return { outcome: await advance(db, e, step), sent: false };
 	}
 	return park(opens);
+}
+
+/**
+ * #812: a date field wait with the "Too late" lane, at arrival and at every wake (the field is
+ * re-read each time). Too late: the date is missing or unreadable; it is not the date the pass's
+ * previous date wait decided on (`same_date`); with `check_only`, the target isn't ahead any more;
+ * the target had already passed when the contact arrived; or it passed by more than the grace
+ * period (fieldDateGraceSeconds) before this wake: a late heartbeat or a date moved into the past.
+ * On time: the target was reached within the grace period (or, `check_only`, is still ahead). The
+ * date decided on is recorded for a later `same_date` wait.
+ */
+async function fieldDateLane(
+	db: D1Database,
+	e: DueRow,
+	step: StepRow,
+	w: NonNullable<ReturnType<typeof parseWait>>,
+	value: unknown,
+	target: Date | null,
+	arrived: boolean,
+	now: Date,
+	hit: (label: 'yes' | 'no') => Promise<unknown>,
+	park: (until: Date) => Promise<{ outcome: Outcome; sent: boolean }>
+): Promise<{ outcome: Outcome; sent: boolean }> {
+	// The calendar date the field holds (the same parse as the target), for `same_date`: another
+	// time on the same day, or the same date written another way, is the same date.
+	const day = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value ?? '').trim());
+	const seen = target && day ? `${w.field ?? ''}=${day[1]}-${day[2]}-${day[3]}` : null;
+	const take = async (lane: 'yes' | 'no', why: string, record: boolean): Promise<{ outcome: Outcome; sent: boolean }> => {
+		if (record && seen) {
+			const write = db.prepare(`UPDATE automation_enrollments SET lane_date_value = ? WHERE id = ? AND status = 'active'`).bind(seen, e.id);
+			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
+		}
+		await hit(lane);
+		await logEvent(db, e, step.id, 'wait', `${why}: ${lane === 'yes' ? 'on time' : 'too late'}`);
+		return { outcome: await enterLane(db, e, step, lane), sent: false };
+	};
+	if (!target || !seen) return await take('no', 'date missing or unreadable', false);
+	if (w.same_date) {
+		// Compared only with a previous date wait on the same field; none = satisfied.
+		const prev = await db.prepare('SELECT lane_date_value FROM automation_enrollments WHERE id = ?').bind(e.id).first<{ lane_date_value: string | null }>();
+		const p = prev?.lane_date_value ?? '';
+		const cut = p.lastIndexOf('=');
+		if (cut > 0 && p.slice(0, cut) === (w.field ?? '') && p !== seen) return await take('no', 'the date changed since the previous step', false);
+	}
+	if (w.check_only) return await take(now.getTime() < target.getTime() ? 'yes' : 'no', now.getTime() < target.getTime() ? 'date still ahead' : 'date already passed', true);
+	if (now.getTime() < target.getTime()) return await park(new Date(Math.min(target.getTime(), now.getTime() + FIELD_DATE_RECHECK_SECONDS * 1000)));
+	if (arrived) return await take('no', 'date already passed', true);
+	if (now.getTime() - target.getTime() > fieldDateGraceSeconds(w) * 1000) return await take('no', 'its time passed while waiting', true);
+	return await take('yes', 'date reached', true);
 }
 
 /** Move the enrollment to the next step in the tree (or complete it). */

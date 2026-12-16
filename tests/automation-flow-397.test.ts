@@ -157,7 +157,8 @@ describe('exit goals', () => {
 
 	it('a reply after enrollment exits the pass (goal:reply) before the step runs', async () => {
 		const { aid, s1, cid } = await goalFlow([{ kind: 'reply' }]);
-		await db.prepare('INSERT INTO replies (contact_id, from_email, text) VALUES (?, ?, ?)').bind(cid, 'a@x.test', 'Thanks!').run();
+		// #812: from the contact's own address (another address, or an automatic reply, doesn't count).
+		await db.prepare('INSERT INTO replies (contact_id, from_email, text) SELECT id, email, ? FROM contacts WHERE id = ?').bind('Thanks!', cid).run();
 		const r = await tick(db, cfg);
 		expect(r.goals).toBe(1);
 		expect(r.completed).toBe(1);
@@ -220,11 +221,14 @@ describe('exit goals', () => {
 
 		expect((await setExitRules(db, aid, { rules: [{ kind: 'segment', list_id: 999999 }] }, actor)).ok).toBe(false);
 		expect((await setExitRules(db, aid, { rules: [{ kind: 'nope' }] }, actor)).ok).toBe(false);
+		// #812: a tag goal must name an existing tag (stored with its id).
+		expect((await setExitRules(db, aid, { rules: [{ kind: 'tag', tag: 'won' }] }, actor)).ok).toBe(false);
+		const won = (await one<{ id: number }>("INSERT INTO lists (name, kind) VALUES ('won', 'tag') RETURNING id")).id;
 		const ok = await setExitRules(db, aid, { rules: [{ kind: 'reply' }, { kind: 'reply' }, { kind: 'tag', tag: 'won' }] }, actor);
 		expect(ok).toMatchObject({ ok: true, data: { count: 2 } });
 		expect(JSON.parse((await one<{ exit_rules: string }>('SELECT exit_rules FROM automations WHERE id = ?', aid)).exit_rules)).toEqual([
 			{ kind: 'reply' },
-			{ kind: 'tag', tag: 'won' }
+			{ kind: 'tag', tag: 'won', tag_id: won }
 		]);
 		expect((await setExitRules(db, aid, { rules: [] }, actor)).ok).toBe(true);
 		expect((await one<{ exit_rules: string | null }>('SELECT exit_rules FROM automations WHERE id = ?', aid)).exit_rules).toBeNull();

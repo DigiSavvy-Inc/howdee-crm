@@ -8,7 +8,7 @@
 // can be exported (`readSpec`) and re-imported (`createFromSpec`) anywhere.
 
 import type { ConditionRule, ConditionRuleSet } from './condition-rules';
-import { NO_PREVIOUS_EMAIL, previousEmailStep, waitModeHasLanes, waitNeedsEmail, type FlowStepRef, type WaitSpec } from './automation-flow';
+import { NO_PREVIOUS_EMAIL, previousEmailStep, waitHasLanes, waitNeedsEmail, type ExitRule, type FlowStepRef, type WaitSpec } from './automation-flow';
 import type { EmailRef, ExcludeEntry, LinkPattern } from './engagement-trigger';
 import type { SubscriptionEvent, SubscriptionSource } from './subscription-trigger';
 import type { FormRuleSet } from './form-logic';
@@ -256,9 +256,10 @@ export type StepFields = {
 	wait?: WaitSpec;
 };
 
-/** Does this spec step carry YES / NO lanes? A branch, or an event / rules wait (#397, #626). */
-export function specHasLanes(step: { type?: unknown; wait?: { mode?: unknown } | null }): boolean {
-	return step.type === 'branch' || (step.type === 'wait' && waitModeHasLanes(step.wait?.mode));
+/** Does this spec step carry YES / NO lanes? A branch, or an event / rules / activity wait (#397,
+ *  #626, #809), or (#812) a date field wait that takes the "Too late" lane. */
+export function specHasLanes(step: { type?: unknown; wait?: { mode?: unknown; if_passed?: unknown } | null }): boolean {
+	return step.type === 'branch' || (step.type === 'wait' && waitHasLanes(step.wait));
 }
 
 /** A step inside a whole-flow spec: its type + fields, an optional local `ref` (what
@@ -290,6 +291,9 @@ export type AutomationSpec = {
 	labels?: string[];
 	/** #412: entry conditions — a contact who doesn't match is not enrolled (null = none). */
 	entry_rules?: ConditionRuleSet | null;
+	/** #812: exit goals (`$lib/automation-flow` ExitRule; a tag goal names an existing tag, stored
+	 *  by id). Left out = none on a create, kept on a replace; null or [] clears them. */
+	exit_rules?: ExitRule[] | null;
 	steps: StepSpec[];
 };
 

@@ -16,7 +16,7 @@ import { fromAllowed, getSettings, getTimezone } from '$lib/server/settings';
 import { formatDateTime } from '$lib/report-view';
 import { dismissFailingTriggers, failingTriggers } from '$lib/server/contact-triggers';
 import { allLabelsWithCounts, listLabels } from '$lib/server/automation-labels';
-import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt, webhookNotes } from '$lib/server/automation-bulk';
+import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt, webhookNotes, deletedGoalTags } from '$lib/server/automation-bulk';
 import { tagLoopFor, tagLoopWarning } from '$lib/server/automation-tag-loops';
 import { ageAutomation, logRowText, recentTestToolLog, skipStatus, skipWait, testToolsOn, userActor } from '$lib/server/test-tools';
 import { shiftSeconds, SHIFT_RANGE_ERROR } from '$lib/test-tools';
@@ -302,6 +302,8 @@ export const load: PageServerLoad = async (event) => {
 		timeline: Object.fromEntries(timeline),
 		funnel: { ...funnel, predecessors: Object.fromEntries(predecessors(steps)), range: perfRange },
 		exitRules: parseExitRules(automation.exit_rules),
+		// #812: exit goals whose tag was deleted (inert): named on the goals tile.
+		goalTagsMissing: await deletedGoalTags(db, automation.exit_rules),
 		// #412: titles of the emails the trigger names; the entry conditions.
 		triggerEmails: await triggerEmailNames(db, triggers),
 		entryRules: parseGateRules(automation.entry_rules),
@@ -601,7 +603,8 @@ export const actions: Actions = {
 		} catch {
 			return fail(400, { exitError: 'Those exit rules could not be read.' });
 		}
-		const r = await setExitRules(db, id, { rules }, actorOf(event));
+		// #812: the builder may create a tag the operator chose to create in the picker.
+		const r = await setExitRules(db, id, { rules, createTags: true }, actorOf(event));
 		if (!r.ok) return fail(r.status ?? 400, { exitError: r.error });
 		return { exitSaved: r.data.count };
 	},
@@ -1459,7 +1462,10 @@ function waitFromForm(data: FormData): WaitSpec {
 			offset: Number(data.get('wait_offset')),
 			unit: String(data.get('wait_offset_unit') ?? 'days') as WaitSpec['unit'],
 			time: String(data.get('wait_field_time') ?? ''),
-			if_passed: String(data.get('wait_if_passed') ?? 'continue') as WaitSpec['if_passed']
+			if_passed: String(data.get('wait_if_passed') ?? 'continue') as WaitSpec['if_passed'],
+			// #812: the "Too late" path's two options (kept only with that choice).
+			check_only: data.get('wait_check_only') === '1',
+			same_date: data.get('wait_same_date') === '1'
 		};
 	}
 	return {

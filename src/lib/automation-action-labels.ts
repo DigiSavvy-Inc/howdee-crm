@@ -128,7 +128,7 @@ export function stepShortTitle(s: {
 		// #810: the server's title when it was made (every address, the field's label), else the
 		// step's own settings only.
 		if (s.action_title && (s.action_kind === 'notify' || s.action_kind === 'update_field' || s.action_kind === 'webhook')) return s.action_title;
-		if (s.action_kind === 'notify') return notifyTitle(parseNotify(s.action_config ?? null));
+		if (s.action_kind === 'notify') return notifyTitle(parseNotify(s.action_config ?? null, { allowEmpty: true }));
 		if (s.action_kind === 'update_field') return updateFieldTitle(parseUpdateField(s.action_config ?? null));
 		if (s.action_kind === 'webhook') return webhookTitle(parseWebhook(s.action_config ?? null));
 		if (s.action_kind === 'set_tier') return tierActionTitle(s.target_tier, s.tier_days); // #460

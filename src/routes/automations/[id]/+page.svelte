@@ -125,6 +125,7 @@
 	import { DEFAULT_COOLDOWN_HOURS, SITE_VISIT_PATH_OPS, decodeVisited, siteTriggerLabel, siteVisitRealPeople, visitedLabel } from '$lib/site-trigger';
 	import {
 		ACTIVITY_LANE_LABELS,
+		FIELD_DATE_LANE_LABELS,
 		NO_PREVIOUS_EMAIL,
 		WAIT_ACTIVITIES,
 		WAIT_ACTIVITY_LABELS,
@@ -148,6 +149,7 @@
 		stepHasLanes,
 		timelineText,
 		waitModeHasLanes,
+		waitHasLanes,
 		waitText,
 		waitingText,
 		type ExitRule,
@@ -1127,7 +1129,9 @@
 	let editWaitOffset = $state(1);
 	let editWaitOffsetUnit = $state('days');
 	let editWaitFieldTime = $state('09:00');
-	let editWaitIfPassed = $state<'continue' | 'exit'>('continue');
+	let editWaitIfPassed = $state<'continue' | 'exit' | 'lane'>('continue');
+	let editWaitCheckOnly = $state(false);
+	let editWaitSameDate = $state(false);
 	const dateFields = $derived(data.customFields.filter((f) => f.type === 'date'));
 	// #626: "Until specific conditions are met" — a rule set + an optional time limit
 	// (the limit's value / unit reuse the event wait's timeout fields).
@@ -1166,7 +1170,8 @@
 	const prevEmailName = $derived(selectedPrevEmail ? `“${selectedPrevEmail.subject || 'Untitled email'}”` : 'the previous email');
 	// An event / rules wait whose lanes hold steps can only switch between those two kinds
 	// (anything else would strand the steps).
-	const waitKindLocked = $derived(selectedHasLaneSteps && waitModeHasLanes(editWaitMode));
+	// #812: also a date field wait that takes the "Too late" path.
+	const waitKindLocked = $derived(selectedHasLaneSteps && waitHasLanes({ mode: editWaitMode, if_passed: editWaitIfPassed }));
 	function pickWaitKind(mode: WaitMode) {
 		editWaitMode = mode;
 		// No email before this wait: don't land on an event that can't happen.
@@ -1188,7 +1193,7 @@
 			too: editTagOnOpenEnabled, to: editTagOnOpen, tce: editTagOnClickEnabled, tc: editTagOnClick,
 			wm: editWaitMode, wdv: editWaitDelayValue, wdu: editWaitDelayUnit, wwo: editWaitWeekdaysOnly, we: editWaitEvent, wp: editWaitPath, wtv: editWaitTimeoutValue, wtu: editWaitTimeoutUnit, wdk: editWaitDateKind,
 			wa: editWaitAt, wd: editWaitDay, wt: editWaitTime, ws: editWaitStart, wn: editWaitEnd, wds: editWaitDays,
-			wf: editWaitField, wr: editWaitRelation, wo: editWaitOffset, wou: editWaitOffsetUnit, wft: editWaitFieldTime, wip: editWaitIfPassed,
+			wf: editWaitField, wr: editWaitRelation, wo: editWaitOffset, wou: editWaitOffsetUnit, wft: editWaitFieldTime, wip: editWaitIfPassed, wco: editWaitCheckOnly, wsd: editWaitSameDate,
 			wru: editWaitRules, wlo: editWaitLimitOn, wss: editWaitSinceStart, wac: editWaitActivities
 		});
 	}
@@ -1616,7 +1621,7 @@
 				return adjustScoreTitle(c, c ? (data.scores.find((x) => x.id === c.score_id)?.name ?? null) : null);
 			}
 			// #810: the server's titles (every address up to 3, field labels, archived fields marked).
-			if (s.action_kind === 'notify') return data.actionStepTitles[s.id] ?? notifyTitle(parseNotify(s.action_config), data.teamMembers);
+			if (s.action_kind === 'notify') return data.actionStepTitles[s.id] ?? notifyTitle(parseNotify(s.action_config, { allowEmpty: true }), data.teamMembers);
 			if (s.action_kind === 'update_field') {
 				const f = parseUpdateField(s.action_config);
 				return data.actionStepTitles[s.id] ?? updateFieldTitle(f, f ? (data.customFields.find((c) => c.key === f.field)?.label ?? null) : null);
@@ -1687,6 +1692,10 @@
 			// #809: an activity wait's lanes.
 			if (w?.mode === 'activity') {
 				return lane === 'yes' ? `${ACTIVITY_LANE_LABELS.yes} — they did one of the ticked things` : `${ACTIVITY_LANE_LABELS.no} — nothing in time`;
+			}
+			// #812: a date field wait with the "Too late" lane.
+			if (w?.mode === 'field_date') {
+				return lane === 'yes' ? `${FIELD_DATE_LANE_LABELS.yes}: the date came` : `${FIELD_DATE_LANE_LABELS.no}: the date had passed or was missing`;
 			}
 			if (w?.mode === 'rules') {
 				if (lane === 'yes') return `${WAIT_LANE_LABELS.yes} — they matched`;
@@ -1778,7 +1787,7 @@
 		}
 		{
 			// #810
-			const n = s.action_kind === 'notify' ? parseNotify(s.action_config) : null;
+			const n = s.action_kind === 'notify' ? parseNotify(s.action_config, { allowEmpty: true }) : null;
 			editNotifyUsers = n?.user_ids ?? [];
 			editNotifyEmails = (n?.emails ?? []).join(', ');
 			editNotifySubject = n?.subject ?? 'New activity: {{name}}';
@@ -1827,6 +1836,8 @@
 		editWaitOffsetUnit = w?.unit ?? 'days';
 		editWaitFieldTime = w?.time && w.mode === 'field_date' ? w.time : '09:00';
 		editWaitIfPassed = w?.if_passed ?? 'continue';
+		editWaitCheckOnly = w?.check_only === true;
+		editWaitSameDate = w?.same_date === true;
 		editWaitRules = w?.mode === 'rules' && w.rules ? w.rules : { match: 'all', rules: [{ field: 'tag', op: 'has', value: '' }] };
 		editWaitLimitOn = w?.mode === 'rules' ? !!w.timeout_seconds : false;
 		// #809: a saved rules wait shows its stored switch (off for waits made before it); new: on.
@@ -1862,7 +1873,7 @@
 	// ---- #397: exit goals, pause reason, triggers while paused, funnel, timeline ----------
 	let goalsOpen = $state(false);
 	let goalDraft = $state<ExitRule[]>([]);
-	let goalKind = $state<'reply' | 'tag' | 'segment' | 'stage'>('reply');
+	let goalKind = $state<'reply' | 'tag' | 'no_tag' | 'segment' | 'stage'>('reply');
 	let goalTag = $state('');
 	let goalList = $state('');
 	let goalStage = $state('');
@@ -1879,15 +1890,18 @@
 		goalsOpen = true;
 	}
 	const goalAddable = $derived(
-		goalKind === 'reply' ? !goalDraft.some((r) => r.kind === 'reply') : goalKind === 'tag' ? !!goalTag.trim() : goalKind === 'segment' ? !!goalList : !!goalStage
+		goalKind === 'reply' ? !goalDraft.some((r) => r.kind === 'reply') : goalKind === 'tag' || goalKind === 'no_tag' ? !!goalTag.trim() : goalKind === 'segment' ? !!goalList : !!goalStage
 	);
+	// #812: a tag goal names an existing tag; one typed into the picker's create option is created
+	// on save (marked `create`), never a silent typo.
+	const goalTagIsNew = $derived(!!goalTag.trim() && !tagNames.some((n) => n.toLowerCase() === goalTag.trim().toLowerCase()));
 	function addGoal() {
 		if (!goalAddable) return;
 		const rule: ExitRule =
 			goalKind === 'reply'
 				? { kind: 'reply' }
-				: goalKind === 'tag'
-					? { kind: 'tag', tag: goalTag.trim() }
+				: goalKind === 'tag' || goalKind === 'no_tag'
+					? { kind: goalKind, tag: goalTag.trim(), ...(goalTagIsNew ? { create: true } : {}) }
 					: goalKind === 'segment'
 						? { kind: 'segment', list_id: Number(goalList) }
 						: { kind: 'stage', stage_id: Number(goalStage) };
@@ -2366,6 +2380,9 @@
 			<p class="tile-line">
 				Exit when: {data.exitRules.map((r) => exitRuleText(r, goalNames)).join(' · ')}
 			</p>
+			{#each data.goalTagsMissing as tag (tag)}
+				<p class="tile-line warn-text" role="status">The tag “{tag}” of an exit goal was deleted: that goal can never be met. Pick another tag in Exit goals, or remove it.</p>
+			{/each}
 		{:else}
 			<p class="tile-line muted">No exit goals — contacts run to the end (unsubscribes always leave).</p>
 		{/if}
@@ -2393,10 +2410,11 @@
 		<select bind:value={goalKind} aria-label="Goal type">
 			<option value="reply">Replies to an email</option>
 			<option value="tag">Tag is added</option>
+			<option value="no_tag">Tag is removed</option>
 			<option value="segment">Matches a list / segment</option>
 			<option value="stage">Enters a pipeline stage</option>
 		</select>
-		{#if goalKind === 'tag'}
+		{#if goalKind === 'tag' || goalKind === 'no_tag'}
 			<SearchSelect bind:value={() => goalTag, (v) => (goalTag = String(v))} options={tagOptions} allowCreate maxlength={60} placeholder="tag name" ariaLabel="Tag" />
 		{:else if goalKind === 'segment'}
 			<SearchSelect
@@ -2411,9 +2429,11 @@
 				{#each data.pipelineStages as st (st.id)}<option value={String(st.id)}>{st.name}</option>{/each}
 			</select>
 		{/if}
-		<button type="button" class="secondary sm" disabled={!goalAddable} onclick={addGoal}>Add</button>
+		<button type="button" class="secondary sm" disabled={!goalAddable} onclick={addGoal}
+			>{(goalKind === 'tag' || goalKind === 'no_tag') && goalTagIsNew ? `Create tag “${goalTag.trim()}” and add` : 'Add'}</button
+		>
 	</div>
-	<p class="hint muted">Replies and stage moves count only after the contact enrolled; a tag or segment counts as soon as the contact has it. “Tag is added” means a contact tag, not an automation tag.</p>
+	<p class="hint muted">Replies and stage moves count only after the contact enrolled; a tag or segment counts as soon as the contact has it, and “Tag is removed” as soon as they no longer have it. “Tag is added” means a contact tag, not an automation tag.</p>
 	<form
 		method="POST"
 		action="?/setExitRules"
@@ -3635,7 +3655,7 @@
 									class="wait-kind"
 									class:current={editWaitMode === k.mode}
 									aria-pressed={editWaitMode === k.mode}
-									disabled={waitKindLocked && !waitModeHasLanes(k.mode)}
+									disabled={waitKindLocked && !waitModeHasLanes(k.mode) && !(k.mode === 'field_date' && editWaitIfPassed === 'lane')}
 									onclick={() => pickWaitKind(k.mode)}
 								>
 									<strong>{k.title}</strong>
@@ -3811,6 +3831,18 @@
 							<legend>If the date has already passed</legend>
 							<label class="radio"><input type="radio" name="wait_if_passed" value="continue" bind:group={editWaitIfPassed} /> Continue to the next step</label>
 							<label class="radio"><input type="radio" name="wait_if_passed" value="exit" bind:group={editWaitIfPassed} /> End this contact’s pass</label>
+							<label class="radio"
+								><input type="radio" name="wait_if_passed" value="lane" bind:group={editWaitIfPassed} /> Take the “Too
+								late” path (the wait gets two paths: “On time” and “Too late”)</label
+							>
+							{#if editWaitIfPassed === 'lane'}
+								<label class="tick"
+									><input type="checkbox" name="wait_check_only" value="1" bind:checked={editWaitCheckOnly} /> Don’t wait: only check that the date is still ahead</label
+								>
+								<label class="tick"
+									><input type="checkbox" name="wait_same_date" value="1" bind:checked={editWaitSameDate} /> Too late if the date changed since the previous date wait</label
+								>
+							{/if}
 						</fieldset>
 						<p class="hint muted">
 							The field is read again every few hours, so changing a contact’s date moves their wait. An empty or unreadable
@@ -4439,7 +4471,7 @@
 							{:else if st.type === 'wait'}
 								<td class="muted" colspan="4">
 									{#if st.went_yes + st.went_no > 0}
-										{@const lanes = waitLaneLabels(parseWait(step?.wait_config ?? null)?.mode)}
+										{@const lanes = waitLaneLabels(parseWait(step?.wait_config ?? null))}
 										{lanes.yes.toLowerCase()} {st.went_yes} <span class="muted">({pctOf(st.went_yes, st.went_yes + st.went_no)})</span>
 										· {lanes.no.toLowerCase()} {st.went_no}
 									{:else}
@@ -4474,6 +4506,12 @@
 			Reached = contacts who got to the step in the date range (recorded since the timeline shipped). Waiting = active
 			contacts currently at that step. Opens/clicks are unique per recipient.
 		</p>
+		{#if data.automation.reentry === 'restart'}
+			<p class="muted perf-note">
+				Passes ended by a restart are removed from contacts' history after 30 days (each contact keeps their 5 most recent). So the
+				per-step Reached counts cover only the last 30 days of restarted passes, while the restart totals cover everything.
+			</p>
+		{/if}
 	</div>
 {/if}
 
@@ -4865,6 +4903,10 @@
 		align-items: center;
 		gap: var(--space-xxs);
 		white-space: nowrap;
+	}
+	/* #812: a goal whose tag was deleted. */
+	.warn-text {
+		color: var(--warning, var(--danger));
 	}
 	.tile-line {
 		margin: 0;

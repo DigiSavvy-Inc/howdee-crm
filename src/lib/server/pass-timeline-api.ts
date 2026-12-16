@@ -12,6 +12,7 @@ import { FREQUENCY_CAP_PREFIX, parseWait, timelineText, waitLaneLabels } from '$
 import { ACTION_RATE_HOLDS, NOTIFY_NO_ONE, parseNotify } from '$lib/automation-actions';
 import { BRANCH_NOT_CONFIGURED, TOPIC_OPTED_OUT } from '$lib/automation-action-labels';
 import { isFinishSetupMessage } from '$lib/finish-setup';
+import { EDIT_MARKER_FAILED, EDIT_MARKER_HOLD } from '$lib/edit-marker';
 
 export const PASSES_LIMIT = 20;
 export const EVENTS_LIMIT = 200;
@@ -26,6 +27,8 @@ function ownReason(text: string): boolean {
 		text.startsWith(FREQUENCY_CAP_PREFIX) ||
 		isFinishSetupMessage(text) ||
 		ACTION_RATE_HOLDS.includes(text) ||
+		text === EDIT_MARKER_HOLD ||
+		text === EDIT_MARKER_FAILED ||
 		text === TOPIC_OPTED_OUT ||
 		text === BRANCH_NOT_CONFIGURED ||
 		text === 'archived' ||
@@ -109,7 +112,7 @@ type PassRow = {
 
 function holdReason(status: string, lastError: string | null): string | null {
 	if (status !== 'active' || !lastError) return null;
-	if (lastError.startsWith(FREQUENCY_CAP_PREFIX) || isFinishSetupMessage(lastError) || ACTION_RATE_HOLDS.includes(lastError)) return lastError;
+	if (lastError.startsWith(FREQUENCY_CAP_PREFIX) || isFinishSetupMessage(lastError) || ACTION_RATE_HOLDS.includes(lastError) || lastError === EDIT_MARKER_HOLD) return lastError;
 	return null;
 }
 
@@ -170,7 +173,7 @@ export async function passesWithTimeline(db: D1Database, contactId: number, befo
 	const titles = await apiStepTitles(db, steps);
 	const laneText = (h: Hit): string => {
 		const s = steps.get(h.step_id);
-		if (s?.type === 'wait' && (h.label === 'yes' || h.label === 'no')) return waitLaneLabels(parseWait(s.wait_config)?.mode)[h.label];
+		if (s?.type === 'wait' && (h.label === 'yes' || h.label === 'no')) return waitLaneLabels(parseWait(s.wait_config))[h.label];
 		if (s?.type === 'action' && s.action_kind === 'notify') return safeNotifyLabel(h.label);
 		return h.label;
 	};

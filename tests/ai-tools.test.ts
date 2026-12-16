@@ -284,6 +284,25 @@ describe('reports (#358)', () => {
 	});
 });
 
+describe('automation templates (#812)', () => {
+	it('list_automation_templates: every template, and one in full with this install’s choices, as a member', async () => {
+		const all = await call('list_automation_templates');
+		expect(all.ok).toBe(true);
+		expect(all.data.templates).toHaveLength(12);
+		expect(all.data.templates[0]).toMatchObject({ key: 'engagement-lifecycle', steps: 6 });
+		const one = await call('list_automation_templates', { key: 'welcome-series' });
+		expect(one.ok).toBe(true);
+		expect(one.data).toMatchObject({ key: 'welcome-series', name: 'Welcome series' });
+		// The member sees the install's lists to pick from, and the flow in words.
+		expect(one.data.settings[0].choices.map((c: { label: string }) => c.label)).toContain(`News ${tag}`);
+		expect(one.data.outline.join('\n')).toMatch(/Email “Welcome! Here is what happens next”/);
+		expect(one.data.to_finish.join(' ')).toMatch(/Choose what starts it/);
+		expect((await call('list_automation_templates', { key: 'no-such-template' })).ok).toBe(false);
+		// Reading creates nothing.
+		expect((await db.prepare("SELECT COUNT(*) AS n FROM automations WHERE template_key IS NOT NULL").first<{ n: number }>())!.n).toBe(0);
+	});
+});
+
 describe('every tool runs for a member', () => {
 	it('has a test above (no untested tools)', () => {
 		const tested = [
@@ -299,7 +318,8 @@ describe('every tool runs for a member', () => {
 			'list_reports', 'get_report_results', 'get_report_metrics', // #358; also tests/reports-358.test.ts
 			'get_account_brief', // tested in tests/account-brief-388.test.ts (#388)
 			'list_scores', 'get_contact_scores', 'get_score_leaders', // tested in tests/scoring-467.test.ts (#467)
-			'list_forms', 'get_form', 'get_form_submissions' // tested in tests/ai-forms-tools-517.test.ts (#517)
+			'list_forms', 'get_form', 'get_form_submissions', // tested in tests/ai-forms-tools-517.test.ts (#517)
+			'list_automation_templates' // #812, above
 		];
 		// Write tools (#301) are covered in tests/ai-writes-301.test.ts (create_report_draft: tests/reports-358.test.ts).
 		expect(TOOLS.filter((t) => t.tier === 'read').map((t) => t.name).sort()).toEqual([...tested].sort());

@@ -303,7 +303,7 @@ const SPEC_DOC = [
 	'action: action = { kind: enroll_automation|end_automation (automation: id or name) | end_all_automations | goto_step (step_ref) | pipeline_move (stage, only_from_stage?) | pipeline_remove | set_tier (tier: hot|warm|cool|cold|never|new or clear, days? 1–365; omitted = until cleared) | notify (notify: { user_ids: team member user ids, emails: addresses of team members only, subject, body: Markdown with merge tags }; an email about the contact to the team, never to the contact; an address outside the team is refused) | update_field (update_field: { field: first_name|last_name|company|phone or a custom field key, mode: value|today|clear, value? (merge tags allowed) }; never the email address or subscription) }. A webhook step reads as { kind: "webhook", id }: keep that entry as it is. You can\'t add, change, delete or copy a webhook step: only an admin can, in the builder.',
 	'end: stops the flow for the contact.',
 	'wait: wait = { mode: "delay", seconds (60–31536000), weekdays_only? } (the usual choice: a set period of time) | { mode: "event", event: opened|clicked (the previous email — needs an email step before it)|replied|visited, path? (visited), timeout_seconds (3600–7776000) } + yes: Step[] (did it) + no: Step[] (timed out) |',
-	'{ mode: "date", at: "YYYY-MM-DDTHH:MM" } or { mode: "date", day: weekday|mon…sun, time: "HH:MM" } | { mode: "window", start, end ("HH:MM"), days: weekdays|every } | { mode: "field_date", field (key of a defined custom field of type date), relation: on|before|after, offset + unit (hours|days|weeks; before / after only), time ("HH:MM", default 09:00), if_passed: continue|exit } |',
+	'{ mode: "date", at: "YYYY-MM-DDTHH:MM" } or { mode: "date", day: weekday|mon…sun, time: "HH:MM" } | { mode: "window", start, end ("HH:MM"), days: weekdays|every } | { mode: "field_date", field (key of a defined custom field of type date), relation: on|before|after, offset + unit (hours|days|weeks; before / after only), time ("HH:MM", default 09:00), if_passed: continue|exit|lane (lane: the wait gets yes = "On time" / no = "Too late" lanes for a passed or missing date), check_only? (lane only: decide now, no wait), same_date? (lane only: Too late when the date changed since the previous date wait) } |',
 	'{ mode: "rules", rules: { match: all|any, rules: [{ field, op, value?, value2? }] } (the Condition rule shape, no email-step rules), timeout_seconds? (3600–7776000; omit = no time limit, waits until they match), since_start? (true = "did X" rules, like opened, clicked, replied, submitted a form or visited, only count activity after the wait starts; "did not" rules are never limited; omit = true for a new wait, the stored value when editing one) } + yes: Step[] (matched) + no: Step[] (timed out) |',
 	'{ mode: "activity", activities: [opened|clicked|visited|form|replied] (any of them, only after the wait starts, real people only), timeout_seconds (3600–7776000) } + yes: Step[] (Did something) + no: Step[] (Did nothing).',
 	'Editing a wait’s length or kind here always keeps contacts already waiting on their original wait.'
@@ -324,7 +324,7 @@ const SPEC_SCHEMA = {
 	required: ['name', 'steps']
 };
 
-type CreatedAfter = { automation_id: number; snapshot?: string; created_tags?: { id: number; name: string }[] };
+export type CreatedAfter = { automation_id: number; snapshot?: string; created_tags?: { id: number; name: string }[] };
 
 /** Resolve + validate; a problem list goes back to the model and nothing is stored. */
 async function preparedOrThrow(ctx: ToolContext, input: Record<string, unknown>, tool: string) {
@@ -406,8 +406,9 @@ async function tagUnused(db: D1Database, t: { id: number; name: string }): Promi
 }
 
 /** Undo of a create: delete the automation while it is an untouched draft (no enrollments, no
- *  campaign rows, not edited since), and the tags it created that nothing uses. */
-async function undoCreated(ctx: ToolContext, after: unknown): Promise<void> {
+ *  campaign rows, not edited since), and the tags it created that nothing uses. #812: also the
+ *  Undo of create_automation_from_template. */
+export async function undoCreated(ctx: ToolContext, after: unknown): Promise<void> {
 	const a = after as CreatedAfter | null;
 	if (!a?.automation_id) return;
 	const row = await automationRow(ctx.db, a.automation_id);

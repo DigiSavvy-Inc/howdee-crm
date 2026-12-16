@@ -12,7 +12,7 @@ import { addressList } from '$lib/automation-actions';
 import { reentersAfterFinish, RESEND_GUARD_DEFAULT, resendSkippedText, RESTART_WINDOW_DEFAULT, windowText } from '$lib/automation-reentry';
 import { sqliteUtc } from './businessdays';
 import { GOTO_MAX_JUMPS_PER_PASS, stepNumbers, numberedStepTitle, stepShortTitle } from '$lib/automation-action-labels';
-import { ACTIVITY_LANE_LABELS, durationText, jumpLimitText, parseExitRules, parseWait, waitText, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, WAIT_LANE_LABELS } from '$lib/automation-flow';
+import { ACTIVITY_LANE_LABELS, FIELD_DATE_LANE_LABELS, durationText, jumpLimitText, parseExitRules, parseWait, waitText, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, WAIT_LANE_LABELS } from '$lib/automation-flow';
 import { applyWeekdayOnly } from './businessdays';
 import { abVariantFor } from '$lib/automation-ab';
 import { STEP_COLS, nextStep, type StepRow } from './automation-tree';
@@ -300,15 +300,33 @@ export async function simulateContact(
 				const start = new Date(now.getTime() + elapsed * 1000);
 				const target = fieldDateTarget(w, value, tz);
 				if (!target || target.getTime() <= start.getTime()) {
-					if (w.if_passed === 'exit') {
+					// #812: the "Too late" lane: what sits in "On time" is skipped.
+					if (w.if_passed === 'lane') {
+						row.decision = `${FIELD_DATE_LANE_LABELS.no}: ${target ? 'the date has passed' : 'the date is missing'}`;
+						next = firstLane(s.id, 'no');
+						decided = !!next;
+					} else if (w.if_passed === 'exit') {
 						row.decision = `${waitText(w)} — the date has passed (or is missing): the pass ends here`;
 						return result(path, `Ends at ${row.title} (date passed).`);
-					}
-					row.decision = `${waitText(w)} — the date has passed (or is missing): continues right away`;
+					} else row.decision = `${waitText(w)} — the date has passed (or is missing): continues right away`;
 				} else {
 					const extra = Math.round((target.getTime() - start.getTime()) / 1000);
-					elapsed += extra;
-					row.decision = `${waitText(w)} (about ${durationText(extra)})`;
+					if (w.if_passed === 'lane' && w.check_only) {
+						// #812: a check, no wait.
+						row.decision = `${FIELD_DATE_LANE_LABELS.yes}: the date is still ahead`;
+						next = firstLane(s.id, 'yes');
+						decided = !!next;
+					} else {
+						elapsed += extra;
+						row.decision = `${waitText(w)} (about ${durationText(extra)})`;
+					}
+					if (w.if_passed === 'lane' && !w.check_only) {
+						// #812: the preview can only show the on-time result.
+						row.note = `Shows the on-time result. For real, it takes ${FIELD_DATE_LANE_LABELS.no} if the date is cleared or becomes unreadable${w.same_date ? ', or changes from the one the previous date wait saw' : ''}, or if the contact is woken more than 15 minutes (hour-based times) or 2 hours (day-based times) after its time.`;
+						row.decision = `${FIELD_DATE_LANE_LABELS.yes} in about ${durationText(extra)}`;
+						next = firstLane(s.id, 'yes');
+						decided = !!next;
+					}
 				}
 			} else if (w) {
 				tz ??= await getTimezone(db);

@@ -1,0 +1,50 @@
+{
+	"key": "re-engage-stale",
+	"order": 10,
+	"name": "Re-engage Stale contacts",
+	"summary": "One gentle nudge, with your best recent content, for contacts who went quiet.",
+	"about": "Starts once each time the Stale tag is really added. The contact gets a short “here is what you missed” email with your best recent pieces. If they do nothing for five days, one short question follows. Any activity moves them back to Engaged through the Engagement lifecycle.",
+	"companion": "Built to sit beside Engagement lifecycle: it starts when that flow adds Stale.",
+	"after_on": ["It only starts when something adds the Stale tag, normally the Engagement lifecycle."],
+	"settings": [
+		{
+			"key": "stale_tag",
+			"label": "Starts when this tag is added",
+			"type": "tag",
+			"default": "Stale",
+			"prefill": { "template": "engagement-lifecycle", "setting": "stale_tag" },
+			"needs_adder": true
+		}
+	],
+	"to_finish": [{ "text": "Add links to your best recent pieces to “Here is what you missed”.", "steps": ["missed"] }],
+	"spec": {
+		"name": "Re-engage Stale contacts",
+		"triggers": [{ "type": "list_added", "list_id": { "$tag_id": "stale_tag" } }],
+		"reentry": "multiple",
+		"labels": ["template", "lifecycle"],
+		"steps": [
+			{
+				"type": "email",
+				"ref": "missed",
+				"subject": "Here is what you missed",
+				"preheader": "Our three most useful pieces lately",
+				"body_md": "Hi {{first_name}},\n\nIn case things got busy, here are the three pieces readers found most useful lately:\n\n- [[EDIT ME: first piece, with its link]]\n- [[EDIT ME: second piece, with its link]]\n- [[EDIT ME: third piece, with its link]]\n\nPick whichever looks right for you."
+			},
+			{
+				"type": "wait",
+				"ref": "wait_activity",
+				"wait": { "mode": "activity", "activities": ["opened", "clicked", "visited", "form", "replied"], "timeout_seconds": 432000 },
+				"yes": [{ "type": "end" }],
+				"no": [
+					{
+						"type": "email",
+						"ref": "question",
+						"subject": "One quick question",
+						"preheader": "What would be useful to you?",
+						"body_md": "Hi {{first_name}},\n\nOne quick question: what would make our emails worth opening for you? Reply with a word or two. We read every answer."
+					}
+				]
+			}
+		]
+	}
+}

@@ -1,0 +1,304 @@
+{
+	"key": "call-booked",
+	"order": 5,
+	"name": "Call booked",
+	"summary": "Confirms a booked call, sends reminders only while they are still on time, and follows up on a no-show.",
+	"about": "Starts when the Call booked tag is added. It reads the call date from a date custom field. If the date isn't there yet it waits up to a day for it; if it never comes, or the date can't be read or has already passed, it tells your team why, removes the tag and ends without emailing the contact. Otherwise it confirms the call, reminds the person the day before and on the morning of the call, and the day after (only if the call date didn't change) checks whether you tagged them No-show: they get a rebook link, everyone else a thank-you. A reminder whose time has passed is skipped, never sent late. Removing the Call booked tag (a cancelled booking) ends it at the next heartbeat, about a minute later, and no email is sent in between. At the end it removes the Call booked and No-show tags, so a second booking starts it again.",
+	"after_on": [
+		"Whatever books the call (your booking tool, a form, the API) must set the call date field and then add the Call booked tag. The date is a calendar date; reminder times are in your workspace timezone (Settings → Timezone).",
+		"To cancel a booking, remove the Call booked tag: the flow ends at the next heartbeat (about a minute) and no email is sent in between. A contact enrolled by hand or through the API without the tag is ended at once, for the same reason. If a contact cancels and books again before that heartbeat, the same pass carries on with the new date: no new confirmation is sent.",
+		"A contact is in this automation once at a time: a second booking made while the first is still running starts nothing. It starts again once the first has ended."
+	],
+	"settings": [
+		{
+			"key": "booked_tag",
+			"label": "Starts when this tag is added",
+			"type": "tag",
+			"default": "Call booked"
+		},
+		{
+			"key": "call_date",
+			"label": "The date field holding the call date",
+			"type": "date_field",
+			"create_label": "Call date",
+			"help": "Leave it to use a date field named “Call date” (created if you have none)."
+		},
+		{
+			"key": "no_show_tag",
+			"label": "Tag for a missed call",
+			"type": "tag",
+			"default": "No-show"
+		},
+		{
+			"key": "notify_user",
+			"label": "Who to tell when a booking can't go ahead",
+			"type": "user",
+			"default": "me",
+			"help": "A team member with a verified email address.",
+			"if_empty": {
+				"to_finish": "Choose who hears about a booking without a usable date: open the two “Notify” steps and pick a team member.",
+				"steps": [
+					"no_date_notify",
+					"passed_notify"
+				]
+			}
+		}
+	],
+	"to_finish": [
+		{
+			"text": "Add your call details (link or phone number) to “Your call is booked”.",
+			"steps": [
+				"confirm"
+			]
+		},
+		{
+			"text": "Add your booking link to “Sorry we missed you”.",
+			"steps": [
+				"rebook"
+			]
+		},
+		{
+			"text": "Reminder times are in your workspace timezone, {timezone} (Settings → Timezone)."
+		}
+	],
+	"spec": {
+		"name": "Call booked",
+		"triggers": [
+			{
+				"type": "list_added",
+				"list_id": {
+					"$tag_id": "booked_tag"
+				}
+			}
+		],
+		"reentry": "multiple",
+		"labels": [
+			"template",
+			"sales"
+		],
+		"steps": [
+			{
+				"type": "wait",
+				"ref": "has_date",
+				"wait": {
+					"mode": "rules",
+					"rules": {
+						"match": "all",
+						"rules": [
+							{
+								"field": "field",
+								"op": "exists",
+								"value2": {
+									"$setting": "call_date"
+								}
+							}
+						]
+					},
+					"since_start": false,
+					"timeout_seconds": 86400
+				},
+				"yes": [
+					{
+						"type": "wait",
+						"ref": "still_ahead",
+						"wait": {
+							"mode": "field_date",
+							"field": {
+								"$setting": "call_date"
+							},
+							"if_passed": "lane",
+							"relation": "on",
+							"time": "23:59",
+							"check_only": true
+						},
+						"yes": [
+							{
+								"type": "email",
+								"ref": "confirm",
+								"subject": "Your call is booked",
+								"preheader": "The details are inside",
+								"body_md": "Hi {{first_name}},\n\nThanks for booking a call. Here is how we'll meet: [[EDIT ME: the call link or phone number]]\n\nIf you like, reply with one or two things you want to cover so we can make the most of the time."
+							},
+							{
+								"type": "wait",
+								"ref": "day_before",
+								"wait": {
+									"mode": "field_date",
+									"field": {
+										"$setting": "call_date"
+									},
+									"if_passed": "lane",
+									"relation": "before",
+									"offset": 1,
+									"unit": "days",
+									"time": "09:00"
+								},
+								"yes": [
+									{
+										"type": "email",
+										"ref": "reminder",
+										"subject": "Tomorrow: our call",
+										"preheader": "A quick reminder",
+										"body_md": "Hi {{first_name}},\n\nA quick reminder that we're talking tomorrow. Looking forward to it.\n\nIf the time no longer works, just reply and we'll find another."
+									}
+								],
+								"no": []
+							},
+							{
+								"type": "wait",
+								"ref": "day_of",
+								"wait": {
+									"mode": "field_date",
+									"field": {
+										"$setting": "call_date"
+									},
+									"if_passed": "lane",
+									"relation": "on",
+									"time": "08:00"
+								},
+								"yes": [
+									{
+										"type": "email",
+										"ref": "today",
+										"subject": "Today: our call",
+										"preheader": "See you soon",
+										"body_md": "Hi {{first_name}},\n\nSee you later today. The details are in the confirmation email if you need them."
+									}
+								],
+								"no": []
+							},
+							{
+								"type": "wait",
+								"ref": "day_after",
+								"wait": {
+									"mode": "field_date",
+									"field": {
+										"$setting": "call_date"
+									},
+									"if_passed": "lane",
+									"relation": "after",
+									"offset": 1,
+									"unit": "days",
+									"time": "10:00",
+									"same_date": true
+								},
+								"yes": [
+									{
+										"type": "branch",
+										"ref": "no_show_check",
+										"condition": {
+											"kind": "tag",
+											"name": {
+												"$setting": "no_show_tag"
+											}
+										},
+										"yes": [
+											{
+												"type": "email",
+												"ref": "rebook",
+												"subject": "Sorry we missed you",
+												"preheader": "Pick another time",
+												"body_md": "Hi {{first_name}},\n\nLooks like we missed each other. No problem, it happens. Pick another time that suits you: [[EDIT ME: your booking link]]"
+											}
+										],
+										"no": [
+											{
+												"type": "email",
+												"ref": "thanks",
+												"subject": "Thanks for your time",
+												"preheader": "Next steps",
+												"body_md": "Hi {{first_name}},\n\nThanks for the call. As promised, here are the next steps: [[EDIT ME: the next steps you agreed]]\n\nReply with any questions."
+											}
+										]
+									}
+								],
+								"no": []
+							},
+							{
+								"type": "tag",
+								"ref": "clear",
+								"tag_remove": [
+									{
+										"$setting": "booked_tag"
+									},
+									{
+										"$setting": "no_show_tag"
+									}
+								],
+								"tag_fires_triggers": false
+							}
+						],
+						"no": [
+							{
+								"type": "action",
+								"ref": "passed_notify",
+								"action": {
+									"kind": "notify",
+									"notify": {
+										"user_ids": {
+											"$user_ids": "notify_user"
+										},
+										"emails": [],
+										"subject": "Call booked with a past or unreadable date: {{email}}",
+										"body": "{{email}} was tagged as having booked a call, but their call date has already passed or can't be read as a date. Nothing was sent to them and the tag was removed. Fix the date and add the tag again to start the emails."
+									}
+								}
+							},
+							{
+								"type": "tag",
+								"ref": "passed_clear",
+								"tag_remove": [
+									{
+										"$setting": "booked_tag"
+									},
+									{
+										"$setting": "no_show_tag"
+									}
+								],
+								"tag_fires_triggers": false
+							}
+						]
+					}
+				],
+				"no": [
+					{
+						"type": "action",
+						"ref": "no_date_notify",
+						"action": {
+							"kind": "notify",
+							"notify": {
+								"user_ids": {
+									"$user_ids": "notify_user"
+								},
+								"emails": [],
+								"subject": "Call booked without a date: {{email}}",
+								"body": "{{email}} was tagged as having booked a call, but their call date was still empty a day later. Nothing was sent to them and the tag was removed. Set the date and add the tag again to start the emails."
+							}
+						}
+					},
+					{
+						"type": "tag",
+						"ref": "no_date_clear",
+						"tag_remove": [
+							{
+								"$setting": "booked_tag"
+							},
+							{
+								"$setting": "no_show_tag"
+							}
+						],
+						"tag_fires_triggers": false
+					}
+				]
+			}
+		]
+	},
+	"exit_rules": [
+		{
+			"kind": "no_tag",
+			"tag": {
+				"$setting": "booked_tag"
+			}
+		}
+	]
+}

@@ -66,6 +66,7 @@ const ICONS: Record<string, IconName> = {
 	reorder_automation_steps: 'drag-handle',
 	delete_automation_step: 'delete', // #346
 	build_automation: 'automations',
+	create_automation_from_template: 'automations', // #812
 	create_report_draft: 'reports', // #358
 	create_form_draft: 'forms', // #517
 	update_form: 'forms'

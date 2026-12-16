@@ -112,7 +112,8 @@ const WRITE_TOOLS = [
 const DRAFT_TOOLS = [
 	'create_campaign_draft', 'update_campaign_draft', 'rewrite_draft_section',
 	'create_automation_draft', 'add_automation_step', 'edit_automation_step', 'reorder_automation_steps',
-	'build_automation', 'delete_automation_step' // #346 (tests/ai-automation-build.test.ts)
+	'build_automation', 'delete_automation_step', // #346 (tests/ai-automation-build.test.ts)
+	'create_automation_from_template' // #812 (tests/automation-templates-812.test.ts): a draft from a template
 ];
 // #322 contact management (tests/ai-contacts-322.test.ts): the only writes allowed to touch
 // subscription / archive state or delete, and to take an email.

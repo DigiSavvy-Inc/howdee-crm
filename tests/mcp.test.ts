@@ -129,7 +129,7 @@ describe('tools/list per scope', () => {
 	it('read = read tools; each draft scope only its drafts (#538); read_write = all', async () => {
 		expect(names((await rpc(ro, 'tools/list')).body)).toEqual(READ);
 		// Draft keys get no CRM reads, like /api/v1; automation drafts keep the spec vocabulary (no data).
-		expect(names((await rpc(autoDraft, 'tools/list')).body)).toEqual([...AUTO, 'get_automation_spec_format'].sort());
+		expect(names((await rpc(autoDraft, 'tools/list')).body)).toEqual([...AUTO, 'get_automation_spec_format', 'list_automation_templates'].sort());
 		expect(names((await rpc(campDraft, 'tools/list')).body)).toEqual([...CAMP].sort());
 		expect(toolsForScope('campaigns:draft')).not.toContain('search_contacts');
 		expect(toolsForScope('automations:draft')).not.toContain('search_contacts');
