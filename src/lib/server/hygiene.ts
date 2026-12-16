@@ -124,7 +124,7 @@ export async function tagInvalid(db: D1Database, contactIds: number[]): Promise<
 	}
 	if (added.length) {
 		try {
-			await autoEnroll(db, tagId, added);
+			await autoEnroll(db, tagId, added, { added }); // #806: only the newly tagged
 		} catch (e) {
 			console.error('hygiene tag auto-enroll failed:', e);
 		}

@@ -615,8 +615,9 @@ export const actions: Actions = {
 		);
 		const link = db.prepare(
 			`INSERT OR IGNORE INTO list_members (list_id, contact_id)
-			 SELECT ?, id FROM contacts WHERE email = ?`
+			 SELECT ?, id FROM contacts WHERE email = ? RETURNING contact_id`
 		);
+		const joined: number[] = []; // #806: contacts whose membership row is new
 
 		// Count how many of these emails already exist (before the upsert) → updated vs new.
 		let updated = 0;
@@ -637,7 +638,8 @@ export const actions: Actions = {
 					upsert.bind(r.email, r.name, r.first, r.last, r.company, source, hygieneInvalid(byEmail.get(r.email)!) ? 0 : 1)
 				)
 			);
-			await db.batch(part.map((r) => link.bind(listId, r.email)));
+			const res = await db.batch(part.map((r) => link.bind(listId, r.email)));
+			for (const r of res) joined.push(...((r.results ?? []) as { contact_id: number }[]).map((x) => x.contact_id));
 		}
 
 		// Hygiene before auto-enroll, so a new invalid contact is already unsubscribed (enroll skips it).
@@ -649,7 +651,7 @@ export const actions: Actions = {
 
 		// Auto-enroll into any active list_added automation on this list (best-effort).
 		try {
-			await autoEnrollByEmails(db, listId, rows.map((r) => r.email));
+			await autoEnrollByEmails(db, listId, rows.map((r) => r.email), { added: joined });
 		} catch (e) {
 			console.error('auto-enroll (import) failed:', e);
 		}
@@ -759,11 +761,15 @@ export const actions: Actions = {
 		);
 		const link = db.prepare(
 			`INSERT OR IGNORE INTO list_members (list_id, contact_id)
-			 SELECT ?, id FROM contacts WHERE email = ?`
+			 SELECT ?, id FROM contacts WHERE email = ? RETURNING contact_id`
 		);
+		const joined: number[] = []; // #806: contacts whose membership row is new
 		for (const part of chunk(rows, 50)) {
 			await db.batch(part.map((r) => upsert.bind(r.email, r.name, r.first, r.last, source)));
-			if (listId) await db.batch(part.map((r) => link.bind(listId, r.email)));
+			if (listId) {
+				const res = await db.batch(part.map((r) => link.bind(listId, r.email)));
+				for (const r of res) joined.push(...((r.results ?? []) as { contact_id: number }[]).map((x) => x.contact_id));
+			}
 		}
 
 		// #306: hygiene — stored and tagged, never a reject; typo suggestions go in the banner.
@@ -783,7 +789,7 @@ export const actions: Actions = {
 
 		if (listId) {
 			try {
-				await autoEnrollByEmails(db, listId, rows.map((r) => r.email));
+				await autoEnrollByEmails(db, listId, rows.map((r) => r.email), { added: joined });
 			} catch (e) {
 				console.error('auto-enroll (manual add) failed:', e);
 			}

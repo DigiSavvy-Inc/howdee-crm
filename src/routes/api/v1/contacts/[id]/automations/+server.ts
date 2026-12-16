@@ -17,6 +17,8 @@ type ContactAutomationRow = {
 	enrolled_at: string;
 	last_step_at: string | null;
 	ended_at: string | null;
+	/** #806: why the pass ended: 'restarted', 'goal:<kind>', … (null = no reason recorded). */
+	end_reason: string | null;
 };
 
 // GET /api/v1/contacts/:id/automations — one contact's enrollment passes (read scope),
@@ -35,7 +37,7 @@ export const GET: RequestHandler = async (event) => {
 	const rows = await db
 		.prepare(
 			`SELECT e.id AS enrollment_id, e.automation_id, a.name AS automation_name, e.status,
-			        e.current_step_id, e.next_run_at, e.enrolled_at, e.last_step_at, e.ended_at
+			        e.current_step_id, e.next_run_at, e.enrolled_at, e.last_step_at, e.ended_at, e.completed_reason AS end_reason
 			 FROM automation_enrollments e
 			 JOIN automations a ON a.id = e.automation_id
 			 WHERE e.contact_id = ?

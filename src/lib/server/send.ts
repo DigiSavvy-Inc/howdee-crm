@@ -122,6 +122,8 @@ export async function sendCampaignEmail(
 		 *  send (or this automation visit), so calling again after an interrupted send only
 		 *  reaches the rest. Off by default: a caller that re-sends on purpose keeps doing so. */
 		skipAlreadySent?: boolean;
+		/** #806: `recipients.sent_at` on accepted rows (SQLite UTC text). Default: the clock now. */
+		sentAt?: string;
 	}
 ): Promise<SendResult> {
 	const {
@@ -148,7 +150,8 @@ export async function sendCampaignEmail(
 		sendPass,
 		enrollment,
 		abVariant,
-		skipAlreadySent = false
+		skipAlreadySent = false,
+		sentAt = new Date().toISOString().replace('T', ' ').slice(0, 19)
 	} = opts;
 
 	// #700: every message goes through the provider. Without one, a Postmark adapter for the
@@ -286,12 +289,12 @@ export async function sendCampaignEmail(
 	if (refused.some(Boolean)) console.error(`campaign ${campaignId}: ${refused.filter(Boolean).length} message(s) refused, unsubscribe path incomplete`);
 
 	const insert = db.prepare(
-		`INSERT INTO recipients (campaign_id, contact_id, email, message_id, status, error, send_pass, enrollment_id, enrollment_visit, ab_variant, provider, track_id)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		`INSERT INTO recipients (campaign_id, contact_id, email, message_id, status, error, send_pass, enrollment_id, enrollment_visit, ab_variant, provider, track_id, sent_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	);
 	// #700: `provider` = who holds the message id (the webhook join key). #701: `track_id` = the
 	// id inside the CRM's pixel / links (only on accepted rows — a failed message reached nobody).
-	const update = db.prepare(`UPDATE recipients SET message_id = ?, status = ?, error = ?, provider = ?, track_id = ? WHERE id = ?`);
+	const update = db.prepare(`UPDATE recipients SET message_id = ?, status = ?, error = ?, provider = ?, track_id = ?, sent_at = ? WHERE id = ?`);
 	let accepted = 0;
 	let firstError: string | null = null;
 
@@ -324,7 +327,7 @@ export async function sendCampaignEmail(
 			// error row records this attempt too.
 			const rowId = recipientRowIds ? rowIds[i] : ok ? rowIds[i] : null;
 			const trackId = ok ? trackIds[i] : null;
-			if (rowId != null) return update.bind(res.MessageID ?? null, ok ? 'accepted' : 'error', ok ? null : res.Message, provider.id, trackId, rowId);
+			if (rowId != null) return update.bind(res.MessageID ?? null, ok ? 'accepted' : 'error', ok ? null : res.Message, provider.id, trackId, ok ? sentAt : null, rowId);
 			return insert.bind(
 				campaignId,
 				r.id,
@@ -337,7 +340,8 @@ export async function sendCampaignEmail(
 				enrollment ? enrollment.visit : null,
 				abVariant ?? null,
 				provider.id,
-				trackId
+				trackId,
+				ok ? sentAt : null
 			);
 		});
 		for (const rowPart of chunk(rows, 50)) await db.batch(rowPart);

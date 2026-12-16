@@ -256,7 +256,8 @@ async function specWithIds(db: D1Database, automationId: number): Promise<{ spec
 // ── Whole-flow creates (build_automation, create_automation_draft) ───────────────────────
 
 const SPEC_DOC = [
-	'Input = a whole flow: { name, triggers: Trigger[], reentry?: "once"|"multiple", labels?: string[], steps: Step[] }.',
+	'Input = a whole flow: { name, triggers: Trigger[], reentry?: "once"|"multiple"|"restart", restart_window_seconds?, resend_guard_days?, labels?: string[], steps: Step[] }.',
+	'reentry: once = one time only; multiple = again after their last pass ended; restart = like multiple, and a start trigger for a contact who is in it ends their pass and starts a new one at the first step. With restart: a start is ignored when their last pass began less than restart_window_seconds ago (integer 60 to 2592000, default 3600) or when this automation caused it itself; an email step it already sent them within resend_guard_days (integer 0 to 365, default 30, 0 = always send) is skipped. Both settings only with restart.',
 	'triggers: up to 10 start triggers, any one of them enrolls a contact; [] = only when someone is added by hand. A single trigger: Trigger is also accepted.',
 	'Trigger: { type: "manual" } | { type: "list_added", list } (a list, segment or tag — id or name) | { type: "pipeline_stage_entered", stage } (id or name) |',
 	'{ type: "site_visit", site?: id/name/domain (omit = any site), path_op: contains|equals|wildcard, path, cooldown_hours? } |',
@@ -286,7 +287,9 @@ const SPEC_SCHEMA = {
 		name: { type: 'string' },
 		triggers: { type: 'array', items: { type: 'object' }, description: 'Start triggers (see the tool description); any one enrolls a contact.' },
 		trigger: { type: 'object', description: 'A single start trigger (older form of triggers).' },
-		reentry: { type: 'string', enum: ['once', 'multiple'] },
+		reentry: { type: 'string', enum: ['once', 'multiple', 'restart'] },
+		restart_window_seconds: { type: 'integer', minimum: 60, maximum: 2592000, description: 'restart only: do not restart more often than this (default 3600).' },
+		resend_guard_days: { type: 'integer', minimum: 0, maximum: 365, description: 'restart only: skip an email step this automation sent the contact within this many days (default 30, 0 = always send).' },
 		labels: { type: 'array', items: { type: 'string' } },
 		steps: { type: 'array', minItems: 1, items: { type: 'object' }, description: 'Steps in order; a branch carries its yes / no lanes.' }
 	},

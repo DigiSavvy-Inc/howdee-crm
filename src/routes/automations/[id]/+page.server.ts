@@ -105,7 +105,9 @@ type Automation = {
 	trigger_path: string | null;
 	trigger_cooldown_hours: number | null;
 	trigger_stage_id: number | null; // #207: pipeline_stage_entered trigger
-	reentry: string; // 'once' | 'multiple'
+	reentry: string; // 'once' | 'multiple' | 'restart' (#806)
+	restart_window_seconds: number; // #806
+	resend_guard_days: number; // #806
 	topic_list_id: number | null; // #414: the topic every email step belongs to (NULL = none)
 	created_at: string;
 	exit_rules: string | null; // #397: exit goals (JSON)
@@ -143,7 +145,7 @@ function automationListRefs(
 
 async function getAutomation(db: D1Database, id: number): Promise<Automation> {
 	const a = await db
-		.prepare('SELECT id, name, status, trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold, trigger_site_id, trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, reentry, topic_list_id, created_at, exit_rules, trigger_config, entry_rules FROM automations WHERE id = ?')
+		.prepare('SELECT id, name, status, trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold, trigger_site_id, trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, reentry, restart_window_seconds, resend_guard_days, topic_list_id, created_at, exit_rules, trigger_config, entry_rules FROM automations WHERE id = ?')
 		.bind(id)
 		.first<Automation>();
 	if (!a) throw error(404, 'Automation not found');
@@ -355,13 +357,27 @@ export const actions: Actions = {
 		return { triggerLinkOptions: links };
 	},
 
-	// Re-entry policy: 'once' (any prior pass blocks re-enrollment — the default) or
-	// 'multiple' (a contact can re-enter after a pass ends; one active pass at a time).
+	// Re-entry policy: 'once' (any prior pass blocks re-enrollment — the default),
+	// 'multiple' (a contact can re-enter after a pass ends; one active pass at a time) or #806
+	// 'restart' (a start trigger mid-flow moves them back to the first step), with
+	// `restart_window_seconds` ("Do not restart more often than every …"; kept when not posted).
 	setReentry: async (event) => {
 		const db = getDB(event);
 		const id = Number(event.params.id);
-		const reentry = String((await event.request.formData()).get('reentry') ?? '');
-		const r = await setReentry(db, id, { reentry }, actorOf(event));
+		const form = await event.request.formData();
+		const reentry = String(form.get('reentry') ?? '');
+		const raw = form.get('restart_window_seconds');
+		const days = form.get('resend_guard_days');
+		const r = await setReentry(
+			db,
+			id,
+			{
+				reentry,
+				restart_window_seconds: raw === null ? undefined : String(raw),
+				resend_guard_days: days === null ? undefined : String(days)
+			},
+			actorOf(event)
+		);
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
 		return { ok: true };
 	},
@@ -527,7 +543,11 @@ export const actions: Actions = {
 			const r = await enrollContactsInAutomation(db, id, g.contactIds, {
 				allowUnsubscribed: subscription,
 				trigger: t ? { id: t.id, type: t.trigger_type } : null,
-				source: { kind: 'pending' }
+				source: { kind: 'pending' },
+				// #806: the live restart rules, kept on each recorded start; the restart limit is
+				// measured now, at resume time.
+				restartable: g.restartable,
+				ownChangeIds: g.ownChangeIds
 			});
 			if (!r.ok) {
 				// The groups already enrolled leave the list, so a retry never offers them again.

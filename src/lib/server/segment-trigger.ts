@@ -15,12 +15,22 @@
 //
 // At most SEGMENT_TRIGGER_CAP entrants per tick across all automations. Entrants over the cap
 // are left out of the snapshot, so the next tick sees them as new again and takes them then.
+//
+// #806: an entrant whose entry this automation caused itself (a step's change, or a tag-on-open /
+// tag-on-click of its own email; `automation_own_changes`, written by markOwnChange) is passed to
+// enroll() as an own change: a restart-mode automation neither starts nor restarts them. After an
+// automation's triggers are polled, its markers written before the poll began are removed (when
+// entrants were held back by the cap, only the markers of the contacts taken), so a marker lasts
+// exactly until the poll that looks at that contact.
 
 import { enroll } from './automations';
 import { recordPendingTriggers } from './automation-flow';
 import { parseRules, segmentMembershipSql, type SegmentRules } from './segment-query';
+import { sqliteUtc } from './businessdays';
 
 export const SEGMENT_TRIGGER_CAP = 2000;
+/** #806: own-change markers older than this are removed by the poll's housekeeping. */
+export const OWN_CHANGE_KEEP_DAYS = 7;
 const IN_CHUNK = 500;
 
 type Tracked = { id: number; trigger_id: number; status: string; list_id: number; rules: SegmentRules };
@@ -107,7 +117,8 @@ export async function ensureSegmentBaseline(
 }
 
 /** Heartbeat: poll every tracked automation's segment, enroll (or record) new entrants. */
-export async function processSegmentTriggers(db: D1Database): Promise<SegmentTriggerSummary> {
+export async function processSegmentTriggers(db: D1Database, now: Date = new Date()): Promise<SegmentTriggerSummary> {
+	const pollStart = sqliteUtc(now);
 	const summary: SegmentTriggerSummary = { automations: 0, baselined: 0, entered: 0, enrolled: 0, pending: 0, left: 0, deferred: 0 };
 	const rows = await db
 		.prepare(
@@ -128,12 +139,21 @@ export async function processSegmentTriggers(db: D1Database): Promise<SegmentTri
 	const keep = JSON.stringify(tracked.map((t) => t.trigger_id));
 	await db.batch([
 		db.prepare('DELETE FROM trigger_segment_members WHERE trigger_id NOT IN (SELECT value FROM json_each(?))').bind(keep),
-		db.prepare('DELETE FROM trigger_segment_state WHERE trigger_id NOT IN (SELECT value FROM json_each(?))').bind(keep)
+		db.prepare('DELETE FROM trigger_segment_state WHERE trigger_id NOT IN (SELECT value FROM json_each(?))').bind(keep),
+		// #806: markers of automations without a segment start are never read, and a marker older
+		// than OWN_CHANGE_KEEP_DAYS (a contact a capped poll never took) is housekeeping.
+		db
+			.prepare('DELETE FROM automation_own_changes WHERE automation_id NOT IN (SELECT value FROM json_each(?)) OR at < ?')
+			.bind(JSON.stringify([...new Set(tracked.map((t) => t.id))]), sqliteUtc(new Date(now.getTime() - OWN_CHANGE_KEEP_DAYS * 86_400_000)))
 	]);
+	// #806: per automation, whether entrants were held back, and who was taken.
+	const polled = new Map<number, { deferred: boolean; taken: number[] }>();
 
 	let budget = SEGMENT_TRIGGER_CAP;
 	for (const t of tracked) {
 		summary.automations++;
+		const mark = polled.get(t.id) ?? { deferred: false, taken: [] };
+		polled.set(t.id, mark);
 		if (await ensureSegmentBaseline(db, t.trigger_id, t.list_id, t.rules)) {
 			summary.baselined++;
 			continue;
@@ -156,16 +176,29 @@ export async function processSegmentTriggers(db: D1Database): Promise<SegmentTri
 				.all<{ id: number }>()
 		).results.map((r) => r.id);
 		const take = entrants.slice(0, Math.max(0, budget));
-		if (entrants.length > take.length) summary.deferred++;
+		if (entrants.length > take.length) {
+			summary.deferred++;
+			mark.deferred = true;
+		}
 		if (take.length === 0) continue;
+		mark.taken.push(...take);
 		budget -= take.length;
 		summary.entered += take.length;
 
+		// #806: whose entry this automation caused itself (its own-change markers).
+		const own: number[] = [];
+		for (let i = 0; i < take.length; i += IN_CHUNK) {
+			const rows = await db
+				.prepare('SELECT contact_id FROM automation_own_changes WHERE automation_id = ? AND contact_id IN (SELECT value FROM json_each(?))')
+				.bind(t.id, JSON.stringify(take.slice(i, i + IN_CHUNK)))
+				.all<{ contact_id: number }>();
+			own.push(...rows.results.map((r) => r.contact_id));
+		}
 		if (t.status === 'paused') {
-			await recordPendingTriggers(db, t.id, take, 'segment_entered', t.trigger_id);
+			await recordPendingTriggers(db, t.id, take, 'segment_entered', t.trigger_id, { ownChangeIds: own });
 			summary.pending += take.length;
 		} else {
-			summary.enrolled += (await enroll(db, t.id, take, { trigger: { id: t.trigger_id, type: 'list_added' } })).enrolled;
+			summary.enrolled += (await enroll(db, t.id, take, { now, trigger: { id: t.trigger_id, type: 'list_added' }, ownChangeIds: own })).enrolled;
 		}
 		// Everyone taken is now "seen", whether enroll() took them or not (unsubscribed,
 		// entry conditions, re-entry) — same as a list add that enrolls nobody.
@@ -176,6 +209,19 @@ export async function processSegmentTriggers(db: D1Database): Promise<SegmentTri
 					 SELECT ?, value FROM json_each(?)`
 				)
 				.bind(t.trigger_id, JSON.stringify(take.slice(i, i + IN_CHUNK)))
+				.run();
+		}
+	}
+	// #806: the poll has looked at these contacts; their own-change markers are used up.
+	for (const [automationId, mark] of polled) {
+		if (!mark.deferred) {
+			await db.prepare('DELETE FROM automation_own_changes WHERE automation_id = ? AND at <= ?').bind(automationId, pollStart).run();
+			continue;
+		}
+		for (let i = 0; i < mark.taken.length; i += IN_CHUNK) {
+			await db
+				.prepare('DELETE FROM automation_own_changes WHERE automation_id = ? AND at <= ? AND contact_id IN (SELECT value FROM json_each(?))')
+				.bind(automationId, pollStart, JSON.stringify(mark.taken.slice(i, i + IN_CHUNK)))
 				.run();
 		}
 	}

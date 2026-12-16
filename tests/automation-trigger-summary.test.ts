@@ -27,7 +27,7 @@ describe('triggerSummary (#220)', () => {
 	it('reads each of the five trigger types', () => {
 		expect(triggerSummary(base, ctx)).toBe('Manual enrollment · once only');
 		expect(triggerSummary({ ...base, trigger_type: 'list_added', trigger_list_id: 2, reentry: 'multiple' }, ctx)).toBe(
-			'When added to tag “opened-launch” · multiple times'
+			'When added to tag “opened-launch” · every time, after they finish'
 		);
 		expect(
 			triggerSummary({ ...base, trigger_type: 'site_visit', trigger_path_op: 'contains', trigger_path: '/pricing' }, ctx)

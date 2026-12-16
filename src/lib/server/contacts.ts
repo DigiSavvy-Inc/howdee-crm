@@ -55,14 +55,14 @@ export async function deleteContactsByIds(db: D1Database, ids: number[]): Promis
 export async function addTagAndEnroll(db: D1Database, name: string, contactId: number): Promise<void> {
 	const tn = name.trim();
 	if (!tn) return;
-	await addTag(db, tn, contactId); // find-or-create tag + idempotent membership
+	const added = await addTag(db, tn, contactId); // find-or-create tag + idempotent membership
 	const tag = await db
 		.prepare("SELECT id FROM lists WHERE name = ? COLLATE NOCASE AND kind = 'tag'")
 		.bind(tn)
 		.first<{ id: number }>();
 	if (tag) {
 		try {
-			await autoEnroll(db, tag.id, [contactId]);
+			await autoEnroll(db, tag.id, [contactId], { added: added ? [contactId] : [] }); // #806
 		} catch (e) {
 			console.error('addTagAndEnroll auto-enroll failed:', e);
 		}
@@ -81,14 +81,19 @@ export async function removeTag(db: D1Database, name: string, contactId: number)
 
 /** Find-or-create a `kind='list'` list by name and add the contact. Returns the list id. */
 export async function addToList(db: D1Database, name: string, contactId: number): Promise<number | null> {
+	return (await addToListResult(db, name, contactId))?.id ?? null;
+}
+
+/** #806: `addToList`, also saying whether the membership row is new (`added`). */
+export async function addToListResult(db: D1Database, name: string, contactId: number): Promise<{ id: number; added: boolean } | null> {
 	const ln = name.trim();
 	if (!ln) return null;
 	let list = await db.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'list'").bind(ln).first<{ id: number }>();
 	if (!list) {
 		list = (await db.prepare("INSERT INTO lists (name, kind) VALUES (?, 'list') RETURNING id").bind(ln).first<{ id: number }>())!;
 	}
-	await db.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)').bind(list.id, contactId).run();
-	return list.id;
+	const res = await db.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)').bind(list.id, contactId).run();
+	return { id: list.id, added: (res.meta?.changes ?? 0) > 0 };
 }
 
 export { syncCompanyMembership, autoEnroll };

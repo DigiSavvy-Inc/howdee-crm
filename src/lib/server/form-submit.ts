@@ -265,7 +265,7 @@ async function addToListById(db: D1Database, listId: number, contactId: number, 
 	const res = await db.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)').bind(listId, contactId).run();
 	if (enroll && (res.meta.changes ?? 0) > 0) {
 		try {
-			await autoEnroll(db, listId, [contactId]);
+			await autoEnroll(db, listId, [contactId], { added: [contactId] }); // #806: only reached for a new row
 		} catch (e) {
 			console.error('form list auto-enroll failed:', e);
 		}

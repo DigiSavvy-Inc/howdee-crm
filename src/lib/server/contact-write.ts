@@ -2,7 +2,7 @@
 // Mirrors /api/contacts/upsert semantics so both paths keep the same invariants
 // (company-group sync, tag auto-enroll, opt-in list enroll).
 import { syncCompanyMembership } from '$lib/server/companies';
-import { addTagAndEnroll, removeTag, addToList, autoEnroll } from '$lib/server/contacts';
+import { addTagAndEnroll, removeTag, addToListResult, autoEnroll } from '$lib/server/contacts';
 import { guardReportUrl } from '$lib/server/report-url';
 import { redactSecrets } from '$lib/server/redact';
 import { safeMetaJson } from '$lib/server/meta';
@@ -190,10 +190,10 @@ export async function applyMemberships(
 	body: ContactWriteBody,
 	afterTag?: (contactId: number, tagName: string) => Promise<void>
 ): Promise<void> {
-	const addedLists: number[] = [];
+	const addedLists: { id: number; added: boolean }[] = [];
 	if (has(body, 'list')) {
-		const lid = await addToList(db, String(body.list ?? ''), id);
-		if (lid) addedLists.push(lid);
+		const r = await addToListResult(db, String(body.list ?? ''), id);
+		if (r) addedLists.push(r);
 	}
 	if (Array.isArray(body.tags)) {
 		for (const t of body.tags) {
@@ -217,9 +217,10 @@ export async function applyMemberships(
 		for (const t of body.remove_tags) await removeTag(db, String(t ?? ''), id);
 	}
 	if (body.enroll === true && addedLists.length) {
-		for (const lid of addedLists) {
+		for (const l of addedLists) {
 			try {
-				await autoEnroll(db, lid, [id]);
+				// #806: a contact already on the list is never restarted.
+				await autoEnroll(db, l.id, [id], { added: l.added ? [id] : [] });
 			} catch (e) {
 				console.error('contact-write list auto-enroll failed:', e);
 			}

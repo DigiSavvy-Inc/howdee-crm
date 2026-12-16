@@ -154,6 +154,9 @@ export type AddPointsInput = {
 	sourceId?: (contactId: number) => string;
 	/** #552: the assistant's change — never fires a `score_changed` automation. */
 	quiet?: boolean;
+	/** #806: an automation's Adjust score step — that automation's own `score_changed` start is
+	 *  not fired by it. */
+	actorAutomationId?: number | null;
 };
 
 /**
@@ -195,10 +198,10 @@ export async function addScorePoints(
 			.run();
 	}
 	const pairs = ids.map((c) => [c, scoreId] as [number, number]);
-	await markPairsDirty(db, pairs, now, { quiet: input.quiet });
+	await markPairsDirty(db, pairs, now, { quiet: input.quiet, actorAutomationId: input.actorAutomationId });
 	const inline = ids.length <= INLINE_RECOMPUTE_MAX;
 	if (inline) {
-		await computePairs(db, pairs, now, { quiet: input.quiet });
+		await computePairs(db, pairs, now, { quiet: input.quiet, actorAutomationId: input.actorAutomationId });
 		const res = await db
 			.prepare('SELECT contact_id, value FROM contact_scores WHERE score_id = ? AND contact_id IN (SELECT value FROM json_each(?))')
 			.bind(scoreId, JSON.stringify(ids))

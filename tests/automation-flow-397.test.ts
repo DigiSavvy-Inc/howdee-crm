@@ -483,8 +483,8 @@ describe('pause reason, status history, triggers while paused', () => {
 		const cid = await contact('p@x.test');
 
 		await actions.pause(ev(aid, { reason: 'Fixing the copy' }));
-		await autoEnroll(db, list.id, [cid]);
-		await autoEnroll(db, list.id, [cid]); // a second trigger keeps one row
+		await autoEnroll(db, list.id, [cid], { added: [cid] });
+		await autoEnroll(db, list.id, [cid], { added: [cid] }); // a second trigger keeps one row
 		expect(await pendingTriggerCount(db, aid)).toBe(1);
 		expect((await db.prepare('SELECT COUNT(*) AS n FROM automation_enrollments WHERE automation_id = ?').bind(aid).first<{ n: number }>())!.n).toBe(0);
 
@@ -507,7 +507,10 @@ describe('pause reason, status history, triggers while paused', () => {
 
 		await bulkSetStatus(db, [aid], 'paused', { reason: 'bulk' });
 		expect((await statusHistory(db, aid))[0]).toMatchObject({ from_status: 'active', to_status: 'paused', reason: 'bulk' });
-		await autoEnroll(db, list.id, [await contact('p2@x.test')]);
+		{
+			const p2 = await contact('p2@x.test');
+			await autoEnroll(db, list.id, [p2], { added: [p2] });
+		}
 		expect((await actions.discardPending(ev(aid, {}))) as { pendingDiscarded: number }).toEqual({ pendingDiscarded: 1 });
 	});
 });

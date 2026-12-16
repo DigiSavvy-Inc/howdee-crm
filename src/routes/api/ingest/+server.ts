@@ -342,13 +342,14 @@ export const POST: RequestHandler = async (event) => {
 	// The company text only changed when it was written: always when trusted, else only when blank.
 	const companyApplied = !!company && (trusted || !existing || !String(existing.company ?? '').trim());
 
-	await db
+	const joined = await db
 		.prepare(
 			`INSERT OR IGNORE INTO list_members (list_id, contact_id)
 			 SELECT ?, id FROM contacts WHERE email = ?`
 		)
 		.bind(list.id, email)
 		.run();
+	const joinedList = (joined.meta?.changes ?? 0) > 0; // #806: a new membership row
 
 	// Extra payload fields → contacts.meta (see extraFields).
 	const extras = extraFields(body);
@@ -375,7 +376,7 @@ export const POST: RequestHandler = async (event) => {
 					.bind(safeMetaJson(merged), c.id)
 					.run();
 			}
-			await autoEnroll(db, list.id, [c.id]);
+			await autoEnroll(db, list.id, [c.id], { added: joinedList ? [c.id] : [] });
 			await recordHygiene(db, c.id, hygiene);
 			if (companyApplied) await syncCompanyMembership(db, c.id, company);
 
@@ -390,12 +391,12 @@ export const POST: RequestHandler = async (event) => {
 			];
 			const tagNames = [...new Set(rawTags.map((t) => t.trim()).filter(Boolean))].slice(0, MAX_TAGS);
 			for (const tn of tagNames) {
-				await addTag(db, tn.slice(0, 60), c.id);
+				const tagged = await addTag(db, tn.slice(0, 60), c.id);
 				const tag = await db
 					.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'tag'")
 					.bind(tn.slice(0, 60))
 					.first<{ id: number }>();
-				if (tag) await autoEnroll(db, tag.id, [c.id]);
+				if (tag) await autoEnroll(db, tag.id, [c.id], { added: tagged ? [c.id] : [] });
 			}
 		}
 	} catch (e) {

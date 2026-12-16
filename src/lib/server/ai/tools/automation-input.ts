@@ -287,6 +287,8 @@ export class AutomationInput {
 			if (input.trigger !== undefined) spec.trigger = await this.trigger(input.trigger, {});
 		} else spec.trigger = await this.trigger(input.trigger, input);
 		if (input.reentry !== undefined) spec.reentry = input.reentry as AutomationSpec['reentry'];
+		if (input.restart_window_seconds !== undefined) spec.restart_window_seconds = input.restart_window_seconds as number; // #806
+		if (input.resend_guard_days !== undefined) spec.resend_guard_days = input.resend_guard_days as number; // #806
 		if (input.labels !== undefined) spec.labels = input.labels as string[];
 		if (input.entry_rules !== undefined) spec.entry_rules = input.entry_rules as AutomationSpec['entry_rules']; // #412
 		return spec;

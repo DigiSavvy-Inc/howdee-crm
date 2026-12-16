@@ -121,7 +121,7 @@ describe('spec round-trip', () => {
 		const got = (await jsonOf(await oneGET(ev('/x', 'GET', ro, undefined, p(d.id))))).data;
 		expect(got).toMatchObject({ id: d.id, name: 'Welcome series', status: 'draft', trigger: 'list_added', reentry: 'once', labels: ['onboarding'] });
 		expect(got.steps).toHaveLength(4);
-		expect(got.stats.enrollments).toEqual({ active: 0, completed: 0, cancelled: 0, failed: 0 });
+		expect(got.stats.enrollments).toEqual({ active: 0, completed: 0, cancelled: 0, restarted: 0, failed: 0 }); // #806: restarted apart
 		const s = got.spec;
 		// #805: every start trigger with its id in `triggers`; `trigger` is a copy of the first.
 		expect(s.trigger).toEqual({ id: expect.any(Number), type: 'list_added', list_id: LIST });

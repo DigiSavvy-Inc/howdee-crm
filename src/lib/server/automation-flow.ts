@@ -3,6 +3,7 @@
 // No engine / send / enroll imports here, so the write layer and read paths can use it.
 
 import { localParts, localToUtc, sqliteUtc } from './businessdays';
+import type { IgnoredReason } from '$lib/automation-reentry';
 import { compileSegment, parseRules } from './segment-query';
 import { classifyProxyOpen } from './engagement';
 import { containsSql } from './sql-match';
@@ -31,14 +32,17 @@ export async function logEvent(
 	e: PassRef,
 	stepId: number | null,
 	kind: string,
-	detail: string | null = null
+	detail: string | null = null,
+	// #806: the send a resend-limit skip stands in for, and its time (the step's clock).
+	opts: { recipientId?: number | null; at?: string } = {}
 ): Promise<void> {
 	try {
 		await db
 			.prepare(
-				'INSERT INTO automation_enrollment_events (enrollment_id, automation_id, contact_id, step_id, kind, detail) VALUES (?, ?, ?, ?, ?, ?)'
+				`INSERT INTO automation_enrollment_events (enrollment_id, automation_id, contact_id, step_id, kind, detail, recipient_id, at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`
 			)
-			.bind(e.id, e.automation_id, e.contact_id, stepId, kind, detail === null ? null : detail.slice(0, 300))
+			.bind(e.id, e.automation_id, e.contact_id, stepId, kind, detail === null ? null : detail.slice(0, 300), opts.recipientId ?? null, opts.at ?? null)
 			.run();
 	} catch {
 		/* best-effort */
@@ -167,7 +171,13 @@ export async function funnelStats(
 	db: D1Database,
 	automationId: number,
 	range: FunnelRange = {}
-): Promise<{ steps: FunnelRow[]; goals: { kind: string; n: number }[] }> {
+): Promise<{
+	steps: FunnelRow[];
+	goals: { kind: string; n: number }[];
+	restarts: number;
+	restartsIgnored: number;
+	ignoredBy: Record<IgnoredReason, number>;
+}> {
 	const from = cleanDay(range.from);
 	const to = cleanDay(range.to);
 	const where = ['automation_id = ?'];
@@ -199,7 +209,30 @@ export async function funnelStats(
 		)
 		.bind(...binds)
 		.all<{ kind: string; n: number }>();
-	return { steps: rows.results, goals: goals.results };
+	// #806: restarts = passes a restart ended (their closing timeline line), in the range;
+	// ignored = start triggers a restart automation ignored, by the day they were ignored.
+	const restarts = await db
+		.prepare(`SELECT COUNT(DISTINCT enrollment_id) AS n FROM automation_enrollment_events WHERE ${w} AND kind = 'cancelled' AND detail = 'restarted'`)
+		.bind(...binds)
+		.first<{ n: number }>();
+	const dayWhere = ['automation_id = ?'];
+	const dayBinds: unknown[] = [automationId];
+	if (from) {
+		dayWhere.push('day >= ?');
+		dayBinds.push(from);
+	}
+	if (to) {
+		dayWhere.push('day <= ?');
+		dayBinds.push(to);
+	}
+	const ignored = await db
+		.prepare(`SELECT reason, SUM(n) AS n FROM automation_ignored_starts WHERE ${dayWhere.join(' AND ')} GROUP BY reason`)
+		.bind(...dayBinds)
+		.all<{ reason: IgnoredReason; n: number }>();
+	const ignoredBy: Record<IgnoredReason, number> = { window: 0, own_change: 0, too_many: 0, lost: 0 };
+	for (const r of ignored.results) if (r.reason in ignoredBy) ignoredBy[r.reason] = r.n;
+	const restartsIgnored = Object.values(ignoredBy).reduce((a, b) => a + b, 0);
+	return { steps: rows.results, goals: goals.results, restarts: restarts?.n ?? 0, restartsIgnored, ignoredBy };
 }
 
 /**
@@ -293,37 +326,64 @@ export function windowNextOpen(w: WaitSpec, now: Date, tz: string): Date | null 
 	return new Date(now.getTime() + 3600_000);
 }
 
+/**
+ * "The previous email" of a pass: the recipient row of the latest email this pass was sent (the
+ * recipients record, as before), or, #806, when the resend limit skipped an email step after
+ * that, the earlier send of that same step it stood in for (the skip line's `recipient_id`).
+ * Whichever is later wins: the send's `sent_at` against the skip line's time (both the step's
+ * clock). A send with no `sent_at` (before 0145) counts as earlier. Null = no email yet.
+ */
+export async function latestPassEmail(db: D1Database, enrollmentId: number): Promise<number | null> {
+	const sent = await db
+		.prepare(`SELECT id, sent_at FROM recipients WHERE enrollment_id = ? AND status = 'accepted' ORDER BY id DESC LIMIT 1`)
+		.bind(enrollmentId)
+		.first<{ id: number; sent_at: string | null }>();
+	const skip = await db
+		.prepare(
+			`SELECT recipient_id, at FROM automation_enrollment_events
+			 WHERE enrollment_id = ? AND kind = 'skipped' AND recipient_id IS NOT NULL ORDER BY id DESC LIMIT 1`
+		)
+		.bind(enrollmentId)
+		.first<{ recipient_id: number; at: string }>();
+	if (!skip) return sent?.id ?? null;
+	if (!sent) return skip.recipient_id;
+	return skip.at > (sent.sent_at ?? '') ? skip.recipient_id : sent.id;
+}
+
+/** Did the contact open (a real open, or a click) / click this sent email, at any time since it went out? */
+export async function recipientEngaged(db: D1Database, recipientId: number, event: 'opened' | 'clicked'): Promise<boolean> {
+	if (event === 'clicked') {
+		return !!(await db.prepare(`SELECT 1 FROM events WHERE recipient_id = ? AND type = 'click' LIMIT 1`).bind(recipientId).first());
+	}
+	const rows = await db
+		.prepare(
+			`SELECT ev.type, ev.detail, ev.recorded_at,
+			        (SELECT MIN(d.recorded_at) FROM events d WHERE d.recipient_id = ev.recipient_id AND d.type = 'delivery') AS delivered_at
+			 FROM events ev WHERE ev.recipient_id = ? AND ev.type IN ('open', 'click') ORDER BY ev.type = 'click' DESC LIMIT 50`
+		)
+		.bind(recipientId)
+		.all<{ type: string; detail: string | null; recorded_at: string; delivered_at: string | null }>();
+	// Apple Mail / prefetch auto-opens don't count (the opened condition's rule, #395).
+	return rows.results.some((x) => {
+		if (x.type === 'click') return true;
+		let detail: unknown = {};
+		try {
+			detail = x.detail ? JSON.parse(x.detail) : {};
+		} catch {
+			/* truncated */
+		}
+		return !classifyProxyOpen(detail, x.delivered_at, x.recorded_at);
+	});
+}
+
 /** Has an `event` wait's event happened for this pass (since `since`, for reply / visit)? */
 export async function waitEventHappened(db: D1Database, w: WaitSpec, e: PassRef, since: string): Promise<boolean> {
 	if (w.event === 'opened' || w.event === 'clicked') {
-		// "The previous email" = the latest email this pass was sent.
-		const r = await db
-			.prepare(`SELECT id FROM recipients WHERE enrollment_id = ? AND status = 'accepted' ORDER BY id DESC LIMIT 1`)
-			.bind(e.id)
-			.first<{ id: number }>();
-		if (!r) return false;
-		if (w.event === 'clicked') {
-			return !!(await db.prepare(`SELECT 1 FROM events WHERE recipient_id = ? AND type = 'click' LIMIT 1`).bind(r.id).first());
-		}
-		const rows = await db
-			.prepare(
-				`SELECT ev.type, ev.detail, ev.recorded_at,
-				        (SELECT MIN(d.recorded_at) FROM events d WHERE d.recipient_id = ev.recipient_id AND d.type = 'delivery') AS delivered_at
-				 FROM events ev WHERE ev.recipient_id = ? AND ev.type IN ('open', 'click') ORDER BY ev.type = 'click' DESC LIMIT 50`
-			)
-			.bind(r.id)
-			.all<{ type: string; detail: string | null; recorded_at: string; delivered_at: string | null }>();
-		// Apple Mail / prefetch auto-opens don't count (the opened condition's rule, #395).
-		return rows.results.some((x) => {
-			if (x.type === 'click') return true;
-			let detail: unknown = {};
-			try {
-				detail = x.detail ? JSON.parse(x.detail) : {};
-			} catch {
-				/* truncated */
-			}
-			return !classifyProxyOpen(detail, x.delivered_at, x.recorded_at);
-		});
+		// "The previous email" = the latest email this pass was sent (#806: or the earlier send a
+		// resend-limit skip stood in for, judged on its real opens / clicks since it went out).
+		const r = await latestPassEmail(db, e.id);
+		if (r === null) return false;
+		return recipientEngaged(db, r, w.event);
 	}
 	if (w.event === 'replied') {
 		return !!(await db.prepare('SELECT 1 FROM replies WHERE contact_id = ? AND received_at >= ? LIMIT 1').bind(e.contact_id, since).first());
@@ -478,16 +538,36 @@ export async function recordPendingTriggers(
 	automationId: number,
 	contactIds: number[],
 	source: string,
-	triggerId: number | null = null // #805: which start trigger fired (the first one wins per contact)
+	triggerId: number | null = null, // #805: which start trigger fired (the first one wins per contact)
+	// #806: the restart rules the live start would apply, kept for the resume: `restartable` = the
+	// contacts a list / tag add really added (undefined = all); the start was this automation's own
+	// change for `ownChangeIds`, or for everyone when `actorAutomationId` is this automation.
+	rules: { restartable?: number[]; actorAutomationId?: number | null; ownChangeIds?: number[] } = {}
 ): Promise<void> {
 	const ids = [...new Set(contactIds.filter((n) => Number.isInteger(n) && n > 0))];
-	for (let i = 0; i < ids.length; i += 500) {
+	const restartable = rules.restartable ? new Set(rules.restartable) : null;
+	const own = new Set(rules.ownChangeIds ?? []);
+	const rows = ids.map((c) => ({
+		c,
+		r: restartable && !restartable.has(c) ? 0 : 1,
+		a: rules.actorAutomationId === automationId || own.has(c) ? automationId : null
+	}));
+	for (let i = 0; i < rows.length; i += 500) {
+		// The first start per contact wins (its source, trigger and recorded time stay). Only for a
+		// restart automation may a later start lift the row's limits: a real addition makes it
+		// restartable, a start that was not its own change clears the actor. For any other
+		// automation a repeat changes nothing, as with the INSERT OR IGNORE before #806.
 		await db
 			.prepare(
-				`INSERT OR IGNORE INTO automation_pending_triggers (automation_id, contact_id, source, trigger_id)
-				 SELECT ?, c.id, ?, ? FROM contacts c WHERE c.id IN (SELECT value FROM json_each(?))`
+				`INSERT INTO automation_pending_triggers (automation_id, contact_id, source, trigger_id, can_restart, actor_automation_id)
+				 SELECT ?, c.id, ?, ?, json_extract(j.value, '$.r'), json_extract(j.value, '$.a')
+				 FROM json_each(?) j JOIN contacts c ON c.id = json_extract(j.value, '$.c') WHERE true
+				 ON CONFLICT(automation_id, contact_id) DO UPDATE SET
+				   can_restart = MAX(can_restart, excluded.can_restart),
+				   actor_automation_id = CASE WHEN actor_automation_id IS excluded.actor_automation_id THEN actor_automation_id END
+				 WHERE (SELECT a.reentry FROM automations a WHERE a.id = automation_pending_triggers.automation_id) = 'restart'`
 			)
-			.bind(automationId, source.slice(0, 60), triggerId, JSON.stringify(ids.slice(i, i + 500)))
+			.bind(automationId, source.slice(0, 60), triggerId, JSON.stringify(rows.slice(i, i + 500)))
 			.run();
 	}
 }
@@ -507,18 +587,23 @@ export async function pendingTriggerIds(db: D1Database, automationId: number): P
 
 /** #805: the recorded contacts grouped by the trigger that fired (null = unknown / from before
  *  several triggers), so resuming enrolls each group as started by its trigger. */
-export async function pendingTriggerGroups(db: D1Database, automationId: number): Promise<{ triggerId: number | null; contactIds: number[] }[]> {
+export async function pendingTriggerGroups(
+	db: D1Database,
+	automationId: number
+): Promise<{ triggerId: number | null; contactIds: number[]; restartable: number[]; ownChangeIds: number[] }[]> {
 	const rows = await db
-		.prepare('SELECT contact_id, trigger_id FROM automation_pending_triggers WHERE automation_id = ? ORDER BY id')
+		.prepare('SELECT contact_id, trigger_id, can_restart, actor_automation_id FROM automation_pending_triggers WHERE automation_id = ? ORDER BY id')
 		.bind(automationId)
-		.all<{ contact_id: number; trigger_id: number | null }>();
-	const groups = new Map<number | null, number[]>();
+		.all<{ contact_id: number; trigger_id: number | null; can_restart: number; actor_automation_id: number | null }>();
+	const groups = new Map<number | null, { contactIds: number[]; restartable: number[]; ownChangeIds: number[] }>();
 	for (const r of rows.results) {
-		const list = groups.get(r.trigger_id) ?? [];
-		list.push(r.contact_id);
-		groups.set(r.trigger_id, list);
+		const g = groups.get(r.trigger_id) ?? { contactIds: [], restartable: [], ownChangeIds: [] };
+		g.contactIds.push(r.contact_id);
+		if (r.can_restart) g.restartable.push(r.contact_id); // #806
+		if (r.actor_automation_id === automationId) g.ownChangeIds.push(r.contact_id);
+		groups.set(r.trigger_id, g);
 	}
-	return [...groups].map(([triggerId, contactIds]) => ({ triggerId, contactIds }));
+	return [...groups].map(([triggerId, g]) => ({ triggerId, ...g }));
 }
 
 /** #805: drop the recorded rows of these contacts only (the groups a resume did enroll). */

@@ -62,14 +62,15 @@ export async function syncCompanyMembership(
 		.bind(contactId, company.id)
 		.run();
 
-	await db
+	const joined = await db
 		.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)')
 		.bind(company.id, contactId)
 		.run();
 
 	if (opts.enroll ?? true) {
 		try {
-			await autoEnroll(db, company.id, [contactId]);
+			// #806: `added` = a new membership row (already in this company = not a start for a restart).
+			await autoEnroll(db, company.id, [contactId], { added: (joined.meta?.changes ?? 0) > 0 ? [contactId] : [] });
 		} catch (e) {
 			console.error('auto-enroll (company) failed:', e);
 		}

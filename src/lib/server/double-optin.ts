@@ -18,7 +18,7 @@ import { sendCampaignEmail } from './send';
 import { getSettings } from './settings';
 import { publicBaseUrl } from './public-url';
 import { emailDocument } from './email';
-import { addToList, addTagAndEnroll, autoEnroll } from './contacts';
+import { addToListResult, addTagAndEnroll, autoEnroll } from './contacts';
 import { addTag } from './automations';
 import { applyContactMeta } from './contact-write';
 import { cleanRatingInputs, insertRatings, type RatingInput } from './contact-ratings';
@@ -179,23 +179,27 @@ function parseIntent(json: string | null): ConfirmIntent {
  * List and tag adds fire `list_added` automations only when `enroll` is set.
  */
 export async function applyIntent(db: D1Database, contactId: number, intent: ConfirmIntent): Promise<void> {
-	const enrollIn = async (listId: number | null) => {
+	// #806: `added` = the membership row is new (a contact already on the list is never restarted).
+	const enrollIn = async (listId: number | null, added: boolean) => {
 		if (!listId || !intent.enroll) return;
 		try {
-			await autoEnroll(db, listId, [contactId]);
+			await autoEnroll(db, listId, [contactId], { added: added ? [contactId] : [] });
 		} catch (e) {
 			console.error('double opt-in auto-enroll failed:', e);
 		}
 	};
-	for (const name of intent.lists ?? []) await enrollIn(await addToList(db, name, contactId));
+	for (const name of intent.lists ?? []) {
+		const r = await addToListResult(db, name, contactId);
+		await enrollIn(r?.id ?? null, !!r?.added);
+	}
 	for (const id of intent.list_ids ?? []) {
 		const ok = await db
 			.prepare(`SELECT id FROM lists WHERE id = ? AND (kind = 'list' OR (kind = 'segment' AND rules IS NULL))`)
 			.bind(id)
 			.first<{ id: number }>();
 		if (!ok) continue;
-		await db.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)').bind(id, contactId).run();
-		await enrollIn(id);
+		const res = await db.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)').bind(id, contactId).run();
+		await enrollIn(id, (res.meta?.changes ?? 0) > 0);
 	}
 	for (const t of intent.tags ?? []) {
 		if (intent.enroll) await addTagAndEnroll(db, t, contactId);
@@ -204,11 +208,11 @@ export async function applyIntent(db: D1Database, contactId: number, intent: Con
 	for (const id of intent.topics ?? []) {
 		const topic = await db.prepare(`SELECT id FROM lists WHERE id = ? AND kind = 'list' AND public_topic = 1`).bind(id).first<{ id: number }>();
 		if (!topic) continue;
-		await db.batch([
+		const [joined] = await db.batch([
 			db.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)').bind(id, contactId),
 			db.prepare('DELETE FROM topic_optouts WHERE contact_id = ? AND list_id = ?').bind(contactId, id)
 		]);
-		await enrollIn(id);
+		await enrollIn(id, (joined.meta?.changes ?? 0) > 0);
 	}
 	if (intent.fields) {
 		let fields = intent.fields;

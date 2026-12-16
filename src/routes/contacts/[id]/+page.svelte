@@ -499,6 +499,7 @@
 						<a class="auto-name" href="/automations/{e.automation_id}">{e.automation_name}</a>
 						{#if e.status === 'active'}<span class="badge sent">Active</span>
 						{:else if e.status === 'completed'}<span class="badge sent">Completed</span>
+						{:else if e.status === 'cancelled' && e.completed_reason === 'restarted'}<span class="badge draft">Restarted</span>
 						{:else if e.status === 'cancelled'}<span class="badge draft">Cancelled</span>
 						{:else}<span class="badge failed">Failed</span>{/if}
 					</div>

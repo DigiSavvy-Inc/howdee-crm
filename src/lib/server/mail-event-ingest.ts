@@ -8,7 +8,7 @@
 // UserAgent, Geo, …): every reader of `events.detail` (proxy-open rule, click links, client /
 // country) was built on those field names.
 
-import { addTag, autoEnroll } from './automations';
+import { addTag, autoEnroll, markOwnChange } from './automations';
 import { clickTypeFor, getEngagementConfig, markDirty, reclassifyScannerClicks } from './engagement';
 import { fireEngagementTriggers } from './engagement-trigger';
 import { compactEventDetail } from './event-detail';
@@ -150,22 +150,29 @@ export async function processEvent(
 		const stepTags = await db
 			.prepare(
 				`SELECT COALESCE(s.tag_on_open, c.tag_on_open) AS tag_on_open,
-				        COALESCE(s.tag_on_click, c.tag_on_click) AS tag_on_click
+				        COALESCE(s.tag_on_click, c.tag_on_click) AS tag_on_click, c.automation_id,
+				        (SELECT a.reentry FROM automations a WHERE a.id = c.automation_id) AS reentry
 				 FROM campaigns c
 				 LEFT JOIN automation_steps s ON s.id = c.automation_step_id
 				 WHERE c.id = ?`
 			)
 			.bind(recipient.campaign_id)
-			.first<{ tag_on_open: string | null; tag_on_click: string | null }>();
+			.first<{ tag_on_open: string | null; tag_on_click: string | null; automation_id: number | null; reentry: string | null }>();
 		const tagName = type === 'open' ? stepTags?.tag_on_open : stepTags?.tag_on_click;
 		if (tagName && tagName.trim()) {
-			await addTag(db, tagName.trim(), recipient.contact_id);
+			// #806: `added` = the contact did not have the tag yet (a repeat open re-adds nothing), and
+			// an automation's own email carries that automation: its own start is not fired by it
+			// (directly, or through a rule-based segment that reads the tag).
+			const added = await addTag(db, tagName.trim(), recipient.contact_id);
+			const actor = stepTags?.automation_id ?? null;
+			// The marker only matters to a restart automation (the others never skip own starts).
+			if (actor && added && stepTags?.reentry === 'restart') await markOwnChange(db, actor, recipient.contact_id);
 			try {
 				const tag = await db
 					.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'tag'")
 					.bind(tagName.trim())
 					.first<{ id: number }>();
-				if (tag) await autoEnroll(db, tag.id, [recipient.contact_id]);
+				if (tag) await autoEnroll(db, tag.id, [recipient.contact_id], { added: added ? [recipient.contact_id] : [], actorAutomationId: actor });
 			} catch (e) {
 				console.error('engagement auto-enroll failed:', e);
 			}

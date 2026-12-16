@@ -148,12 +148,14 @@ export const POST: RequestHandler = async (event) => {
 				.bind(listName)
 				.first<{ id: number }>())!;
 		}
-		await db
+		const joined = await db
 			.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)')
 			.bind(list.id, contact.id)
 			.run();
 
 		const appliedTags: string[] = [];
+		// #806: tags the contact did not have yet (a re-add never restarts anyone).
+		const newTags = new Set<string>();
 
 		// Status — reconcile to exactly one of the three (remove the stale two).
 		if (guest.status) {
@@ -166,14 +168,14 @@ export const POST: RequestHandler = async (event) => {
 				)
 				.bind(contact.id, drop[0], drop[1])
 				.run();
-			await addTag(db, keep, contact.id);
+			if (await addTag(db, keep, contact.id)) newTags.add(keep);
 			appliedTags.push(keep);
 		}
 
 		// Event tag (segment per event).
 		if (guest.eventName) {
 			const ev = `Luma: ${guest.eventName}`.slice(0, 60);
-			await addTag(db, ev, contact.id);
+			if (await addTag(db, ev, contact.id)) newTags.add(ev);
 			appliedTags.push(ev);
 		}
 
@@ -188,7 +190,7 @@ export const POST: RequestHandler = async (event) => {
 			}
 		}
 		for (const t of interestTags) {
-			await addTag(db, t, contact.id);
+			if (await addTag(db, t, contact.id)) newTags.add(t);
 			appliedTags.push(t);
 		}
 
@@ -218,13 +220,13 @@ export const POST: RequestHandler = async (event) => {
 
 		// Fire list_added automations for the list + every tag (idempotent, best-effort).
 		try {
-			await autoEnroll(db, list.id, [contact.id]);
+			await autoEnroll(db, list.id, [contact.id], { added: (joined.meta?.changes ?? 0) > 0 ? [contact.id] : [] });
 			for (const name of appliedTags) {
 				const tag = await db
 					.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'tag'")
 					.bind(name)
 					.first<{ id: number }>();
-				if (tag) await autoEnroll(db, tag.id, [contact.id]);
+				if (tag) await autoEnroll(db, tag.id, [contact.id], { added: newTags.has(name) ? [contact.id] : [] });
 			}
 		} catch (e) {
 			console.error('luma auto-enroll failed:', e);

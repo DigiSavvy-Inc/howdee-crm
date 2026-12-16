@@ -38,6 +38,7 @@ import { decodeVisited } from '$lib/site-trigger';
 import { contactMatchesVisited } from './site-activity';
 import { classifyProxyOpen } from './engagement';
 import { addScorePoints } from './scoring/contact';
+import { withActorScoreSources } from './scoring/engine';
 import { adjustedLabel, parseAdjustScore } from '$lib/score-trigger';
 import {
 	BRANCH_NOT_CONFIGURED,
@@ -67,6 +68,7 @@ import {
 	waitDateTarget,
 	fieldDateTarget,
 	waitEventHappened,
+	latestPassEmail,
 	windowNextOpen
 } from './automation-flow';
 import { FIELD_DATE_EXIT_REASON, FIELD_DATE_RECHECK_SECONDS, FREQUENCY_CAP_PREFIX, parseExitRules, parseWait, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, type FrequencyCap } from '$lib/automation-flow';
@@ -78,6 +80,17 @@ import { contactOptedOut } from './topics';
 import { SKIPPED_EMAIL_UNSUBSCRIBED, SUBSCRIPTION_KIND } from '$lib/subscription-trigger';
 import { startedByText, type StartSource } from '$lib/automation-trigger';
 import { liveTriggersOfType, startedByOf } from './automation-triggers';
+import {
+	RESEND_GUARD_DEFAULT,
+	RESTART_CAP,
+	RESTART_WINDOW_DEFAULT,
+	RESTART_WINDOW_MIN,
+	RESTARTED_REASON,
+	reentersAfterFinish,
+	resendSkippedText,
+	restartedByText,
+	type IgnoredReason
+} from '$lib/automation-reentry';
 
 // #345: the step-tree helpers live in automation-tree.ts (engine-free, so the builder's
 // write layer can use them without importing the engine); re-exported for existing callers.
@@ -172,6 +185,8 @@ type DueRow = {
 	wait_started_at?: string | null; // #397: when the pass started waiting at its current wait step
 	exit_rules?: string | null; // #397: the automation's exit goals (JSON)
 	trigger_type?: string | null; // #444: `subscription_changed` passes may run for unsubscribed contacts (#805: the pass's trigger)
+	reentry?: string | null; // #806: the automation's re-entry choice
+	resend_guard_days?: number | null; // #806: restart only, "Do not send the same email again within"
 };
 
 /** #397: per-tick state shared by every enrollment processed in one tick. */
@@ -182,7 +197,16 @@ type TickCtx = {
 	tz: string | null; // read on first use (date / window waits)
 	signature?: EmailSignature | null; // #594: read on first email send (undefined = not yet)
 	standInFrom?: string; // #731: Default From, else POSTMARK_FROM — read on first email step with no From
+	now: Date; // #806: the tick's clock: due selection and the claim lease only
+	/** #806: the clock a caller injected (tests), else null: each step then reads the real time
+	 *  when it runs, exactly as before (stepNow). */
+	fixedNow: Date | null;
 };
+
+/** #806: "now" for work inside a step: the injected clock, else the real time at this moment. */
+function stepNow(ctx: TickCtx): Date {
+	return ctx.fixedNow ?? new Date();
+}
 
 // Lifecycle transition for one enrollment this tick. `sent` (whether Postmark was
 // actually called) is tracked separately, so a final-step send counts as both a
@@ -253,8 +277,24 @@ export async function enroll(
 		// app passes one; neither = no recorded source (no "Started by" line).
 		trigger?: { id: number; type: string } | null;
 		source?: StartSource | null;
+		// #806, restart mode only (a start trigger): `restartable` = the contacts a list / tag add
+		// really added (undefined = every contact: an event, not a membership); a contact who was
+		// already a member is never restarted. `actorAutomationId` = the automation whose own step
+		// or email caused this start; `ownChangeIds` = contacts whose start it caused (the segment
+		// poller, the score queue). Its own changes never start or restart it (counted as ignored).
+		restartable?: number[];
+		actorAutomationId?: number | null;
+		ownChangeIds?: number[];
 	} = {}
-): Promise<{ enrolled: number; skipped: number; created: number[]; entryBlocked: number }> {
+): Promise<{
+	enrolled: number;
+	skipped: number;
+	created: number[];
+	entryBlocked: number;
+	restarted?: number;
+	restartsIgnored?: number;
+	ignored?: Record<IgnoredReason, number>;
+}> {
 	if (contactIds.length === 0) return { enrolled: 0, skipped: 0, created: [], entryBlocked: 0 };
 
 	// Resolve the first TRUNK step (lowest position) and seed the id pointer (#74).
@@ -268,10 +308,11 @@ export async function enroll(
 	if (!first) return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked: 0 };
 
 	const auto = await db
-		.prepare('SELECT reentry, entry_rules FROM automations WHERE id = ?')
+		.prepare('SELECT reentry, entry_rules, restart_window_seconds FROM automations WHERE id = ?')
 		.bind(automationId)
-		.first<{ reentry: string; entry_rules: string | null }>();
-	const multiple = opts.ignoreReentry === true || auto?.reentry === 'multiple';
+		.first<{ reentry: string; entry_rules: string | null; restart_window_seconds: number | null }>();
+	// #806: 'restart' lets a finished pass back in like 'multiple' (and restarts a running one below).
+	const multiple = opts.ignoreReentry === true || reentersAfterFinish(auto?.reentry);
 
 	// #412: entry conditions — every trigger path (and manual enrolls unless told to ignore
 	// them) only takes the contacts that match.
@@ -311,28 +352,38 @@ export async function enroll(
 	const once = multiple ? '' : 'AND NOT EXISTS (SELECT 1 FROM automation_enrollments p WHERE p.automation_id = ? AND p.contact_id = c.id)';
 	const subscribedSql = opts.allowUnsubscribed ? '' : 'AND c.subscribed = 1';
 	const source: StartSource | null = opts.trigger ? { kind: 'trigger', id: opts.trigger.id, type: opts.trigger.type } : (opts.source ?? null);
-	const triggerId = source?.kind === 'trigger' ? source.id : null;
-	const triggerType = source?.kind === 'trigger' ? source.type : null;
-	const stmts = chunkArr(ids, ENROLL_BATCH).map((part) =>
-		db
-			.prepare(
-				`INSERT OR IGNORE INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, start_source, trigger_id, trigger_type)
-				 SELECT ?, c.id, ?, ${dueExpr}, 'active', ?, ?, ?
-				 FROM contacts c
-				 WHERE c.id IN (${part.map(() => '?').join(', ')}) ${subscribedSql} AND c.archived_at IS NULL
-				   ${once}
-				 RETURNING id`
-			)
-			.bind(automationId, first.id, dueParam, source?.kind ?? null, triggerId, triggerType, ...part, ...(multiple ? [] : [automationId]))
-	);
 
-	let enrolled = 0;
-	const created: number[] = [];
-	for (const stmt of stmts) {
-		const res = await stmt.all<{ id: number }>();
-		created.push(...res.results.map((r) => r.id));
+	// #806: "Every time, and restart if they are already in it" and a START TRIGGER: its own path.
+	// Manual / bulk / API / job enrolls never restart (the contact page's Restart is restartEnrollment).
+	if (auto?.reentry === 'restart' && source?.kind === 'trigger') {
+		// #806: due on this call's clock (the weekday rule's own value when it moved it).
+		const now = opts.now ?? new Date();
+		return enrollRestartMode(db, automationId, contactIds.length, ids, entryBlocked, {
+			firstStepId: first.id,
+			dueExpr: '?',
+			dueParam: dueLiteral ?? sqliteUtc(new Date(now.getTime() + Math.max(0, first.delay_before_seconds) * 1000)),
+			now,
+			windowSeconds: auto.restart_window_seconds ?? RESTART_WINDOW_DEFAULT,
+			allowUnsubscribed: opts.allowUnsubscribed === true,
+			source,
+			formSubmissionId: opts.formSubmissionId ?? null,
+			restartable: opts.restartable,
+			own: opts.actorAutomationId === automationId ? ids : (opts.ownChangeIds ?? [])
+		});
 	}
-	enrolled = created.length;
+
+	const created = await insertFreshPasses(db, automationId, ids, {
+		firstStepId: first.id,
+		dueExpr,
+		dueParam,
+		subscribedSql,
+		once,
+		multiple,
+		source,
+		// #806: a caller's clock, when it gives one (the restart limit compares pass starts).
+		enrolledAt: opts.now ? sqliteUtc(opts.now) : null
+	});
+	const enrolled = created.length;
 	if (opts.formSubmissionId && created.length) {
 		await db
 			.prepare('UPDATE automation_enrollments SET form_submission_id = ? WHERE id IN (SELECT value FROM json_each(?))')
@@ -340,23 +391,390 @@ export async function enroll(
 			.run();
 	}
 	// #805: what started it, in plain words (best-effort: the pass already exists).
-	let startedBy: string | null = null;
-	if (source && created.length) {
-		try {
-			startedBy = await startedByOf(db, source);
-			if (startedBy) {
-				await db
-					.prepare('UPDATE automation_enrollments SET started_by = ? WHERE id IN (SELECT value FROM json_each(?))')
-					.bind(startedBy, JSON.stringify(created))
-					.run();
-			}
-		} catch (e) {
-			console.error('started-by text failed:', e);
-		}
-	}
+	const startedBy = created.length ? await stampStartedBy(db, source, created) : null;
 	// #397: each new pass starts its timeline at the entry step.
 	await logEnrolled(db, created, startedByText(startedBy));
 	return { enrolled, skipped: contactIds.length - enrolled, created, entryBlocked };
+}
+
+/** #395: the fresh INSERT OR IGNORE, one statement per ENROLL_BATCH ids. #806: a restart-mode
+ *  start stamps `enrolledAt` (its clock) so the restart limit compares like with like. */
+async function insertFreshPasses(
+	db: D1Database,
+	automationId: number,
+	ids: number[],
+	o: {
+		firstStepId: number;
+		dueExpr: string;
+		dueParam: string;
+		subscribedSql: string;
+		once: string;
+		multiple: boolean;
+		source: StartSource | null;
+		enrolledAt: string | null;
+	}
+): Promise<number[]> {
+	const triggerId = o.source?.kind === 'trigger' ? o.source.id : null;
+	const triggerType = o.source?.kind === 'trigger' ? o.source.type : null;
+	const atCol = o.enrolledAt ? ', enrolled_at' : '';
+	const atVal = o.enrolledAt ? ', ?' : '';
+	const created: number[] = [];
+	for (const part of chunkArr(ids, ENROLL_BATCH)) {
+		const res = await db
+			.prepare(
+				`INSERT OR IGNORE INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, start_source, trigger_id, trigger_type${atCol})
+				 SELECT ?, c.id, ?, ${o.dueExpr}, 'active', ?, ?, ?${atVal}
+				 FROM contacts c
+				 WHERE c.id IN (${part.map(() => '?').join(', ')}) ${o.subscribedSql} AND c.archived_at IS NULL
+				   ${o.once}
+				 RETURNING id`
+			)
+			.bind(
+				automationId,
+				o.firstStepId,
+				o.dueParam,
+				o.source?.kind ?? null,
+				triggerId,
+				triggerType,
+				...(o.enrolledAt ? [o.enrolledAt] : []),
+				...part,
+				...(o.multiple ? [] : [automationId])
+			)
+			.all<{ id: number }>();
+		created.push(...res.results.map((r) => r.id));
+	}
+	return created;
+}
+
+/** #805: store "what started it" on new passes. Best-effort; returns the words (or null). */
+async function stampStartedBy(db: D1Database, source: StartSource | null, ids: number[]): Promise<string | null> {
+	if (!source) return null;
+	try {
+		const startedBy = await startedByOf(db, source);
+		if (startedBy && ids.length) {
+			await db
+				.prepare('UPDATE automation_enrollments SET started_by = ? WHERE id IN (SELECT value FROM json_each(?))')
+				.bind(startedBy, JSON.stringify(ids))
+				.run();
+		}
+		return startedBy;
+	} catch (e) {
+		console.error('started-by text failed:', e);
+		return null;
+	}
+}
+
+/** #806: how long a pass restarted mid-send waits before its first step (see restartSweep). */
+export const SENDING_GRACE_SECONDS = 120;
+
+/** #806: contacts per restart `db.batch` (five statements each). */
+const RESTART_BATCH = 20;
+
+type RestartModeOpts = {
+	firstStepId: number;
+	dueExpr: string;
+	dueParam: string;
+	now: Date;
+	windowSeconds: number;
+	allowUnsubscribed: boolean;
+	source: StartSource;
+	formSubmissionId: number | null;
+	/** Contacts a list add really added; undefined = every contact (an event, not a membership). */
+	restartable?: number[];
+	/** Contacts whose start was caused by this automation's own change. */
+	own: number[];
+};
+
+/**
+ * #806: a start trigger for a restart-mode automation. Per contact, in this order:
+ *   1. its own change (a step of this automation, or tag-on-open / tag-on-click of its own email)
+ *      → ignored, reason 'own_change';
+ *   2. a running pass and the contact was already a member of the list / tag (`restartable`)
+ *      → nothing (a re-add is not a start);
+ *   3. their most recent pass here, running or ended, began less than the restart limit ago
+ *      → ignored, 'window';
+ *   4. a running pass → restarted (at most RESTART_CAP per call, the rest 'too_many');
+ *   5. no running pass → a fresh pass, like 'multiple'.
+ * The fresh insert and the restart sweep each run whatever happens to the other. Each restart is
+ * one conditional write in a `db.batch` with its timeline lines and counters (see restartSweep).
+ * Every time comparison uses `now`.
+ */
+async function enrollRestartMode(
+	db: D1Database,
+	automationId: number,
+	requested: number,
+	ids: number[],
+	entryBlocked: number,
+	o: RestartModeOpts
+): Promise<{
+	enrolled: number;
+	skipped: number;
+	created: number[];
+	entryBlocked: number;
+	restarted: number;
+	restartsIgnored: number;
+	ignored: Record<IgnoredReason, number>;
+}> {
+	const ignored: Record<IgnoredReason, number> = { window: 0, own_change: 0, too_many: 0, lost: 0 };
+	const nowSql = sqliteUtc(o.now);
+	const cutoff = sqliteUtc(new Date(o.now.getTime() - Math.max(RESTART_WINDOW_MIN, o.windowSeconds) * 1000));
+	const own = new Set(o.own);
+	const restartable = o.restartable ? new Set(o.restartable) : null;
+	const candidates = ids.filter((id) => !own.has(id));
+	ignored.own_change = ids.length - candidates.length;
+
+	// Their latest pass start and running pass, 500 contacts per read.
+	const latest = new Map<number, { last_at: string; active_id: number | null }>();
+	for (const part of chunkArr(candidates, 500)) {
+		const rows = await db
+			.prepare(
+				`SELECT contact_id, MAX(enrolled_at) AS last_at, MAX(CASE WHEN status = 'active' THEN id END) AS active_id
+				 FROM automation_enrollments WHERE automation_id = ? AND contact_id IN (SELECT value FROM json_each(?))
+				 GROUP BY contact_id`
+			)
+			.bind(automationId, JSON.stringify(part))
+			.all<{ contact_id: number; last_at: string; active_id: number | null }>();
+		for (const r of rows.results) latest.set(r.contact_id, { last_at: r.last_at, active_id: r.active_id });
+	}
+	const fresh: number[] = [];
+	const toRestart: { oldId: number; contactId: number }[] = [];
+	for (const id of candidates) {
+		const l = latest.get(id);
+		if (l?.active_id && restartable && !restartable.has(id)) continue;
+		if (l && l.last_at > cutoff) {
+			ignored.window++;
+			continue;
+		}
+		if (l?.active_id) toRestart.push({ oldId: l.active_id, contactId: id });
+		else fresh.push(id);
+	}
+	const batch = toRestart.slice(0, RESTART_CAP);
+	ignored.too_many = toRestart.length - batch.length;
+
+	let startedBy: string | null = null;
+	try {
+		startedBy = await startedByOf(db, o.source);
+	} catch (e) {
+		console.error('started-by text failed:', e);
+	}
+	const subscribedSql = o.allowUnsubscribed ? '' : 'AND c.subscribed = 1';
+	const insertOpts = {
+		firstStepId: o.firstStepId,
+		dueExpr: o.dueExpr,
+		dueParam: o.dueParam,
+		subscribedSql,
+		once: '',
+		multiple: true,
+		source: o.source,
+		enrolledAt: nowSql
+	};
+	const afterInsert = async (created: number[], text: string | null) => {
+		if (!created.length) return;
+		if (o.formSubmissionId) {
+			await db
+				.prepare('UPDATE automation_enrollments SET form_submission_id = ? WHERE id IN (SELECT value FROM json_each(?))')
+				.bind(o.formSubmissionId, JSON.stringify(created))
+				.run();
+		}
+		if (startedBy) {
+			await db
+				.prepare('UPDATE automation_enrollments SET started_by = ? WHERE id IN (SELECT value FROM json_each(?))')
+				.bind(startedBy, JSON.stringify(created))
+				.run();
+		}
+		await logEnrolled(db, created, text);
+	};
+
+	// 1. Fresh passes. A failure here never stops the restarts below (reported after them).
+	const created: number[] = [];
+	let freshError: unknown = null;
+	try {
+		created.push(...(await insertFreshPasses(db, automationId, fresh, insertOpts)));
+		await afterInsert(created, startedByText(startedBy));
+	} catch (e) {
+		freshError = e;
+	}
+
+	// 2. Restarts, in batches. A failure stops the rest of the sweep but never the fresh passes.
+	let restarted: number[] = [];
+	try {
+		const r = await restartSweep(db, automationId, batch, { ...o, nowSql, cutoff, startedBy });
+		restarted = r.created;
+		ignored.lost += r.lost;
+		// A pass that ended on its own between the read and the write: enroll them afresh.
+		if (r.untouched.length) {
+			const again = await insertFreshPasses(db, automationId, r.untouched, insertOpts);
+			await afterInsert(again, startedByText(startedBy));
+			created.push(...again);
+		}
+	} catch (e) {
+		console.error('restart sweep failed:', e);
+	}
+
+	// 'lost' rows were written by the restart batch itself.
+	await countIgnoredStarts(db, automationId, { ...ignored, lost: 0 }, o.now);
+	if (freshError) throw freshError;
+	const all = [...created, ...restarted];
+	const restartsIgnored = ignored.window + ignored.own_change + ignored.too_many + ignored.lost;
+	return {
+		enrolled: all.length,
+		skipped: requested - all.length,
+		created: all,
+		entryBlocked,
+		restarted: restarted.length,
+		restartsIgnored,
+		ignored
+	};
+}
+
+/** #806: add ignored starts to the per-day counters (best-effort). */
+export async function countIgnoredStarts(
+	db: D1Database,
+	automationId: number,
+	counts: Partial<Record<IgnoredReason, number>>,
+	now: Date
+): Promise<void> {
+	const day = sqliteUtc(now).slice(0, 10);
+	const stmts = (Object.entries(counts) as [IgnoredReason, number][])
+		.filter(([, n]) => n > 0)
+		.map(([reason, n]) => ignoredStartStmt(db, automationId, day, reason, n));
+	if (!stmts.length) return;
+	try {
+		await db.batch(stmts);
+	} catch (e) {
+		console.error('ignored start count failed:', e);
+	}
+}
+
+function ignoredStartStmt(db: D1Database, automationId: number, day: string, reason: IgnoredReason, n: number): D1PreparedStatement {
+	return db
+		.prepare(
+			`INSERT INTO automation_ignored_starts (automation_id, day, reason, n) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(automation_id, day, reason) DO UPDATE SET n = n + excluded.n`
+		)
+		.bind(automationId, day, reason, n);
+}
+
+/**
+ * #806: the restart write. For each running pass, five statements in one `db.batch` (a
+ * transaction), each running only when the one before changed a row (`changes()`):
+ *   1. end the running pass: `status = 'active'`, begun at or before the restart limit's cutoff,
+ *      contact still eligible → 'cancelled', completed_reason 'restarted';
+ *   2. insert the new pass at the first step (enrolled_at = now);
+ *   3. the old pass's closing timeline line; 4. the new pass's "Restarted by: …" line;
+ *   5. when nothing happened and another running pass now exists, another restart got there first:
+ *      counted as ignored ('lost').
+ * Never two active passes, never none, and the timeline / counter rows cannot be lost. The
+ * engine's own writes are all `AND status = 'active'`, so a pass it had claimed stops at its next
+ * write ('lost'); an email already handed to the provider may still go out once, and the resend
+ * limit stops the new pass sending it again.
+ */
+async function restartSweep(
+	db: D1Database,
+	automationId: number,
+	passes: { oldId: number; contactId: number }[],
+	o: RestartModeOpts & { nowSql: string; cutoff: string; startedBy: string | null }
+): Promise<{ created: number[]; lost: number; untouched: number[] }> {
+	const out = { created: [] as number[], lost: 0, untouched: [] as number[] };
+	const eligible = `${o.allowUnsubscribed ? '' : 'AND c.subscribed = 1'} AND c.archived_at IS NULL`;
+	const triggerId = o.source.kind === 'trigger' ? o.source.id : null;
+	const triggerType = o.source.kind === 'trigger' ? o.source.type : null;
+	const day = o.nowSql.slice(0, 10);
+	const restartedBy = restartedByText(o.startedBy);
+	// #806: a pass the engine is working on right now (its `claimed_until` lease, set by the claim
+	// and cleared by every engine write that releases the pass) may be inside a send whose
+	// recipient row is written only when the provider answers. Its new pass is due no sooner than
+	// SENDING_GRACE_SECONDS later, so an overlapping tick cannot send that first email again before
+	// the row exists (the resend limit then sees it). Decided in the restart batch itself, from the
+	// old row (the cancel below leaves claimed_until alone), so a claim can't slip in between. A pass
+	// claimed by a Worker from before this column (NULL) gets no grace: accepted for the deploy minute.
+	const graceDue = sqliteUtc(new Date(o.now.getTime() + SENDING_GRACE_SECONDS * 1000));
+	for (const part of chunkArr(passes, RESTART_BATCH)) {
+		const stmts: D1PreparedStatement[] = [];
+		for (const p of part) {
+			stmts.push(
+				db
+					.prepare(
+						`UPDATE automation_enrollments
+						 SET status = 'cancelled', completed_reason = ?, next_run_at = NULL, ended_at = ?, wait_started_at = NULL
+						 WHERE id = ? AND status = 'active' AND enrolled_at <= ?
+						   AND EXISTS (SELECT 1 FROM contacts c WHERE c.id = automation_enrollments.contact_id ${eligible})`
+					)
+					.bind(RESTARTED_REASON, o.nowSql, p.oldId, o.cutoff),
+				db
+					.prepare(
+						`INSERT INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, enrolled_at, start_source, trigger_id, trigger_type, started_by, form_submission_id)
+						 SELECT ?, ?, ?,
+						        CASE WHEN (SELECT o.claimed_until FROM automation_enrollments o WHERE o.id = ?) > ? THEN MAX(?, ?) ELSE ? END,
+						        'active', ?, 'trigger', ?, ?, ?, ? WHERE changes() > 0
+						 RETURNING id`
+					)
+					.bind(
+						automationId,
+						p.contactId,
+						o.firstStepId,
+						p.oldId,
+						o.nowSql,
+						graceDue,
+						o.dueParam,
+						o.dueParam,
+						o.nowSql,
+						triggerId,
+						triggerType,
+						o.startedBy,
+						o.formSubmissionId
+					),
+				db
+					.prepare(
+						`INSERT INTO automation_enrollment_events (enrollment_id, automation_id, contact_id, step_id, kind, detail, at)
+						 SELECT ?, ?, ?, NULL, 'cancelled', ?, ? WHERE changes() > 0`
+					)
+					.bind(p.oldId, automationId, p.contactId, RESTARTED_REASON, o.nowSql),
+				db
+					.prepare(
+						`INSERT INTO automation_enrollment_events (enrollment_id, automation_id, contact_id, step_id, kind, detail, at)
+						 SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, 'enrolled', ?, ?
+						 FROM automation_enrollments e
+						 WHERE e.automation_id = ? AND e.contact_id = ? AND e.status = 'active' AND changes() > 0`
+					)
+					.bind(restartedBy, o.nowSql, automationId, p.contactId),
+				db
+					.prepare(
+						`INSERT INTO automation_ignored_starts (automation_id, day, reason, n)
+						 SELECT ?, ?, 'lost', 1
+						 WHERE changes() = 0
+						   AND EXISTS (SELECT 1 FROM automation_enrollments e WHERE e.automation_id = ? AND e.contact_id = ? AND e.status = 'active' AND e.id != ?)
+						 ON CONFLICT(automation_id, day, reason) DO UPDATE SET n = n + 1`
+					)
+					.bind(automationId, day, automationId, p.contactId, p.oldId)
+			);
+		}
+		const res = await db.batch(stmts);
+		part.forEach((p, i) => {
+			const newId = (res[i * 5 + 1].results as { id: number }[] | undefined)?.[0]?.id;
+			if (newId) out.created.push(newId);
+			else if (res[i * 5 + 4].meta?.changes) out.lost++;
+			else out.untouched.push(p.contactId);
+		});
+	}
+	return out;
+}
+
+/** #806: a change an automation step made to a contact (or a tag-on-open / tag-on-click of its
+ *  own email). The rule-based segment poller reads it: a segment start of that same automation
+ *  is not fired by it. Best-effort. */
+export async function markOwnChange(db: D1Database, automationId: number, contactId: number, now: Date = new Date()): Promise<void> {
+	try {
+		await db
+			.prepare(
+				`INSERT INTO automation_own_changes (automation_id, contact_id, at) VALUES (?, ?, ?)
+				 ON CONFLICT(automation_id, contact_id) DO UPDATE SET at = excluded.at`
+			)
+			.bind(automationId, contactId, sqliteUtc(now))
+			.run();
+	} catch (e) {
+		console.error('own change marker failed:', e);
+	}
 }
 
 /** #395: contact ids per enroll() INSERT. */
@@ -384,6 +802,9 @@ export async function enrollContactsInAutomation(
 		allowUnsubscribed?: boolean;
 		trigger?: { id: number; type: string } | null;
 		source?: StartSource;
+		// #806: the restart rules of starts recorded while paused (see enroll()).
+		restartable?: number[];
+		ownChangeIds?: number[];
 	} = {}
 ): Promise<EnrollResult> {
 	const ids = [...new Set(contactIds.filter((n) => Number.isInteger(n) && n > 0))];
@@ -416,7 +837,9 @@ export async function enrollContactsInAutomation(
 		ignoreReentry: opts.ignoreReentry,
 		allowUnsubscribed: opts.allowUnsubscribed,
 		trigger: opts.trigger,
-		source: opts.source
+		source: opts.source,
+		restartable: opts.restartable,
+		ownChangeIds: opts.ownChangeIds
 	});
 	// Whatever enroll() skipped beyond those reasons is the contact conditions (entry rules).
 	const entryOnly = Math.max(0, skipped - skips.unsubscribed - skips.pending - skips.archived - skips.already);
@@ -445,7 +868,7 @@ async function enrollSkipBreakdown(
 	opts: { ignoreReentry?: boolean; allowUnsubscribed?: boolean }
 ): Promise<Omit<EnrollSkips, 'entry'>> {
 	const auto = await db.prepare('SELECT reentry FROM automations WHERE id = ?').bind(automationId).first<{ reentry: string }>();
-	const once = opts.ignoreReentry !== true && auto?.reentry !== 'multiple';
+	const once = opts.ignoreReentry !== true && !reentersAfterFinish(auto?.reentry);
 	const eligible = opts.allowUnsubscribed ? '1' : 'c.subscribed = 1';
 	const out = { unsubscribed: 0, pending: 0, archived: 0, already: 0 };
 	for (let i = 0; i < ids.length; i += 500) {
@@ -474,14 +897,20 @@ async function enrollSkipBreakdown(
  * first step"), the same write as the inspector's Cancel. Returns how many passes it ended.
  */
 export async function restartEnrollment(db: D1Database, automationId: number, contactId: number): Promise<number> {
+	// #806: ended with the reason 'restarted' and its closing timeline line, like a trigger restart
+	// (Performance counts both). No time limit here.
 	const res = await db
 		.prepare(
-			`UPDATE automation_enrollments SET status = 'cancelled', next_run_at = NULL, ended_at = datetime('now')
-			 WHERE automation_id = ? AND contact_id = ? AND status = 'active'`
+			`UPDATE automation_enrollments SET status = 'cancelled', completed_reason = ?, next_run_at = NULL, ended_at = datetime('now')
+			 WHERE automation_id = ? AND contact_id = ? AND status = 'active'
+			 RETURNING id`
 		)
-		.bind(automationId, contactId)
-		.run();
-	return res.meta.changes ?? 0;
+		.bind(RESTARTED_REASON, automationId, contactId)
+		.all<{ id: number }>();
+	for (const r of res.results) {
+		await logEvent(db, { id: r.id, automation_id: automationId, contact_id: contactId }, null, 'cancelled', RESTARTED_REASON);
+	}
+	return res.results.length;
 }
 
 /** Active automations, for the enroll-from-bulk-bar pickers (/contacts, /lists/[id]). */
@@ -500,7 +929,7 @@ export async function listActiveAutomations(db: D1Database): Promise<{ id: numbe
 export async function tick(
 	db: D1Database,
 	cfg: EngineConfig,
-	opts: { batchSize?: number; actionEnrollGuard?: Map<number, number>; jumpGuard?: Map<number, number> } = {}
+	opts: { batchSize?: number; actionEnrollGuard?: Map<number, number>; jumpGuard?: Map<number, number>; now?: Date } = {}
 ): Promise<TickSummary> {
 	const batchSize = Math.min(Math.max(1, opts.batchSize ?? DEFAULT_BATCH), MAX_BATCH);
 	const summary: TickSummary = {
@@ -534,10 +963,12 @@ export async function tick(
 
 	// #805: `trigger_type` is the pass's own trigger. A pass with none (added by hand, or from
 	// before #805) counts as a "Subscription changes" pass when the automation has that trigger.
+	// #806: the tick's clock (default: the real one). A pass is due by it or by the real clock.
+	const tickNow = opts.now ?? new Date();
 	const due = await db
 		.prepare(
 			`SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count,
-			        e.enrolled_at, e.last_error, e.wait_started_at, a.exit_rules,
+			        e.enrolled_at, e.last_error, e.wait_started_at, a.exit_rules, a.reentry, a.resend_guard_days,
 			        COALESCE(e.trigger_type, CASE WHEN e.trigger_id IS NULL AND EXISTS (
 			          SELECT 1 FROM automation_triggers t WHERE t.automation_id = a.id AND t.trigger_type = 'subscription_changed')
 			          THEN 'subscription_changed' END) AS trigger_type
@@ -545,12 +976,12 @@ export async function tick(
 			 JOIN automations a ON a.id = e.automation_id
 			 WHERE e.status = 'active'
 			   AND e.next_run_at IS NOT NULL
-			   AND e.next_run_at <= datetime('now')
+			   AND e.next_run_at <= MAX(datetime('now'), ?)
 			   AND a.status = 'active'
 			 ORDER BY e.next_run_at
 			 LIMIT ?`
 		)
-		.bind(batchSize)
+		.bind(sqliteUtc(tickNow), batchSize)
 		.all<DueRow>();
 
 	// #397: the frequency cap is read once per tick (only when something is due).
@@ -558,7 +989,9 @@ export async function tick(
 		actionEnrollGuard,
 		jumpGuard,
 		cap: due.results.length ? await getFrequencyCap(db) : { per_day: null, per_week: null },
-		tz: null
+		tz: null,
+		now: tickNow,
+		fixedNow: opts.now ?? null
 	};
 
 	for (const e of due.results) {
@@ -632,7 +1065,7 @@ async function processEnrollment(
 	//    enrollments, but a pre-#74 backfill miss or direct DB edit could produce one.
 	if (e.current_step_id === null) {
 		const closed = await changedRow(
-			db.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`).bind(e.id)
+			db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`).bind(e.id)
 		);
 		if (!closed) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, null, 'completed');
@@ -644,10 +1077,12 @@ async function processEnrollment(
 	const claim = await db
 		.prepare(
 			`UPDATE automation_enrollments
-			 SET next_run_at = datetime('now', ?)
-			 WHERE id = ? AND current_step_id = ? AND status = 'active' AND next_run_at <= datetime('now')`
+			 SET next_run_at = datetime(MAX(datetime('now'), ?), ?), claimed_until = datetime(MAX(datetime('now'), ?), ?)
+			 WHERE id = ? AND current_step_id = ? AND status = 'active' AND next_run_at <= MAX(datetime('now'), ?)`
 		)
-		.bind(`+${LEASE_SECONDS} seconds`, e.id, e.current_step_id)
+		// #806: claimed_until = the lease (equal to next_run_at while this step runs), so a restart
+		// can tell a pass the engine is working on right now. The tick's clock when it is later.
+		.bind(sqliteUtc(ctx.now), `+${LEASE_SECONDS} seconds`, sqliteUtc(ctx.now), `+${LEASE_SECONDS} seconds`, e.id, e.current_step_id, sqliteUtc(ctx.now))
 		.run();
 	if (claim.meta.changes === 0) return { outcome: 'lost', sent: false };
 
@@ -660,7 +1095,7 @@ async function processEnrollment(
 		// The step was deleted out from under the pointer (builder re-points on delete,
 		// but defend anyway) → nothing left to do here.
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 			.bind(e.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, null, 'completed');
@@ -677,7 +1112,7 @@ async function processEnrollment(
 	const unsubscribedRun = !!contact && contact.subscribed !== 1 && e.trigger_type === SUBSCRIPTION_KIND;
 	if (!contact || (contact.subscribed !== 1 && !unsubscribedRun)) {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET status='cancelled', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='cancelled', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 			.bind(e.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'cancelled', contact ? 'unsubscribed' : 'contact deleted');
@@ -685,7 +1120,7 @@ async function processEnrollment(
 	}
 	if (contact.archived_at) {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET status='cancelled', next_run_at=NULL, ended_at=datetime('now'), last_error='archived' WHERE id=? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='cancelled', next_run_at=NULL, ended_at=datetime('now'), last_error='archived' WHERE id=? AND status = 'active'`)
 			.bind(e.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'cancelled', 'archived');
@@ -699,7 +1134,7 @@ async function processEnrollment(
 		const kind = await goalHit(db, rules, { contact_id: contact.id, enrolled_at: e.enrolled_at });
 		if (kind) {
 			const write = db
-				.prepare(`UPDATE automation_enrollments SET status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 				.bind(`goal:${kind}`, e.id);
 			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 			await logEvent(db, e, step.id, 'exit', `goal:${kind}`);
@@ -712,7 +1147,7 @@ async function processEnrollment(
 	//     once (automation-write.ts); this re-check is only the backstop.
 	if (step.ready === 0) {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET next_run_at = datetime('now', ?), last_error = ? WHERE id = ? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = datetime('now', ?), last_error = ? WHERE id = ? AND status = 'active'`)
 			.bind(`+${HOLD_RECHECK_SECONDS} seconds`, STEP_NOT_FINISHED, e.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		return { outcome: 'held', sent: false };
@@ -721,7 +1156,7 @@ async function processEnrollment(
 	// 3a'. End step: the flow terminates here by design — complete the enrollment.
 	if (step.type === 'end') {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, last_step_at=datetime('now'), ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', next_run_at=NULL, last_step_at=datetime('now'), ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 			.bind(e.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'completed');
@@ -730,7 +1165,13 @@ async function processEnrollment(
 
 	// 3b. Tag-action step: add/remove a tag, then advance. No campaign/send. Idempotent.
 	if (step.type === 'tag') {
-		await applyTagAction(db, step, contact.id);
+		// #806: the tag rows it writes carry this automation to the score queue, and the segment
+		// poller is told this automation changed the contact (its own segment start ignores it).
+		// Only a restart automation needs it (the others never skip their own starts).
+		if (e.reentry === 'restart') {
+			await withActorScoreSources(db, e.automation_id, () => applyTagAction(db, step, contact.id), stepNow(ctx));
+			await markOwnChange(db, e.automation_id, contact.id, stepNow(ctx));
+		} else await applyTagAction(db, step, contact.id);
 		await logEvent(db, e, step.id, 'tag', `${step.tag_action === 'remove' ? 'Removed tag' : 'Added tag'} “${step.tag_name ?? ''}”`);
 		return { outcome: await advance(db, e, step), sent: false, tagged: true };
 	}
@@ -777,7 +1218,10 @@ async function processEnrollment(
 		}
 		// #207: add/move/remove the contact's pipeline card, then continue like any action.
 		if (step.action_kind === 'pipeline_move' || step.action_kind === 'pipeline_remove') {
-			const pl = await runPipelineStep(db, step, e);
+			// #806: own change, like a tag step (the stage trigger itself skips its own moves).
+			const restartMode = e.reentry === 'restart';
+			const pl = restartMode ? await withActorScoreSources(db, e.automation_id, () => runPipelineStep(db, step, e), stepNow(ctx)) : await runPipelineStep(db, step, e);
+			if (restartMode && !pl.startsWith('skipped')) await markOwnChange(db, e.automation_id, contact.id, stepNow(ctx));
 			await recordDecision(db, step.id, e, pl);
 			return { outcome: await advance(db, e, step), sent: false, action: pl.startsWith('skipped') ? 'skipped' : 'pipeline' };
 		}
@@ -786,12 +1230,14 @@ async function processEnrollment(
 		// unsubscribed-cold).
 		if (step.action_kind === 'set_tier') {
 			const t = await runSetTierStep(db, step, e);
+			if (e.reentry === 'restart' && !t.startsWith('skipped')) await markOwnChange(db, e.automation_id, contact.id, stepNow(ctx)); // #806
 			await recordDecision(db, step.id, e, t);
 			return { outcome: await advance(db, e, step), sent: false, action: t.startsWith('skipped') ? 'skipped' : 'tier' };
 		}
 		// #467: add / take away points on one of the contact's scores (an `automation` ledger row).
 		if (step.action_kind === 'adjust_score') {
 			const t = await runAdjustScoreStep(db, step, e);
+			if (e.reentry === 'restart' && !t.startsWith('skipped')) await markOwnChange(db, e.automation_id, contact.id, stepNow(ctx)); // #806
 			await recordDecision(db, step.id, e, t);
 			return { outcome: await advance(db, e, step), sent: false, action: t.startsWith('skipped') ? 'skipped' : 'score' };
 		}
@@ -806,7 +1252,7 @@ async function processEnrollment(
 	// 4'. #444: never email an unsubscribed contact — the pass ends here instead.
 	if (unsubscribedRun) {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET status='completed', next_run_at=NULL, last_step_at=datetime('now'), ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', next_run_at=NULL, last_step_at=datetime('now'), ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 			.bind(e.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'completed', SKIPPED_EMAIL_UNSUBSCRIBED);
@@ -840,6 +1286,34 @@ async function processEnrollment(
 			.bind(existingCampaign.id, contact.id, e.id, visit, e.id, e.automation_id, contact.id)
 			.first<{ id: number }>();
 		if (alreadySent) return { outcome: await advance(db, e, step), sent: false };
+
+		// 5'''. #806: the resend limit (restart only). This automation already sent the contact this
+		//       step (either A/B variant, any earlier pass) within `resend_guard_days` → skip it and
+		//       continue. The firm stop for a flow that feeds itself (an open restarts it, the first
+		//       email goes out again) and for a restart landing while the old pass was sending.
+		const guardDays = e.reentry === 'restart' ? (e.resend_guard_days ?? RESEND_GUARD_DEFAULT) : 0;
+		if (guardDays > 0) {
+			const since = sqliteUtc(new Date(stepNow(ctx).getTime() - guardDays * 86_400_000));
+			const prior = await db
+				.prepare(
+					`SELECT id, t AS at FROM (
+					   SELECT r.id, COALESCE(r.sent_at, (SELECT MAX(v.at) FROM automation_enrollment_events v
+					                                     WHERE v.enrollment_id = r.enrollment_id AND v.step_id = ? AND v.kind = 'sent')) AS t
+					   FROM recipients r
+					   WHERE r.campaign_id = ? AND r.contact_id = ? AND r.status = 'accepted'
+					     AND r.enrollment_id IS NOT NULL AND r.enrollment_id != ?)
+					 WHERE t >= ? ORDER BY t DESC, id DESC LIMIT 1`
+				)
+				.bind(step.id, existingCampaign.id, contact.id, e.id, since)
+				.first<{ id: number; at: string }>();
+			if (prior?.at) {
+				const days = Math.max(0, Math.floor((stepNow(ctx).getTime() - Date.parse(`${prior.at.replace(' ', 'T')}Z`)) / 86_400_000));
+				// The skip line names the send it stands in for: a following "opens / clicks the
+				// previous email" wait reads that email (latestPassEmail in automation-flow.ts).
+				await logEvent(db, e, step.id, 'skipped', resendSkippedText(days), { recipientId: prior.id, at: sqliteUtc(stepNow(ctx)) });
+				return { outcome: await advance(db, e, step), sent: false };
+			}
+		}
 	}
 
 	// 5''. #731: "Finish setup" holds. No sending provider configured yet, or no From for this
@@ -862,14 +1336,14 @@ async function processEnrollment(
 		if (since !== null && since.hours >= SETUP_HOLD_MAX_HOURS) {
 			const errMsg = setupHold === FINISH_SETUP_SENDING ? SETUP_HOLD_FAILED_SENDING : SETUP_HOLD_FAILED_FROM;
 			const write = db
-				.prepare(`UPDATE automation_enrollments SET status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 				.bind(errMsg, e.id);
 			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 			await logEvent(db, e, step.id, 'failed', errMsg);
 			return { outcome: 'failed', sent: false };
 		}
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET next_run_at = datetime('now', ?), last_error = ? WHERE id = ? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = datetime('now', ?), last_error = ? WHERE id = ? AND status = 'active'`)
 			.bind(`+${HOLD_RECHECK_SECONDS} seconds`, setupHold, e.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		return { outcome: 'held', sent: false };
@@ -893,7 +1367,7 @@ async function processEnrollment(
 		const hold = await frequencyHold(db, contact.id, ctx.cap);
 		if (hold) {
 			if (!(e.last_error ?? '').startsWith(FREQUENCY_CAP_PREFIX)) await logEvent(db, e, step.id, 'held', hold.reason);
-			const write = db.prepare(`UPDATE automation_enrollments SET next_run_at = ?, last_error = ? WHERE id = ? AND status = 'active'`).bind(hold.until, hold.reason, e.id);
+			const write = db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ?, last_error = ? WHERE id = ? AND status = 'active'`).bind(hold.until, hold.reason, e.id);
 			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 			return { outcome: 'held', sent: false };
 		}
@@ -932,7 +1406,8 @@ async function processEnrollment(
 		unsubscribe: true,
 		replyToInbound: cfg.inboundAddress,
 		enrollment: { id: e.id, visit },
-		abVariant: variant ?? undefined
+		abVariant: variant ?? undefined,
+		...(ctx.fixedNow ? { sentAt: sqliteUtc(ctx.fixedNow) } : {}) // #806: else send.ts stamps the real time
 	});
 
 	if (res.accepted === 1) {
@@ -955,7 +1430,7 @@ async function processEnrollment(
 	if (HARD_ERROR_CODES.has(code) || res.results[0]?.Permanent === true) {
 		const errMsg = (res.results[0]?.Message ?? `Postmark error ${code}`).slice(0, 300);
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 			.bind(errMsg, e.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'failed', errMsg);
@@ -978,12 +1453,12 @@ async function failTransient(db: D1Database, e: DueRow, errMsg?: string): Promis
 	if (attempts >= MAX_ATTEMPTS) {
 		if (truncMsg !== undefined) {
 			const write = db
-				.prepare(`UPDATE automation_enrollments SET status='failed', attempts=?, next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', attempts=?, next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 				.bind(attempts, truncMsg, e.id);
 			if (!(await changedRow(write))) return 'lost';
 		} else {
 			const write = db
-				.prepare(`UPDATE automation_enrollments SET status='failed', attempts=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', attempts=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 				.bind(attempts, e.id);
 			if (!(await changedRow(write))) return 'lost';
 		}
@@ -992,12 +1467,12 @@ async function failTransient(db: D1Database, e: DueRow, errMsg?: string): Promis
 	}
 	if (truncMsg !== undefined) {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET attempts=?, next_run_at=datetime('now', ?), last_error=? WHERE id=? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, attempts=?, next_run_at=datetime('now', ?), last_error=? WHERE id=? AND status = 'active'`)
 			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, truncMsg, e.id);
 		if (!(await changedRow(write))) return 'lost';
 	} else {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET attempts=?, next_run_at=datetime('now', ?) WHERE id=? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, attempts=?, next_run_at=datetime('now', ?) WHERE id=? AND status = 'active'`)
 			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, e.id);
 		if (!(await changedRow(write))) return 'lost';
 	}
@@ -1017,7 +1492,7 @@ async function goToStep(db: D1Database, e: DueRow, step: StepRow): Promise<boole
 		res = await db
 			.prepare(
 				`UPDATE automation_enrollments
-				 SET current_step_id=?, next_run_at=?,
+				 SET claimed_until = NULL, current_step_id=?, next_run_at=?,
 				     last_step_at=datetime('now'), attempts=0, wait_started_at=NULL
 				 WHERE id=? AND status = 'active'`
 			)
@@ -1027,7 +1502,7 @@ async function goToStep(db: D1Database, e: DueRow, step: StepRow): Promise<boole
 		res = await db
 			.prepare(
 				`UPDATE automation_enrollments
-				 SET current_step_id=?, next_run_at=datetime('now', ?),
+				 SET claimed_until = NULL, current_step_id=?, next_run_at=datetime('now', ?),
 				     last_step_at=datetime('now'), attempts=0, wait_started_at=NULL
 				 WHERE id=? AND status = 'active'`
 			)
@@ -1079,14 +1554,14 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		await logEvent(db, e, step.id, 'wait', 'not configured — continued');
 		return { outcome: await advance(db, e, step), sent: false };
 	}
-	const now = new Date();
+	const now = stepNow(ctx); // #806: the real time at this step, unless a caller injected a clock
 	let started = e.wait_started_at ?? null;
 	if (!started) {
 		started = sqliteUtc(now);
 		await db.prepare('UPDATE automation_enrollments SET wait_started_at = ? WHERE id = ?').bind(started, e.id).run();
 	}
 	const park = async (until: Date) => {
-		const write = db.prepare(`UPDATE automation_enrollments SET next_run_at = ? WHERE id = ? AND status = 'active'`).bind(sqliteUtc(until), e.id);
+		const write = db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ? WHERE id = ? AND status = 'active'`).bind(sqliteUtc(until), e.id);
 		return { outcome: ((await changedRow(write)) ? 'waiting' : 'lost') as Outcome, sent: false };
 	};
 
@@ -1140,11 +1615,9 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		// #625: opens / clicks the previous email, but this pass was sent none — it can never
 		// happen, so take "Timed out" now instead of holding for the whole timeout.
 		if (w.event === 'opened' || w.event === 'clicked') {
-			const sent = await db
-				.prepare(`SELECT 1 FROM recipients WHERE enrollment_id = ? AND status = 'accepted' LIMIT 1`)
-				.bind(e.id)
-				.first();
-			if (!sent) {
+			// #806: an email the resend limit skipped counts, as the earlier send it stood in for.
+			const sent = await latestPassEmail(db, e.id);
+			if (sent === null) {
 				await hit('no');
 				await logEvent(db, e, step.id, 'wait', 'no previous email, skipped');
 				return { outcome: await enterLane(db, e, step, 'no'), sent: false };
@@ -1182,7 +1655,7 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 			const why = target ? 'date already passed' : 'date missing or unreadable';
 			if (w.if_passed === 'exit') {
 				const write = db
-					.prepare(`UPDATE automation_enrollments SET status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+					.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
 					.bind(FIELD_DATE_EXIT_REASON, e.id);
 				if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 				await logEvent(db, e, step.id, 'exit', `${why} — ended`);
@@ -1223,7 +1696,7 @@ async function advance(db: D1Database, e: DueRow, fromStep: StepRow): Promise<Ou
 		const done = await db
 			.prepare(
 				`UPDATE automation_enrollments
-				 SET status='completed', next_run_at=NULL,
+				 SET claimed_until = NULL, status='completed', next_run_at=NULL,
 				     last_step_at=datetime('now'), ended_at=datetime('now'), attempts=0
 				 WHERE id=? AND status = 'active'`
 			)
@@ -1376,7 +1849,8 @@ async function runAdjustScoreStep(db: D1Database, step: StepRow, e: DueRow): Pro
 		expires_days: cfg.expires_days,
 		source_type: 'automation',
 		sourceId: () => `${e.automation_id}:${step.id}:${e.id}`,
-		note: null
+		note: null,
+		actorAutomationId: e.reentry === 'restart' ? e.automation_id : null // #806: its own "Score changes" start is not fired by it
 	});
 	if (!res.ok) return `skipped: ${res.error}`;
 	if (!res.affected) return 'skipped: contact deleted';
@@ -1720,14 +2194,16 @@ export async function ensureTag(db: D1Database, name: string): Promise<number | 
 
 /** Find-or-create a tag list (kind='tag') and add the contact. Idempotent — membership
  *  PK (list_id, contact_id) makes re-adds a no-op. Shared by tag steps (engine) and
- *  engagement auto-tagging at webhook time (#42). */
-export async function addTag(db: D1Database, name: string, contactId: number): Promise<void> {
+ *  engagement auto-tagging at webhook time (#42). #806: true when the contact was not already
+ *  tagged (the membership row is new) — what `autoEnroll`'s `added` needs. */
+export async function addTag(db: D1Database, name: string, contactId: number): Promise<boolean> {
 	const tagId = await ensureTag(db, name);
-	if (tagId == null) return;
-	await db
+	if (tagId == null) return false;
+	const res = await db
 		.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)')
 		.bind(tagId, contactId)
 		.run();
+	return (res.meta?.changes ?? 0) > 0;
 }
 
 /** #250: a step's email — its editor blocks when set, else the markdown as before. */
@@ -1801,21 +2277,37 @@ async function listAddedAutomations(db: D1Database, listId: number): Promise<{ i
 	return rows.map((t) => ({ id: t.automation_id, status: t.status, trigger_id: t.id }));
 }
 
+/**
+ * #806: what a list / tag add really did. `added` = the contacts whose membership row did not
+ * exist before this add (the caller knows: `INSERT OR IGNORE … RETURNING`, or `changes`). A
+ * restart-mode automation only restarts those; a contact who was already a member is never
+ * restarted. `actorAutomationId` = the automation whose own email's tag-on-open / tag-on-click
+ * made this add (its own start is not fired by it). Who 'once' / 'multiple' enroll is unchanged.
+ */
+export type ListAdd = { added: number[]; actorAutomationId?: number | null };
+
 /** Enroll the given contact ids into any active list_added automation on `listId`. #397: a
  *  PAUSED one records them instead (offered for enrollment on resume, never automatic). */
-export async function autoEnroll(db: D1Database, listId: number, contactIds: number[]): Promise<void> {
+export async function autoEnroll(db: D1Database, listId: number, contactIds: number[], add: ListAdd): Promise<void> {
 	if (!listId || contactIds.length === 0) return;
 	const autos = await listAddedAutomations(db, listId);
 	if (autos.length === 0) return;
 	for (const a of autos) {
-		if (a.status === 'paused') await recordPendingTriggers(db, a.id, contactIds, 'list_added', a.trigger_id);
-		else await enroll(db, a.id, contactIds, { trigger: { id: a.trigger_id, type: 'list_added' } });
+		if (a.status === 'paused')
+			await recordPendingTriggers(db, a.id, contactIds, 'list_added', a.trigger_id, { restartable: add.added, actorAutomationId: add.actorAutomationId ?? null });
+		else
+			await enroll(db, a.id, contactIds, {
+				trigger: { id: a.trigger_id, type: 'list_added' },
+				restartable: add.added,
+				actorAutomationId: add.actorAutomationId ?? null
+			});
 	}
 }
 
 /** Same, but for callers that hold emails (import/manual add). Resolves ids only if
- *  a triggered automation actually exists, so the common case is one cheap query. */
-export async function autoEnrollByEmails(db: D1Database, listId: number, emails: string[]): Promise<void> {
+ *  a triggered automation actually exists, so the common case is one cheap query.
+ *  #806: `add.added` = contact ids whose membership row is new (see ListAdd). */
+export async function autoEnrollByEmails(db: D1Database, listId: number, emails: string[], add: ListAdd): Promise<void> {
 	if (!listId || emails.length === 0) return;
 	const autos = await listAddedAutomations(db, listId);
 	if (autos.length === 0) return;
@@ -1830,8 +2322,8 @@ export async function autoEnrollByEmails(db: D1Database, listId: number, emails:
 		ids.push(...rows.results.map((r) => r.id));
 	}
 	for (const a of autos) {
-		if (a.status === 'paused') await recordPendingTriggers(db, a.id, ids, 'list_added', a.trigger_id);
-		else await enroll(db, a.id, ids, { trigger: { id: a.trigger_id, type: 'list_added' } });
+		if (a.status === 'paused') await recordPendingTriggers(db, a.id, ids, 'list_added', a.trigger_id, { restartable: add.added });
+		else await enroll(db, a.id, ids, { trigger: { id: a.trigger_id, type: 'list_added' }, restartable: add.added });
 	}
 }
 

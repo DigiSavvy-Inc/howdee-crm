@@ -196,11 +196,16 @@ export const actions: Actions = {
 		const { id: listId, name: listName } = target;
 
 		const link = db.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?)');
+		const added: number[] = []; // #806: the new members (a re-add never restarts anyone)
 		for (let i = 0; i < ids.length; i += 50) {
-			await db.batch(ids.slice(i, i + 50).map((cid) => link.bind(listId, cid)));
+			const part = ids.slice(i, i + 50);
+			const res = await db.batch(part.map((cid) => link.bind(listId, cid)));
+			res.forEach((r, k) => {
+				if ((r.meta?.changes ?? 0) > 0) added.push(part[k]);
+			});
 		}
 		try {
-			await autoEnroll(db, listId, ids);
+			await autoEnroll(db, listId, ids, { added });
 		} catch (e) {
 			console.error('auto-enroll (going cold → segment) failed:', e);
 		}

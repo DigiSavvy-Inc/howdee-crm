@@ -227,7 +227,7 @@ describe('trigger summary text', () => {
 	it('reads like the issue examples', () => {
 		expect(
 			triggerSummary({ ...base, trigger_type: 'email_opened', trigger_config: JSON.stringify({ email: 'any', exclude: [{ campaign_id: 12 }] }) }, ctx)
-		).toBe('When opens any email except “Spring promo” · multiple times');
+		).toBe('When opens any email except “Spring promo” · every time, after they finish');
 		expect(
 			triggerText(
 				{ ...base, trigger_type: 'email_clicked', trigger_config: JSON.stringify({ email: { step_id: 34 }, list_id: 5, link: { op: 'contains', value: '/pricing' } }) },
@@ -380,7 +380,7 @@ describe('entry conditions', () => {
 		expect(await setEntryRules(db, aid, { rules: { match: 'all', rules: [{ field: 'tag', op: 'has', value: 'vip' }] } }, actor)).toMatchObject({ ok: true });
 		await join(trigger, a);
 		await join(trigger, b);
-		await autoEnroll(db, trigger, [a, b]);
+		await autoEnroll(db, trigger, [a, b], { added: [a, b] });
 		expect([await passes(aid, a), await passes(aid, b)]).toEqual([1, 0]);
 
 		const preview = (await actions.enrollPreview(ev(aid, { contact_ids: [String(b), String(c)] }))) as any;

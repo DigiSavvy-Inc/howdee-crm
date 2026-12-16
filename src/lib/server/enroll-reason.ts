@@ -2,6 +2,7 @@
 // only place that decides who gets in; this module only explains a skip after the fact, so its
 // checks mirror enroll()'s SQL in the same order the contact page reports them.
 
+import { reentersAfterFinish } from '$lib/automation-reentry';
 import { parseGateRules } from '$lib/condition-rules';
 import { contactsMatchingRules } from './condition-eval';
 
@@ -43,7 +44,7 @@ export async function enrollSkipReason(
 		.bind(automationId, contactId)
 		.first<{ total: number; active: number | null }>();
 	if ((passes?.active ?? 0) > 0) return 'active';
-	if (!opts.ignoreReentry && auto.reentry !== 'multiple' && (passes?.total ?? 0) > 0) return 'once';
+	if (!opts.ignoreReentry && !reentersAfterFinish(auto.reentry) && (passes?.total ?? 0) > 0) return 'once';
 
 	if (!opts.ignoreEntryRules) {
 		const entry = parseGateRules(auto.entry_rules);

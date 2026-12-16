@@ -14,14 +14,29 @@ import { triggersOf } from '../../automation-triggers';
 import { LIMIT_PROP, ToolInputError, intArg, limitArg, strArg, type Tool, type ToolContext } from './types';
 
 const STATUSES = ['active', 'paused', 'draft'];
-const ENROLLMENT_STATUSES = ['active', 'completed', 'cancelled', 'failed'];
+const ENROLLMENT_STATUSES = ['active', 'completed', 'cancelled', 'restarted', 'failed']; // #806: restarted on its own
 
 async function requireAutomation(ctx: ToolContext, input: Record<string, unknown>) {
 	const id = intArg(input, 'automation_id', { required: true, min: 1 })!;
 	const a = await ctx.db
-		.prepare('SELECT id, name, status, trigger_type, trigger_list_id, reentry, created_at FROM automations WHERE id = ?')
+		.prepare(
+			`SELECT id, name, status, trigger_type, trigger_list_id, reentry, created_at,
+			        CASE WHEN reentry = 'restart' THEN restart_window_seconds END AS restart_window_seconds,
+			        CASE WHEN reentry = 'restart' THEN resend_guard_days END AS resend_guard_days
+			 FROM automations WHERE id = ?`
+		)
 		.bind(id)
-		.first<{ id: number; name: string; status: string; trigger_type: string; trigger_list_id: number | null; reentry: string; created_at: string }>();
+		.first<{
+			id: number;
+			name: string;
+			status: string;
+			trigger_type: string;
+			trigger_list_id: number | null;
+			reentry: string;
+			created_at: string;
+			restart_window_seconds: number | null; // #806: restart only
+			resend_guard_days: number | null; // #806: restart only
+		}>();
 	if (!a) throw new ToolInputError(`No automation with id ${id}.`);
 	return a;
 }
@@ -49,7 +64,7 @@ export const automationTools: Tool[] = [
 		name: 'get_automation',
 		tier: 'read',
 		description:
-			'One automation: trigger, status, enrollment counts and its steps in order (type, wait, email subject/preheader, tag action, condition, branch lane, action target). Email bodies are trimmed.',
+			'One automation: trigger, status, re-entry (restart: restart_window_seconds and resend_guard_days), enrollment counts (restarted passes counted apart from cancelled) and its steps in order (type, wait, email subject/preheader, tag action, condition, branch lane, action target). Email bodies are trimmed.',
 		input_schema: { type: 'object', properties: AUTOMATION_ID, required: ['automation_id'] },
 		summarize: (input) => `automation #${input.automation_id}`,
 		handler: async (ctx, input) => {

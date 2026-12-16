@@ -72,7 +72,9 @@ export function triggerIcon(type: string): IconName {
 }
 
 export function reentryText(reentry: string): string {
-	return reentry === 'multiple' ? 'multiple times' : 'once only';
+	// #806: the editor's three choices, in its words.
+	if (reentry === 'restart') return 'every time, and restart if they are already in it';
+	return reentry === 'multiple' ? 'every time, after they finish' : 'once only';
 }
 
 const PATH_VERB: Record<string, string> = { contains: 'containing', equals: 'exactly', wildcard: 'matching' };

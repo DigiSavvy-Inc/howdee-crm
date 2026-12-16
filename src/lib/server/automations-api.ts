@@ -68,7 +68,16 @@ export async function defaultFrom(event: RequestEvent, db: D1Database): Promise<
 
 export const editorUrl = (base: string, id: number) => `${base}/automations/${id}`;
 
-type AutomationRow = { id: number; name: string; status: string; trigger_type: string; reentry: string; created_at: string };
+type AutomationRow = {
+	id: number;
+	name: string;
+	status: string;
+	trigger_type: string;
+	reentry: string;
+	restart_window_seconds: number;
+	resend_guard_days: number;
+	created_at: string;
+};
 type StepListRow = { id: number; type: string; parent_step_id: number | null; branch_label: string | null; position: number };
 
 /**
@@ -78,7 +87,7 @@ type StepListRow = { id: number; type: string; parent_step_id: number | null; br
  */
 export async function automationRecord(db: D1Database, id: number, base: string) {
 	const a = await db
-		.prepare('SELECT id, name, status, trigger_type, reentry, created_at FROM automations WHERE id = ?')
+		.prepare('SELECT id, name, status, trigger_type, reentry, restart_window_seconds, resend_guard_days, created_at FROM automations WHERE id = ?')
 		.bind(id)
 		.first<AutomationRow>();
 	if (!a) return null;
@@ -94,6 +103,9 @@ export async function automationRecord(db: D1Database, id: number, base: string)
 		status: a.status,
 		trigger: a.trigger_type, // #805: the first start trigger's type ('manual' = none); all of them are in spec.triggers
 		reentry: a.reentry,
+		// #806: restart only (null otherwise), the same rule as the spec and the list.
+		restart_window_seconds: a.reentry === 'restart' ? a.restart_window_seconds : null,
+		resend_guard_days: a.reentry === 'restart' ? a.resend_guard_days : null,
 		labels: await listLabels(db, id),
 		created_at: a.created_at,
 		editor_url: editorUrl(base, a.id),
@@ -223,7 +235,13 @@ export const AUTOMATION_VOCABULARY = {
 		]
 	},
 	entry_rules: 'Optional on every trigger: { match: all|any, rules: [{ field, op, value?, value2? }] } (the segment / Condition rule shape, no email-step rules). Contacts that don\'t match are not enrolled; null = none.',
-	reentry: ['once', 'multiple'],
+	reentry: ['once', 'multiple', 'restart'],
+	reentry_help:
+		'once = one time only. multiple = again after their last pass ended. restart = like multiple, and a start trigger for a contact who is in it ends their pass and starts a new one at the first step. ' +
+		'With restart a start is ignored (and counted) when their most recent pass here, running or ended, began less than restart_window_seconds ago (integer, 60 to 2592000, default 3600); when this automation caused it itself (its tag, pipeline, tier or score steps, or tag on open / tag on click of its own emails); or past 1000 restarts in one go. ' +
+		'A list or tag add restarts only contacts who were not already on it. Opens and clicks of its own emails through the opens / clicks start triggers do restart. ' +
+		'resend_guard_days (integer, 0 to 365, default 30, 0 = always send): an email step this automation already sent the contact within that many days (any accepted send of that step, also one that bounced later or was sent before the switch to restart) is skipped and the flow goes on; a following opens / clicks wait reads that earlier send. ' +
+		'Both settings are accepted only with restart (else 400) and read back only for restart automations. Enrolling by hand or by the API never restarts.',
 	step_types: STEP_TYPES,
 	step_fields: {
 		common: ['wait_seconds (before the step)', 'weekday_only', 'ref (spec only: a local name other steps point at)'],

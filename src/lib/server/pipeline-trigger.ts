@@ -1,7 +1,7 @@
 // #207: the "Enters a pipeline stage" automation trigger. Called by pipeline.ts whenever a
 // card lands in a stage (added, or moved from another stage) — whoever moved it. Kept out of
 // pipeline.ts so that module stays a plain data layer; this one only knows how to enroll.
-import { enroll } from './automations';
+import { countIgnoredStarts, enroll } from './automations';
 import { recordPendingTriggers } from './automation-flow';
 import { liveTriggersOfType } from './automation-triggers';
 import type { Actor } from './pipeline';
@@ -25,7 +25,12 @@ export async function firePipelineStageTriggers(
 	}));
 	let created = 0;
 	for (const a of autos) {
-		if (actor.kind === 'automation' && actor.id === a.id) continue;
+		if (actor.kind === 'automation' && actor.id === a.id) {
+			// #806: a restart-mode automation counts it as a start ignored as its own change.
+			const r = await db.prepare('SELECT reentry FROM automations WHERE id = ?').bind(a.id).first<{ reentry: string }>();
+			if (r?.reentry === 'restart' && a.status !== 'paused') await countIgnoredStarts(db, a.id, { own_change: 1 }, new Date());
+			continue;
+		}
 		if (a.status === 'paused') {
 			await recordPendingTriggers(db, a.id, [contactId], 'pipeline_stage_entered', a.trigger_id);
 			continue;

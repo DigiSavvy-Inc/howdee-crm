@@ -717,7 +717,8 @@ describe('cancel sticks against the engine (#802)', () => {
 		return { aid, eid, steps: ids };
 	}
 
-	const CLAIM = /SET next_run_at = datetime\('now', \?\)\s+WHERE id = \? AND current_step_id = \? AND status = 'active'/;
+	// #806: the claim also sets its lease (`claimed_until`), so the statement text changed.
+	const CLAIM = /claimed_until = datetime\(MAX\(datetime\('now'\), \?\), \?\)\s+WHERE id = \? AND current_step_id = \? AND status = 'active'/;
 
 	/** The real DB, but a cancel of `eid` lands right after (or before) the first write whose SQL
 	 *  matches `match` — by default the engine's claim, so the cancel arrives mid-step. */
@@ -861,7 +862,8 @@ describe('cancel sticks against the engine (#802)', () => {
 	it('NULL step pointer: closed out as completed, but a cancel that lands first wins', async () => {
 		const { aid, eid } = await flow([{ type: 'tag', extra: { tag_action: 'add', tag_name: 'x' } }]);
 		await db.prepare('UPDATE automation_enrollments SET current_step_id = NULL WHERE id = ?').bind(eid).run();
-		const CLOSE = /SET status='completed', next_run_at=NULL, ended_at=datetime\('now'\) WHERE id=\? AND status = 'active'/;
+		// #806: every release write also clears the lease (`claimed_until = NULL`).
+		const CLOSE = /SET claimed_until = NULL, status='completed', next_run_at=NULL, ended_at=datetime\('now'\) WHERE id=\? AND status = 'active'/;
 		const summary = await tick(cancelAround(aid, eid, CLOSE, 'before'), cfg);
 		expect(summary.completed).toBe(0);
 		expect((await enrollment(eid)).status).toBe('cancelled');

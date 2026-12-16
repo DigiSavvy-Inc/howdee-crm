@@ -203,7 +203,7 @@ async function addMembers(db: D1Database, ids: number[], listId: number, enroll 
 	}
 	if (enroll) {
 		try {
-			await autoEnroll(db, listId, added);
+			await autoEnroll(db, listId, added, { added }); // #806: only new members
 		} catch (e) {
 			console.error('auto-enroll (bulk add) failed:', e);
 		}

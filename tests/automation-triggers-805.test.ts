@@ -120,8 +120,8 @@ describe('several triggers', () => {
 		const [ta, tb] = await triggersOf(db, aid);
 		const c1 = await contact('one@ourco.example');
 		const c2 = await contact('two@ourco.example');
-		await autoEnroll(db, a, [c1]);
-		await autoEnroll(db, b, [c2]);
+		await autoEnroll(db, a, [c1], { added: [c1] });
+		await autoEnroll(db, b, [c2], { added: [c2] });
 		const rows = await passes(aid);
 		expect(rows.map((r) => [r.contact_id, r.trigger_id, r.trigger_type])).toEqual([
 			[c1, ta.id, 'list_added'],
@@ -138,7 +138,7 @@ describe('several triggers', () => {
 		const b = await list('B');
 		const aid = await flow([a, b]);
 		const c = await contact('both@ourco.example');
-		await Promise.all([autoEnroll(db, a, [c]), autoEnroll(db, b, [c])]);
+		await Promise.all([autoEnroll(db, a, [c], { added: [c] }), autoEnroll(db, b, [c], { added: [c] })]);
 		expect((await passes(aid)).filter((r) => r.status === 'active')).toHaveLength(1);
 	});
 
@@ -147,7 +147,7 @@ describe('several triggers', () => {
 		const other = await list('Other');
 		const aid = await flow([a]);
 		const c = await contact('elsewhere@ourco.example');
-		await autoEnroll(db, other, [c]);
+		await autoEnroll(db, other, [c], { added: [c] });
 		expect(await passes(aid)).toEqual([]);
 	});
 
@@ -189,14 +189,15 @@ describe('paused automations', () => {
 		const [ta, tb] = await triggersOf(db, aid);
 		const c1 = await contact('p1@ourco.example');
 		const c2 = await contact('p2@ourco.example');
-		await autoEnroll(db, a, [c1]);
-		await autoEnroll(db, b, [c2]);
+		await autoEnroll(db, a, [c1], { added: [c1] });
+		await autoEnroll(db, b, [c2], { added: [c2] });
 		expect(await passes(aid)).toEqual([]);
 		const groups = await pendingTriggerGroups(db, aid);
 		expect(groups).toEqual(
 			expect.arrayContaining([
-				{ triggerId: ta.id, contactIds: [c1] },
-				{ triggerId: tb.id, contactIds: [c2] }
+				// #806: each group also keeps the restart rules of its recorded starts.
+				{ triggerId: ta.id, contactIds: [c1], restartable: [c1], ownChangeIds: [] },
+				{ triggerId: tb.id, contactIds: [c2], restartable: [c2], ownChangeIds: [] }
 			])
 		);
 	});

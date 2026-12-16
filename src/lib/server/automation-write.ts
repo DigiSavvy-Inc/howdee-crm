@@ -81,6 +81,16 @@ import { isScoreTriggerKind, normalizeAdjustScore, normalizeScoreTriggerConfig, 
 import { parseBands } from '$lib/scoring';
 import { MAX_TRIGGERS } from '$lib/automation-trigger';
 import { TRIGGER_COLUMNS, legacyMirror, triggersOf } from './automation-triggers';
+import {
+	cleanResendGuard,
+	cleanRestartWindow,
+	isReentryMode,
+	parseReentry,
+	RESEND_GUARD_DEFAULT,
+	restartSettingsProblem,
+	RESTART_WINDOW_DEFAULT,
+	type ReentryMode
+} from '$lib/automation-reentry';
 
 /** Who made an edit. `id` = users.id / api_keys.id / … for the kind. */
 export type Actor = { kind: 'user' | 'assistant' | 'api' | 'mcp' | 'system'; id?: number | null };
@@ -360,21 +370,35 @@ async function triggerColumns(
  *  to once. #805: `triggers` (a list) wins over the single `trigger`. */
 export async function createAutomation(
 	db: D1Database,
-	input: { name: string; trigger?: TriggerSpec; triggers?: TriggerSpec[]; reentry?: 'once' | 'multiple' },
+	input: {
+		name: string;
+		trigger?: TriggerSpec;
+		triggers?: TriggerSpec[];
+		reentry?: ReentryMode;
+		restart_window_seconds?: number;
+		resend_guard_days?: number;
+	},
 	actor: Actor,
 	opts: { refs?: Map<string, StepType> } = {}
 ): Promise<WriteResult<{ automation_id: number }>> {
 	void actor;
 	const name = String(input.name ?? '').trim();
 	if (!name) return fail('Give the automation a name.');
-	if (input.reentry !== undefined && input.reentry !== 'once' && input.reentry !== 'multiple') return fail('Invalid re-entry policy.');
+	if (input.reentry !== undefined && !isReentryMode(input.reentry)) return fail('Invalid re-entry policy.');
+	// #806: the restart settings only with 'restart'; checked before anything is written.
+	const bad = restartSettingsProblem(input.reentry ?? 'once', input);
+	if (bad) return fail(bad.message);
+	const window = cleanRestartWindow(input.restart_window_seconds) ?? RESTART_WINDOW_DEFAULT;
+	const resend = cleanResendGuard(input.resend_guard_days) ?? RESEND_GUARD_DEFAULT;
 	const t = await triggerListColumns(db, input.triggers ?? (input.trigger ? [input.trigger] : []), opts);
 	if (!t.ok) return t;
 	// A new automation never takes ids from a spec (they belong to another automation).
 	// Inserted as manual, then the trigger rows, then the copy of the first one (#805).
 	const row = await db
-		.prepare(`INSERT INTO automations (name, status, trigger_type, reentry) VALUES (?, 'draft', 'manual', ?) RETURNING id`)
-		.bind(name, input.reentry ?? 'once')
+		.prepare(
+			`INSERT INTO automations (name, status, trigger_type, reentry, restart_window_seconds, resend_guard_days) VALUES (?, 'draft', 'manual', ?, ?, ?) RETURNING id`
+		)
+		.bind(name, input.reentry ?? 'once', window, resend)
 		.first<{ id: number }>();
 	await writeTriggerRows(db, row!.id, t.cols.map((c) => ({ cols: c.cols })));
 	return { ok: true, data: { automation_id: row!.id } };
@@ -624,20 +648,32 @@ export async function setEntryRules(
 	return { ok: true, data: { count: set?.rules.length ?? 0 } };
 }
 
-/** Re-entry policy: 'once' (any prior pass blocks re-enrollment — the default) or
- *  'multiple' (a contact can re-enter after a pass ends; one active pass at a time). */
+/** Re-entry policy: 'once' (any prior pass blocks re-enrollment — the default),
+ *  'multiple' (a contact can re-enter after a pass ends; one active pass at a time) or, #806,
+ *  'restart' (also: a start trigger for a contact mid-flow moves them back to the first step).
+ *  `restart_window_seconds` ("Do not restart more often than every …") and `resend_guard_days`
+ *  ("Do not send the same email to a contact again within …") are kept when left out, and only
+ *  accepted with 'restart'. Everything is checked before the write (no partial save). */
 export async function setReentry(
 	db: D1Database,
 	automationId: number,
-	input: { reentry: string },
+	input: { reentry: string; restart_window_seconds?: unknown; resend_guard_days?: unknown },
 	actor: Actor,
 	opts: WriteOpts = {}
 ): Promise<WriteResult> {
 	void actor;
-	if (input.reentry !== 'once' && input.reentry !== 'multiple') return fail('Invalid re-entry policy.');
+	if (!isReentryMode(input.reentry)) return fail('Invalid re-entry policy.');
+	const bad = restartSettingsProblem(input.reentry, input);
+	if (bad) return fail(bad.message);
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
-	await db.prepare('UPDATE automations SET reentry = ? WHERE id = ?').bind(input.reentry, automationId).run();
+	await db
+		.prepare(
+			`UPDATE automations SET reentry = ?, restart_window_seconds = COALESCE(?, restart_window_seconds),
+			   resend_guard_days = COALESCE(?, resend_guard_days) WHERE id = ?`
+		)
+		.bind(input.reentry, cleanRestartWindow(input.restart_window_seconds), cleanResendGuard(input.resend_guard_days), automationId)
+		.run();
 	return { ok: true, data: null };
 }
 
@@ -1885,7 +1921,7 @@ export async function createFromSpec(
 		const first = problems[0];
 		return { ok: false, error: `${first.path ? `${first.path}: ` : ''}${first.message}${problems.length > 1 ? ` (+${problems.length - 1} more)` : ''}`, problems };
 	}
-	const created = await createAutomation(db, { name: spec.name, triggers: specTriggers(spec).map((t) => t.trigger), reentry: spec.reentry }, actor, {
+	const created = await createAutomation(db, { name: spec.name, triggers: specTriggers(spec).map((t) => t.trigger), reentry: spec.reentry, restart_window_seconds: spec.restart_window_seconds, resend_guard_days: spec.resend_guard_days }, actor, {
 		refs: specRefs(spec)
 	});
 	if (!created.ok) return created;
@@ -2061,7 +2097,13 @@ export async function replaceSpec(
 	if (!t.ok) return t;
 	await writeTriggerRows(db, automationId, matchTriggerRows(current, t.cols));
 	await resolveTriggerRefs(db, automationId, inserted.ids);
-	await db.prepare('UPDATE automations SET name = ?, reentry = ? WHERE id = ?').bind(spec.name.trim(), spec.reentry ?? 'once', automationId).run();
+	await db
+		.prepare(
+			`UPDATE automations SET name = ?, reentry = ?, restart_window_seconds = COALESCE(?, restart_window_seconds),
+			   resend_guard_days = COALESCE(?, resend_guard_days) WHERE id = ?`
+		)
+		.bind(spec.name.trim(), spec.reentry ?? 'once', spec.restart_window_seconds ?? null, spec.resend_guard_days ?? null, automationId)
+		.run();
 	// #412: entry conditions only when the spec has the key (null clears them).
 	if (spec.entry_rules !== undefined) {
 		const set = spec.entry_rules ? normalizeRuleSet(spec.entry_rules) : null;
@@ -2087,22 +2129,33 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 	void actor;
 	const src = await db
 		.prepare(
-			`SELECT name, exit_rules, entry_rules FROM automations WHERE id = ?`
+			`SELECT name, exit_rules, entry_rules, reentry, restart_window_seconds, resend_guard_days FROM automations WHERE id = ?`
 		)
 		.bind(automationId)
-		.first<{ name: string; exit_rules: string | null; entry_rules: string | null }>();
+		.first<{
+			name: string;
+			exit_rules: string | null;
+			entry_rules: string | null;
+			reentry: string;
+			restart_window_seconds: number | null;
+			resend_guard_days: number | null;
+		}>();
 	if (!src) return fail('Automation not found.', 404);
 
 	// #805: inserted as manual; every start trigger is copied below (no check: the copy is a draft).
+	// #806: the re-entry choice and the restart limit come along.
 	const created = await db
 		.prepare(
-			`INSERT INTO automations (name, status, trigger_type, exit_rules, entry_rules)
-			 VALUES (?, 'draft', 'manual', ?, ?) RETURNING id`
+			`INSERT INTO automations (name, status, trigger_type, exit_rules, entry_rules, reentry, restart_window_seconds, resend_guard_days)
+			 VALUES (?, 'draft', 'manual', ?, ?, ?, ?, ?) RETURNING id`
 		)
 		.bind(
 			`${src.name} (copy)`,
 			src.exit_rules, // #397: exit goals hold list / stage / tag names, never step ids — copied as-is
-			src.entry_rules // #412: no step refs (refused on save) — copied as-is
+			src.entry_rules, // #412: no step refs (refused on save) — copied as-is
+			parseReentry(src.reentry),
+			src.restart_window_seconds ?? RESTART_WINDOW_DEFAULT,
+			src.resend_guard_days ?? RESEND_GUARD_DEFAULT
 		)
 		.first<{ id: number }>();
 	const newId = created!.id;
@@ -2242,10 +2295,10 @@ type SpecRow = StepRow & { tag_on_open: string | null; tag_on_click: string | nu
 export async function readSpec(db: D1Database, automationId: number): Promise<WriteResult<AutomationSpec>> {
 	const a = await db
 		.prepare(
-			`SELECT name, reentry, entry_rules FROM automations WHERE id = ?`
+			`SELECT name, reentry, restart_window_seconds, resend_guard_days, entry_rules FROM automations WHERE id = ?`
 		)
 		.bind(automationId)
-		.first<{ name: string; reentry: string; entry_rules: string | null }>();
+		.first<{ name: string; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null; entry_rules: string | null }>();
 	if (!a) return fail('Automation not found.', 404);
 	const stored = await triggerCols(db, automationId); // #805
 	const triggers = stored.map((t) => t.cols);
@@ -2338,7 +2391,14 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 			// accepts them (triggerInputProblem) and uses `triggers`.
 			trigger: stored.length ? { id: stored[0].id, ...triggerSpec(stored[0].cols, stepRefOf) } : { type: 'manual' },
 			triggers: stored.map((t) => ({ id: t.id, ...triggerSpec(t.cols, stepRefOf) })),
-			reentry: a.reentry === 'multiple' ? 'multiple' : 'once',
+			reentry: parseReentry(a.reentry),
+			// #806: only with 'restart', so other flows read back unchanged.
+			...(a.reentry === 'restart'
+				? {
+						restart_window_seconds: a.restart_window_seconds ?? RESTART_WINDOW_DEFAULT,
+						resend_guard_days: a.resend_guard_days ?? RESEND_GUARD_DEFAULT
+					}
+				: {}),
 			labels: await listLabels(db, automationId),
 			// #412: only when set, so a flow without entry conditions reads back unchanged.
 			...(a.entry_rules && parseGateRules(a.entry_rules) ? { entry_rules: parseGateRules(a.entry_rules) } : {}),

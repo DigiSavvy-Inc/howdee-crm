@@ -6,6 +6,7 @@
 // per tick, by ascending contact id (`after_id` cursor). A queued job re-resolves the
 // list's members each tick and is dropped once the automation is no longer active.
 
+import { reentersAfterFinish } from '$lib/automation-reentry';
 import { enroll } from './automations';
 import { memberIds } from './segments';
 import { contactsMatchingRules } from './condition-eval';
@@ -79,7 +80,7 @@ export async function listEnrollPreview(db: D1Database, automationId: number, li
 	const members = (await memberIds(db, list)).length;
 	const ids = await eligibleIds(db, list);
 	const blocked = new Set<number>();
-	const activeOnly = a.reentry === 'multiple' ? "AND status = 'active'" : '';
+	const activeOnly = reentersAfterFinish(a.reentry) ? "AND status = 'active'" : '';
 	for (let i = 0; i < ids.length; i += IN_CHUNK) {
 		const rows = await db
 			.prepare(

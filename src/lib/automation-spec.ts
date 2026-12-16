@@ -12,6 +12,7 @@ import { NO_PREVIOUS_EMAIL, previousEmailStep, waitModeHasLanes, waitNeedsEmail,
 import type { EmailRef, ExcludeEntry, LinkPattern } from './engagement-trigger';
 import type { SubscriptionEvent, SubscriptionSource } from './subscription-trigger';
 import type { FormRuleSet } from './form-logic';
+import { isReentryMode, restartSettingsProblem, type ReentryMode } from './automation-reentry';
 
 export const TRIGGER_TYPES = [
 	'manual',
@@ -235,7 +236,14 @@ export type AutomationSpec = {
 	 *  fills it with the first trigger (manual when there is none) and adds `triggers` only when
 	 *  the automation has several. */
 	trigger?: TriggerSpec;
-	reentry?: 'once' | 'multiple';
+	/** #806: 'restart' = a start trigger for a contact mid-flow moves them back to the first step. */
+	reentry?: ReentryMode;
+	/** #806: with 'restart' only, "Do not restart more often than every …" in seconds (60 – 30 days,
+	 *  default 3600). Kept as stored when left out; refused with any other `reentry`. */
+	restart_window_seconds?: number;
+	/** #806: with 'restart' only, "Do not send the same email to a contact again within …" days
+	 *  (0 = always send, at most 365, default 30). Kept when left out; refused otherwise. */
+	resend_guard_days?: number;
 	labels?: string[];
 	/** #412: entry conditions — a contact who doesn't match is not enrolled (null = none). */
 	entry_rules?: ConditionRuleSet | null;
@@ -352,9 +360,11 @@ export function specStructureProblems(spec: AutomationSpec): SpecProblem[] {
 			});
 		}
 	} else if (!spec.trigger || typeof spec.trigger !== 'object') out.push({ path: 'trigger', message: 'Set a trigger.' });
-	if (spec.reentry !== undefined && spec.reentry !== 'once' && spec.reentry !== 'multiple') {
+	if (spec.reentry !== undefined && !isReentryMode(spec.reentry)) {
 		out.push({ path: 'reentry', message: 'Invalid re-entry policy.' });
 	}
+	const restartBad = restartSettingsProblem(spec.reentry ?? 'once', spec, { strict: true });
+	if (restartBad) out.push(restartBad);
 	if (spec.labels !== undefined && !Array.isArray(spec.labels)) out.push({ path: 'labels', message: 'Labels must be a list.' });
 	if (!Array.isArray(spec.steps)) {
 		out.push({ path: 'steps', message: 'Steps must be a list.' });

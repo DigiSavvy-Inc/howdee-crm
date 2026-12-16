@@ -87,7 +87,7 @@ export function toolAllowed(scope: ApiScope, tool: Pick<McpToolDef, 'group' | 'a
 
 /** The spec format, short enough for a tool description; the full one is get_automation_spec_format / GET /api/v1. */
 const SPEC_HELP =
-	'Spec format (AutomationSpec): { name, triggers: [up to 10 start triggers; any one enrolls a contact; [] = only by hand; a single trigger: {…} is also accepted], each { type: manual | list_added (list_id) | company_metric | site_visit | pipeline_stage_entered | email_opened | email_clicked (email: any | { campaign_id } | { step_id }, list_id?, link?, exclude?) | site_activity (measure: pages|visits, threshold, days ≤ 180, site_id?, path_op?, path?, cooldown_hours?) | subscription_changed (events: [unsubscribed|resubscribed|bounced|complained|topic_optout|topic_optin], topic_list_id?, sources?; email steps are skipped for unsubscribed contacts) | score_changed (score_id, mode: crosses_above|crosses_below (threshold) | enters_band (band) | any_change), … }, reentry?: once | multiple, labels?: [..], entry_rules?: { match, rules }, steps: [StepSpec] }. ' +
+	'Spec format (AutomationSpec): { name, triggers: [up to 10 start triggers; any one enrolls a contact; [] = only by hand; a single trigger: {…} is also accepted], each { type: manual | list_added (list_id) | company_metric | site_visit | pipeline_stage_entered | email_opened | email_clicked (email: any | { campaign_id } | { step_id }, list_id?, link?, exclude?) | site_activity (measure: pages|visits, threshold, days ≤ 180, site_id?, path_op?, path?, cooldown_hours?) | subscription_changed (events: [unsubscribed|resubscribed|bounced|complained|topic_optout|topic_optin], topic_list_id?, sources?; email steps are skipped for unsubscribed contacts) | score_changed (score_id, mode: crosses_above|crosses_below (threshold) | enters_band (band) | any_change), … }, reentry?: once | multiple | restart (restart = a start trigger for a contact mid-flow moves them back to the first step), restart_window_seconds? (restart only, integer 60 to 2592000, default 3600), resend_guard_days? (restart only, integer 0 to 365, default 30: skip an email step it sent them within that many days), labels?: [..], entry_rules?: { match, rules }, steps: [StepSpec] }. ' +
 	'StepSpec: { type: email | tag | branch | action | end, ref? (local name other steps point at), wait_seconds?, weekday_only?, … }. ' +
 	'email: subject, body_md (markdown, merge tags like {{first_name}}), preheader?, from_email? (default From). tag: tag_action add|remove, tag_name. ' +
 	'branch: condition (e.g. { kind: "opened", step_ref: "welcome" } or { kind: "rules", match: "all", rules: [...] }), yes: [steps], no: [steps]. ' +
@@ -501,21 +501,23 @@ export const MCP_TOOLS: McpToolDef[] = [
 		name: 'update_automation',
 		group: 'automations:draft',
 		description:
-			'Edit a draft or paused automation: name, triggers (the whole new list of start triggers; keep each one\'s id from get_automation to keep it), reentry (once|multiple), labels (the whole new set). The older single trigger is accepted only while the automation has at most one trigger; sent with triggers it must equal triggers[0]. Never changes status.',
+			'Edit a draft or paused automation: name, triggers (the whole new list of start triggers; keep each one\'s id from get_automation to keep it), reentry (once | multiple | restart: a start trigger for a contact mid-flow moves them back to the first step), restart_window_seconds (restart only: do not restart more often than this, 60 to 2592000, default 3600), resend_guard_days (restart only: skip an email step it sent the contact within this many days, 0 to 365, default 30, 0 = always send), labels (the whole new set). The older single trigger is accepted only while the automation has at most one trigger; sent with triggers it must equal triggers[0]. Never changes status.',
 		inputSchema: obj(
 			{
 				automation_id: ID('Automation'),
 				name: { type: 'string' },
 				triggers: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Every start trigger, e.g. [{ "type": "list_added", "list_id": 12 }]' },
 				trigger: { type: 'object', additionalProperties: true, description: 'e.g. { "type": "list_added", "list_id": 12 }' },
-				reentry: { type: 'string', enum: ['once', 'multiple'] },
+				reentry: { type: 'string', enum: ['once', 'multiple', 'restart'] },
+				restart_window_seconds: { type: 'integer', minimum: 60, maximum: 2592000 },
+				resend_guard_days: { type: 'integer', minimum: 0, maximum: 365 },
 				labels: { type: 'array', items: { type: 'string' } }
 			},
 			['automation_id']
 		),
 		run: (call) => {
 			const id = intArg(call.args, 'automation_id');
-			return callApi(call, automationPATCH, 'PATCH', `/api/v1/automations/${id}`, { id: String(id) }, pick(call.args, ['name', 'trigger', 'triggers', 'reentry', 'labels']));
+			return callApi(call, automationPATCH, 'PATCH', `/api/v1/automations/${id}`, { id: String(id) }, pick(call.args, ['name', 'trigger', 'triggers', 'reentry', 'restart_window_seconds', 'resend_guard_days', 'labels']));
 		}
 	},
 	{

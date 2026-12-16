@@ -59,7 +59,7 @@ export const STEPS: TourStep[] = [
 		id: 'automations',
 		target: '[data-tour="nav-/automations"]',
 		title: 'Automations',
-		body: 'Build a drip flow triggered manually or by someone being added to a list/tag. Steps are wait → email/tag → conditions that can branch. The engine ticks about every minute, and "once / multiple times" controls whether a contact can go through again.',
+		body: 'Build a drip flow triggered manually or by someone being added to a list/tag. Steps are wait → email/tag → conditions that can branch. The engine ticks about every minute, and "Contacts can go through this automation" sets whether a contact goes through once, again after they finish, or restarts from the first step when a start happens while they are in it.',
 		placement: 'bottom'
 	},
 	{

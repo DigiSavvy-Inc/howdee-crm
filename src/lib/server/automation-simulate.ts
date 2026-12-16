@@ -6,12 +6,14 @@
 // no pass yet uses a stand-in, and a branch that tests an email the contact hasn't received
 // yet reads today's data (usually NO).
 
+import { reentersAfterFinish, RESEND_GUARD_DEFAULT, resendSkippedText, RESTART_WINDOW_DEFAULT, windowText } from '$lib/automation-reentry';
+import { sqliteUtc } from './businessdays';
 import { stepNumbers, numberedStepTitle, stepShortTitle } from '$lib/automation-action-labels';
 import { durationText, parseExitRules, parseWait, waitText, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, WAIT_LANE_LABELS } from '$lib/automation-flow';
 import { applyWeekdayOnly } from './businessdays';
 import { abVariantFor } from '$lib/automation-ab';
 import { STEP_COLS, nextStep, type StepRow } from './automation-tree';
-import { fieldDateTarget, goalHit, waitDateTarget, windowNextOpen } from './automation-flow';
+import { fieldDateTarget, goalHit, recipientEngaged, waitDateTarget, windowNextOpen } from './automation-flow';
 import { previewBranch } from './automations';
 import { evaluateRules } from './condition-eval';
 import { getTimezone } from './settings';
@@ -64,9 +66,9 @@ export async function simulateContact(
 	opts: { triggerId?: number | null } = {}
 ): Promise<SimResult | null> {
 	const auto = await db
-		.prepare('SELECT id, reentry, exit_rules FROM automations WHERE id = ?')
+		.prepare('SELECT id, reentry, restart_window_seconds, resend_guard_days, exit_rules FROM automations WHERE id = ?')
 		.bind(automationId)
-		.first<{ id: number; reentry: string; exit_rules: string | null }>();
+		.first<{ id: number; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null; exit_rules: string | null }>();
 	const contact = await db
 		.prepare('SELECT id, email, name, subscribed, archived_at FROM contacts WHERE id = ?')
 		.bind(contactId)
@@ -87,15 +89,50 @@ export async function simulateContact(
 	if (contact.archived_at) notes.push('Archived — they wouldn’t be enrolled.');
 	const passes = (
 		await db
-			.prepare('SELECT id, status FROM automation_enrollments WHERE automation_id = ? AND contact_id = ? ORDER BY id DESC')
+			.prepare('SELECT id, status, enrolled_at FROM automation_enrollments WHERE automation_id = ? AND contact_id = ? ORDER BY id DESC')
 			.bind(automationId, contactId)
-			.all<{ id: number; status: string }>()
+			.all<{ id: number; status: string; enrolled_at: string }>()
 	).results;
 	const active = passes.find((p) => p.status === 'active');
-	if (active) notes.push('Already in this automation (an active pass) — they wouldn’t be enrolled again until it ends.');
-	else if (passes.length && auto.reentry !== 'multiple') notes.push('Already went through once and re-entry is “once” — they wouldn’t be enrolled again.');
-	// Split / A/B hashes use the pass id: their active pass, else a stand-in for a new one.
-	const passId = active?.id ?? 0;
+	// #806: restart mode. Which case applies is read from their most recent pass's real start.
+	let restarting = false;
+	if (auto.reentry === 'restart') {
+		const windowSeconds = auto.restart_window_seconds ?? RESTART_WINDOW_DEFAULT;
+		const w = windowText(windowSeconds);
+		const lastStart = passes.reduce<string | null>((m, p) => (m === null || p.enrolled_at > m ? p.enrolled_at : m), null);
+		const ago = lastStart ? (now.getTime() - Date.parse(`${lastStart.replace(' ', 'T')}Z`)) / 1000 : Infinity;
+		const inWindow = ago < windowSeconds;
+		if (active && inWindow) {
+			notes.push(`Already in this automation. Their pass began ${lastStart} UTC, less than ${w} ago, so a start now would be ignored. Adding them by hand would do nothing.`);
+		} else if (active) {
+			restarting = true;
+			notes.push('Already in this automation. A start now would end their current pass and send them back to the first step, shown below. Adding them by hand would do nothing.');
+		} else if (lastStart && inWindow) {
+			notes.push(`Their last pass began ${lastStart} UTC, less than ${w} ago, so a start now would be ignored.`);
+		}
+	} else if (active) notes.push('Already in this automation (an active pass) — they wouldn’t be enrolled again until it ends.');
+	else if (passes.length && !reentersAfterFinish(auto.reentry)) notes.push('Already went through once and re-entry is “once” — they wouldn’t be enrolled again.');
+	// Split / A/B hashes use the pass id: their active pass, else a stand-in for a new one (a
+	// restart is a new pass, so never the old pass's id).
+	const current = restarting ? undefined : active;
+	const passId = current?.id ?? 0;
+	// #806: the resend limit (restart only): an email step this automation sent them within it is skipped.
+	const guardDays = auto.reentry === 'restart' ? (auto.resend_guard_days ?? RESEND_GUARD_DEFAULT) : 0;
+	const lastSentOf = async (stepId: number): Promise<{ id: number; at: string } | null> => {
+		const r = await db
+			.prepare(
+				`SELECT r.id, r.sent_at AS at FROM recipients r JOIN campaigns c ON c.id = r.campaign_id
+				 WHERE c.automation_step_id = ? AND r.contact_id = ? AND r.status = 'accepted' AND r.enrollment_id IS NOT NULL
+				   AND r.enrollment_id IS NOT ? AND r.sent_at IS NOT NULL
+				 ORDER BY r.sent_at DESC, r.id DESC LIMIT 1`
+			)
+			.bind(stepId, contactId, current?.id ?? null)
+			.first<{ id: number; at: string }>();
+		return r ?? null;
+	};
+	// #806: "the previous email" so far on the simulated path: the earlier send a skipped email
+	// stands in for (its real opens / clicks are known), or null after an email that would send.
+	let standIn: number | null = null;
 
 	const all = (await db.prepare(`SELECT ${STEP_COLS} FROM automation_steps WHERE automation_id = ?`).bind(automationId).all<StepRow>()).results;
 	const numbers = stepNumbers(all);
@@ -166,16 +203,25 @@ export async function simulateContact(
 
 		if (s.type === 'end') return result(path, `Ends at ${row.title}.`);
 		if (s.type === 'email') {
-			if (s.ab_enabled && s.ab_subject) {
+			const prior = guardDays > 0 ? await lastSentOf(s.id) : null;
+			const at = new Date(now.getTime() + elapsed * 1000);
+			standIn = null;
+			if (prior && prior.at >= sqliteUtc(new Date(at.getTime() - guardDays * 86_400_000))) {
+				// #806: the resend limit skips it; the flow goes on to the next step.
+				const days = Math.max(0, Math.floor((at.getTime() - Date.parse(`${prior.at.replace(' ', 'T')}Z`)) / 86_400_000));
+				row.decision = `Would be skipped: “${s.subject}”`;
+				row.note = resendSkippedText(days);
+				standIn = prior.id;
+			} else if (s.ab_enabled && s.ab_subject) {
 				const v = abVariantFor(passId, s.id);
 				row.decision = `Variant ${v.toUpperCase()}: “${v === 'b' ? s.ab_subject : s.subject}”`;
-				if (!active) row.note = 'A/B variant is picked per pass; a new pass may get the other one.';
+				if (!current) row.note = 'A/B variant is picked per pass; a new pass may get the other one.';
 			} else row.decision = `Sends “${s.subject}”`;
 		} else if (s.type === 'branch') {
 			const label = await previewBranch(db, s, contactId, passId);
 			const lane = label === 'yes' ? 'yes' : 'no';
 			row.decision = label === 'misconfigured' ? 'NO — the condition isn’t configured' : lane.toUpperCase();
-			if (s.gate_kind === 'split' && !active) row.note = `Split ${s.split_pct ?? 50}% YES — picked per pass; a new pass may go the other way.`;
+			if (s.gate_kind === 'split' && !current) row.note = `Split ${s.split_pct ?? 50}% YES — picked per pass; a new pass may go the other way.`;
 			else if (!s.gate_rules && (s.gate_kind === 'opened' || s.gate_kind === 'clicked')) row.note = 'Checked against today’s data — engagement after enrolling isn’t known yet.';
 			next = firstLane(s.id, lane);
 			decided = !!next;
@@ -207,6 +253,12 @@ export async function simulateContact(
 					row.decision = 'Waits — doesn’t match the conditions today (no time limit)';
 					return result(path, `Waits at ${row.title} until the contact matches its conditions (no time limit).`);
 				}
+				decided = !!next;
+			} else if (w?.mode === 'event' && standIn !== null && (w.event === 'opened' || w.event === 'clicked') && (await recipientEngaged(db, standIn, w.event))) {
+				// #806: the previous email was skipped; they already opened / clicked its earlier send.
+				row.decision = `${WAIT_LANE_LABELS.yes} right away`;
+				row.note = `The email before it would be skipped; they already ${w.event} its earlier send.`;
+				next = firstLane(s.id, 'yes');
 				decided = !!next;
 			} else if (w?.mode === 'event') {
 				const timeout = w.timeout_seconds ?? WAIT_TIMEOUT_DEFAULT;

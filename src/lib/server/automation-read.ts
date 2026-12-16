@@ -2,6 +2,7 @@
 // the assistant's read tools (#287). Moved verbatim out of those routes. Nothing here
 // enrolls, ticks or writes — keep it that way (the assistant imports this module).
 
+import { reentersAfterFinish } from '$lib/automation-reentry';
 import { labelsByAutomation } from './automation-labels';
 import { triggersByAutomation } from './automation-triggers';
 import { classifyProxyOpen } from './engagement';
@@ -16,6 +17,9 @@ export type AutomationListRow = {
 	trigger: string;
 	trigger_list_id: number | null;
 	reentry: string;
+	/** #806: only for a restart automation (null otherwise), like the spec. */
+	restart_window_seconds: number | null;
+	resend_guard_days: number | null;
 	step_count: number;
 	active_enrollments: number;
 	created_at: string;
@@ -44,6 +48,8 @@ export async function listAutomations(
 	const rows = await db
 		.prepare(
 			`SELECT a.id, a.name, a.status, a.trigger_type AS trigger, a.trigger_list_id, a.reentry, a.created_at,
+			        CASE WHEN a.reentry = 'restart' THEN a.restart_window_seconds END AS restart_window_seconds,
+			        CASE WHEN a.reentry = 'restart' THEN a.resend_guard_days END AS resend_guard_days,
 			        (SELECT COUNT(*) FROM automation_steps s WHERE s.automation_id = a.id) AS step_count,
 			        (SELECT COUNT(*) FROM automation_enrollments e WHERE e.automation_id = a.id AND e.status = 'active') AS active_enrollments
 			 FROM automations a
@@ -117,21 +123,33 @@ export async function automationStepRows(db: D1Database, automationId: number): 
 	return steps.results;
 }
 
-export type EnrollmentCounts = { active: number; completed: number; cancelled: number; failed: number };
+/** #806: `restarted` = passes a restart ended (status 'cancelled', completed_reason 'restarted'),
+ *  counted on their own and NOT in `cancelled`. */
+export type EnrollmentCounts = { active: number; completed: number; cancelled: number; restarted: number; failed: number };
+
+/** #806: SQL for a pass a restart ended, and for any other cancelled pass. */
+export const RESTARTED_PASS_SQL = "(e.status = 'cancelled' AND e.completed_reason = 'restarted')";
+export const CANCELLED_PASS_SQL = "(e.status = 'cancelled' AND COALESCE(e.completed_reason, '') != 'restarted')";
 
 export async function enrollmentCounts(db: D1Database, automationId: number): Promise<EnrollmentCounts> {
 	const counts = await db
 		.prepare(
 			`SELECT
-			   COALESCE(SUM(status = 'active'), 0)    AS active,
-			   COALESCE(SUM(status = 'completed'), 0) AS completed,
-			   COALESCE(SUM(status = 'cancelled'), 0) AS cancelled,
-			   COALESCE(SUM(status = 'failed'), 0)    AS failed
-			 FROM automation_enrollments WHERE automation_id = ?`
+			   COALESCE(SUM(e.status = 'active'), 0)    AS active,
+			   COALESCE(SUM(e.status = 'completed'), 0) AS completed,
+			   COALESCE(SUM(${CANCELLED_PASS_SQL}), 0) AS cancelled,
+			   COALESCE(SUM(${RESTARTED_PASS_SQL}), 0) AS restarted,
+			   COALESCE(SUM(e.status = 'failed'), 0)    AS failed
+			 FROM automation_enrollments e WHERE e.automation_id = ?`
 		)
 		.bind(automationId)
 		.first<EnrollmentCounts>();
-	return counts ?? { active: 0, completed: 0, cancelled: 0, failed: 0 };
+	return counts ?? { active: 0, completed: 0, cancelled: 0, restarted: 0, failed: 0 };
+}
+
+/** #806: the status a person sees: 'restarted' for a pass a restart ended, else the status. */
+export function passStatusLabel(status: string, completedReason: string | null | undefined): string {
+	return status === 'cancelled' && completedReason === 'restarted' ? 'restarted' : status;
 }
 
 export type StepStatRow = {
@@ -243,7 +261,14 @@ export type EnrollmentRow = {
 };
 
 export const INSPECTOR_PAGE_SIZE = 50;
-export const ENROLLMENT_STATUSES = ['active', 'completed', 'cancelled', 'failed'] as const;
+/** #806: 'restarted' is a filter of its own (a cancelled pass a restart ended); 'cancelled' leaves them out. */
+export const ENROLLMENT_STATUSES = ['active', 'completed', 'cancelled', 'restarted', 'failed'] as const;
+
+function statusFilterSql(status: string): string {
+	if (status === 'restarted') return RESTARTED_PASS_SQL;
+	if (status === 'cancelled') return CANCELLED_PASS_SQL;
+	return 'e.status = ?';
+}
 
 export type EnrollmentFilter = {
 	/** Email or name contains (case-insensitive). */
@@ -272,8 +297,9 @@ export async function enrollmentPage(
 		binds.push(q, q, q);
 	}
 	if (f.status && (ENROLLMENT_STATUSES as readonly string[]).includes(f.status)) {
-		where.push('e.status = ?');
-		binds.push(f.status);
+		const sql = statusFilterSql(f.status);
+		where.push(sql);
+		if (sql.includes('?')) binds.push(f.status);
 	}
 	if (f.stepId) {
 		where.push('e.current_step_id = ?');
@@ -314,7 +340,7 @@ export async function enrollPreviewCount(
 		.prepare('SELECT reentry, entry_rules FROM automations WHERE id = ?')
 		.bind(automationId)
 		.first<{ reentry: string; entry_rules: string | null }>();
-	const passFilter = auto?.reentry === 'multiple' ? "AND p.status = 'active'" : '';
+	const passFilter = reentersAfterFinish(auto?.reentry) ? "AND p.status = 'active'" : '';
 	const open: number[] = [];
 	for (let i = 0; i < ids.length; i += 5000) {
 		const rows = await db
@@ -339,13 +365,14 @@ export async function recentEnrollments(
 	automationId: number,
 	opts: { limit?: number; status?: string | null } = {}
 ): Promise<EnrollmentRow[]> {
-	const statusSql = opts.status ? 'AND e.status = ?' : '';
+	const filter = opts.status ? statusFilterSql(opts.status) : '';
+	const statusSql = filter ? `AND ${filter}` : '';
 	const binds: unknown[] = [automationId];
-	if (opts.status) binds.push(opts.status);
+	if (filter.includes('?')) binds.push(opts.status);
 	const enrollments = await db
 		.prepare(
 			`SELECT e.id, e.status, e.current_step_id, e.next_run_at, e.attempts, e.last_error,
-			        e.enrolled_at, e.last_step_at, e.ended_at, c.email, c.id AS contact_id
+			        e.enrolled_at, e.last_step_at, e.ended_at, c.email, c.id AS contact_id, e.completed_reason
 			 FROM automation_enrollments e
 			 JOIN contacts c ON c.id = e.contact_id
 			 WHERE e.automation_id = ? ${statusSql}

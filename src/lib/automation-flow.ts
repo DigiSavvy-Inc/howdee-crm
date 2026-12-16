@@ -473,6 +473,7 @@ export function exitRuleText(rule: ExitRule, names: { lists?: Map<number, string
 /** `completed_reason` 'goal:reply' → "Exited by goal: replied". */
 export function completedReasonText(reason: string | null | undefined): string | null {
 	if (!reason) return null;
+	if (reason === 'restarted') return 'Restarted from the first step'; // #806
 	if (!reason.startsWith('goal:')) return reason;
 	const kind = reason.slice(5);
 	const what: Record<string, string> = { reply: 'replied', tag: 'tag added', segment: 'matched segment', stage: 'entered stage' };
@@ -507,7 +508,8 @@ export function timelineText(ev: { kind: string; detail: string | null }, stepTi
 	const at = stepTitle ? ` · ${stepTitle}` : '';
 	switch (ev.kind) {
 		case 'enrolled':
-			// #805: detail = "Started by: …".
+			// #805: detail = "Started by: …". #806: a restart's new pass says "Restarted by: …".
+			if (ev.detail?.startsWith('Restarted')) return `${ev.detail}${at}`;
 			return `Enrolled${at}${ev.detail ? ` · ${ev.detail}` : ''}`;
 		case 'reached':
 			return `Reached${at}`;
@@ -523,11 +525,15 @@ export function timelineText(ev: { kind: string; detail: string | null }, stepTi
 			return `Wait: ${ev.detail ?? 'done'}`;
 		case 'held':
 			return `Held: ${ev.detail ?? ''}`;
+		case 'skipped':
+			// #806: the resend limit, "Skipped: they got this email 3 days ago".
+			return ev.detail ?? 'Skipped';
 		case 'exit':
 			return completedReasonText(ev.detail) ?? 'Exited';
 		case 'completed':
 			return 'Completed';
 		case 'cancelled':
+			if (ev.detail === 'restarted') return 'Ended: restarted from the first step'; // #806
 			return `Cancelled${ev.detail ? ` (${ev.detail})` : ''}`;
 		case 'failed':
 			return `Failed${ev.detail ? `: ${ev.detail}` : ''}`;

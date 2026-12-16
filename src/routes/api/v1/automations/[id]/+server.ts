@@ -16,8 +16,9 @@ import {
 import { API_WRITE_OPTS, actorFor, automationRecord, baseUrl, failureResponse, parseId, readBody } from '$lib/server/automations-api';
 import { triggerInputProblem, type TriggerSpec } from '$lib/automation-spec';
 import { triggersOf } from '$lib/server/automation-triggers';
+import { isReentryMode, restartSettingsProblem } from '$lib/automation-reentry';
 
-const PATCH_KEYS = ['name', 'trigger', 'triggers', 'reentry', 'labels', 'entry_rules'];
+const PATCH_KEYS = ['name', 'trigger', 'triggers', 'reentry', 'restart_window_seconds', 'resend_guard_days', 'labels', 'entry_rules'];
 
 // GET /api/v1/automations/:id (#347, read) — the automation, its whole flow as `spec`, the
 // flat step list (real ids) and stats.
@@ -51,6 +52,7 @@ export const PATCH: RequestHandler = async (event) => {
 
 	// Check what can be checked before anything is written.
 	if ('name' in body && (typeof body.name !== 'string' || !body.name.trim())) return apiError(400, 'name must be a non-empty string.');
+	if ('reentry' in body && !isReentryMode(body.reentry)) return apiError(400, 'reentry must be once, multiple or restart.');
 	if ('trigger' in body && (!body.trigger || typeof body.trigger !== 'object' || Array.isArray(body.trigger))) {
 		return apiError(400, 'trigger must be an object.');
 	}
@@ -69,6 +71,14 @@ export const PATCH: RequestHandler = async (event) => {
 	}
 
 	const db = getDB(event);
+	// #806: the restart settings (integers, only with restart: the one sent, else the stored one).
+	const restartKeys = 'restart_window_seconds' in body || 'resend_guard_days' in body;
+	let storedReentry: string | null = null;
+	if (restartKeys) {
+		storedReentry = (await db.prepare('SELECT reentry FROM automations WHERE id = ?').bind(id).first<{ reentry: string }>())?.reentry ?? null;
+		const bad = restartSettingsProblem('reentry' in body ? body.reentry : (storedReentry ?? 'once'), body, { strict: true });
+		if (bad) return apiError(400, `${bad.path}: ${bad.message}`);
+	}
 	if ('trigger' in body || 'triggers' in body) {
 		const problem = triggerInputProblem(body, (await triggersOf(db, id)).length);
 		if (problem) return apiError(400, problem);
@@ -82,7 +92,22 @@ export const PATCH: RequestHandler = async (event) => {
 			return r.ok ? { ok: true as const } : r;
 		});
 	}
-	if ('reentry' in body) steps.push(() => setReentry(db, id, { reentry: String(body.reentry) }, actor, API_WRITE_OPTS));
+	// #806: a restart setting alone keeps the stored re-entry choice.
+	if ('reentry' in body || restartKeys) {
+		steps.push(() =>
+			setReentry(
+				db,
+				id,
+				{
+					reentry: 'reentry' in body ? String(body.reentry) : (storedReentry ?? 'once'),
+					restart_window_seconds: body.restart_window_seconds,
+					resend_guard_days: body.resend_guard_days
+				},
+				actor,
+				API_WRITE_OPTS
+			)
+		);
+	}
 	// #412: entry conditions (null = none).
 	if ('entry_rules' in body) steps.push(() => setEntryRules(db, id, { rules: body.entry_rules }, actor, API_WRITE_OPTS));
 	if ('name' in body) steps.push(() => renameAutomation(db, id, { name: String(body.name) }, actor, API_WRITE_OPTS));

@@ -27,6 +27,18 @@
 		waitNodeText
 	} from '$lib/automation-editor';
 	import { MANUAL_ONLY_TEXT, MAX_TRIGGERS, TRIGGER_TYPES, reentryText, removeStartConfirm, startedByText, triggerIcon, triggerText, type TriggerRowFields } from '$lib/automation-trigger';
+	import {
+		IGNORED_REASON_LABELS,
+		REENTRY_CHOICES,
+		RESEND_GUARD_DEFAULT,
+		RESEND_GUARD_MAX,
+		RESTART_WINDOW_DEFAULT,
+		RESTART_WINDOW_MAX,
+		restartSettingsProblem,
+		restartSwitchConfirm,
+		resendGuardText,
+		windowText
+	} from '$lib/automation-reentry';
 	import TriggerTypePicker from '$lib/components/automations/TriggerTypePicker.svelte';
 	import {
 		ZOOM_MAX,
@@ -404,6 +416,18 @@
 	const triggerMetricGroups = $derived(groupMetrics(visibleMetrics(data.billing).filter((m) => m.kind === 'number')));
 	const ruleMetrics = $derived(visibleMetrics(data.billing));
 	let reentryChoice = $state(data.automation.reentry);
+	// #806: "Do not restart more often than every" N minutes / hours / days.
+	let windowAmount = $state(1);
+	let windowUnit = $state<'60' | '3600' | '86400'>('3600');
+	function setWindowFields(seconds: number) {
+		const unit = seconds % 86400 === 0 ? '86400' : seconds % 3600 === 0 ? '3600' : '60';
+		windowUnit = unit;
+		windowAmount = Math.round(seconds / Number(unit));
+	}
+	const windowSeconds = $derived(Number(windowAmount) * Number(windowUnit));
+	// #806: "Do not send the same email to a contact again within" N days (0 = always send).
+	let resendDays = $state<number>(RESEND_GUARD_DEFAULT);
+	const windowMax = $derived(Math.floor(RESTART_WINDOW_MAX / Number(windowUnit)));
 	// #414: the automation's topic ('' = none), saved with the trigger drawer.
 	let topicChoice = $state('');
 
@@ -476,6 +500,8 @@
 		triggerType = t ? t.trigger_type : data.triggers.length ? 'list_added' : 'manual';
 		triggerMetric = t?.trigger_metric ?? TRIGGER_METRICS[0].key;
 		reentryChoice = a.reentry;
+		setWindowFields(a.restart_window_seconds ?? RESTART_WINDOW_DEFAULT);
+		resendDays = a.resend_guard_days ?? RESEND_GUARD_DEFAULT;
 		topicChoice = a.topic_list_id ? String(a.topic_list_id) : '';
 		triggerError = null;
 		triggerOpen = true;
@@ -489,9 +515,23 @@
 	}
 	// One Save submits ?/setTrigger, then ?/setReentry when the policy changed — the two
 	// actions are unchanged; a trigger validation error stops before re-entry is touched.
-	const saveTrigger: import('$app/forms').SubmitFunction = () => {
-		triggerSaving = true;
+	const saveTrigger: import('$app/forms').SubmitFunction = ({ cancel }) => {
 		triggerError = null;
+		// #806: check the restart settings before anything is saved (no partial save), and ask
+		// before an active automation starts restarting the contacts in it.
+		if (reentryChoice === 'restart') {
+			const bad = restartSettingsProblem('restart', { restart_window_seconds: windowSeconds, resend_guard_days: Number(resendDays) });
+			if (bad) {
+				triggerError = bad.message;
+				cancel();
+				return;
+			}
+			if (a.reentry !== 'restart' && a.status === 'active' && !confirm(restartSwitchConfirm(data.counts.active))) {
+				cancel();
+				return;
+			}
+		}
+		triggerSaving = true;
 		return async ({ result, update }) => {
 			try {
 				if (result.type === 'failure') {
@@ -502,9 +542,16 @@
 					await update();
 					return;
 				}
-				if (reentryChoice !== a.reentry) {
+				if (
+					reentryChoice !== a.reentry ||
+					(reentryChoice === 'restart' && (windowSeconds !== a.restart_window_seconds || Number(resendDays) !== a.resend_guard_days))
+				) {
 					const fd = new FormData();
 					fd.set('reentry', reentryChoice);
+					if (reentryChoice === 'restart') {
+						fd.set('restart_window_seconds', String(windowSeconds));
+						fd.set('resend_guard_days', String(resendDays));
+					}
 					const res = await fetch(`/automations/${a.id}?/setReentry`, {
 						method: 'POST',
 						body: fd,
@@ -540,9 +587,9 @@
 	// ---- Performance / Enrollment inspector tabs (#220), persisted in the URL hash -------
 	type Tab = 'performance' | 'inspector';
 	const showPerf = $derived(
-		data.steps.length > 0 && data.counts.active + data.counts.completed + data.counts.cancelled + data.counts.failed > 0
+		data.steps.length > 0 && data.counts.active + data.counts.completed + data.counts.cancelled + data.counts.restarted + data.counts.failed > 0
 	);
-	const showInsp = $derived(data.counts.active + data.counts.completed + data.counts.cancelled + data.counts.failed > 0);
+	const showInsp = $derived(data.counts.active + data.counts.completed + data.counts.cancelled + data.counts.restarted + data.counts.failed > 0);
 	let tabPref = $state<Tab>('performance');
 	const tab = $derived<Tab>(tabPref === 'inspector' ? (showInsp ? 'inspector' : 'performance') : showPerf ? 'performance' : 'inspector');
 	$effect(() => {
@@ -2053,7 +2100,16 @@
 				</li>
 			{/each}
 		</ul>
-		<p class="tile-line muted">Contacts can go through it {reentryText(a.reentry)}.</p>
+		{#if a.reentry === 'restart'}
+			<!-- #806: what restart does, in plain words. -->
+			<p class="tile-line muted">
+				Contacts can go through it every time. A start while they are in it sends them back to the first step; restarts are at least
+				{windowText(a.restart_window_seconds ?? RESTART_WINDOW_DEFAULT)} apart.
+				{#if (a.resend_guard_days ?? RESEND_GUARD_DEFAULT) > 0}An email they got in the last {resendGuardText(a.resend_guard_days ?? RESEND_GUARD_DEFAULT)} is skipped.{/if}
+			</p>
+		{:else}
+			<p class="tile-line muted">Contacts can go through it {reentryText(a.reentry)}.</p>
+		{/if}
 		{#if data.triggers.length < MAX_TRIGGERS}
 			<button type="button" class="secondary sm add-start" onclick={(e) => openTrigger(null, e.currentTarget)} aria-haspopup="dialog">
 				<Icon name="add" size={16} /> {data.triggers.length ? 'Add another start' : 'Add a start'}
@@ -2076,6 +2132,7 @@
 			<li><span class="n">{fmt(data.counts.active)}</span> active</li>
 			<li><span class="n">{fmt(data.counts.completed)}</span> completed</li>
 			<li><span class="n">{fmt(data.counts.cancelled)}</span> cancelled</li>
+			{#if data.counts.restarted > 0 || a.reentry === 'restart'}<li><span class="n">{fmt(data.counts.restarted)}</span> restarted</li>{/if}
 			<li><span class="n">{fmt(data.counts.failed)}</span> failed</li>
 		</ul>
 	</section>
@@ -3099,14 +3156,38 @@
 
 			<fieldset class="reentry">
 				<legend class="reentry-label">Contacts can go through this automation</legend>
-				<label class="radio">
-					<input type="radio" name="reentry" value="once" bind:group={reentryChoice} />
-					Once only
-				</label>
-				<label class="radio">
-					<input type="radio" name="reentry" value="multiple" bind:group={reentryChoice} />
-					Multiple times <span class="muted">(re-enter after a pass ends; one active pass at a time)</span>
-				</label>
+				<!-- #806: three choices; "restart" adds the restart limit. -->
+				{#each REENTRY_CHOICES as c (c.value)}
+					<label class="radio">
+						<input type="radio" name="reentry" value={c.value} bind:group={reentryChoice} />
+						{c.label} <span class="muted">({c.help.charAt(0).toLowerCase() + c.help.slice(1, -1)})</span>
+					</label>
+				{/each}
+				{#if reentryChoice === 'restart'}
+					<div class="restart-window">
+						<label for="restart-window-amount">Do not restart more often than every</label>
+						<input id="restart-window-amount" type="number" min="1" max={windowMax} step="1" required bind:value={windowAmount} />
+						<select aria-label="Restart limit unit" bind:value={windowUnit}>
+							<option value="60">minutes</option>
+							<option value="3600">hours</option>
+							<option value="86400">days</option>
+						</select>
+						<p class="muted">
+							A start is ignored, and counted, when their last pass here began less than this ago, whether it is still running or has ended.
+							A change this automation makes itself (its tag, pipeline, tier or score steps, or tagging on open or click of its own emails) never starts it again.
+							Opens and clicks of its own emails do count as a start when it starts on “opens an email” or “clicks a link”.
+						</p>
+					</div>
+					<div class="restart-window">
+						<label for="resend-guard-days">Do not send the same email to a contact again within</label>
+						<input id="resend-guard-days" type="number" min="0" max={RESEND_GUARD_MAX} step="1" required bind:value={resendDays} />
+						<span>days</span>
+						<p class="muted">
+							An email step this automation already sent them within this time, on any earlier pass, is skipped and the flow goes on to the next step.
+							The contact’s path says “Skipped: they got this email N days ago”. 0 means always send it again.
+						</p>
+					</div>
+				{/if}
 			</fieldset>
 
 			{#if data.topics.length || a.topic_list_id}
@@ -3906,6 +3987,18 @@
 					({data.funnel.goals.map((g) => `${completedReasonText(`goal:${g.kind}`)?.replace('Exited by goal: ', '')} ${fmt(g.n)}`).join(' · ')})
 				</span>
 			{/if}
+			{#if a.reentry === 'restart' || data.funnel.restarts > 0 || data.funnel.restartsIgnored > 0}
+				<!-- #806: passes restarted from the first step, and starts ignored (by the day they were ignored), by reason. -->
+				<span class="muted perf-goals">
+					Restarted: <strong>{fmt(data.funnel.restarts)}</strong> · Starts ignored: <strong>{fmt(data.funnel.restartsIgnored)}</strong>
+					{#if data.funnel.restartsIgnored > 0}
+						({(Object.entries(data.funnel.ignoredBy) as [keyof typeof IGNORED_REASON_LABELS, number][])
+							.filter(([, n]) => n > 0)
+							.map(([k, n]) => `${IGNORED_REASON_LABELS[k]} ${fmt(n)}`)
+							.join(' · ')})
+					{/if}
+				</span>
+			{/if}
 		</form>
 		<div class="table-wrap">
 			<table>
@@ -3991,6 +4084,7 @@
 			<option value="active">Active</option>
 			<option value="completed">Completed</option>
 			<option value="cancelled">Cancelled</option>
+			<option value="restarted">Restarted</option>
 			<option value="failed">Failed</option>
 		</select>
 		<select value={data.inspector.step ? String(data.inspector.step) : ''} onchange={(e) => inspGo({ step: e.currentTarget.value })} aria-label="Filter by step">
@@ -4043,8 +4137,13 @@
 							{#if startedByText(e.started_by)}<span class="muted insp-started">{startedByText(e.started_by)}</span>{/if}
 						</td>
 						<td>
-							<span class="badge {enrollBadge(e.status)}">{e.status}</span>
-							{#if e.completed_reason}<span class="muted insp-reason">{completedReasonText(e.completed_reason)}</span>{/if}
+							<!-- #806: a pass a restart ended reads "restarted", not "cancelled". -->
+							{#if e.status === 'cancelled' && e.completed_reason === 'restarted'}
+								<span class="badge draft">restarted</span>
+							{:else}
+								<span class="badge {enrollBadge(e.status)}">{e.status}</span>
+								{#if e.completed_reason}<span class="muted insp-reason">{completedReasonText(e.completed_reason)}</span>{/if}
+							{/if}
 						</td>
 						<td class="muted">
 							{step ? stepLabel(step) : e.current_step_id ? '(deleted step)' : '—'}
@@ -4566,6 +4665,22 @@
 		padding: var(--space-s) 0 0;
 		border: none;
 		box-shadow: inset 0 var(--border-s) 0 var(--border);
+	}
+	/* #806: the restart limit under the third choice. */
+	.restart-window {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-xs);
+		margin-left: var(--space-l);
+	}
+	.restart-window input {
+		width: 5em;
+	}
+	.restart-window p {
+		flex-basis: 100%;
+		margin: 0;
+		font-size: var(--size-s);
 	}
 	/* #425: breathing room between the type picker / its fields and the re-entry divider. */
 	.trigger .reentry {

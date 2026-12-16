@@ -129,18 +129,26 @@ function uniquePairs(pairs: Pair[]): Pair[] {
  * caused by the assistant: the next recompute records its change as quiet, so no
  * `score_changed` automation enrolls from it. The flag stays set until that recompute.
  */
-export async function markPairsDirty(db: D1Database, pairs: Pair[], now: Date = new Date(), opts: { quiet?: boolean } = {}): Promise<void> {
+export async function markPairsDirty(
+	db: D1Database,
+	pairs: Pair[],
+	now: Date = new Date(),
+	opts: { quiet?: boolean; actorAutomationId?: number | null } = {}
+): Promise<void> {
 	const uniq = uniquePairs(pairs);
 	if (!uniq.length) return;
+	// #806: `actorAutomationId` = the automation whose step caused the change; kept until the
+	// recompute records it on the change (an unattributed mark never clears it).
 	await db.batch(
 		chunks(uniq).map((c) =>
 			db
 				.prepare(
-					`INSERT INTO contact_scores (contact_id, score_id, value, updated_at, dirty, trigger_quiet)
-					 SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), 0, ?, 1, ? FROM json_each(?) j WHERE true
-					 ON CONFLICT(contact_id, score_id) DO UPDATE SET dirty = 1, trigger_quiet = MAX(trigger_quiet, excluded.trigger_quiet)`
+					`INSERT INTO contact_scores (contact_id, score_id, value, updated_at, dirty, trigger_quiet, trigger_actor_automation_id)
+					 SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), 0, ?, 1, ?, ? FROM json_each(?) j WHERE true
+					 ON CONFLICT(contact_id, score_id) DO UPDATE SET dirty = 1, trigger_quiet = MAX(trigger_quiet, excluded.trigger_quiet),
+					   trigger_actor_automation_id = COALESCE(excluded.trigger_actor_automation_id, trigger_actor_automation_id)`
 				)
-				.bind(now.toISOString(), opts.quiet ? 1 : 0, JSON.stringify(c))
+				.bind(now.toISOString(), opts.quiet ? 1 : 0, opts.actorAutomationId ?? null, JSON.stringify(c))
 		)
 	);
 }
@@ -481,6 +489,58 @@ async function quietSourceIds(db: D1Database, source: SourceTable, ids: number[]
 	return out;
 }
 
+/** #806: which of these source row ids an automation step wrote, and which automation. */
+async function actorSourceIds(db: D1Database, source: SourceTable, ids: number[]): Promise<Map<string, number>> {
+	const out = new Map<string, number>();
+	if (source !== 'list_members' && source !== 'pipeline_history') return out;
+	for (const part of chunks(ids)) {
+		const res = await db
+			.prepare('SELECT source_id, automation_id FROM score_actor_sources WHERE source_type = ? AND source_id IN (SELECT value FROM json_each(?))')
+			.bind(source, JSON.stringify(part))
+			.all<{ source_id: number; automation_id: number }>();
+		for (const r of res.results) out.set(String(r.source_id), r.automation_id);
+	}
+	return out;
+}
+
+/**
+ * #806: run an automation step's write and remember the scoring source rows it added (new
+ * `list_members` / `pipeline_history` rows, by id above the maxima read before), so a change the
+ * points cause carries that automation and its own "Score changes" start is not fired by it. Same
+ * approach as `withQuietScoreSources`. Never throws on its own account.
+ */
+export async function withActorScoreSources<T>(db: D1Database, automationId: number, run: () => Promise<T>, now: Date = new Date()): Promise<T> {
+	let before: { lm: number; ph: number } | null = null;
+	try {
+		before = await db
+			.prepare('SELECT (SELECT COALESCE(MAX(rowid), 0) FROM list_members) AS lm, (SELECT COALESCE(MAX(id), 0) FROM pipeline_history) AS ph')
+			.first<{ lm: number; ph: number }>();
+	} catch (e) {
+		console.error('actor score source read failed:', e);
+	}
+	const result = await run();
+	if (before) {
+		try {
+			const at = now.toISOString();
+			await db.batch([
+				db
+					.prepare(
+						`INSERT OR REPLACE INTO score_actor_sources (source_type, source_id, automation_id, created_at) SELECT 'list_members', rowid, ?, ? FROM list_members WHERE rowid > ?`
+					)
+					.bind(automationId, at, before.lm),
+				db
+					.prepare(
+						`INSERT OR REPLACE INTO score_actor_sources (source_type, source_id, automation_id, created_at) SELECT 'pipeline_history', id, ?, ? FROM pipeline_history WHERE id > ?`
+					)
+					.bind(automationId, at, before.ph)
+			]);
+		} catch (e) {
+			console.error('actor score source marking failed:', e);
+		}
+	}
+	return result;
+}
+
 /** Quiet-source marks live as long as a rebuild can replay their rows (365 days + a margin). */
 export const QUIET_SOURCE_KEEP_DAYS = HISTORY_DAYS + 5;
 
@@ -626,12 +686,12 @@ export async function ingestSource(
 	wm: Watermarks,
 	rules: ActiveEventRule[],
 	now: Date
-): Promise<{ read: number; awarded: number; pairs: Pair[]; quietPairs: Pair[] }> {
+): Promise<{ read: number; awarded: number; pairs: Pair[]; quietPairs: Pair[]; actorPairs: { pair: Pair; automation: number }[] }> {
 	const after = wm[source] ?? (await historyWatermark(db, source, now));
 	const rows = await readSource(db, source, after, INGEST_BATCH, now);
 	if (!rows.length) {
 		wm[source] = after;
-		return { read: 0, awarded: 0, pairs: [], quietPairs: [] };
+		return { read: 0, awarded: 0, pairs: [], quietPairs: [], actorPairs: [] };
 	}
 	const ledger: LedgerRow[] = [];
 	for (const rule of rules) {
@@ -644,8 +704,19 @@ export async function ingestSource(
 	const pairs: Pair[] = [];
 	const quietPairs: Pair[] = [];
 	for (const r of inserted) (quiet.has(String(r.source_id)) ? quietPairs : pairs).push([r.contact_id, r.score_id]);
+	// #806: points earned from a row an automation step wrote carry that automation.
+	const actors = inserted.length ? await actorSourceIds(db, source, [...new Set(inserted.map((r) => Number(r.source_id)))]) : new Map<string, number>();
+	const actorPairs: { pair: Pair; automation: number }[] = [];
+	for (const r of inserted) {
+		const a = actors.get(String(r.source_id));
+		if (a) actorPairs.push({ pair: [r.contact_id, r.score_id], automation: a });
+	}
 	wm[source] = rows[rows.length - 1].id;
-	return { read: rows.length, awarded: inserted.length, pairs, quietPairs };
+	// #806: these rows are read; their marks would only mislead a later row that reuses the id.
+	if (source === 'list_members' || source === 'pipeline_history') {
+		await db.prepare('DELETE FROM score_actor_sources WHERE source_type = ? AND source_id <= ?').bind(source, wm[source]).run();
+	}
+	return { read: rows.length, awarded: inserted.length, pairs, quietPairs, actorPairs };
 }
 
 // ---------------------------------------------------------------------------
@@ -815,7 +886,12 @@ type ScoreMeta = { decay_mode: DecayMode; half_life_days: number | null; bands: 
  * `quiet` (#552): the assistant's recompute — its changes never fire `score_changed` (a pair
  * flagged by markPairsDirty({ quiet }) is quiet either way; the flag is cleared here).
  */
-export async function computePairs(db: D1Database, pairs: Pair[], now: Date = new Date(), opts: { quiet?: boolean } = {}): Promise<number> {
+export async function computePairs(
+	db: D1Database,
+	pairs: Pair[],
+	now: Date = new Date(),
+	opts: { quiet?: boolean; actorAutomationId?: number | null } = {}
+): Promise<number> {
 	const uniq = uniquePairs(pairs);
 	if (!uniq.length) return 0;
 	const nowIso = now.toISOString();
@@ -883,7 +959,7 @@ export async function computePairs(db: D1Database, pairs: Pair[], now: Date = ne
 		const v = Math.round(values.get(`${p[0]}:${p[1]}`) ?? 0);
 		return { c: p[0], s: p[1], v, b: bandFor(v, parseBands(meta.get(p[1])?.bands)) };
 	});
-	await recordScoreChanges(db, updates, nowIso, !!opts.quiet);
+	await recordScoreChanges(db, updates, nowIso, !!opts.quiet, opts.actorAutomationId ?? null);
 	await db.batch(
 		chunks(updates).map((part) =>
 			db
@@ -891,7 +967,7 @@ export async function computePairs(db: D1Database, pairs: Pair[], now: Date = ne
 					`UPDATE contact_scores AS cs SET
 						prev_value = CASE WHEN cs.value != u.v THEN cs.value ELSE cs.prev_value END,
 						changed_at = CASE WHEN cs.value != u.v THEN ? ELSE cs.changed_at END,
-						value = u.v, band = u.b, updated_at = ?, dirty = 0, trigger_quiet = 0
+						value = u.v, band = u.b, updated_at = ?, dirty = 0, trigger_quiet = 0, trigger_actor_automation_id = NULL
 					 FROM (SELECT json_extract(value, '$.c') AS c, json_extract(value, '$.s') AS s, json_extract(value, '$.v') AS v,
 							json_extract(value, '$.b') AS b FROM json_each(?)) AS u
 					 WHERE cs.contact_id = u.c AND cs.score_id = u.s`
@@ -927,36 +1003,37 @@ async function recordScoreChanges(
 	db: D1Database,
 	updates: { c: number; s: number; v: number; b: string | null }[],
 	nowIso: string,
-	quiet: boolean
+	quiet: boolean,
+	actor: number | null = null
 ): Promise<void> {
 	try {
 		const watched = await watchedScoreIds(db);
 		if (!watched.size) return;
 		const mine = updates.filter((u) => watched.has(u.s));
 		if (!mine.length) return;
-		const before = new Map<string, { value: number; band: string | null; q: number }>();
+		const before = new Map<string, { value: number; band: string | null; q: number; a: number | null }>();
 		for (const part of chunks(mine.map((u) => [u.c, u.s]))) {
 			const res = await db
 				.prepare(
-					`SELECT cs.contact_id AS c, cs.score_id AS s, cs.value, cs.band, cs.trigger_quiet AS q FROM contact_scores cs
+					`SELECT cs.contact_id AS c, cs.score_id AS s, cs.value, cs.band, cs.trigger_quiet AS q, cs.trigger_actor_automation_id AS a FROM contact_scores cs
 					 JOIN json_each(?) j ON cs.contact_id = json_extract(j.value, '$[0]') AND cs.score_id = json_extract(j.value, '$[1]')`
 				)
 				.bind(JSON.stringify(part))
-				.all<{ c: number; s: number; value: number; band: string | null; q: number }>();
-			for (const r of res.results) before.set(`${r.c}:${r.s}`, { value: r.value, band: r.band, q: r.q });
+				.all<{ c: number; s: number; value: number; band: string | null; q: number; a: number | null }>();
+			for (const r of res.results) before.set(`${r.c}:${r.s}`, { value: r.value, band: r.band, q: r.q, a: r.a });
 		}
 		const changes = mine
-			.map((u) => ({ u, old: before.get(`${u.c}:${u.s}`) ?? { value: 0, band: null, q: 0 } }))
+			.map((u) => ({ u, old: before.get(`${u.c}:${u.s}`) ?? { value: 0, band: null, q: 0, a: null } }))
 			.filter(({ u, old }) => old.value !== u.v || (old.band ?? '') !== (u.b ?? ''))
-			.map(({ u, old }) => ({ c: u.c, s: u.s, ov: old.value, nv: u.v, ob: old.band, nb: u.b, q: quiet || old.q ? 1 : 0 }));
+			.map(({ u, old }) => ({ c: u.c, s: u.s, ov: old.value, nv: u.v, ob: old.band, nb: u.b, q: quiet || old.q ? 1 : 0, a: actor ?? old.a ?? null }));
 		if (!changes.length) return;
 		await db.batch(
 			chunks(changes).map((part) =>
 				db
 					.prepare(
-						`INSERT INTO score_change_events (contact_id, score_id, old_value, new_value, old_band, new_band, created_at, quiet)
+						`INSERT INTO score_change_events (contact_id, score_id, old_value, new_value, old_band, new_band, created_at, quiet, actor_automation_id)
 						 SELECT json_extract(j.value, '$.c'), json_extract(j.value, '$.s'), json_extract(j.value, '$.ov'), json_extract(j.value, '$.nv'),
-							json_extract(j.value, '$.ob'), json_extract(j.value, '$.nb'), ?, json_extract(j.value, '$.q') FROM json_each(?) j`
+							json_extract(j.value, '$.ob'), json_extract(j.value, '$.nb'), ?, json_extract(j.value, '$.q'), json_extract(j.value, '$.a') FROM json_each(?) j`
 					)
 					.bind(nowIso, JSON.stringify(part))
 			)
@@ -1063,18 +1140,25 @@ export async function runScoringJob(db: D1Database, now: Date = new Date()): Pro
 	let awarded = 0;
 	const touched: Pair[] = [];
 	const quietTouched: Pair[] = [];
+	const actorTouched = new Map<number, Pair[]>(); // #806
 	for (const source of SOURCE_TABLES) {
 		const r = await ingestSource(db, source, wm, rules, now);
 		if (r.read) ingested[source] = r.read;
 		awarded += r.awarded;
 		touched.push(...r.pairs);
 		quietTouched.push(...r.quietPairs);
+		for (const a of r.actorPairs) actorTouched.set(a.automation, [...(actorTouched.get(a.automation) ?? []), a.pair]);
 	}
 	await setWatermarks(db, wm);
 	await markPairsDirty(db, touched, now);
 	await markPairsDirty(db, quietTouched, now, { quiet: true });
+	for (const [automation, pairs] of actorTouched) await markPairsDirty(db, pairs, now, { actorAutomationId: automation });
 	await db
 		.prepare('DELETE FROM score_quiet_sources WHERE created_at < ?')
+		.bind(new Date(now.getTime() - QUIET_SOURCE_KEEP_DAYS * DAY_MS).toISOString())
+		.run();
+	await db
+		.prepare('DELETE FROM score_actor_sources WHERE created_at < ?')
 		.bind(new Date(now.getTime() - QUIET_SOURCE_KEEP_DAYS * DAY_MS).toISOString())
 		.run();
 

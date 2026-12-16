@@ -2,6 +2,7 @@
 // actions on /automations/[id] share `activationProblems` (#395) and `deleteAutomations` so both
 // paths apply the same rules. Every statement binds ≤ 40 ids (D1 caps a query at 100 vars).
 
+import { cleanResendGuard, cleanRestartWindow, RESEND_GUARD_ERROR, RESTART_NEEDS_TRIGGER, RESTART_WINDOW_ERROR } from '$lib/automation-reentry';
 import { MAX_LABELS_PER_AUTOMATION, normalizeLabel } from './automation-labels';
 import { STEP_COLS } from './automation-tree';
 import { storedStepProblem, storedTriggerProblem, type StoredStep } from './automation-write';
@@ -55,7 +56,10 @@ export type ActivationProblem = { step_id: number | null; message: string; code?
  * the editor can link to each).
  */
 export async function activationProblems(db: D1Database, automationId: number): Promise<ActivationProblem[]> {
-	const a = await db.prepare('SELECT id FROM automations WHERE id = ?').bind(automationId).first<{ id: number }>();
+	const a = await db
+		.prepare('SELECT id, reentry, restart_window_seconds, resend_guard_days FROM automations WHERE id = ?')
+		.bind(automationId)
+		.first<{ id: number; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null }>();
 	if (!a) return [{ step_id: null, message: 'Automation not found.' }];
 	// #805: every start trigger is checked (none = started only by hand, nothing to check).
 	const triggers = await triggersOf(db, automationId);
@@ -83,6 +87,13 @@ export async function activationProblems(db: D1Database, automationId: number): 
 		}
 		const p = await storedTriggerProblem(db, t);
 		if (p) problems.push({ step_id: null, message: `${which}: ${p}` });
+	}
+
+	// #806: "restart if they are already in it" only happens when a start trigger fires.
+	if (a.reentry === 'restart') {
+		if (!triggers.some((t) => t.trigger_type && t.trigger_type !== 'manual')) problems.push({ step_id: null, message: RESTART_NEEDS_TRIGGER });
+		if (cleanRestartWindow(a.restart_window_seconds) === null) problems.push({ step_id: null, message: RESTART_WINDOW_ERROR });
+		if (cleanResendGuard(a.resend_guard_days) === null) problems.push({ step_id: null, message: RESEND_GUARD_ERROR });
 	}
 
 	const numbers = stepNumbers(steps);
