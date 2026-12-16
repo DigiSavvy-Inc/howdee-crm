@@ -6,6 +6,9 @@
 // no pass yet uses a stand-in, and a branch that tests an email the contact hasn't received
 // yet reads today's data (usually NO).
 
+import { notifyRecipients } from './automation-actions';
+import { actionTitles, notifyPeople } from './automation-action-config';
+import { addressList } from '$lib/automation-actions';
 import { reentersAfterFinish, RESEND_GUARD_DEFAULT, resendSkippedText, RESTART_WINDOW_DEFAULT, windowText } from '$lib/automation-reentry';
 import { sqliteUtc } from './businessdays';
 import { GOTO_MAX_JUMPS_PER_PASS, stepNumbers, numberedStepTitle, stepShortTitle } from '$lib/automation-action-labels';
@@ -150,10 +153,16 @@ export async function simulateContact(
 	const stageNames = new Map(
 		(await db.prepare('SELECT id, name FROM pipeline_stages').all<{ id: number; name: string }>()).results.map((r) => [r.id, r.name])
 	);
+	// #810: notify / update a field / webhook titles with every address and the field's label.
+	const actionTitle = await actionTitles(db, all);
 	const title = (s: StepRow) =>
 		numberedStepTitle(
 			numbers.get(s.id),
-			stepShortTitle({ ...s, target_stage_name: s.action_kind === 'pipeline_move' ? (stageNames.get(s.target_stage_id ?? 0) ?? null) : undefined })
+			stepShortTitle({
+				...s,
+				target_stage_name: s.action_kind === 'pipeline_move' ? (stageNames.get(s.target_stage_id ?? 0) ?? null) : undefined,
+				action_title: actionTitle.get(s.id) ?? null
+			})
 		);
 	const result = (path: SimStep[], end: string): SimResult => ({
 		contact: { id: contact.id, email: contact.email, name: contact.name },
@@ -321,6 +330,16 @@ export async function simulateContact(
 					next = target;
 					decided = true;
 				}
+			} else if (s.action_kind === 'notify') {
+				// #810: who would get the email today, every address (nothing is sent in a simulation).
+				const to = await notifyRecipients(db, s.action_config ?? null, contact.email);
+				const team = new Set((await notifyPeople(db)).map((p) => (p.email ?? '').trim().toLowerCase()).filter(Boolean));
+				row.decision = to.length
+					? `Would ${to.every((e) => team.has(e)) ? 'notify the team' : 'email'}: ${addressList(to)} (not sent in a simulation)`
+					: 'Skipped: no one to notify';
+			} else if (s.action_kind === 'update_field' || s.action_kind === 'webhook') {
+				const t = actionTitle.get(s.id) ?? stepShortTitle(s);
+				row.decision = `Would ${t.replace(/^\w/, (x) => x.toLowerCase())} (not done in a simulation)`;
 			} else row.decision = 'Runs this action';
 		}
 

@@ -2,11 +2,12 @@ import { json, type RequestHandler } from '@sveltejs/kit';
 import { getDB, env, FINISH_SETUP_SENDING, mailToken, sendingUnconfigured } from '$lib/server/db';
 import { publicBaseUrlFor } from '$lib/server/public-url';
 import { safeEqual } from '$lib/server/auth';
-import { tick } from '$lib/server/automations';
+import { pruneStepRuns, tick } from '$lib/server/automations';
+import { lastTickJson } from '$lib/server/tick-log';
 import { providerFor, resolveMailCredentials } from '$lib/server/mail';
 import { processEnrollQueue } from '$lib/server/automation-enroll';
 import { processSegmentTriggers } from '$lib/server/segment-trigger';
-import { pruneTriggerFires, runPolledContactTriggers } from '$lib/server/contact-triggers';
+import { fieldStepHooks, pruneTriggerFires, runPolledContactTriggers } from '$lib/server/contact-triggers';
 import { processSettledClicks } from '$lib/server/mail-event-ingest';
 import { runTriggerCatchup } from '$lib/server/automation-trigger-catchup';
 import { processScheduledCampaigns, processScheduledResends } from '$lib/server/scheduled';
@@ -105,7 +106,10 @@ export const POST: RequestHandler = async (event) => {
 		baseUrl,
 		stream: mailCreds.postmark.stream,
 		inboundAddress: event.platform?.env?.POSTMARK_INBOUND_ADDRESS || undefined,
-		envFrom: event.platform?.env?.POSTMARK_FROM || undefined
+		envFrom: event.platform?.env?.POSTMARK_FROM || undefined,
+		txStream: mailCreds.postmark.txStream || undefined, // #810: notify steps
+		mailKey: event.platform?.env?.MAIL_TOKEN_KEY || undefined, // #810: webhook signing secrets
+		fieldSteps: fieldStepHooks // #810: Update a field steps start "Field changes" automations
 	};
 	const skippedSend = { skipped: TICK_SKIPPED_NO_SENDING };
 
@@ -249,6 +253,15 @@ export const POST: RequestHandler = async (event) => {
 		loginAttempts = { error: 'login attempts prune failed' };
 	}
 
+	// #810: automation step-run claims older than 2 days whose pass moved on, ≤ 1,000 per tick.
+	let stepRuns;
+	try {
+		stepRuns = await pruneStepRuns(db);
+	} catch (e) {
+		console.error('step runs prune failed:', (e instanceof Error ? e.message : String(e)).slice(0, 200));
+		stepRuns = { error: 'step runs prune failed' };
+	}
+
 	// Form submissions (#509): each form's retention (default 365 days) + stale rate-limit
 	// windows. ≤ 5,000 rows per tick. Isolated like the rest.
 	let formSubmissions;
@@ -380,11 +393,29 @@ export const POST: RequestHandler = async (event) => {
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`;
 	const sendsNote = sendsOff ? { skipped_sends: TICK_SKIPPED_NO_SENDING } : {};
 	await db.batch([
-		db.prepare(upsert).bind('last_tick', JSON.stringify({ ...sendsNote, ...(Object.keys(jobErrors).length ? { errors: jobErrors } : {}), ...summary, scheduled, resends, snapshots, engagement }).slice(0, 500)),
+		// #810: always valid JSON within 500 characters (lastTickJson adds whole entries while they
+		// fit); only the action counts that are not 0.
+		db
+			.prepare(upsert)
+			.bind(
+				'last_tick',
+				lastTickJson(
+					{
+						...sendsNote,
+						...summary,
+						...('actions' in summary ? { actions: Object.fromEntries(Object.entries(summary.actions).filter(([, n]) => n)) } : {}),
+						scheduled,
+						resends,
+						snapshots,
+						engagement
+					},
+					jobErrors
+				)
+			),
 		db.prepare(upsert).bind(CLOCK_KEY, internal ? 'cron' : 'http'),
 		db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(SKIP_KEY),
 		sendsOff ? db.prepare(upsert).bind(SENDS_SKIPPED_KEY, TICK_SKIPPED_NO_SENDING) : db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(SENDS_SKIPPED_KEY)
 	]);
 
-	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, contactTriggers, settledClicks, triggerFiresPruned, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
+	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, contactTriggers, settledClicks, triggerFiresPruned, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, stepRuns, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
 };

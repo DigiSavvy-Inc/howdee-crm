@@ -68,14 +68,18 @@ export const EXCLUDED_TABLES: { table: string; reason: string }[] = [
  * `null` (the column is nullable) or `placeholder` (NOT NULL / UNIQUE — a per-row
  * `redacted:<table>:<n>` value that never authenticates anything).
  */
-export const REDACTED_COLUMNS: { table: string; column: string; reason: string; restore: 'null' | 'placeholder' }[] = [
+export const REDACTED_COLUMNS: { table: string; column: string; reason: string; restore: 'null' | 'placeholder'; marker?: string }[] = [
 	{ table: 'api_keys', column: 'token_hash', reason: 'API key hashes', restore: 'placeholder' },
 	{ table: 'webhook_keys', column: 'token', reason: 'form webhook keys (plaintext, before #742)', restore: 'placeholder' },
 	{ table: 'webhook_keys', column: 'token_hash', reason: 'form webhook key hashes (#742)', restore: 'null' },
 	{ table: 'mail_accounts', column: 'refresh_blob', reason: 'sealed Gmail refresh tokens', restore: 'placeholder' },
 	{ table: 'users', column: 'password_hash', reason: 'password hashes', restore: 'null' },
 	{ table: 'subscription_confirmations', column: 'token_hash', reason: 'double opt-in link hashes (#510)', restore: 'placeholder' },
-	{ table: 'account_tokens', column: 'token_hash', reason: 'invite / reset / verify link hashes (#639)', restore: 'placeholder' }
+	{ table: 'account_tokens', column: 'token_hash', reason: 'invite / reset / verify link hashes (#639)', restore: 'placeholder' },
+	{ table: 'automation_steps', column: 'action_secret', reason: 'sealed webhook step signing secrets (#810)', restore: 'null' },
+	// #810: no part of a secret is written: only the word `set` where a step had one, which the
+	// restore reads to bring that webhook step back unfinished (never live and unsigned).
+	{ table: 'automation_steps', column: 'action_secret_hint', reason: 'whether a webhook step had a signing secret (#810)', restore: 'null', marker: 'set' }
 ];
 
 /** app_state rows never exported (secrets). The run cursor and lease are skipped too. */
@@ -225,9 +229,15 @@ export async function schemaVersion(db: D1Database): Promise<string | null> {
 export function cleanRow(table: string, row: Record<string, unknown>): Record<string, unknown> | null {
 	if (table === 'app_state' && SKIPPED_APP_STATE_KEYS.has(String(row.key))) return null;
 	const out: Record<string, unknown> = {};
-	const drop = new Set(REDACTED_COLUMNS.filter((c) => c.table === table).map((c) => c.column));
+	const drop = new Set(REDACTED_COLUMNS.filter((c) => c.table === table && !c.marker).map((c) => c.column));
+	const markers = new Map(REDACTED_COLUMNS.filter((c) => c.table === table && c.marker).map((c) => [c.column, c.marker!]));
 	for (const [k, v] of Object.entries(row)) {
 		if (k === '__rowid' || drop.has(k)) continue;
+		// A marker column holds only whether a value was there.
+		if (markers.has(k)) {
+			out[k] = v === null || v === undefined || v === '' ? null : markers.get(k);
+			continue;
+		}
 		if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
 			const bytes = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
 			out[k] = { $blob: Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('') };

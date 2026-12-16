@@ -32,6 +32,26 @@ import type { EmailSignature } from '$lib/signature';
 import { sendCampaignEmail, type SendableRecipient } from './send';
 import type { MailProvider } from './mail';
 import { buildCondCtx, checkCondition, formatTagCondition } from '$lib/conditionals';
+import {
+	ACTION_RATE_HOLDS,
+	STEP_RUN_PENDING,
+	STEP_RUN_RECLAIM_SECONDS,
+	NOTIFY_RATE,
+	NOTIFY_RATE_HELD_DAY,
+	NOTIFY_RATE_HELD_MINUTE,
+	NOTIFY_TICK_HELD,
+	WEBHOOK_PER_MINUTE,
+	WEBHOOK_HOST_RATE_HELD,
+	WEBHOOK_RATE_HELD,
+	WEBHOOK_TICK_BUDGET,
+	bareHost,
+	webhookDeliveryId,
+	WEBHOOK_TICK_HELD,
+	WEBHOOK_TIMEOUT_MS,
+	parseWebhook
+} from '$lib/automation-actions';
+import { runNotify, runUpdateField, runWebhook } from './automation-actions';
+import { appHosts } from './automation-action-config';
 import { decodeCondition } from '$lib/company-metrics';
 import { contactMatchesMetric } from './company-metrics';
 import { decodeVisited } from '$lib/site-trigger';
@@ -109,6 +129,18 @@ import {
 // write layer can use them without importing the engine); re-exported for existing callers.
 export { STEP_COLS, nextStep, weekdayDueUtc, type StepRow };
 
+/** #810: what an Update a field step calls after a real change (implemented by `fieldStepHooks`
+ *  in contact-triggers.ts and handed in by the tick route; this module never imports that one). */
+export type FieldStepHooks = {
+	snapshot(db: D1Database, contactId: number): Promise<Record<string, unknown>>;
+	changed(
+		db: D1Database,
+		contactId: number,
+		before: Record<string, unknown>,
+		opts: { now: Date; capped: boolean; actorAutomationId?: number | null; chainHops?: number; chainStartedAt?: string | null }
+	): Promise<{ wouldStart: boolean }>;
+};
+
 export type EngineConfig = {
 	token: string; // POSTMARK_TOKEN (only used when `provider` is unset)
 	/** #700: the active sending provider (Settings → Sending, else the env). Unset = a Postmark
@@ -121,6 +153,26 @@ export type EngineConfig = {
 	/** #731: POSTMARK_FROM, the last stand-in for an email step saved with no From (after
 	 *  Settings → General → Default From). Unset = no env stand-in. */
 	envFrom?: string;
+	/** #810: the transactional stream (notify steps). Unset = the provider's, else 'outbound'. */
+	txStream?: string;
+	/** #810: MAIL_TOKEN_KEY, to open a webhook step's signing secret. */
+	mailKey?: string;
+	/** #810: the fetch a webhook step calls with (tests). */
+	fetch?: typeof fetch;
+	/** #810: what an Update a field step does after a real change ("Field changes" starts and the
+	 *  "Date arrives" recheck). Set by the tick route (`fieldStepHooks` in contact-triggers.ts),
+	 *  never imported here: that module enrolls. Unset = the step writes the field and starts nothing. */
+	fieldSteps?: FieldStepHooks;
+	/** #810: tests only: the notify and webhook limits (per minute, per day, per engine run). */
+	actionLimits?: Partial<{
+		webhookPerMinute: number;
+		webhookCallsPerTick: number;
+		webhookMsPerTick: number;
+		webhookTimeoutMs: number;
+		notifyPerMinute: number;
+		notifyPerDay: number;
+		notifyPerTick: number;
+	}>;
 };
 
 // Postmark recipient-level error codes that won't succeed on retry → fail the
@@ -217,6 +269,12 @@ type TickCtx = {
 	/** #806: the clock a caller injected (tests), else null: each step then reads the real time
 	 *  when it runs, exactly as before (stepNow). */
 	fixedNow: Date | null;
+	/** #810: this run's webhook calls and the time they took, and its notify emails (the per-run budget). */
+	webhookCalls: number;
+	webhookMs: number;
+	notifySends: number;
+	/** #810: the app's own hosts (read on the first webhook step). */
+	ownHosts?: string[];
 };
 
 /** #806: "now" for work inside a step: the injected clock, else the real time at this moment. */
@@ -245,7 +303,7 @@ export type TickSummary = {
 	gated: number; // legacy: condition gates (#13) filtered non-matching contacts here. Gates
 	//                are unified into branches as of #0029 — always 0 going forward; kept
 	//                (with the tick_log column) so historical ticks stay meaningful.
-	actions: { enrolled: number; ended: number; skipped: number; jumped: number; pipeline: number; tier: number; score: number }; // #128/#146/#207/#460/#467: action-step outcomes
+	actions: { enrolled: number; ended: number; skipped: number; jumped: number; pipeline: number; tier: number; score: number; notified: number; fields: number; webhooks: number }; // #128/#146/#207/#460/#467/#810: action-step outcomes
 	//          (`pipeline` = cards added/moved/removed by pipeline action steps)
 	//          this tick. NOT persisted to `tick_log` (that table's columns are unchanged by
 	//          design) — only reflected in the in-memory TickSummary this call returns.
@@ -1181,7 +1239,7 @@ export async function tick(
 		goals: 0,
 		tagged: 0,
 		gated: 0,
-		actions: { enrolled: 0, ended: 0, skipped: 0, jumped: 0, pipeline: 0, tier: 0, score: 0 }
+		actions: { enrolled: 0, ended: 0, skipped: 0, jumped: 0, pipeline: 0, tier: 0, score: 0, notified: 0, fields: 0, webhooks: 0 }
 	};
 
 	// #128: per-tick loop guard for `enroll_automation` action steps — a contact may be
@@ -1226,7 +1284,10 @@ export async function tick(
 		cap: due.results.length ? await getFrequencyCap(db) : { per_day: null, per_week: null },
 		tz: null,
 		now: tickNow,
-		fixedNow: opts.now ?? null
+		fixedNow: opts.now ?? null,
+		webhookCalls: 0,
+		webhookMs: 0,
+		notifySends: 0
 	};
 
 	for (const e of due.results) {
@@ -1290,7 +1351,7 @@ async function processEnrollment(
 	sent: boolean;
 	tagged?: boolean;
 	goal?: boolean;
-	action?: 'enrolled' | 'ended' | 'skipped' | 'jumped' | 'pipeline' | 'tier' | 'score';
+	action?: 'enrolled' | 'ended' | 'skipped' | 'jumped' | 'pipeline' | 'tier' | 'score' | 'notified' | 'fields' | 'webhooks';
 	actionCount?: number; // #128: how much `action` adds to summary.actions[action] (default 1;
 	//                       N for an `end_all_automations` hit that ended N other passes).
 }> {
@@ -1476,6 +1537,10 @@ async function processEnrollment(
 			if (restartMode && !pl.startsWith('skipped')) await markOwnChange(db, e.automation_id, contact.id, stepNow(ctx));
 			await recordDecision(db, step.id, e, pl);
 			return { outcome: await advance(db, e, step), sent: false, action: pl.startsWith('skipped') ? 'skipped' : 'pipeline' };
+		}
+		// #810: Notify someone / Send a webhook / Update a field.
+		if (step.action_kind === 'notify' || step.action_kind === 'webhook' || step.action_kind === 'update_field') {
+			return runConfiguredAction(db, cfg, e, step, contact, ctx);
 		}
 		// #460: set / clear the contact's engagement tier override. Runs for an unsubscribed
 		// contact in a subscription_changed automation too (the override wins over
@@ -2160,6 +2225,288 @@ async function runAdjustScoreStep(db: D1Database, step: StepRow, e: DueRow): Pro
 	if (!res.ok) return `skipped: ${res.error}`;
 	if (!res.affected) return 'skipped: contact deleted';
 	return adjustedLabel(score.name, cfg.points);
+}
+
+/** #810: housekeeping. Step-run rows older than 2 days whose pass is no longer active at that
+ *  step (it moved on, ended or is gone) are not needed by the once-per-visit claim any more, and
+ *  are past every rate-limit window. At most `max` (1,000) per tick. */
+export async function pruneStepRuns(db: D1Database, now: Date = new Date(), max = 1000): Promise<{ deleted: number; calls: number }> {
+	const res = await db
+		.prepare(
+			`DELETE FROM automation_step_runs WHERE rowid IN (
+			   SELECT r.rowid FROM automation_step_runs r
+			   WHERE r.ran_at < ?
+			     AND NOT EXISTS (SELECT 1 FROM automation_enrollments e WHERE e.id = r.enrollment_id AND e.status = 'active' AND e.current_step_id = r.step_id)
+			   LIMIT CAST(? AS INTEGER))`
+		)
+		.bind(sqliteUtc(new Date(now.getTime() - 2 * 86400 * 1000)), max)
+		.run();
+	// The call record: past every rate window after a day; 2 days kept, at most `max` per tick.
+	const calls = await db
+		.prepare('DELETE FROM automation_action_calls WHERE id IN (SELECT id FROM automation_action_calls WHERE at < ? ORDER BY id LIMIT CAST(? AS INTEGER))')
+		.bind(sqliteUtc(new Date(now.getTime() - 2 * 86400 * 1000)), max)
+		.run();
+	return { deleted: res.meta?.changes ?? 0, calls: calls.meta?.changes ?? 0 };
+}
+
+/** #810: the limits of the notify and webhook steps (EngineConfig.actionLimits overrides them in tests). */
+type ActionLimits = {
+	webhookPerMinute: number;
+	webhookCallsPerTick: number;
+	webhookMsPerTick: number;
+	webhookTimeoutMs: number;
+	notifyPerMinute: number;
+	notifyPerDay: number;
+	notifyPerTick: number;
+};
+
+function actionLimits(cfg: EngineConfig): ActionLimits {
+	return {
+		webhookPerMinute: WEBHOOK_PER_MINUTE,
+		webhookCallsPerTick: WEBHOOK_TICK_BUDGET.calls,
+		webhookMsPerTick: WEBHOOK_TICK_BUDGET.ms,
+		webhookTimeoutMs: WEBHOOK_TIMEOUT_MS,
+		notifyPerMinute: NOTIFY_RATE.perMinute,
+		notifyPerDay: NOTIFY_RATE.perDay,
+		notifyPerTick: NOTIFY_RATE.perTick,
+		...cfg.actionLimits
+	};
+}
+
+/** #810: runs of a step kind of this automation in the `seconds` before `now`, and the oldest one
+ *  (from the run log: only real runs have a row, a held pass writes none). */
+async function recentRuns(
+	db: D1Database,
+	by: { automationId: number; kind: string } | { host: string },
+	now: Date,
+	seconds: number
+): Promise<{ n: number; oldest: string | null }> {
+	const where = 'host' in by ? 'host = ?' : 'automation_id = ? AND kind = ?';
+	const binds = 'host' in by ? [by.host] : [by.automationId, by.kind];
+	const row = await db
+		.prepare(`SELECT COUNT(*) AS n, MIN(at) AS oldest FROM automation_action_calls WHERE ${where} AND at > ? AND at <= ?`)
+		.bind(...binds, sqliteUtc(new Date(now.getTime() - seconds * 1000)), sqliteUtc(now))
+		.first<{ n: number; oldest: string | null }>();
+	return { n: row?.n ?? 0, oldest: row?.oldest ?? null };
+}
+
+/** #810: a real webhook call or notify send, in the record the rate limits count. */
+function noteCall(db: D1Database, automationId: number, kind: string, host: string | null, now: Date): Promise<D1Result> {
+	return db.prepare('INSERT INTO automation_action_calls (automation_id, kind, host, at) VALUES (?, ?, ?, ?)').bind(automationId, kind, host, sqliteUtc(now)).run();
+}
+
+/** #810: the host a webhook step calls, as the per-host limit counts it. */
+function webhookStepHost(json: string | null | undefined): string | null {
+	const url = parseWebhook(json ?? null)?.url;
+	try {
+		return url ? bareHost(new URL(url).hostname) : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Seconds from `now` until the oldest run in the window leaves it (at least 1). */
+function untilWindowFrees(oldest: string | null, now: Date, seconds: number): number {
+	if (!oldest) return seconds;
+	const t = Date.parse(`${oldest.replace(' ', 'T')}Z`);
+	return Number.isFinite(t) ? Math.max(1, Math.ceil((t + seconds * 1000 - now.getTime()) / 1000)) : seconds;
+}
+
+/**
+ * #810: Notify someone, Send a webhook and Update a field. Each runs at most once per visit: the
+ * holds (sending not set up; the per-minute, per-day and per-run limits) come first, then the
+ * `automation_step_runs` claim, which only succeeds while the pass is still active and still at
+ * this step (a pass cancelled or restarted since the engine picked it does nothing). A claim
+ * already taken means a crashed earlier tick did the work, so the pass just moves on. A failed
+ * webhook with "Stop on failure" fails the pass; any other failure is on the timeline and the
+ * flow continues.
+ */
+async function runConfiguredAction(
+	db: D1Database,
+	cfg: EngineConfig,
+	e: DueRow,
+	step: StepRow,
+	contact: ContactRow,
+	ctx: TickCtx
+): Promise<{ outcome: Outcome; sent: boolean; action?: 'notified' | 'fields' | 'webhooks' }> {
+	const now = stepNow(ctx);
+	const lim = actionLimits(cfg);
+	const kind = step.action_kind as 'notify' | 'webhook' | 'update_field';
+	const visit = e.jump_count ?? 0;
+	// A hold gives back an unfinished claim of this visit in the same batch, only when that write
+	// changed the pass (`changes()`), so the next run does the work again; it leaves a finished
+	// claim alone, and a pending one of another try (`keepClaim`). A failure keeps the claim,
+	// marked finished with a failure (done = 2): Retry clears it. Calls are counted separately
+	// (automation_action_calls), so neither ever erases a call from the rate windows.
+	const releaseClaim = () =>
+		db.prepare(`DELETE FROM automation_step_runs WHERE enrollment_id = ? AND step_id = ? AND visit = ? AND done = 0 AND changes() > 0`).bind(e.id, step.id, visit);
+	const hold = async (reason: string, seconds: number, keepClaim = false): Promise<{ outcome: Outcome; sent: boolean }> => {
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ?, last_error = ? WHERE id = ? AND status = 'active'`)
+			.bind(sqliteUtc(new Date(now.getTime() + seconds * 1000)), reason, e.id);
+		const [w] = await db.batch(keepClaim ? [write] : [write, releaseClaim()]);
+		if (!w.meta?.changes) return { outcome: 'lost', sent: false };
+		if (e.last_error !== reason) await logEvent(db, e, step.id, 'held', reason);
+		return { outcome: 'held', sent: false };
+	};
+	const fail = async (reason: string): Promise<{ outcome: Outcome; sent: boolean }> => {
+		const write = db
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+			.bind(reason.slice(0, 300), e.id);
+		const failedClaim = db
+			.prepare('UPDATE automation_step_runs SET done = 2 WHERE enrollment_id = ? AND step_id = ? AND visit = ? AND changes() > 0')
+			.bind(e.id, step.id, visit);
+		const [w] = await db.batch([write, failedClaim]);
+		if (!w.meta?.changes) return { outcome: 'lost', sent: false };
+		await logEvent(db, e, step.id, 'failed', reason.slice(0, 300));
+		return { outcome: 'failed', sent: false };
+	};
+	const markDone = () =>
+		db.prepare('UPDATE automation_step_runs SET done = 1 WHERE enrollment_id = ? AND step_id = ? AND visit = ?').bind(e.id, step.id, visit).run();
+
+	// 1. Holds, before anything is claimed or done.
+	if (kind === 'notify') {
+		let from = ctx.standInFrom;
+		if (from === undefined) from = ctx.standInFrom = (await getSettings(db)).default_from?.trim() || cfg.envFrom?.trim() || '';
+		const setup = !cfg.provider && !cfg.token?.trim() ? FINISH_SETUP_SENDING : !from.trim() ? FINISH_SETUP_FROM : null;
+		if (setup) {
+			const since = await setupHoldSince(db, e.id, step.id);
+			if (since !== null && since.hours >= SETUP_HOLD_MAX_HOURS) return fail(setup === FINISH_SETUP_SENDING ? SETUP_HOLD_FAILED_SENDING : SETUP_HOLD_FAILED_FROM);
+			if (since === null && e.last_error === setup) await logEvent(db, e, step.id, 'held', setup);
+			return hold(setup, HOLD_RECHECK_SECONDS);
+		}
+		if (ctx.notifySends >= lim.notifyPerTick) return hold(NOTIFY_TICK_HELD, 1);
+		const minute = await recentRuns(db, { automationId: e.automation_id, kind: 'notify' }, now, 60);
+		if (minute.n >= lim.notifyPerMinute) return hold(NOTIFY_RATE_HELD_MINUTE, untilWindowFrees(minute.oldest, now, 60));
+		const day = await recentRuns(db, { automationId: e.automation_id, kind: 'notify' }, now, 86400);
+		if (day.n >= lim.notifyPerDay) return hold(NOTIFY_RATE_HELD_DAY, untilWindowFrees(day.oldest, now, 86400));
+	} else if (kind === 'webhook') {
+		if (ctx.webhookCalls >= lim.webhookCallsPerTick || ctx.webhookMs + lim.webhookTimeoutMs > lim.webhookMsPerTick) return hold(WEBHOOK_TICK_HELD, 1);
+		const minute = await recentRuns(db, { automationId: e.automation_id, kind: 'webhook' }, now, 60);
+		if (minute.n >= lim.webhookPerMinute) return hold(WEBHOOK_RATE_HELD, untilWindowFrees(minute.oldest, now, 60));
+		// The same address across every automation.
+		const host = webhookStepHost(step.action_config);
+		if (host) {
+			const toHost = await recentRuns(db, { host }, now, 60);
+			if (toHost.n >= lim.webhookPerMinute) return hold(WEBHOOK_HOST_RATE_HELD, untilWindowFrees(toHost.oldest, now, 60));
+		}
+	}
+
+	// 2. A hold of ours from an earlier run is over: clear it, only on this still-active pass and
+	//    only while it still says that (never a cancel reason).
+	if (e.last_error && (ACTION_RATE_HOLDS.includes(e.last_error) || isFinishSetupMessage(e.last_error))) {
+		const cleared = await changedRow(
+			db.prepare(`UPDATE automation_enrollments SET last_error = NULL WHERE id = ? AND status = 'active' AND last_error = ?`).bind(e.id, e.last_error)
+		);
+		if (!cleared) return { outcome: 'lost', sent: false };
+	}
+
+	// 3. The once-per-visit claim, only for a pass still active and still at this step. A claim
+	//    that never finished (the Worker died between the claim and the work) is not "done": after
+	//    STEP_RUN_RECLAIM_SECONDS it is taken over and the work runs again.
+	const liveAtStep = `EXISTS (SELECT 1 FROM automation_enrollments WHERE id = ?1 AND status = 'active' AND current_step_id = ?2)`;
+	let claimed = await changedRow(
+		db
+			.prepare(
+				`INSERT OR IGNORE INTO automation_step_runs (enrollment_id, step_id, visit, automation_id, kind, ran_at, done)
+				 SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0 WHERE ${liveAtStep}`
+			)
+			.bind(e.id, step.id, visit, e.automation_id, kind, sqliteUtc(now))
+	);
+	if (!claimed) {
+		claimed = await changedRow(
+			db
+				.prepare(
+					`UPDATE automation_step_runs SET ran_at = ?4 WHERE enrollment_id = ?1 AND step_id = ?2 AND visit = ?3 AND done = 0 AND ran_at <= ?5 AND ${liveAtStep}`
+				)
+				.bind(e.id, step.id, visit, sqliteUtc(now), sqliteUtc(new Date(now.getTime() - STEP_RUN_RECLAIM_SECONDS * 1000)))
+		);
+	}
+	if (!claimed) {
+		const live = await db
+			.prepare(`SELECT 1 AS ok FROM automation_enrollments WHERE id = ? AND status = 'active' AND current_step_id = ?`)
+			.bind(e.id, step.id)
+			.first<{ ok: number }>();
+		// Gone or moved: nothing to do.
+		if (!live) return { outcome: 'lost', sent: false };
+		const run = await db
+			.prepare('SELECT done, ran_at FROM automation_step_runs WHERE enrollment_id = ? AND step_id = ? AND visit = ?')
+			.bind(e.id, step.id, visit)
+			.first<{ done: number; ran_at: string }>();
+		// No row at all (the claim failed for another reason): never move on without the work.
+		if (!run) return { outcome: 'lost', sent: false };
+		// This visit already did the work: move on. A try that may still be running: wait it out.
+		if (run.done) return { outcome: await advance(db, e, step), sent: false };
+		return hold(STEP_RUN_PENDING, untilWindowFrees(run.ran_at, now, STEP_RUN_RECLAIM_SECONDS), true);
+	}
+
+	if (kind === 'update_field') {
+		ctx.tz ??= await getTimezone(db);
+		const hooks = cfg.fieldSteps;
+		const before = hooks ? await hooks.snapshot(db, contact.id) : null;
+		const r = await runUpdateField(db, step.action_config ?? null, contact, { now, tz: ctx.tz });
+		await markDone();
+		if (r.changed) {
+			// Like a tag step: a real change may start "Field changes" automations, never this one,
+			// and only while the chain is under its limit; past it the stop is recorded and the
+			// "Date arrives" recheck mark is still written.
+			const chain = nextChain(e, now);
+			const capped = chain.hops > TAG_CHAIN_MAX_HOPS;
+			if (hooks && before) {
+				const res = await hooks.changed(db, contact.id, before, {
+					now,
+					capped,
+					actorAutomationId: e.automation_id,
+					chainHops: chain.hops,
+					chainStartedAt: chain.startedAt
+				});
+				if (capped && res.wouldStart) await noteChainCapped(db, e.automation_id, contact.id, now, { pass: e, stepId: step.id, kind: 'action' });
+			}
+			if (e.reentry === 'restart') await markOwnChange(db, e.automation_id, contact.id, now); // #806
+		}
+		await recordDecision(db, step.id, e, r.label);
+		return { outcome: await advance(db, e, step), sent: false, ...(r.changed ? { action: 'fields' as const } : {}) };
+	}
+
+	if (kind === 'notify') {
+		ctx.notifySends++;
+		const r = await runNotify(db, step.action_config ?? null, contact, {
+			provider: cfg.provider,
+			token: cfg.token,
+			secret: cfg.secret,
+			baseUrl: cfg.baseUrl,
+			stream: cfg.provider?.streams.transactional || cfg.txStream || 'outbound',
+			from: ctx.standInFrom ?? ''
+		});
+		if (r.attempted) await noteCall(db, e.automation_id, 'notify', null, now);
+		await markDone();
+		await recordDecision(db, step.id, e, r.label);
+		return { outcome: await advance(db, e, step), sent: false, ...(r.sent ? { action: 'notified' as const } : {}) };
+	}
+
+	const sealed = await db.prepare('SELECT action_secret FROM automation_steps WHERE id = ?').bind(step.id).first<{ action_secret: string | null }>();
+	const auto = await db.prepare('SELECT name FROM automations WHERE id = ?').bind(e.automation_id).first<{ name: string }>();
+	ctx.ownHosts ??= await appHosts(db, cfg.baseUrl);
+	const started = Date.now();
+	const r = await runWebhook(db, step.action_config ?? null, sealed?.action_secret ?? null, contact, {
+		automation: { id: e.automation_id, name: auto?.name ?? '' },
+		stepId: step.id,
+		deliveryId: webhookDeliveryId(e.id, step.id, visit),
+		now,
+		mailKey: cfg.mailKey,
+		fetch: cfg.fetch,
+		timeoutMs: lim.webhookTimeoutMs,
+		ownHosts: ctx.ownHosts
+	});
+	if (r.called) {
+		ctx.webhookCalls++;
+		ctx.webhookMs += Date.now() - started;
+		await noteCall(db, e.automation_id, 'webhook', webhookStepHost(step.action_config), now);
+	}
+	await markDone();
+	await recordDecision(db, step.id, e, r.label);
+	if (!r.ok && parseWebhook(step.action_config ?? null)?.stop_on_failure) return fail(r.label);
+	return { outcome: await advance(db, e, step), sent: false, ...(r.ok ? { action: 'webhooks' as const } : {}) };
 }
 
 /** Record an action-step decision in automation_branch_hits (one row per step+enrollment;

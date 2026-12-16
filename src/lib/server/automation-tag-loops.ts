@@ -1,10 +1,13 @@
 // #807: can automations start each other in a loop through tag changes? Automation A has a tag step
 // (with "Let this change start other automations" on) that adds a tag B starts on, and B adds a tag
 // A starts on. #808: also a tag step that removes a tag a "Tag is removed" automation starts on.
+// #810: also an Update a field step that writes a field a "Field changes" automation watches.
 // Read-only; used by the editor and the activation check, which only warn: the engine
 // stops any chain after TAG_CHAIN_MAX_HOPS anyway.
 
 import { TAG_CHAIN_MAX_HOPS, stepTagChanges } from '$lib/automation-tags';
+import { parseUpdateField } from '$lib/automation-actions';
+import { parseFieldChanged } from '$lib/contact-triggers';
 
 /**
  * The shortest loop through `automationId` (its own name first and last, e.g. ["A", "B", "A"]), or
@@ -12,7 +15,7 @@ import { TAG_CHAIN_MAX_HOPS, stepTagChanges } from '$lib/automation-tags';
  * resume); `automationId` counts whatever its status.
  */
 export async function tagLoopFor(db: D1Database, automationId: number): Promise<string[] | null> {
-	const [steps, triggers, names] = await db.batch([
+	const [steps, triggers, names, fieldSteps, fieldTriggers] = await db.batch([
 		db.prepare(
 			`SELECT s.automation_id, s.tag_changes, s.tag_action, s.tag_name FROM automation_steps s
 			 JOIN automations a ON a.id = s.automation_id
@@ -24,7 +27,17 @@ export async function tagLoopFor(db: D1Database, automationId: number): Promise<
 			 JOIN automations a ON a.id = t.automation_id
 			 WHERE t.trigger_type IN ('list_added', 'tag_removed') AND (a.status IN ('active', 'paused') OR a.id = ?)`
 		).bind(automationId),
-		db.prepare(`SELECT id, name FROM automations WHERE status IN ('active', 'paused') OR id = ?`).bind(automationId)
+		db.prepare(`SELECT id, name FROM automations WHERE status IN ('active', 'paused') OR id = ?`).bind(automationId),
+		db.prepare(
+			`SELECT s.automation_id, s.action_config FROM automation_steps s
+			 JOIN automations a ON a.id = s.automation_id
+			 WHERE s.type = 'action' AND s.action_kind = 'update_field' AND (a.status IN ('active', 'paused') OR a.id = ?)`
+		).bind(automationId),
+		db.prepare(
+			`SELECT t.automation_id, t.trigger_config FROM automation_triggers t
+			 JOIN automations a ON a.id = t.automation_id
+			 WHERE t.trigger_type = 'field_changed' AND (a.status IN ('active', 'paused') OR a.id = ?)`
+		).bind(automationId)
 	]);
 
 	// Who starts on each tag being added, and on each tag being removed (#808).
@@ -53,6 +66,20 @@ export async function tagLoopFor(db: D1Database, automationId: number): Promise<
 		for (const name of changes.remove) link(s.automation_id, startsOnRemoved.get(name.toLowerCase()) ?? []);
 	}
 
+	// #810: X → Y when an Update a field step of X writes the field a "Field changes" start of Y watches.
+	const startsOnField = new Map<string, Set<number>>();
+	for (const t of fieldTriggers.results as { automation_id: number; trigger_config: string | null }[]) {
+		const f = parseFieldChanged(t.trigger_config)?.field;
+		if (!f) continue;
+		const set = startsOnField.get(f) ?? new Set<number>();
+		set.add(t.automation_id);
+		startsOnField.set(f, set);
+	}
+	for (const s of fieldSteps.results as { automation_id: number; action_config: string | null }[]) {
+		const f = parseUpdateField(s.action_config)?.field;
+		if (f) link(s.automation_id, startsOnField.get(f) ?? []);
+	}
+
 	// Breadth-first from automationId until an edge leads back to it.
 	const parent = new Map<number, number>();
 	const queue = [automationId];
@@ -77,5 +104,5 @@ export async function tagLoopFor(db: D1Database, automationId: number): Promise<
 
 /** The warning text for a loop. */
 export function tagLoopWarning(loop: string[]): string {
-	return `These automations can start each other in a loop through tag changes: ${loop.map((n) => `“${n}”`).join(' → ')}. A change can pass through at most ${TAG_CHAIN_MAX_HOPS} automations within 24 hours, but check this is what you want.`;
+	return `These automations can start each other in a loop through tag or field changes: ${loop.map((n) => `“${n}”`).join(' → ')}. A change can pass through at most ${TAG_CHAIN_MAX_HOPS} automations within 24 hours, but check this is what you want.`;
 }

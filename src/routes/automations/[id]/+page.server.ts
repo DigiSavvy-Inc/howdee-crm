@@ -1,4 +1,7 @@
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
+import { isValidKey } from '$lib/server/crypto-box';
+import { WEBHOOK_CLEARED_NOTE } from '$lib/automation-actions';
+import { appHosts, notifyOutsideWarnings, notifyUnverifiedWarnings, withActionTitles } from '$lib/server/automation-action-config';
 import type { PageServerLoad } from './$types';
 import { getDB, env, FINISH_SETUP_SENDING, mailToken, sendingUnconfigured } from '$lib/server/db';
 import { mailSetup } from '$lib/server/mail';
@@ -13,7 +16,7 @@ import { fromAllowed, getSettings, getTimezone } from '$lib/server/settings';
 import { formatDateTime } from '$lib/report-view';
 import { dismissFailingTriggers, failingTriggers } from '$lib/server/contact-triggers';
 import { allLabelsWithCounts, listLabels } from '$lib/server/automation-labels';
-import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt } from '$lib/server/automation-bulk';
+import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt, webhookNotes } from '$lib/server/automation-bulk';
 import { tagLoopFor, tagLoopWarning } from '$lib/server/automation-tag-loops';
 import { GOTO_MAX_JUMPS_PER_PASS, gotoLoopWarnings } from '$lib/automation-action-labels';
 import { listStages } from '$lib/server/pipeline';
@@ -83,7 +86,8 @@ import {
 	updateTrigger,
 	stepSnapshot,
 	updateStep,
-	type Actor
+	type Actor,
+	type WriteOpts
 } from '$lib/server/automation-write';
 import {
 	GATE_KINDS,
@@ -308,7 +312,40 @@ export const load: PageServerLoad = async (event) => {
 		companies: (await db.prepare('SELECT id, name FROM companies ORDER BY name COLLATE NOCASE LIMIT 500').all<{ id: number; name: string }>())
 			.results,
 		// #445: the Billing company-metric group (trigger, Condition rules) only with billing access.
-		billing: await canSeeBilling(db, event.locals?.user ?? null)
+		billing: await canSeeBilling(db, event.locals?.user ?? null),
+		// #810: Notify someone's people picker (every address shown); webhook steps are edited by
+		// admins only; which webhook steps have a signing secret (never the secret; its last 4
+		// characters for admins only).
+		teamMembers: (
+			await db
+				.prepare(
+					"SELECT id, COALESCE(NULLIF(TRIM(name), ''), github_login, email) AS label, email, email_verified_at FROM users WHERE disabled_at IS NULL ORDER BY label COLLATE NOCASE"
+				)
+				.all<{ id: number; label: string | null; email: string | null; email_verified_at: string | null }>()
+		).results.map((u) => {
+			// Only a verified address is a team address (see notifyPeople).
+			const email = u.email_verified_at ? (u.email ?? '').trim().toLowerCase() || null : null;
+			return { id: u.id, label: u.label ?? `User ${u.id}`, email, hasEmail: !!email };
+		}),
+		isAdmin: isAdminUser(event),
+		mailKeySet: isValidKey(event.platform?.env?.MAIL_TOKEN_KEY),
+		webhookSecrets: Object.fromEntries(
+			(
+				await db
+					.prepare("SELECT id, action_secret_hint FROM automation_steps WHERE automation_id = ? AND action_kind = 'webhook' AND action_secret IS NOT NULL")
+					.bind(id)
+					.all<{ id: number; action_secret_hint: string | null }>()
+			).results.map((r) => [r.id, isAdminUser(event) ? (r.action_secret_hint ?? 'set') : 'set'])
+		) as Record<number, string>,
+		// #810: the notify / update a field / webhook titles with every address and the field labels.
+		// The canvas shows up to 3 addresses ("and N more"); the tooltip has them all.
+		actionStepTitles: Object.fromEntries(
+			(await withActionTitles(db, steps, 3)).filter((s) => s.action_title).map((s) => [s.id, s.action_title!])
+		) as Record<number, string>,
+		actionStepFullTitles: Object.fromEntries(
+			(await withActionTitles(db, steps)).filter((s) => s.action_title).map((s) => [s.id, s.action_title!])
+		) as Record<number, string>,
+		clearedCopies: Number(event.url.searchParams.get('cleared') ?? 0) || 0
 	};
 };
 
@@ -473,14 +510,23 @@ export const actions: Actions = {
 			const loop = await tagLoopFor(db, id);
 			// #809: a go-to pointing back with no wait in between (a warning, never a block).
 			const gotoWarnings = await gotoLoopWarningsFor(db, id);
-			if (overdue > 0 || segments.length > 0 || loop || gotoWarnings.length) {
+			// #810: a notify step that emails an address outside the team asks first too.
+			const outsideWarnings = await notifyOutsideWarnings(db, id);
+			// #810: chosen team members who can't be emailed yet (a warning, never a block).
+			const unverifiedWarnings = await notifyUnverifiedWarnings(db, id);
+			if (overdue > 0 || segments.length > 0 || loop || gotoWarnings.length || outsideWarnings.length || unverifiedWarnings.length) {
+				// #810: where a webhook step sends contact data, as information in the same confirm.
+				const hookNotes = await webhookNotes(db, id);
 				// `segments` / `loop` / `gotoWarnings` are only present when there's something to say,
 				// so the plain overdue confirm keeps its #395 shape.
 				const activateConfirm = {
 					overdue,
 					...(segments.length ? { segments } : {}),
 					...(loop ? { loopWarning: tagLoopWarning(loop) } : {}),
-					...(gotoWarnings.length ? { gotoWarnings } : {})
+					...(gotoWarnings.length ? { gotoWarnings } : {}),
+					...(outsideWarnings.length ? { outsideWarnings } : {}),
+					...(unverifiedWarnings.length ? { unverifiedWarnings } : {}),
+					...(hookNotes.length ? { webhookNotes: hookNotes } : {})
 				};
 				// checksOk rides along so the confirm post keeps "Activate anyway" past the checks.
 				return checksOk ? { activateConfirm, checksOk } : { activateConfirm };
@@ -814,7 +860,8 @@ export const actions: Actions = {
 				from_email: (await getSettings(db)).default_from || (event.platform?.env?.POSTMARK_FROM ?? ''),
 				action: type === 'action' ? actionFromForm(data) : undefined
 			},
-			actorOf(event)
+			actorOf(event),
+			await stepWriteOpts(event)
 		);
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
 		// newStepId lets the ＋ menu jump straight into the drawer for a fresh action step
@@ -836,7 +883,7 @@ export const actions: Actions = {
 
 		// #809: a wait's new length for the contacts already waiting there (the save dialog's choice).
 		const waiting = String(data.get('waiting') ?? '') === 'apply' ? 'apply' : 'keep';
-		const r = await updateStep(db, id, { step_id: stepId, fields: stepFieldsFromForm(step.type, data), waiting }, actorOf(event));
+		const r = await updateStep(db, id, { step_id: stepId, fields: stepFieldsFromForm(step.type, data), waiting }, actorOf(event), await stepWriteOpts(event));
 		if (!r.ok) return r.status === 404 ? fail(404, { error: r.error }) : fail(r.status ?? 400, { error: r.error, stepId });
 		return { ok: true, savedStep: stepId };
 	},
@@ -851,7 +898,8 @@ export const actions: Actions = {
 			db,
 			id,
 			{ step_id: stepId, wait_seconds: toSeconds(Number(data.get('delay_value')), String(data.get('delay_unit') ?? 'days')), weekday_only: !!data.get('weekday_only') },
-			actorOf(event)
+			actorOf(event),
+			await stepWriteOpts(event)
 		);
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
 		return { ok: true, savedWait: stepId };
@@ -861,9 +909,10 @@ export const actions: Actions = {
 		const db = getDB(event);
 		const id = Number(event.params.id);
 		const stepId = Number((await event.request.formData()).get('step_id'));
-		const r = await duplicateStep(db, id, { step_id: stepId }, actorOf(event));
+		const r = await duplicateStep(db, id, { step_id: stepId }, actorOf(event), await stepWriteOpts(event));
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
-		return { ok: true };
+		// #810: a member's copy of a webhook step comes over unfinished and empty; say so.
+		return r.data.cleared_steps.length ? { ok: true, notice: WEBHOOK_CLEARED_NOTE } : { ok: true };
 	},
 
 	// Duplicate the whole automation as a draft copy (#77) — steps, tree structure, and
@@ -873,9 +922,10 @@ export const actions: Actions = {
 		const id = Number(event.params.id);
 		await getAutomation(db, id); // 404 for a missing one
 		// #347: shared with POST /api/v1/automations/:id/duplicate.
-		const r = await duplicateAutomation(db, id, actorOf(event));
+		const r = await duplicateAutomation(db, id, actorOf(event), { admin: isAdminUser(event) });
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
-		throw redirect(303, `/automations/${r.data.automation_id}`);
+		// #810: the copy's page says which webhook steps came over unfinished.
+		throw redirect(303, `/automations/${r.data.automation_id}${r.data.cleared_steps.length ? `?cleared=${r.data.cleared_steps.length}` : ''}`);
 	},
 
 
@@ -887,7 +937,7 @@ export const actions: Actions = {
 		const stepId = Number((await event.request.formData()).get('step_id'));
 		// #396: keep what's about to go so the toast's Undo can put it back.
 		const snap = await stepSnapshot(db, id, stepId);
-		const r = await deleteStep(db, id, { step_id: stepId }, actorOf(event));
+		const r = await deleteStep(db, id, { step_id: stepId }, actorOf(event), await stepWriteOpts(event));
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
 		const undoToken = snap ? await saveStepUndo(db, snap) : null;
 		return { ok: true, deletedStep: stepId, deletedCount: r.data.deleted.length, undoToken };
@@ -900,9 +950,9 @@ export const actions: Actions = {
 		const token = String((await event.request.formData()).get('token') ?? '');
 		const snap = await takeStepUndo(db, id, token);
 		if (!snap) return fail(400, { error: 'This delete can no longer be undone.' });
-		const r = await restoreStepSnapshot(db, id, snap, actorOf(event));
+		const r = await restoreStepSnapshot(db, id, snap, actorOf(event), await stepWriteOpts(event));
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
-		return { ok: true, restoredStep: r.data.step_id };
+		return { ok: true, restoredStep: r.data.step_id, ...(r.data.notice ? { notice: r.data.notice } : {}) };
 	},
 
 	// Move within the step's own sibling group (trunk, or one branch path) — position is
@@ -913,7 +963,7 @@ export const actions: Actions = {
 		const data = await event.request.formData();
 		const stepId = Number(data.get('step_id'));
 		const dir = String(data.get('dir')) === 'up' ? 'up' : 'down';
-		const r = await moveStep(db, id, { step_id: stepId, dir }, actorOf(event));
+		const r = await moveStep(db, id, { step_id: stepId, dir }, actorOf(event), await stepWriteOpts(event));
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
 		return { ok: true };
 	},
@@ -931,7 +981,8 @@ export const actions: Actions = {
 			db,
 			id,
 			{ order, parent_step_id: parent, branch_label: parent ? (String(data.get('branch_label')) === 'no' ? 'no' : 'yes') : null },
-			actorOf(event)
+			actorOf(event),
+			await stepWriteOpts(event)
 		);
 		if (!r.ok) return fail(r.status ?? 400, { error: r.error });
 		return { ok: true };
@@ -1032,13 +1083,22 @@ export const actions: Actions = {
 		}
 		for (let i = 0; i < ids.length; i += 40) {
 			const part = ids.slice(i, i + 40);
-			await db
-				.prepare(
-					`UPDATE automation_enrollments SET status = 'active', attempts = 0, next_run_at = datetime('now'), ended_at = NULL
-					 WHERE id IN (${part.map(() => '?').join(', ')}) AND status = 'failed'`
-				)
-				.bind(...part)
-				.run();
+			// #810: the claim of the step each pass returns to (this visit) goes, so the step runs again.
+			await db.batch([
+				db
+					.prepare(
+						`DELETE FROM automation_step_runs WHERE rowid IN (
+						   SELECT r.rowid FROM automation_step_runs r JOIN automation_enrollments e ON e.id = r.enrollment_id
+						   WHERE e.id IN (${part.map(() => '?').join(', ')}) AND e.status = 'failed' AND r.step_id = e.current_step_id AND r.visit = e.jump_count)`
+					)
+					.bind(...part),
+				db
+					.prepare(
+						`UPDATE automation_enrollments SET status = 'active', attempts = 0, next_run_at = datetime('now'), ended_at = NULL
+						 WHERE id IN (${part.map(() => '?').join(', ')}) AND status = 'failed'`
+					)
+					.bind(...part)
+			]);
 		}
 		const left = await db
 			.prepare(`SELECT COUNT(*) AS n FROM automation_enrollments WHERE automation_id = ? AND status = 'failed'`)
@@ -1072,10 +1132,20 @@ export const actions: Actions = {
 		if (newer) {
 			return fail(400, { error: 'Cannot retry: this contact already has an active pass through this automation.' });
 		}
-		await db
-			.prepare(`UPDATE automation_enrollments SET status='active', attempts=0, next_run_at=datetime('now'), ended_at=NULL WHERE id=?`)
-			.bind(enrollmentId)
-			.run();
+		// #810: the claim of the step this pass returns to (this visit) goes, so the step runs again.
+		const [, reopened] = await db.batch([
+			db
+				.prepare(
+					`DELETE FROM automation_step_runs WHERE rowid IN (
+					   SELECT r.rowid FROM automation_step_runs r JOIN automation_enrollments e ON e.id = r.enrollment_id
+					   WHERE e.id = ?1 AND e.status = 'failed' AND r.step_id = e.current_step_id AND r.visit = e.jump_count)`
+				)
+				.bind(enrollmentId),
+			db
+				.prepare(`UPDATE automation_enrollments SET status='active', attempts=0, next_run_at=datetime('now'), ended_at=NULL WHERE id=? AND status = 'failed'`)
+				.bind(enrollmentId)
+		]);
+		if (!reopened.meta?.changes) return fail(409, { error: 'Cannot retry: this pass is no longer failed.' });
 		return { ok: true };
 	},
 
@@ -1096,6 +1166,23 @@ export const actions: Actions = {
 // --- Form → automation-write input (#345) -------------------------------------------------
 // The builder's drawer posts flat form fields; these turn them into the shared write
 // layer's typed input. Validation happens there, not here.
+
+/** #810: the signed-in user is an admin. */
+function isAdminUser(event: RequestEvent): boolean {
+	return (event.locals?.user ?? null)?.role === 'admin';
+}
+
+/** #810: only an admin adds, changes, deletes, restores or copies a webhook step, or types a
+ *  notify address outside the team; the key seals a signing secret; a webhook may not call the
+ *  app's own hosts (its configured address, never the request's). */
+async function stepWriteOpts(event: RequestEvent): Promise<WriteOpts> {
+	return {
+		admin: isAdminUser(event),
+		builder: true,
+		mailKey: event.platform?.env?.MAIL_TOKEN_KEY || undefined,
+		ownHosts: await appHosts(getDB(event), event.platform?.env?.PUBLIC_BASE_URL)
+	};
+}
 
 function actorOf(event: RequestEvent): Actor {
 	return { kind: 'user', id: event.locals?.user?.id ?? null };
@@ -1207,6 +1294,35 @@ function actionFromForm(data: FormData): ActionSpec {
 			score_id: num(data.get('target_score_id')),
 			points: Number(String(data.get('score_delta') ?? '').trim().replace('−', '-')) || null,
 			expires_days: rawExp === '' ? null : Number(rawExp)
+		};
+	}
+	// #810: notify / update a field / webhook. The webhook secret: a typed one replaces it,
+	// `webhook_secret_remove=1` removes it, neither keeps the stored one.
+	if (rawKind === 'notify') {
+		return {
+			kind: 'notify',
+			notify: {
+				user_ids: data.getAll('notify_user_id').map((v) => Number(v)).filter((n) => n > 0),
+				emails: String(data.get('notify_emails') ?? '').split(/[\s,;]+/).filter(Boolean),
+				subject: String(data.get('notify_subject') ?? ''),
+				body: String(data.get('notify_body') ?? '')
+			}
+		};
+	}
+	if (rawKind === 'update_field') {
+		const mode = String(data.get('field_mode') ?? 'value');
+		return { kind: 'update_field', update_field: { field: String(data.get('field_key') ?? ''), mode: mode as 'value' | 'today' | 'clear', value: String(data.get('field_value') ?? '') } };
+	}
+	if (rawKind === 'webhook') {
+		const secret = String(data.get('webhook_secret') ?? '').trim();
+		return {
+			kind: 'webhook',
+			webhook: {
+				url: String(data.get('webhook_url') ?? ''),
+				fields: data.getAll('webhook_field').map(String),
+				stop_on_failure: data.get('webhook_stop') === '1',
+				...(secret ? { secret } : data.get('webhook_secret_remove') === '1' ? { secret: null } : {})
+			}
 		};
 	}
 	const rawTarget = String(data.get('target_automation_id') ?? '');

@@ -1,6 +1,19 @@
 <script lang="ts">
 	import type { IconName } from '$lib/icons/glyphs';
 	import Icon from '$lib/components/Icon.svelte';
+	import {
+		STANDARD_UPDATE_FIELDS,
+		WEBHOOK_SIGNATURE_HEADER,
+		isBlockedUpdateField,
+		notifyAddresses,
+		notifyOutsideAddresses,
+		notifyTitle,
+		parseNotify,
+		parseUpdateField,
+		parseWebhook,
+		updateFieldTitle,
+		webhookTitle
+	} from '$lib/automation-actions';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { deserialize, enhance } from '$app/forms';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
@@ -1044,6 +1057,34 @@
 	let editScoreId = $state<number | ''>('');
 	let editScoreDelta = $state<number | ''>(5);
 	let editScoreExpires = $state<number | ''>('');
+	// #810: Notify someone / Update a field / Send a webhook.
+	let editNotifyUsers = $state<number[]>([]);
+	let editNotifyEmails = $state('');
+	let editNotifySubject = $state('');
+	let editNotifyBody = $state('');
+	let editFieldKey = $state('');
+	let editFieldMode = $state<'value' | 'today' | 'clear'>('value');
+	let editFieldValue = $state('');
+	let editWebhookUrl = $state('');
+	let editWebhookFields = $state<string[]>([]);
+	let editWebhookStop = $state(false);
+	let editWebhookSecret = $state('');
+	let editWebhookSecretRemove = $state(false);
+	// The shared field picker of both: the standard fields, then the custom ones (never `hygiene`).
+	const updatableFields = $derived([
+		...STANDARD_UPDATE_FIELDS.filter((f) => !data.customFields.some((c) => c.key === f.key)),
+		...data.customFields.filter((c) => !isBlockedUpdateField(c.key))
+	]);
+	// #810: the drawer spells out who a notify step emails, and which addresses are outside the team.
+	const notifyEmailsNow = $derived(
+		notifyAddresses(
+			{ user_ids: editNotifyUsers, emails: editNotifyEmails.split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean), subject: '', body: '' },
+			data.teamMembers
+		).map((x) => x.email)
+	);
+	const notifyOutsideNow = $derived(
+		notifyOutsideAddresses({ user_ids: [], emails: editNotifyEmails.split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean), subject: '', body: '' }, data.teamMembers)
+	);
 	// `__all__` only makes sense under the End radio — clear it if the Start radio is
 	// picked instead, so a stale selection can't silently submit as "no target" (#128).
 	$effect(() => {
@@ -1141,6 +1182,8 @@
 			pre: editPreheader, subject: editSubject, from: editFrom, dv: editDelayValue, du: editDelayUnit, wk: editWeekdayOnly,
 			tad: editTagAdd, trm: editTagRemove, tf: editTagFires, gm: editGateMode, rules: editRules, sp: editSplitPct, ak: editActionKind,
 			tai: editTargetAutomationId, tsi: editTargetStepId, st: editStageId, of: editOnlyFromStageId, tr: editTier, tu: editTierUntil, td: editTierDays, sc: editScoreId, sd: editScoreDelta, se: editScoreExpires,
+			nu: editNotifyUsers, ne: editNotifyEmails, ns: editNotifySubject, nb: editNotifyBody, fk: editFieldKey, fm: editFieldMode, fv: editFieldValue,
+			wu: editWebhookUrl, wf2: editWebhookFields, wst: editWebhookStop, wse: editWebhookSecret, wsr: editWebhookSecretRemove,
 			too: editTagOnOpenEnabled, to: editTagOnOpen, tce: editTagOnClickEnabled, tc: editTagOnClick,
 			wm: editWaitMode, wdv: editWaitDelayValue, wdu: editWaitDelayUnit, wwo: editWaitWeekdaysOnly, we: editWaitEvent, wp: editWaitPath, wtv: editWaitTimeoutValue, wtu: editWaitTimeoutUnit, wdk: editWaitDateKind,
 			wa: editWaitAt, wd: editWaitDay, wt: editWaitTime, ws: editWaitStart, wn: editWaitEnd, wds: editWaitDays,
@@ -1245,6 +1288,7 @@
 	}
 
 	// ---- Delete + 10-second Undo (#396) ------------------------------------------------
+	let actionNotice = $state<string | null>(null); // #810: after an Undo that lost a signing secret
 	let undo = $state<{ token: string; label: string; error: string | null; busy: boolean } | null>(null);
 	let undoTimer: ReturnType<typeof setTimeout> | undefined;
 	function showUndo(token: string, label: string) {
@@ -1265,6 +1309,8 @@
 			if (r.type === 'success') {
 				await invalidateAll();
 				undo = null;
+				// #810: a webhook step that had a signing secret comes back unfinished: say why.
+				actionNotice = typeof r.data?.notice === 'string' ? r.data.notice : null;
 				return;
 			}
 			undo = { ...cur, busy: false, error: r.type === 'failure' ? String(r.data?.error ?? 'Could not undo.') : 'Could not undo.' };
@@ -1568,6 +1614,13 @@
 				const c = parseAdjustScore(s.action_config);
 				return adjustScoreTitle(c, c ? (data.scores.find((x) => x.id === c.score_id)?.name ?? null) : null);
 			}
+			// #810: the server's titles (every address up to 3, field labels, archived fields marked).
+			if (s.action_kind === 'notify') return data.actionStepTitles[s.id] ?? notifyTitle(parseNotify(s.action_config), data.teamMembers);
+			if (s.action_kind === 'update_field') {
+				const f = parseUpdateField(s.action_config);
+				return data.actionStepTitles[s.id] ?? updateFieldTitle(f, f ? (data.customFields.find((c) => c.key === f.field)?.label ?? null) : null);
+			}
+			if (s.action_kind === 'webhook') return webhookTitle(parseWebhook(s.action_config));
 			const verb = s.action_kind === 'end_automation' ? 'End' : 'Start';
 			return s.target_automation_id && s.target_name ? `${verb} “${s.target_name}”` : `${verb} (deleted automation)`;
 		}
@@ -1584,6 +1637,11 @@
 	};
 	/** Full rule list for a Condition card's tooltip; undefined for anything else. */
 	function stepTooltip(s: Step): string | undefined {
+		// #810: a notify step's every address.
+		if (s.type === 'action' && s.action_kind === 'notify') {
+			const full = data.actionStepFullTitles[s.id];
+			return full && full !== data.actionStepTitles[s.id] ? full : undefined;
+		}
 		if (s.type === 'tag') {
 			// #807: every tag name when the title shows counts.
 			const tc = stepTagChanges(s);
@@ -1655,6 +1713,10 @@
 			if (s.action_kind === 'goto_step') return 'goto';
 			if (s.action_kind === 'enroll_automation') return 'start-automation';
 			if (s.action_kind === 'end_automation' || s.action_kind === 'end_all_automations') return 'end-automation';
+			// #810: each of the three steps has its own glyph.
+			if (s.action_kind === 'notify') return 'mail';
+			if (s.action_kind === 'update_field') return 'edit';
+			if (s.action_kind === 'webhook') return 'webhooks';
 		}
 		return typeGlyph(s.type);
 	}
@@ -1696,7 +1758,8 @@
 		editStageId = s.target_stage_id ?? '';
 		editOnlyFromStageId = s.only_from_stage_id ?? '';
 		editActionKind =
-			s.action_kind === 'goto_step' || s.action_kind === 'pipeline_move' || s.action_kind === 'pipeline_remove' || s.action_kind === 'set_tier' || s.action_kind === 'adjust_score'
+			s.action_kind === 'goto_step' || s.action_kind === 'pipeline_move' || s.action_kind === 'pipeline_remove' || s.action_kind === 'set_tier' || s.action_kind === 'adjust_score' ||
+			s.action_kind === 'notify' || s.action_kind === 'update_field' || s.action_kind === 'webhook'
 				? s.action_kind
 				: s.action_kind === 'end_automation' || s.action_kind === 'end_all_automations'
 					? 'end_automation'
@@ -1711,6 +1774,24 @@
 			editScoreId = c?.score_id ?? data.scores[0]?.id ?? '';
 			editScoreDelta = c?.points ?? 5;
 			editScoreExpires = c?.expires_days ?? '';
+		}
+		{
+			// #810
+			const n = s.action_kind === 'notify' ? parseNotify(s.action_config) : null;
+			editNotifyUsers = n?.user_ids ?? [];
+			editNotifyEmails = (n?.emails ?? []).join(', ');
+			editNotifySubject = n?.subject ?? 'New activity: {{name}}';
+			editNotifyBody = n?.body ?? '{{name}} ({{email}}) reached this step.';
+			const f = s.action_kind === 'update_field' ? parseUpdateField(s.action_config) : null;
+			editFieldKey = f?.field ?? '';
+			editFieldMode = f?.mode ?? 'value';
+			editFieldValue = f?.value ?? '';
+			const w = s.action_kind === 'webhook' ? parseWebhook(s.action_config) : null;
+			editWebhookUrl = w?.url ?? '';
+			editWebhookFields = w?.fields ?? [];
+			editWebhookStop = w?.stop_on_failure ?? false;
+			editWebhookSecret = '';
+			editWebhookSecretRemove = false;
 		}
 		// Prefill engagement tag names from a sensible default when not yet set.
 		editTagOnOpenEnabled = !!s.tag_on_open;
@@ -2089,6 +2170,15 @@
 {/if}
 
 {#if form?.error && !triggerOpen}<p class="err">{form.error}</p>{/if}
+{#if actionNotice}<p class="notice warn" role="status">{actionNotice}</p>{/if}
+{#if form && 'notice' in form && typeof form.notice === 'string'}<p class="notice warn" role="status">{form.notice}</p>{/if}
+{#if data.clearedCopies > 0}
+	<!-- #810: a copy made by someone who isn't an admin keeps webhook steps unfinished and empty. -->
+	<p class="notice warn" role="status">
+		{data.clearedCopies === 1 ? 'One webhook step was' : `${data.clearedCopies} webhook steps were`} copied without the URL, fields or signing
+		secret: only an admin can set them, and the copy can't be activated until then.
+	</p>
+{/if}
 {#if form?.activationProblems?.length}
 	<!-- #395: every reason the flow can't go live; a step's row opens it in the drawer. -->
 	<ul class="err activation-problems">
@@ -2124,6 +2214,23 @@
 	{/if}
 	{#if form.activateConfirm.loopWarning}
 		<p class="notice warn tag-loop">{form.activateConfirm.loopWarning} Click <strong>Activate anyway</strong> to go ahead.</p>
+	{/if}
+	{#if form.activateConfirm.unverifiedWarnings?.length}
+		{#each form.activateConfirm.unverifiedWarnings as uw (uw)}
+			<p class="notice warn notify-unverified">{uw} Click <strong>Activate anyway</strong> to go ahead.</p>
+		{/each}
+	{/if}
+	{#if form.activateConfirm.webhookNotes?.length}
+		<!-- #810: information only, never a reason to stop. -->
+		{#each form.activateConfirm.webhookNotes as wn (wn)}
+			<p class="notice webhook-note" role="status">{wn}</p>
+		{/each}
+	{/if}
+	{#if form.activateConfirm.outsideWarnings?.length}
+		<!-- #810: a notify step that emails addresses outside the team (a warning, never a block). -->
+		{#each form.activateConfirm.outsideWarnings as ow (ow)}
+			<p class="notice warn notify-outside">{ow} Click <strong>Activate anyway</strong> to go ahead.</p>
+		{/each}
 	{/if}
 	{#if form.activateConfirm.gotoWarnings?.length}
 		<!-- #809: a go-to pointing back with no wait in between (a warning, never a block). -->
@@ -3841,8 +3948,124 @@
 							<input type="radio" name="action_kind" value="adjust_score" bind:group={editActionKind} />
 							Adjust score
 						</label>
+						<label class="radio">
+							<input type="radio" name="action_kind" value="notify" bind:group={editActionKind} />
+							Notify someone
+						</label>
+						<label class="radio">
+							<input type="radio" name="action_kind" value="update_field" bind:group={editActionKind} />
+							Update a field
+						</label>
+						{#if data.isAdmin || selected.action_kind === 'webhook'}
+							<label class="radio">
+								<input type="radio" name="action_kind" value="webhook" bind:group={editActionKind} disabled={!data.isAdmin} />
+								Send a webhook
+							</label>
+						{/if}
 					</div>
-					{#if editActionKind === 'adjust_score'}
+					{#if editActionKind === 'notify'}
+						<fieldset class="field">
+							<legend>Who gets the email</legend>
+							{#each data.teamMembers as u (u.id)}
+								<label class="check">
+									<!-- #810: an unverified member stays pickable (and a stored one stays ticked), so a save never drops them. -->
+									<input type="checkbox" name="notify_user_id" value={u.id} bind:group={editNotifyUsers} />
+									{u.label}{u.email ? ` (${u.email})` : ''}
+									{#if !u.hasEmail}<span class="muted">Not emailed until they confirm their address</span>{/if}
+								</label>
+							{/each}
+						</fieldset>
+						<label class="field">
+							<span>Other addresses (comma separated, optional{data.isAdmin ? '' : '; only an admin can add one outside your team'})</span>
+							<input type="text" name="notify_emails" bind:value={editNotifyEmails} placeholder="sales@example.com" />
+						</label>
+						{#if notifyEmailsNow.length}
+							<p class="hint" role="status">
+								{notifyOutsideNow.length ? 'Email to' : 'Notify the team:'}
+								{notifyEmailsNow.join(', ')}{notifyOutsideNow.length ? `. Outside your team: ${notifyOutsideNow.join(', ')}. Each email holds the contact's details.` : ''}
+							</p>
+						{/if}
+						<label class="field">
+							<span>Subject</span>
+							<input type="text" name="notify_subject" bind:value={editNotifySubject} maxlength="200" />
+						</label>
+						<label class="field">
+							<span>Message (Markdown)</span>
+							<textarea name="notify_body" rows="5" bind:value={editNotifyBody} maxlength="5000"></textarea>
+						</label>
+						<p class="hint muted">
+							An email about the contact, never to the contact. Merge tags such as {'{{name}}'}, {'{{email}}'} and {'{{field:key}}'} use the
+							contact's details, and a link to the contact's page is added at the end. No tracking, no unsubscribe line, and it doesn't count toward
+							the contact's email limit. It needs sending to be set up; until then contacts wait here like they do at an email step.
+						</p>
+					{:else if editActionKind === 'update_field'}
+						<div class="row two">
+							<label class="field">
+								<span>Field</span>
+								<select name="field_key" bind:value={editFieldKey}>
+									<option value="">Choose a field…</option>
+									{#each updatableFields as f (f.key)}<option value={f.key}>{f.label}</option>{/each}
+								</select>
+							</label>
+							<label class="field">
+								<span>Set it to</span>
+								<select name="field_mode" bind:value={editFieldMode}>
+									<option value="value">A value</option>
+									<option value="today">Today’s date</option>
+									<option value="clear">Nothing (clear it)</option>
+								</select>
+							</label>
+						</div>
+						{#if editFieldMode === 'value'}
+							<label class="field">
+								<span>Value (merge tags allowed)</span>
+								<input type="text" name="field_value" bind:value={editFieldValue} maxlength="500" />
+							</label>
+						{/if}
+						<p class="hint muted">
+							The email address and subscription status can't be changed here. A change can start automations that start on “Field changes”,
+							never this one.
+						</p>
+					{:else if editActionKind === 'webhook'}
+						{#if !data.isAdmin}
+							<p class="notice warn" role="status">Only admins can change a webhook step.</p>
+						{/if}
+						<fieldset class="field" disabled={!data.isAdmin}>
+							<label class="field">
+								<span>URL (https only)</span>
+								<input type="url" name="webhook_url" bind:value={editWebhookUrl} placeholder="https://hooks.example.com/crm" />
+							</label>
+							<fieldset class="field">
+								<legend>Also send these fields (id, email, name and tags are always sent)</legend>
+								{#each updatableFields as f (f.key)}
+									<label class="check"><input type="checkbox" name="webhook_field" value={f.key} bind:group={editWebhookFields} /> {f.label}</label>
+								{/each}
+							</fieldset>
+							<label class="field">
+								<span
+									>Signing secret {data.webhookSecrets[selected.id]
+										? data.isAdmin && data.webhookSecrets[selected.id] !== 'set'
+											? `(set, ending in ${data.webhookSecrets[selected.id]}; type a new one to replace it)`
+											: '(set; type a new one to replace it)'
+										: '(not set, optional)'}</span
+								>
+								<input type="password" name="webhook_secret" bind:value={editWebhookSecret} autocomplete="off" disabled={!data.mailKeySet} />
+							</label>
+							{#if data.webhookSecrets[selected.id]}
+								<label class="check">
+									<input type="checkbox" name="webhook_secret_remove" value="1" bind:checked={editWebhookSecretRemove} /> Remove the signing secret
+								</label>
+							{/if}
+							<label class="check">
+								<input type="checkbox" name="webhook_stop" value="1" bind:checked={editWebhookStop} /> Stop on failure (the contact's pass fails here)
+							</label>
+						</fieldset>
+						<p class="hint muted">
+							Posts JSON about the contact and this automation. 10 second timeout, no retry, redirects not followed, at most 60 calls a minute per
+							automation. With a secret, each call carries an {WEBHOOK_SIGNATURE_HEADER} header (HMAC-SHA256); the secret is stored encrypted and
+							never shown again.{data.mailKeySet ? '' : ' Storing a secret needs MAIL_TOKEN_KEY.'}
+						</p>
+					{:else if editActionKind === 'adjust_score'}
 						<div class="row two">
 							<label class="field">
 								<span>Score</span>
@@ -4228,6 +4451,8 @@
 										{step.target_tier === 'clear' ? 'cleared' : 'set'} {st.act_tier} · skipped {st.act_skipped}
 									{:else if step?.action_kind === 'adjust_score'}
 										adjusted {st.act_score} · skipped {st.act_skipped}
+									{:else if step?.action_kind === 'notify' || step?.action_kind === 'update_field' || step?.action_kind === 'webhook'}
+										done {st.act_done} · not done {st.act_skipped}
 									{:else}
 										{actionDecisionLabel('enrolled')} {st.act_enrolled} · ended {st.act_ended} · skipped {st.act_skipped}
 									{/if}

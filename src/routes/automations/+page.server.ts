@@ -22,6 +22,7 @@ function bulkMessage(verb: string, selected: number, r: BulkResult): string {
 	if (r.skipped.length > 0) {
 		msg += ` · skipped ${r.skipped.length} (${r.skipped.map((s) => `${s.name}: ${s.reason}`).join('; ')})`;
 	}
+	if (r.notes?.length) msg += ` · ${r.notes.join(' ')}`; // #810: e.g. where a webhook step sends contact data
 	return msg;
 }
 

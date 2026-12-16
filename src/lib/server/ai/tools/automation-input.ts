@@ -7,6 +7,8 @@
 //
 // Read-only: nothing here writes. The tools in ./write-automations.ts call the write layer.
 
+import { notifyTitle, updateFieldTitle, webhookTitle } from '$lib/automation-actions';
+import { notifyPeople } from '../../automation-action-config';
 import { getSettings } from '../../settings';
 import { validateSpec } from '../../automation-write';
 import { triggerSummary, triggersSummary, type TriggerRowFields } from '$lib/automation-trigger';
@@ -498,6 +500,11 @@ export async function outlineLines(db: D1Database, spec: AutomationSpec): Promis
 		}
 	};
 
+	// #810: every notify address in full (team or not) and field labels, read once.
+	const people = await notifyPeople(db);
+	const fieldInfo = new Map(
+		(await db.prepare('SELECT key, label, archived_at FROM custom_fields').all<{ key: string; label: string; archived_at: string | null }>()).results.map((f) => [f.key, f])
+	);
 	const actionText = (a: ActionSpec | undefined): string => {
 		const auto = (id: number | null | undefined) => (id ? `“${names.automations.get(Number(id)) ?? `#${id}`}”` : '(choose an automation)');
 		switch (a?.kind) {
@@ -515,6 +522,14 @@ export async function outlineLines(db: D1Database, spec: AutomationSpec): Promis
 				return tierActionTitle(a.tier, a.days);
 			case 'adjust_score': // #467
 				return `Adjust score #${a.score_id ?? '?'} by ${(a.points ?? 0) > 0 ? '+' : ''}${a.points ?? 0}${a.expires_days ? ` (expires in ${a.expires_days} days)` : ''}`;
+			case 'notify': // #810: "the team" only when every address is a team member's
+				return a.notify ? notifyTitle(a.notify, people, Infinity) : 'Notify someone';
+			case 'update_field': {
+				const f = a.update_field ? fieldInfo.get(a.update_field.field) : undefined;
+				return updateFieldTitle(a.update_field ?? null, f?.label ?? null, !!f?.archived_at);
+			}
+			case 'webhook':
+				return a.id ? `Send a webhook (step ${a.id}, unchanged)` : webhookTitle(a.webhook ?? null);
 			default:
 				return `Start automation ${auto(a?.automation_id)}`;
 		}

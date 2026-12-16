@@ -140,6 +140,13 @@ export function tableInsertSql(table, rows, opts = {}) {
 		for (const c of redacted) {
 			if (!(c.column in row)) row[c.column] = c.restore === 'null' ? null : `redacted:${table}:${n + 1}`;
 		}
+		// #810: a webhook step's signing secret is never in a backup. A step that had one (its hint
+		// is kept) comes back unfinished with the hint cleared: never live and unsigned.
+		if (table === 'automation_steps' && row.action_kind === 'webhook' && row.action_secret_hint) {
+			row.ready = 0;
+			row.action_secret_hint = null;
+			row.action_secret = null;
+		}
 		const keys = Object.keys(row);
 		const cols = keys.map(quoteIdent).join(', ');
 		const tuple = `(${keys.map((k) => sqlLiteral(row[k])).join(', ')})`;

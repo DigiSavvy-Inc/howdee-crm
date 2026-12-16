@@ -8,6 +8,7 @@
 // copy: "Start"/"End" instead of "Enroll"/"End their pass") — `actionDecisionLabel` is
 // the one place that maps a stored label to its display text.
 
+import { notifyTitle, parseNotify, parseUpdateField, parseWebhook, updateFieldTitle, webhookTitle } from './automation-actions';
 import { conditionLabel as metricLabel, normalizeCondition } from './company-metrics';
 import { formAnswerOp, formAnswerRef, parseGateRules, type ConditionRule, type ConditionRuleSet } from './condition-rules';
 import { RULE_OP_LABELS as FORM_RULE_OP_LABELS, UNARY_OPS as FORM_UNARY_OPS } from './form-logic';
@@ -102,6 +103,9 @@ export function stepShortTitle(s: {
 	target_tier?: string | null;
 	tier_days?: number | null;
 	action_config?: string | null;
+	/** #810: a notify / update a field / webhook title made on the server with the addresses and
+	 *  the field's label (`withActionTitles`). */
+	action_title?: string | null;
 }): string {
 	if (s.type === 'wait') return waitText(parseWait(s.wait_config ?? null)); // #397
 	if (s.type === 'tag') return tagChangesShort(stepTagChanges(s)); // #807: several changes read as counts
@@ -121,6 +125,12 @@ export function stepShortTitle(s: {
 	if (s.type === 'end') return 'End automation';
 	if (s.type === 'action') {
 		if (s.action_kind === 'goto_step') return 'Go to a step';
+		// #810: the server's title when it was made (every address, the field's label), else the
+		// step's own settings only.
+		if (s.action_title && (s.action_kind === 'notify' || s.action_kind === 'update_field' || s.action_kind === 'webhook')) return s.action_title;
+		if (s.action_kind === 'notify') return notifyTitle(parseNotify(s.action_config ?? null));
+		if (s.action_kind === 'update_field') return updateFieldTitle(parseUpdateField(s.action_config ?? null));
+		if (s.action_kind === 'webhook') return webhookTitle(parseWebhook(s.action_config ?? null));
 		if (s.action_kind === 'set_tier') return tierActionTitle(s.target_tier, s.tier_days); // #460
 		// #467: no score name to hand here (only the step's columns) — the points carry it.
 		if (s.action_kind === 'adjust_score') {

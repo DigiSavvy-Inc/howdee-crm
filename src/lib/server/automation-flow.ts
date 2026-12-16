@@ -8,6 +8,7 @@ import { compileSegment, parseRules } from './segment-query';
 import { classifyProxyOpen } from './engagement';
 import { containsSql } from './sql-match';
 import { stepShortTitle } from '$lib/automation-action-labels';
+import { withActionTitles } from './automation-action-config';
 import { auditStatement, type ApiAuditCtx } from './api-audit';
 import {
 	FREQUENCY_CAP_OFF,
@@ -141,12 +142,13 @@ export async function stepTitles(db: D1Database, stepIds: number[]): Promise<Map
 	for (let i = 0; i < ids.length; i += 500) {
 		const rows = await db
 			.prepare(
-				`SELECT id, type, subject, tag_action, tag_name, tag_changes, gate_kind, gate_name, gate_rules, split_pct, action_kind, wait_config
+				`SELECT id, type, subject, tag_action, tag_name, tag_changes, gate_kind, gate_name, gate_rules, split_pct, action_kind, wait_config, action_config
 				 FROM automation_steps WHERE id IN (SELECT value FROM json_each(?))`
 			)
 			.bind(JSON.stringify(ids.slice(i, i + 500)))
-			.all<Parameters<typeof stepShortTitle>[0] & { id: number }>();
-		for (const r of rows.results) out.set(r.id, stepShortTitle(r));
+			.all<Parameters<typeof stepShortTitle>[0] & { id: number; action_kind: string | null }>();
+		// #810: notify steps name every address, update a field steps the field's label.
+		for (const r of await withActionTitles(db, rows.results)) out.set(r.id, stepShortTitle(r));
 	}
 	return out;
 }

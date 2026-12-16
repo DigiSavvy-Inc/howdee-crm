@@ -173,6 +173,7 @@ export type StepStatRow = {
 	act_pipeline: number;
 	act_tier: number; // #460: set_tier steps that set or cleared an override
 	act_score: number; // #467: adjust_score steps that added points
+	act_done: number; // #810: notify / update a field / webhook steps that did their work (a field that already had the value is not a change)
 	act_skipped: number;
 };
 
@@ -197,8 +198,10 @@ export async function automationStepStats(db: D1Database, automationId: number):
 			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND (bh.label LIKE 'moved to «%' OR bh.label LIKE 'added to «%' OR bh.label = 'removed from pipeline')) AS act_pipeline,
 			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND (bh.label LIKE 'tier set to «%' OR bh.label = 'tier override cleared')) AS act_tier,
 			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND bh.label LIKE 'Adjusted %') AS act_score,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND (bh.label LIKE 'notified %' OR bh.label LIKE 'field updated%' OR bh.label LIKE 'webhook sent %')) AS act_done,
 			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND bh.label NOT IN ('enrolled', 'ended', 'removed from pipeline', 'tier override cleared') AND bh.label NOT LIKE 'ended % automations' AND bh.label NOT LIKE 'jumped to %'
-			           AND bh.label NOT LIKE 'moved to «%' AND bh.label NOT LIKE 'added to «%' AND bh.label NOT LIKE 'tier set to «%' AND bh.label NOT LIKE 'Adjusted %') AS act_skipped
+			           AND bh.label NOT LIKE 'moved to «%' AND bh.label NOT LIKE 'added to «%' AND bh.label NOT LIKE 'tier set to «%' AND bh.label NOT LIKE 'Adjusted %'
+			           AND bh.label NOT LIKE 'notified %' AND bh.label NOT LIKE 'field updated%' AND bh.label NOT LIKE 'webhook sent %') AS act_skipped
 			 FROM automation_steps s
 			 LEFT JOIN campaigns c ON c.automation_step_id = s.id
 			 WHERE s.automation_id = ?

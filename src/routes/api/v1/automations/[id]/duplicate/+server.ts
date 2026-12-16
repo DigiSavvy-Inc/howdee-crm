@@ -15,5 +15,7 @@ export const POST: RequestHandler = async (event) => {
 	const db = getDB(event);
 	const r = await duplicateAutomation(db, id, actorFor(gate.key));
 	if (!r.ok) return failureResponse(r);
-	return json({ data: await automationRecord(db, r.data.automation_id, await baseUrl(event)) }, { status: 201 });
+	// #810: webhook steps come over unfinished, without URL, fields or secret (only an admin in
+	// the app copies them whole); `cleared_steps` = those copies' ids.
+	return json({ data: { ...(await automationRecord(db, r.data.automation_id, await baseUrl(event))), cleared_steps: r.data.cleared_steps } }, { status: 201 });
 };

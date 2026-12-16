@@ -358,7 +358,11 @@ export const AUTOMATION_VOCABULARY = {
 		pipeline_move: ['stage_id', 'only_from_stage_id?'],
 		pipeline_remove: [],
 		set_tier: ['tier (hot|warm|cool|cold|never|new, or clear = back to automatic)', 'days? (1–365; omitted = until cleared)'],
-		adjust_score: ['score_id', 'points (± whole number, not 0)', 'expires_days? (1–3650; omitted = never)']
+		adjust_score: ['score_id', 'points (± whole number, not 0)', 'expires_days? (1–3650; omitted = never)'],
+		// #810
+		notify: ['notify { user_ids (team members), emails (addresses of team members only), subject, body (Markdown, merge tags) }: an email about the contact to the team, never to the contact'],
+		update_field: ['update_field { field (first_name | last_name | company | phone | a custom field key; never email or subscription), mode (value | today | clear), value? }'],
+		webhook: ['id (read only: a spec read gives { kind: "webhook", id }; send it back unchanged to keep the step). Only an admin in the app adds, changes, deletes or copies a webhook step; a copy made here comes over unfinished, without its settings']
 	},
 	example: EXAMPLE_SPEC
 };

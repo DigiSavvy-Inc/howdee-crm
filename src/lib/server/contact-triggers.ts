@@ -33,7 +33,7 @@ import {
 	shiftDate,
 	type DateTriggerConfig
 } from '$lib/contact-triggers';
-import { enroll } from './automations';
+import { enroll, type FieldStepHooks } from './automations';
 import { liveTriggersOfType } from './automation-triggers';
 import { logEvent, recordPendingTriggers } from './automation-flow';
 import { localParts, localToUtc, sqliteUtc } from './businessdays';
@@ -477,6 +477,44 @@ export async function fireWatchedChange(
 ): Promise<FireSummary> {
 	return fireWatchedChanges(db, new Map([[contactId, before]]), opts);
 }
+
+/**
+ * #810: what an automation's "Update a field" step does after its write. Under the chain limit:
+ * `fireWatchedChange` with the acting automation and the hop count. Over it (`capped`): nothing
+ * starts, but the date recheck mark is still written, and `wouldStart` says whether a live
+ * "Field changes" start of another automation matched the change (the engine then records the
+ * stop). Handed to the engine by the tick route (`EngineConfig.fieldSteps`): the engine never
+ * imports this module.
+ */
+export const fieldStepHooks: FieldStepHooks = {
+	snapshot: watchSnapshot,
+	async changed(db, contactId, before, opts) {
+		if (!opts.capped) {
+			await fireWatchedChange(db, contactId, before, opts);
+			return { wouldStart: false };
+		}
+		try {
+			const after = await watchSnapshot(db, contactId);
+			const changes = changedKeys(before, after);
+			if (!changes.length) return { wouldStart: false };
+			await markDateRecheck(
+				db,
+				[contactId],
+				changes.map((c) => c.key),
+				opts.now
+			);
+			for (const t of await liveTriggersOfType(db, 'field_changed')) {
+				if (opts.actorAutomationId && t.automation_id === opts.actorAutomationId) continue;
+				const cfg = parseFieldChanged(t.trigger_config);
+				const c = cfg ? changes.find((x) => x.key === cfg.field) : null;
+				if (cfg && c && fieldChangeMatches(cfg, c.from, c.to)) return { wouldStart: true };
+			}
+		} catch (e) {
+			console.error('field change (chain stopped) failed:', e instanceof Error ? e.message : e);
+		}
+		return { wouldStart: false };
+	}
+};
 
 /** A stored meta column → object ({} for NULL / junk). */
 export function metaObject(json: string | null | undefined): Record<string, unknown> {

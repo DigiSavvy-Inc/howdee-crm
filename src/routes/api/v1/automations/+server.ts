@@ -45,5 +45,6 @@ export const POST: RequestHandler = async (event) => {
 	});
 	if (!r.ok) return failureResponse(r);
 	const record = await automationRecord(db, r.data.automation_id, await baseUrl(event));
-	return json({ data: { ...record, step_ids: r.data.step_ids } }, { status: 201 });
+	// #810: opaque webhook entries copied from a read come over unfinished (`cleared_steps` = their paths).
+	return json({ data: { ...record, step_ids: r.data.step_ids, cleared_steps: r.data.cleared_steps } }, { status: 201 });
 };

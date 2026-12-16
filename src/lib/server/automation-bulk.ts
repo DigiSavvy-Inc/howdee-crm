@@ -6,14 +6,60 @@ import { cleanResendGuard, cleanRestartWindow, RESEND_GUARD_ERROR, RESTART_NEEDS
 import { MAX_LABELS_PER_AUTOMATION, normalizeLabel } from './automation-labels';
 import { STEP_COLS } from './automation-tree';
 import { storedStepProblem, storedTriggerProblem, type StoredStep } from './automation-write';
-import { numberedStepTitle, stepNumbers, stepShortTitle } from '$lib/automation-action-labels';
+import { GOTO_MAX_JUMPS_PER_PASS, gotoLoopWarnings, numberedStepTitle, stepNumbers, stepShortTitle } from '$lib/automation-action-labels';
+import { actionTitles, notifyOutsideWarnings, notifyUnverifiedWarnings } from './automation-action-config';
+import { segmentBaselineExists, segmentEligibleCount, segmentTriggersOf } from './segment-trigger';
+import { parseWebhook, webhookHost } from '$lib/automation-actions';
+import { tagLoopFor } from './automation-tag-loops';
+
+/** #810: said for an automation Bulk Activate leaves alone because the builder's Activate would ask first. */
+export const BULK_ACTIVATE_CHECK = 'Open it to check and activate';
+
+/** #810: why the builder's Activate would ask before activating (the same questions: a loop of
+ *  automations, a go-to loop, a notify step emailing outside the team or with team members who
+ *  can't be emailed yet, contacts already overdue, the first offer to enroll a segment's current
+ *  members), or null. A webhook step is not a question there, only information (`webhookNotes`). */
+export async function activationConfirmReason(db: D1Database, automationId: number): Promise<string | null> {
+	if (await tagLoopFor(db, automationId)) return 'it can start other automations in a loop';
+	const rows = await db
+		.prepare('SELECT id, position, type, parent_step_id, branch_label, action_kind, target_step_id, delay_before_seconds FROM automation_steps WHERE automation_id = ?')
+		.bind(automationId)
+		.all<{ id: number; position: number; type: string; parent_step_id: number | null; branch_label: string | null; action_kind: string | null; target_step_id: number | null; delay_before_seconds: number | null }>();
+	if (gotoLoopWarnings(rows.results, GOTO_MAX_JUMPS_PER_PASS).length) return 'a go-to loops back with no wait';
+	if ((await notifyOutsideWarnings(db, automationId)).length) return 'it emails an address outside your team';
+	if ((await notifyUnverifiedWarnings(db, automationId)).length) return 'some team members it emails have no confirmed address';
+	if ((await overdueEnrollments(db, automationId)) > 0) return 'contacts in it are overdue and would get email within minutes';
+	const seen = new Set<number>();
+	for (const sg of await segmentTriggersOf(db, automationId)) {
+		if (seen.has(sg.list_id)) continue;
+		seen.add(sg.list_id);
+		if (!(await segmentBaselineExists(db, sg.trigger_id, sg.list_id)) && (await segmentEligibleCount(db, sg.rules)) > 0) {
+			return `it can enroll the people already in “${sg.name}”`;
+		}
+	}
+	return null;
+}
+
+/** #810: "This automation sends contact data to <host>" for each webhook step (information shown
+ *  with the Activate confirm and the Bulk Activate result, never a reason to stop). */
+export async function webhookNotes(db: D1Database, automationId: number): Promise<string[]> {
+	const rows = (
+		await db
+			.prepare("SELECT action_config FROM automation_steps WHERE automation_id = ? AND action_kind = 'webhook'")
+			.bind(automationId)
+			.all<{ action_config: string | null }>()
+	).results;
+	const hosts = [...new Set(rows.map((r) => parseWebhook(r.action_config)).filter((c) => !!c).map((c) => webhookHost(c!.url)))];
+	return hosts.map((h) => `This automation sends contact data to ${h}.`);
+}
 import { logStatusChanges } from './automation-flow';
 import { triggersOf } from './automation-triggers';
 
 export const BULK_CHUNK = 40;
 
 export type Skipped = { id: number; name: string; reason: string };
-export type BulkResult = { changed: number; skipped: Skipped[] };
+/** `notes` (#810): information about what was activated (a webhook step's host). */
+export type BulkResult = { changed: number; skipped: Skipped[]; notes?: string[] };
 
 function chunk<T>(arr: T[], size: number): T[][] {
 	const out: T[][] = [];
@@ -98,9 +144,11 @@ export async function activationProblems(db: D1Database, automationId: number): 
 
 	const numbers = stepNumbers(steps);
 	const ordered = [...steps].sort((x, y) => (numbers.get(x.id) ?? 0) - (numbers.get(y.id) ?? 0));
+	// #810: notify steps name every address, update a field steps the field's label.
+	const titles = await actionTitles(db, steps);
 	for (const s of ordered) {
 		const p = await storedStepProblem(db, automationId, s);
-		if (p) problems.push({ step_id: s.id, message: `${numberedStepTitle(numbers.get(s.id), stepShortTitle(s))}: ${p}` });
+		if (p) problems.push({ step_id: s.id, message: `${numberedStepTitle(numbers.get(s.id), stepShortTitle({ ...s, action_title: titles.get(s.id) ?? null }))}: ${p}` });
 	}
 	return problems;
 }
@@ -162,6 +210,7 @@ export async function bulkSetStatus(
 	const rows = await loadRows(db, cleanIds(rawIds));
 	const fromStatus = new Map(rows.map((r) => [r.id, r.status]));
 	const skipped: Skipped[] = [];
+	const notes: string[] = [];
 	const toChange: number[] = [];
 	for (const r of rows) {
 		if (r.status === status) continue;
@@ -173,8 +222,15 @@ export async function bulkSetStatus(
 				skipped.push({ id: r.id, name: r.name, reason: `${first.code ?? first.message}${more}` });
 				continue;
 			}
+			// #810: what the builder's Activate asks about first is never skipped here.
+			const confirm = await activationConfirmReason(db, r.id);
+			if (confirm) {
+				skipped.push({ id: r.id, name: r.name, reason: `${confirm}. ${BULK_ACTIVATE_CHECK}` });
+				continue;
+			}
 		}
 		toChange.push(r.id);
+		if (status === 'active') for (const n of await webhookNotes(db, r.id)) notes.push(`${r.name}: ${n}`);
 	}
 	let changed = 0;
 	for (const part of chunk(toChange, BULK_CHUNK)) {
@@ -193,7 +249,7 @@ export async function bulkSetStatus(
 			opts.userId ?? null
 		);
 	}
-	return { changed, skipped };
+	return { changed, skipped, ...(notes.length ? { notes } : {}) };
 }
 
 // #396: when an automation last changed status, for the editor's status strip ("Live since …").

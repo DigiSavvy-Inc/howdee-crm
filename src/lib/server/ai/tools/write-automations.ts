@@ -15,6 +15,7 @@
 
 import { addStep, createFromSpec, deleteStep, readSpec, reorderSteps, updateStep, validateSpec, type Actor, type WriteOpts } from '../../automation-write';
 import { parseGateRules } from '$lib/condition-rules';
+import { adminOnlyStepError } from '$lib/automation-actions';
 import { blocksToMarkdown } from '$lib/blocks-markdown';
 import { walkSpec, type AutomationSpec, type StepFields, type StepSpec } from '$lib/automation-spec';
 import type { Block } from '$lib/blocks';
@@ -299,7 +300,7 @@ const SPEC_DOC = [
 	'field-exists / field-not-exists (name); field-eq / field-contains / field-not-contains (name, value); list-member (list: id or name);',
 	'opened / clicked (step_ref = the ref of an earlier email step — put a wait before the branch); split (pct to YES); visited (mode page|event, name, days);',
 	'pipeline-stage (mode in|any|none, stage); company-metric (metric, op, value); or { kind: "rules", match: all|any, rules: [{ field, op, value?, value2? }] }.',
-	'action: action = { kind: enroll_automation|end_automation (automation: id or name) | end_all_automations | goto_step (step_ref) | pipeline_move (stage, only_from_stage?) | pipeline_remove | set_tier (tier: hot|warm|cool|cold|never|new or clear, days? 1–365; omitted = until cleared) }.',
+	'action: action = { kind: enroll_automation|end_automation (automation: id or name) | end_all_automations | goto_step (step_ref) | pipeline_move (stage, only_from_stage?) | pipeline_remove | set_tier (tier: hot|warm|cool|cold|never|new or clear, days? 1–365; omitted = until cleared) | notify (notify: { user_ids: team member user ids, emails: addresses of team members only, subject, body: Markdown with merge tags }; an email about the contact to the team, never to the contact; an address outside the team is refused) | update_field (update_field: { field: first_name|last_name|company|phone or a custom field key, mode: value|today|clear, value? (merge tags allowed) }; never the email address or subscription) }. A webhook step reads as { kind: "webhook", id }: keep that entry as it is. You can\'t add, change, delete or copy a webhook step: only an admin can, in the builder.',
 	'end: stops the flow for the contact.',
 	'wait: wait = { mode: "delay", seconds (60–31536000), weekdays_only? } (the usual choice: a set period of time) | { mode: "event", event: opened|clicked (the previous email — needs an email step before it)|replied|visited, path? (visited), timeout_seconds (3600–7776000) } + yes: Step[] (did it) + no: Step[] (timed out) |',
 	'{ mode: "date", at: "YYYY-MM-DDTHH:MM" } or { mode: "date", day: weekday|mon…sun, time: "HH:MM" } | { mode: "window", start, end ("HH:MM"), days: weekdays|every } | { mode: "field_date", field (key of a defined custom field of type date), relation: on|before|after, offset + unit (hours|days|weeks; before / after only), time ("HH:MM", default 09:00), if_passed: continue|exit } |',
@@ -471,7 +472,7 @@ const STEP_PROPS = {
 	},
 	action: {
 		type: 'object',
-		description: 'Action steps: { kind, automation (id or name) | stage / only_from_stage (id or name) | step_id (goto_step) }.'
+		description: 'Action steps: { kind, automation (id or name) | stage / only_from_stage (id or name) | step_id (goto_step) | notify { user_ids, emails (team members only), subject, body } | update_field { field, mode, value? } }. Webhook steps can\'t be added, changed or deleted here.'
 	},
 	wait: {
 		type: 'object',
@@ -777,6 +778,8 @@ async function stepEdit(ctx: ToolContext, input: Record<string, unknown>) {
 	const stepId = intArg(input, 'step_id', { required: true, min: 1 })!;
 	const before = await snap(ctx.db, a.id, stepId);
 	if (!before) throw new ToolInputError(`“${a.name}” has no step ${stepId}.`);
+	const adminOnly = adminOnlyStepError({ action_kind: (before.cols.action_kind as string | null) ?? null, action_config: (before.cols.action_config as string | null) ?? null });
+	if (adminOnly) throw new ToolInputError(adminOnly); // #810
 	if (input.type !== undefined && input.type !== before.type) throw new ToolInputError("A step's type can't be changed — delete it and add a new one.");
 	if (before.type === 'end') throw new ToolInputError('An End step has nothing to edit.');
 	const { entries, direct } = await specWithIds(ctx.db, a.id);
@@ -877,6 +880,13 @@ async function deleteArgs(ctx: ToolContext, input: Record<string, unknown>) {
 		if (depth < 20) for (const c of rows.filter((x) => x.parent_step_id === s.step_id)) collect(c, depth + 1);
 	};
 	collect(root, 0);
+	// #810: a webhook step (or a step whose lanes hold one) is deleted by an admin in the builder only.
+	for (const s of subtree) {
+		const refused = adminOnlyStepError({ action_kind: (s.cols.action_kind as string | null) ?? null, action_config: (s.cols.action_config as string | null) ?? null });
+		// An empty cleared copy of a webhook step may be deleted by anyone.
+		const cleared = s.cols.action_kind === 'webhook' && !s.cols.action_config;
+		if (refused && !cleared) throw new ToolInputError(refused);
+	}
 	const inside = new Set(subtree.map((s) => s.step_id));
 	for (const s of rows) {
 		if (inside.has(s.step_id)) continue;
@@ -895,6 +905,11 @@ async function deleteArgs(ctx: ToolContext, input: Record<string, unknown>) {
 async function recreate(db: D1Database, b: DeletedBefore): Promise<void> {
 	const root = b.rows[0];
 	if (!root) return;
+	// #810: the assistant never puts a webhook step back (it can't delete one either).
+	for (const s of b.rows) {
+		const refused = adminOnlyStepError({ action_kind: (s.cols.action_kind as string | null) ?? null, action_config: (s.cols.action_config as string | null) ?? null });
+		if (refused) throw new UndoRefused(refused);
+	}
 	if (root.parent_step_id) {
 		const p = await db.prepare("SELECT id FROM automation_steps WHERE id = ? AND automation_id = ? AND type = 'branch'").bind(root.parent_step_id, b.automation_id).first();
 		if (!p) throw new UndoRefused('The branch that step was in no longer exists — nothing was undone.');

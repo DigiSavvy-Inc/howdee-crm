@@ -18,6 +18,17 @@
 // yet; it is in the signatures so the audit trail can be added without changing callers.
 
 import { customFieldByKey } from './custom-fields';
+import { actionConfigColumns } from './automation-action-config';
+import {
+	ASK_ADMIN_TO_COPY,
+	NOTIFY_OUTSIDE_STEP_ADMIN_ONLY,
+	WEBHOOK_ADMIN_ONLY,
+	adminOnlyStepError,
+	notifyHasOutside,
+	parseNotify,
+	parseUpdateField,
+	parseWebhook
+} from '$lib/automation-actions';
 import { sqliteUtc } from './businessdays';
 import { fromAllowed, getSettings } from './settings';
 import { MAX_LABELS_PER_AUTOMATION, addLabel as insertLabel, copyLabels, listLabels, normalizeLabel, removeLabel as deleteLabel } from './automation-labels';
@@ -118,6 +129,16 @@ export type WriteOpts = {
 	draftOnly?: boolean;
 	/** With draftOnly: the user approved editing a paused automation that has contacts mid-flow. */
 	approved?: boolean;
+	/** #810: an admin in the builder: may add, change, delete, restore or copy a webhook step and
+	 *  type a notify address outside the team. Never set by the API, MCP or the assistant. */
+	admin?: boolean;
+	/** #810: the request comes from the builder (a signed-in person). A member there may keep
+	 *  the outside notify addresses an admin put on a step; the API, MCP and the assistant never. */
+	builder?: boolean;
+	/** #810: MAIL_TOKEN_KEY, to seal a webhook step's signing secret. */
+	mailKey?: string;
+	/** #810: the app's own hosts (a webhook may not call them); read from the settings when unset. */
+	ownHosts?: string[];
 };
 
 export type WriteFailure = {
@@ -899,6 +920,15 @@ export async function removeLabel(
 type StepCtx = {
 	automationId: number;
 	stepId: number | null;
+	/** #810: see WriteOpts; `check` = re-checking a stored step (activation), nothing written. */
+	admin?: boolean;
+	builder?: boolean;
+	mailKey?: string;
+	ownHosts?: string[];
+	check?: boolean;
+	/** #810: a whole-flow spec write and what its opaque webhook entries (`{ kind, id }`) mean:
+	 *  `replace` keeps the stored step of this automation; `create` copies it (cleared unless admin). */
+	specWebhooks?: { mode: 'replace' | 'create'; automationId: number | null };
 	refs?: Map<string, StepType>;
 	selfRef?: string;
 	defaultFrom?: string;
@@ -1049,14 +1079,33 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 	if (type === 'action') {
 		const a: ActionSpec = f.action ?? { kind: 'enroll_automation' };
 		if (!(ACTION_KINDS as readonly string[]).includes(a.kind)) return fail('Unknown action kind.');
-		const noTier: Cols = { target_tier: null, tier_days: null, action_config: null };
+		// #810: notify / update a field / webhook keep their settings in action_config.
+		if ((a.kind === 'webhook' || a.kind === 'notify') && a.id !== undefined && a.id !== null) {
+			const t = await opaqueStepColumns(db, a, ctx);
+			if (!t.ok) return t;
+			return {
+				ok: true,
+				cols: { action_kind: a.kind, target_automation_id: null, target_step_id: null, target_stage_id: null, only_from_stage_id: null, target_tier: null, tier_days: null, ...t.cols, ...timing },
+				fixups: []
+			};
+		}
+		if (a.kind === 'notify' || a.kind === 'update_field' || a.kind === 'webhook') {
+			const t = await actionConfigColumns(db, a, { stepId: ctx.stepId, admin: ctx.admin, builder: ctx.builder, mailKey: ctx.mailKey, check: ctx.check, ownHosts: ctx.ownHosts });
+			if (!t.ok) return fail(t.error);
+			return {
+				ok: true,
+				cols: { action_kind: a.kind, target_automation_id: null, target_step_id: null, target_stage_id: null, only_from_stage_id: null, target_tier: null, tier_days: null, ...t.cols, ...timing },
+				fixups: []
+			};
+		}
+		const noTier: Cols = { target_tier: null, tier_days: null, action_config: null, action_secret: null, action_secret_hint: null };
 		// #460: set (or clear) the contact's engagement tier override.
 		if (a.kind === 'set_tier') {
 			const t = tierActionColumns(a);
 			if (!t.ok) return fail(t.error);
 			return {
 				ok: true,
-				cols: { action_kind: a.kind, target_automation_id: null, target_step_id: null, target_stage_id: null, only_from_stage_id: null, action_config: null, ...t.cols, ...timing },
+				cols: { action_kind: a.kind, target_automation_id: null, target_step_id: null, target_stage_id: null, only_from_stage_id: null, action_config: null, action_secret: null, action_secret_hint: null, ...t.cols, ...timing },
 				fixups: []
 			};
 		}
@@ -1066,7 +1115,7 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 			if (!t.ok) return fail(t.error);
 			return {
 				ok: true,
-				cols: { action_kind: a.kind, target_automation_id: null, target_step_id: null, target_stage_id: null, only_from_stage_id: null, target_tier: null, tier_days: null, ...t.cols, ...timing },
+				cols: { action_kind: a.kind, target_automation_id: null, target_step_id: null, target_stage_id: null, only_from_stage_id: null, target_tier: null, tier_days: null, action_secret: null, action_secret_hint: null, ...t.cols, ...timing },
 				fixups: []
 			};
 		}
@@ -1268,6 +1317,8 @@ const WRITABLE = new Set([
 	'target_tier',
 	'tier_days',
 	'action_config',
+	'action_secret', // #810
+	'action_secret_hint', // #810
 	'wait_config'
 ]);
 
@@ -1373,6 +1424,14 @@ export async function addStep(
 				if (!t.ok) return fail(t.error);
 				tierCols = t.cols;
 			}
+		} else if (a.kind === 'notify' || a.kind === 'update_field' || a.kind === 'webhook') {
+			// #810: only admins add a webhook step; settings given here are checked like updateStep's.
+			if (a.kind === 'webhook' && !opts.admin) return fail(WEBHOOK_ADMIN_ONLY);
+			if (a.notify || a.update_field || a.webhook) {
+				const t = await actionConfigColumns(db, a, { stepId: null, admin: opts.admin, builder: opts.builder, mailKey: opts.mailKey, ownHosts: opts.ownHosts });
+				if (!t.ok) return fail(t.error);
+				tierCols = t.cols;
+			}
 		} else {
 			const targetId = a.automation_id === null || a.automation_id === undefined ? null : posId(a.automation_id);
 			if (targetId || a.kind === 'end_all_automations') {
@@ -1437,7 +1496,7 @@ export async function addStep(
 	if (tierCols) await writeCols(db, automationId, stepId, tierCols);
 
 	if (input.fields) {
-		const r = await configure(db, automationId, stepId, type, input.fields);
+		const r = await configure(db, automationId, stepId, type, input.fields, opts);
 		if (!r.ok) {
 			await db.prepare('DELETE FROM automation_steps WHERE id = ? AND automation_id = ?').bind(stepId, automationId).run();
 			await compactPositions(db, automationId);
@@ -1448,8 +1507,8 @@ export async function addStep(
 	return { ok: true, data: { step_id: stepId } };
 }
 
-async function configure(db: D1Database, automationId: number, stepId: number, type: string, fields: StepFields): Promise<WriteResult> {
-	const r = await stepColumns(db, type, fields, { automationId, stepId });
+async function configure(db: D1Database, automationId: number, stepId: number, type: string, fields: StepFields, opts: WriteOpts = {}): Promise<WriteResult> {
+	const r = await stepColumns(db, type, fields, { automationId, stepId, admin: opts.admin, builder: opts.builder, mailKey: opts.mailKey, ownHosts: opts.ownHosts });
 	if (!r.ok) return r;
 	await writeCols(db, automationId, stepId, r.cols);
 	await markReady(db, automationId, stepId);
@@ -1503,12 +1562,16 @@ export async function updateStep(
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
 	const step = await db
-		.prepare('SELECT id, type, wait_config FROM automation_steps WHERE id = ? AND automation_id = ?')
+		.prepare('SELECT id, type, wait_config, action_kind, action_config FROM automation_steps WHERE id = ? AND automation_id = ?')
 		.bind(input.step_id, automationId)
-		.first<{ id: number; type: string; wait_config: string | null }>();
+		.first<{ id: number; type: string; wait_config: string | null; action_kind: string | null; action_config: string | null }>();
 	if (!step) return fail('Step not found.', 404);
 	if (step.type === 'end') return fail('End steps have nothing to edit.');
-	if (step.type !== 'wait') return await configure(db, automationId, step.id, step.type, input.fields ?? {});
+	// #810: a webhook step, or a notify step with an outside address, is changed only by an admin
+	// in the builder (anything in it, its wait included, and also into another kind).
+	const adminOnly = adminOnlyStepError(step);
+	if (adminOnly && !opts.admin) return fail(adminOnly);
+	if (step.type !== 'wait') return await configure(db, automationId, step.id, step.type, input.fields ?? {}, opts);
 	// #809: a wait's new configuration and what it means for the contacts already waiting there
 	// are written in one batch (one transaction): if the second part fails, nothing is saved.
 	const c = await stepColumns(db, 'wait', input.fields ?? {}, { automationId, stepId: step.id });
@@ -1746,6 +1809,15 @@ export async function setStepWait(
 	void actor;
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
+	if (!opts.admin) {
+		// #810: an admin-only step's wait moves it in time: admins only.
+		const cur = await db
+			.prepare('SELECT action_kind, action_config FROM automation_steps WHERE id = ? AND automation_id = ?')
+			.bind(input.step_id, automationId)
+			.first<{ action_kind: string | null; action_config: string | null }>();
+		const refused = cur ? adminOnlyStepError(cur) : null;
+		if (refused) return fail(refused);
+	}
 	const r = await db
 		.prepare('UPDATE automation_steps SET delay_before_seconds = ?, weekday_only = ? WHERE id = ? AND automation_id = ?')
 		.bind(Math.max(0, Math.floor(Number(input.wait_seconds) || 0)), input.weekday_only ? 1 : 0, input.step_id, automationId)
@@ -1762,7 +1834,7 @@ export async function duplicateStep(
 	input: { step_id: number },
 	actor: Actor,
 	opts: WriteOpts = {}
-): Promise<WriteResult<{ step_id: number }>> {
+): Promise<WriteResult<{ step_id: number; cleared_steps: number[] }>> {
 	void actor;
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
@@ -1771,6 +1843,11 @@ export async function duplicateStep(
 		.bind(input.step_id, automationId)
 		.first<StepRow & { tag_on_open: string | null; tag_on_click: string | null }>();
 	if (!src) return fail('Step not found.', 404);
+	// #810: a non-admin copying an admin-only step (or a step whose lanes hold one) inside a live
+	// automation is refused; in a draft (or a paused one with nobody in it) the copy is cleared.
+	if (!opts.admin && adminOnlyRowsError(src.type === 'branch' || src.type === 'wait' ? await subtreeRows(db, automationId, src.id) : [src]) && (await isLive(db, automationId))) {
+		return fail(ASK_ADMIN_TO_COPY);
+	}
 
 	// Open a gap after the source WITHIN its sibling group, then insert the copy.
 	await db
@@ -1779,8 +1856,9 @@ export async function duplicateStep(
 		.run();
 	if (src.type === 'branch' || src.type === 'wait') {
 		const rows = await subtreeRows(db, automationId, src.id);
-		const ids = await insertSubtree(db, automationId, rows, { parentId: src.parent_step_id, label: src.branch_label, position: src.position + 1 });
-		return { ok: true, data: { step_id: ids.get(src.id)! } };
+		const ids = await insertSubtree(db, automationId, rows, { parentId: src.parent_step_id, label: src.branch_label, position: src.position + 1 }, opts.admin ? 'copy' : 'copy-cleared');
+		const cleared = opts.admin ? [] : rows.filter((r) => adminOnlyStepError(r)).map((r) => ids.get(r.id)!).filter(Boolean);
+		return { ok: true, data: { step_id: ids.get(src.id)!, cleared_steps: cleared } };
 	}
 	const row = await db
 		.prepare(
@@ -1792,7 +1870,9 @@ export async function duplicateStep(
 		// #146: a copied goto keeps the same target step (same automation, still valid).
 		.bind(automationId, src.position + 1, src.delay_before_seconds, src.type, src.tag_action, src.tag_name, src.tag_on_open, src.tag_on_click, src.gate_kind, src.gate_name, src.gate_value, src.subject, src.body_md, src.preheader, src.from_email, src.parent_step_id, src.branch_label, src.gate_ref_id, src.split_pct, src.weekday_only, src.action_kind, src.target_automation_id, src.target_step_id, src.target_stage_id, src.only_from_stage_id, src.gate_rules, src.body_blocks ?? null, src.ready ?? 1, src.target_tier ?? null, src.tier_days ?? null, src.action_config ?? null, src.tag_changes ?? null, src.tag_fires_triggers ?? 0, src.tag_real_people ?? 0)
 		.first<{ id: number }>();
-	return { ok: true, data: { step_id: row!.id } };
+	// #810: an admin's copy of a webhook step keeps its secret; anyone else's is cleared.
+	const cleared = opts.admin ? (await copyActionSecrets(db, [[src, row!.id]]), []) : await clearGuardedCopies(db, [[src, row!.id]]);
+	return { ok: true, data: { step_id: row!.id, cleared_steps: cleared } };
 }
 
 /** Delete a step — a branch takes its whole subtree (#75). Contacts waiting anywhere in it
@@ -1813,6 +1893,12 @@ export async function deleteStep(
 		.bind(input.step_id, automationId)
 		.first<StepRow>();
 	if (!step) return fail('Step not found.', 404);
+	// #810: deleting a webhook step (or a step whose lanes hold one) is for admins in the builder.
+	// An empty cleared copy of a webhook step may be deleted by anyone who can edit the automation.
+	if (!opts.admin) {
+		const refused = adminOnlyRowsError(await subtreeRows(db, automationId, step.id));
+		if (refused) return fail(refused);
+	}
 
 	// Collect the subtree depth-first (deepest first) so children go before their parents.
 	const subtree = await db
@@ -1886,6 +1972,140 @@ export async function deleteStep(
 
 // ── Subtree copies: branch duplicate + delete undo (#396) ─────────────────────────────────
 
+/** #810: copy each webhook step's sealed signing secret (and its hint) onto its copy: the columns
+ *  are never read into a row, so the copies above leave them out. Admins' copies only. */
+async function copyActionSecrets(db: D1Database, pairs: [Pick<StepRow, 'id' | 'action_kind'>, number][]): Promise<void> {
+	const hooks = pairs.filter(([src]) => src.action_kind === 'webhook');
+	if (!hooks.length) return;
+	await db.batch(
+		hooks.map(([src, copy]) =>
+			db
+				.prepare(
+					`UPDATE automation_steps SET (action_secret, action_secret_hint) = (SELECT action_secret, action_secret_hint FROM automation_steps WHERE id = ?) WHERE id = ?`
+				)
+				.bind(src.id, copy)
+		)
+	);
+}
+
+/** #810: a copy of admin-only steps for someone who may not copy them (not an admin in the
+ *  builder). A webhook step keeps its place unfinished (activation is refused until an admin sets
+ *  it up) with no URL, no ticked fields and no secret. A notify step loses its outside addresses
+ *  and is unfinished when no team member is left. Returns the ids of the copies changed. */
+async function clearGuardedCopies(db: D1Database, pairs: [Pick<StepRow, 'id' | 'action_kind' | 'action_config'>, number][]): Promise<number[]> {
+	const hooks = pairs.filter(([src]) => src.action_kind === 'webhook').map(([, copy]) => copy);
+	const stmts: D1PreparedStatement[] = [];
+	if (hooks.length) {
+		stmts.push(
+			db
+				.prepare(
+					`UPDATE automation_steps SET action_config = NULL, action_secret = NULL, action_secret_hint = NULL, ready = 0
+					 WHERE id IN (SELECT value FROM json_each(?))`
+				)
+				.bind(JSON.stringify(hooks))
+		);
+	}
+	const notes: number[] = [];
+	for (const [src, copy] of pairs) {
+		if (src.action_kind !== 'notify' || !notifyHasOutside(src.action_config)) continue;
+		notes.push(copy);
+		stmts.push(
+			db
+				.prepare(`UPDATE automation_steps SET action_config = ?, ready = CASE WHEN ? THEN ready ELSE 0 END WHERE id = ?`)
+				.bind(...withoutOutside(src.action_config), copy)
+		);
+	}
+	if (stmts.length) await db.batch(stmts);
+	return [...hooks, ...notes];
+}
+
+/** #810: a stored notify config without its outside addresses, and whether a team member is left. */
+function withoutOutside(json: string | null | undefined): [string, number] {
+	let cfg: Record<string, unknown> = {};
+	try {
+		cfg = JSON.parse(json ?? '{}');
+	} catch {
+		cfg = {};
+	}
+	const next: Record<string, unknown> = { ...cfg, emails: [] };
+	delete next.admin_saved;
+	return [JSON.stringify(next), Array.isArray(cfg.user_ids) && cfg.user_ids.length > 0 ? 1 : 0];
+}
+
+/** #810: an empty cleared copy of a webhook step (no URL, no fields, no secret, not ready):
+ *  anyone who can edit the automation may delete it. */
+function isClearedWebhook(r: { action_kind: string | null; action_config?: string | null; ready?: number | null; has_secret?: number | null }): boolean {
+	return r.action_kind === 'webhook' && !r.action_config && !r.has_secret && !r.ready;
+}
+
+/** #810: the refusal for a non-admin acting on these rows (admin-only steps: webhooks, notify
+ *  steps with an outside address), or null. Empty cleared webhook copies don't count. */
+function adminOnlyRowsError(rows: { action_kind: string | null; action_config?: string | null; ready?: number | null; has_secret?: number | null }[]): string | null {
+	for (const r of rows) {
+		if (isClearedWebhook(r)) continue;
+		const e = adminOnlyStepError(r);
+		if (e) return e;
+	}
+	return null;
+}
+
+/** #810: an automation where copying an admin-only step needs an admin: active, or paused with
+ *  contacts in it. */
+async function isLive(db: D1Database, automationId: number): Promise<boolean> {
+	const row = await db
+		.prepare(
+			`SELECT status, EXISTS (SELECT 1 FROM automation_enrollments WHERE automation_id = a.id AND status = 'active') AS busy FROM automations a WHERE id = ?`
+		)
+		.bind(automationId)
+		.first<{ status: string; busy: number }>();
+	return row?.status === 'active' || (row?.status === 'paused' && !!row.busy);
+}
+
+/**
+ * #810: the columns of an opaque entry `{ kind, id }` in a whole-flow spec (what a spec read gives
+ * for an admin-only step: a webhook step, or a notify step with an outside address). In a replace
+ * of the same automation, the entry sent back unchanged keeps the stored step exactly (settings,
+ * secret, finished or not) for anyone allowed to write the spec; only an admin may change it
+ * there. In a create (a copy made from a read), an admin's copy is whole; anyone else's webhook
+ * comes over unfinished and empty, and a notify step loses its outside addresses (unfinished when
+ * no team member is left).
+ */
+async function opaqueStepColumns(db: D1Database, a: ActionSpec, ctx: StepCtx): Promise<{ ok: true; cols: Cols } | WriteFailure> {
+	const id = posId(a.id);
+	const kind = a.kind;
+	const refusal = kind === 'webhook' ? WEBHOOK_ADMIN_ONLY : NOTIFY_OUTSIDE_STEP_ADMIN_ONLY;
+	const changed = Object.keys(a).some((k) => k !== 'kind' && k !== 'id');
+	if (!ctx.specWebhooks && !ctx.check) return fail(refusal);
+	if (changed && !ctx.admin) return fail(refusal);
+	const row = id
+		? await db
+				.prepare('SELECT automation_id, action_config, action_secret, action_secret_hint, ready FROM automation_steps WHERE id = ? AND action_kind = ?')
+				.bind(id, kind)
+				.first<{ automation_id: number; action_config: string | null; action_secret: string | null; action_secret_hint: string | null; ready: number }>()
+		: null;
+	const stored = (r: NonNullable<typeof row>): Cols => ({ action_config: r.action_config, action_secret: r.action_secret, action_secret_hint: r.action_secret_hint, ready: r.ready });
+	const mode = ctx.specWebhooks?.mode ?? 'create';
+	if (mode === 'replace') {
+		if (!row || row.automation_id !== ctx.specWebhooks?.automationId) return fail('That step isn’t in this automation: send back the entry the spec read gave.');
+		if (!changed) return { ok: true, cols: stored(row) };
+		if (kind === 'notify') {
+			const t = await actionConfigColumns(db, { kind: 'notify', notify: a.notify }, { stepId: null, admin: ctx.admin, builder: ctx.builder });
+			return t.ok ? { ok: true, cols: { ...t.cols, ready: 1 } } : fail(t.error);
+		}
+		const t = await actionConfigColumns(db, { kind: 'webhook', webhook: a.webhook }, { stepId: null, admin: ctx.admin, mailKey: ctx.mailKey, ownHosts: ctx.ownHosts });
+		if (!t.ok) return fail(t.error);
+		// No new secret given: the stored one stays with the step.
+		const keep = a.webhook && typeof a.webhook === 'object' && a.webhook.secret === undefined;
+		return { ok: true, cols: { ...t.cols, ...(keep ? { action_secret: row.action_secret, action_secret_hint: row.action_secret_hint } : {}), ready: 1 } };
+	}
+	if (ctx.admin && row && !changed) return { ok: true, cols: stored(row) };
+	if (kind === 'notify' && row) {
+		const [cfg, teamLeft] = withoutOutside(row.action_config);
+		return { ok: true, cols: { action_config: cfg, action_secret: null, action_secret_hint: null, ready: teamLeft ? row.ready : 0 } };
+	}
+	return { ok: true, cols: { action_config: null, action_secret: null, action_secret_hint: null, ready: 0 } };
+}
+
 /** A step and everything under it, parents before children (root first). */
 async function subtreeRows(db: D1Database, automationId: number, stepId: number): Promise<SpecRow[]> {
 	const rows = await db
@@ -1895,7 +2115,7 @@ async function subtreeRows(db: D1Database, automationId: number, stepId: number)
 			   UNION ALL
 			   SELECT s.id, sub.depth + 1 FROM automation_steps s JOIN sub ON s.parent_step_id = sub.id
 			 )
-			 SELECT ${STEP_COLS.replace(/(^|,\s*)(\w+)/g, '$1s.$2')}, s.tag_on_open, s.tag_on_click
+			 SELECT ${STEP_COLS.replace(/(^|,\s*)(\w+)/g, '$1s.$2')}, s.tag_on_open, s.tag_on_click, s.action_secret IS NOT NULL AS has_secret
 			 FROM sub JOIN automation_steps s ON s.id = sub.id
 			 ORDER BY sub.depth, s.parent_step_id, s.branch_label, s.position`
 		)
@@ -1921,7 +2141,11 @@ async function insertSubtree(
 	db: D1Database,
 	automationId: number,
 	rows: SpecRow[],
-	place: { parentId: number | null; label: string | null; position: number }
+	place: { parentId: number | null; label: string | null; position: number },
+	// #810: `copy` = an admin's copy (webhook secrets copied), `copy-cleared` = anyone else's
+	// (webhook steps unfinished, no settings), `restore` = an undo (a webhook step that had a
+	// secret comes back unfinished: the secret was not kept, so it is entered again).
+	mode: 'copy' | 'copy-cleared' | 'restore'
 ): Promise<Map<number, number>> {
 	const inSet = new Set(rows.map((r) => r.id));
 	const outsideIds = [...new Set(rows.flatMap((r) => [r.target_step_id, stepGateRef(r)].filter((x): x is number => !!x && !inSet.has(x))))];
@@ -1957,6 +2181,18 @@ async function insertSubtree(
 			.bind(automationId, isRoot ? place.position : r.position, parentId, isRoot ? place.label : r.branch_label, ...SUBTREE_COPY_COLS.map((c) => vals[c]))
 			.first<{ id: number }>();
 		idMap.set(r.id, ins!.id);
+	}
+	const pairs = rows.filter((r) => idMap.has(r.id)).map((r) => [r, idMap.get(r.id)!] as [SpecRow, number]);
+	if (mode === 'copy') await copyActionSecrets(db, pairs);
+	else if (mode === 'copy-cleared') await clearGuardedCopies(db, pairs);
+	else {
+		const signed = pairs.filter(([r]) => r.action_kind === 'webhook' && !!r.has_secret).map(([, copy]) => copy);
+		if (signed.length) {
+			await db
+				.prepare('UPDATE automation_steps SET action_secret = NULL, action_secret_hint = NULL, ready = 0 WHERE id IN (SELECT value FROM json_each(?))')
+				.bind(JSON.stringify(signed))
+				.run();
+		}
 	}
 
 	// Internal references → the copies.
@@ -2042,13 +2278,18 @@ export async function restoreStepSnapshot(
 	snap: StepSnapshot,
 	actor: Actor,
 	opts: WriteOpts = {}
-): Promise<WriteResult<{ step_id: number }>> {
+): Promise<WriteResult<{ step_id: number; notice?: string }>> {
 	void actor;
 	if (!snap || snap.v !== 1 || snap.automation_id !== automationId || !Array.isArray(snap.rows) || !snap.rows.length) {
 		return fail('Nothing to restore.');
 	}
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
+	// #810: putting a webhook step back is for admins in the builder, like adding one.
+	if (!opts.admin) {
+		const refused = adminOnlyRowsError(snap.rows);
+		if (refused) return fail(refused);
+	}
 	let parentId = snap.parent_step_id;
 	let label = snap.branch_label;
 	if (parentId !== null) {
@@ -2064,7 +2305,7 @@ export async function restoreStepSnapshot(
 		.prepare('UPDATE automation_steps SET position = position + 1 WHERE automation_id = ? AND parent_step_id IS ? AND branch_label IS ? AND position >= ?')
 		.bind(automationId, parentId, label, position)
 		.run();
-	const ids = await insertSubtree(db, automationId, snap.rows, { parentId, label, position });
+	const ids = await insertSubtree(db, automationId, snap.rows, { parentId, label, position }, 'restore');
 	for (const r of snap.referrers ?? []) {
 		const now = ids.get(r.old);
 		if (!now || (r.field !== 'target_step_id' && r.field !== 'gate_ref_id')) continue;
@@ -2074,8 +2315,12 @@ export async function restoreStepSnapshot(
 			.run();
 	}
 	await compactPositions(db, automationId);
-	return { ok: true, data: { step_id: ids.get(snap.rows[0].id)! } };
+	const secretLost = snap.rows.some((r) => r.action_kind === 'webhook' && !!r.has_secret);
+	return { ok: true, data: { step_id: ids.get(snap.rows[0].id)!, ...(secretLost ? { notice: WEBHOOK_SECRET_AGAIN } : {}) } };
 }
+
+/** #810: said after an Undo brings back a webhook step that had a signing secret. */
+export const WEBHOOK_SECRET_AGAIN = 'The webhook step is back but unfinished: its signing secret was not kept. Open it, enter the signing secret again and save it.';
 
 /** Swap a step with its neighbour in its own lane; a no-op at either end. */
 export async function moveStep(
@@ -2097,6 +2342,14 @@ export async function moveStep(
 	const i = ids.indexOf(input.step_id);
 	const j = input.dir === 'up' ? i - 1 : i + 1;
 	if (i < 0 || j < 0 || j >= ids.length) return { ok: true, data: null };
+	// #810: a swap moves both steps: either being an admin-only step (or holding one in its
+	// lanes) needs an admin.
+	if (!opts.admin) {
+		for (const id of [ids[i], ids[j]]) {
+			const refused = adminOnlyRowsError(await subtreeRows(db, automationId, id));
+			if (refused) return fail(refused);
+		}
+	}
 	[ids[i], ids[j]] = [ids[j], ids[i]];
 	await writeOrder(db, automationId, ids);
 	return { ok: true, data: null };
@@ -2120,6 +2373,17 @@ export async function reorderSteps(
 	const proposedSet = new Set(proposed);
 	const valid = proposed.length === current.size && proposedSet.size === proposed.length && [...current].every((x) => proposedSet.has(x));
 	if (!valid) return fail('Invalid step order.');
+	// #810: an admin-only step (or a step whose lanes hold one) keeps its place unless an admin
+	// moves it. Moving other steps before or after it stays allowed; moving one across it changes
+	// its place (the same as moving it), so that needs an admin too.
+	if (!opts.admin) {
+		const before = await laneIds(db, automationId, parent, label);
+		for (const [i, id] of before.entries()) {
+			if (proposed[i] === id) continue;
+			const refused = adminOnlyRowsError(await subtreeRows(db, automationId, id));
+			if (refused) return fail(refused);
+		}
+	}
 	await writeOrder(db, automationId, proposed);
 	return { ok: true, data: null };
 }
@@ -2167,7 +2431,42 @@ export type SpecOpts = {
 	/** #805: how many start triggers the automation a spec replaces has (a replace only): with
 	 *  two or more, a spec with only the old single `trigger` is refused (it would drop the rest). */
 	storedTriggers?: number;
+	/** #810: an admin in the builder (webhook steps and outside notify addresses). No API, MCP or
+	 *  assistant caller sets it. */
+	admin?: boolean;
+	/** #810: set by replaceSpec: opaque webhook entries keep that automation's stored steps. */
+	replaceOf?: number;
 };
+
+/** #810: the webhook part of a spec write's step context. */
+function specWebhookCtx(opts: SpecOpts): Pick<StepCtx, 'admin' | 'specWebhooks'> {
+	return { admin: opts.admin, specWebhooks: opts.replaceOf ? { mode: 'replace', automationId: opts.replaceOf } : { mode: 'create', automationId: null } };
+}
+
+/** #810: a spec's opaque entries (`{ kind: 'webhook' | 'notify', id }`, admin-only steps): their
+ *  paths, ids, the step's own wait, and `under`: the conditions it sits under (each ancestor's ref
+ *  and the lane), which a spec write must keep. */
+function specOpaqueEntries(spec: AutomationSpec): { path: string; id: number | null; wait: number; weekday: boolean; under: string }[] {
+	if (!Array.isArray(spec?.steps)) return [];
+	const out: { path: string; id: number | null; wait: number; weekday: boolean; under: string }[] = [];
+	const walk = (steps: StepSpec[], path: string, under: string[], depth: number) => {
+		steps.forEach((step, i) => {
+			if (!step || typeof step !== 'object') return;
+			const here = `${path}[${i}]`;
+			const a = step.type === 'action' ? step.action : undefined;
+			if (a && (a.kind === 'webhook' || a.kind === 'notify') && a.id !== undefined && a.id !== null) {
+				out.push({ path: here, id: posId(a.id), wait: Math.max(0, Math.floor(Number(step.wait_seconds) || 0)), weekday: !!step.weekday_only, under: under.join('/') });
+			}
+			if (depth < 20 && specHasLanes(step)) {
+				const name = step.ref ?? `?${here}`;
+				walk(step.yes ?? [], `${here}.yes`, [...under, `${name}:yes`], depth + 1);
+				walk(step.no ?? [], `${here}.no`, [...under, `${name}:no`], depth + 1);
+			}
+		});
+	};
+	walk(spec.steps, 'steps', [], 0);
+	return out;
+}
 
 /** Every problem in a spec at once (empty = valid), each with a path like `steps[2].yes[0]`. */
 export async function validateSpec(db: D1Database, spec: AutomationSpec, opts: SpecOpts = {}): Promise<SpecProblem[]> {
@@ -2210,9 +2509,12 @@ export async function validateSpec(db: D1Database, spec: AutomationSpec, opts: S
 	const settled = new Set(problems.map((p) => p.path));
 	for (const { step, path } of walkSpec(spec.steps)) {
 		if (!step || typeof step !== 'object' || !(STEP_TYPES as readonly string[]).includes(step.type) || settled.has(path)) continue;
-		const r = await stepColumns(db, step.type, step, { automationId: 0, stepId: null, refs, selfRef: step.ref, defaultFrom: opts.defaultFrom });
+		const r = await stepColumns(db, step.type, step, { automationId: 0, stepId: null, refs, selfRef: step.ref, defaultFrom: opts.defaultFrom, ...specWebhookCtx(opts) });
 		if (!r.ok) problems.push({ path, message: r.error });
 	}
+	// #810: one stored webhook step can stand in one place only.
+	const hookIds = specOpaqueEntries(spec).map((x) => x.id);
+	if (new Set(hookIds).size !== hookIds.length) problems.push({ path: 'steps', message: 'The same step is in the spec twice.' });
 	return problems;
 }
 
@@ -2226,7 +2528,8 @@ export async function createFromSpec(
 	spec: AutomationSpec,
 	actor: Actor,
 	opts: SpecOpts = {}
-): Promise<WriteResult<{ automation_id: number; step_ids: Record<string, number> }>> {
+): Promise<WriteResult<{ automation_id: number; step_ids: Record<string, number>; cleared_steps: string[] }>> {
+	opts = { ...opts, replaceOf: undefined };
 	const problems = await validateSpec(db, spec, opts);
 	if (problems.length) {
 		const first = problems[0];
@@ -2257,7 +2560,9 @@ export async function createFromSpec(
 		await discardAutomation(db, id);
 		return fail(`Couldn't create the automation: ${e instanceof Error ? e.message : String(e)}`);
 	}
-	return { ok: true, data: { automation_id: id, step_ids: Object.fromEntries(ids) } };
+	// #810: webhook steps copied from a read come over unfinished and empty unless an admin copied them.
+	const cleared = opts.admin ? [] : specOpaqueEntries(spec).map((x) => x.path);
+	return { ok: true, data: { automation_id: id, step_ids: Object.fromEntries(ids), cleared_steps: cleared } };
 }
 
 /** #412: after a spec's steps exist — the trigger config's own-step refs → real ids, and the
@@ -2300,7 +2605,7 @@ async function insertSpecSteps(
 	const insertLane = async (steps: StepSpec[], parentId: number | null, label: string | null): Promise<string | null> => {
 		for (let i = 0; i < steps.length; i++) {
 			const s = steps[i];
-			const r = await stepColumns(db, s.type, s, { automationId, stepId: null, refs, selfRef: s.ref, defaultFrom: opts.defaultFrom });
+			const r = await stepColumns(db, s.type, s, { automationId, stepId: null, refs, selfRef: s.ref, defaultFrom: opts.defaultFrom, ...specWebhookCtx(opts) });
 			if (!r.ok) return r.error;
 			const row: Cols = {
 				automation_id: automationId,
@@ -2313,7 +2618,8 @@ async function insertSpecSteps(
 				from_email: '',
 				...r.cols
 			};
-			const keys = Object.keys(row).filter((k) => WRITABLE.has(k) || ['automation_id', 'position', 'type', 'parent_step_id', 'branch_label'].includes(k));
+			// #810: `ready` comes only from an opaque webhook entry (a kept step, or an unfinished copy).
+			const keys = Object.keys(row).filter((k) => WRITABLE.has(k) || ['automation_id', 'position', 'type', 'parent_step_id', 'branch_label', 'ready'].includes(k));
 			const ins = await db
 				.prepare(`INSERT INTO automation_steps (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')}) RETURNING id`)
 				.bind(...keys.map((k) => row[k]))
@@ -2389,12 +2695,38 @@ export async function replaceSpec(
 	if (enrolled > 0) return fail(`“${a.name}” has ${enrolled} enrollment${enrolled === 1 ? '' : 's'}; its flow can't be replaced.`, 409);
 
 	const current = await triggerCols(db, automationId);
+	opts = { ...opts, replaceOf: automationId };
 	const problems = await validateSpec(db, spec, { ...opts, storedTriggers: current.length });
 	if (problems.length) {
 		const first = problems[0];
 		return { ok: false, error: `${first.path ? `${first.path}: ` : ''}${first.message}${problems.length > 1 ? ` (+${problems.length - 1} more)` : ''}`, problems };
 	}
-	const old = (await db.prepare('SELECT id FROM automation_steps WHERE automation_id = ?').bind(automationId).all<{ id: number }>()).results.map((r) => r.id);
+	const oldRows = (
+		await db
+			.prepare(
+				`SELECT id, action_kind, action_config, ready, action_secret IS NOT NULL AS has_secret, delay_before_seconds, weekday_only FROM automation_steps WHERE automation_id = ?`
+			)
+			.bind(automationId)
+			.all<{ id: number; action_kind: string | null; action_config: string | null; ready: number; has_secret: number; delay_before_seconds: number; weekday_only: number }>()
+	).results;
+	const old = oldRows.map((r) => r.id);
+	// #810: leaving out an admin-only step deletes it, and moving it or changing its wait moves it:
+	// admins only. Each must come back as its entry from the spec read, in the same place.
+	if (!opts.admin) {
+		const entries = specOpaqueEntries(spec);
+		const now = await readSpec(db, automationId);
+		const placeOf = new Map(now.ok ? specOpaqueEntries(now.data).map((x) => [x.id, x.under]) : []);
+		for (const r of oldRows) {
+			const refusal = adminOnlyRowsError([r]);
+			if (!refusal) continue;
+			const entry = entries.find((x) => x.id === r.id);
+			if (!entry) return fail(`${refusal} Keep each such step's entry from the spec read (its kind and id) as it is.`);
+			// Same conditions and lane (steps may be added or removed before or after it) and the same wait.
+			if (entry.under !== placeOf.get(r.id) || entry.wait !== (r.delay_before_seconds ?? 0) || entry.weekday !== !!r.weekday_only) {
+				return fail(`${refusal} Keep it under the same conditions with the same wait.`);
+			}
+		}
+	}
 	const inserted = await insertSpecSteps(db, automationId, spec, opts);
 	if (!inserted.ok) {
 		await deleteStepRows(db, automationId, inserted.inserted);
@@ -2436,7 +2768,14 @@ export async function replaceSpec(
  * other-automation ids are copied as-is. (Moved here from the builder's `duplicate` action
  * for #347, unchanged.)
  */
-export async function duplicateAutomation(db: D1Database, automationId: number, actor: Actor): Promise<WriteResult<{ automation_id: number }>> {
+export async function duplicateAutomation(
+	db: D1Database,
+	automationId: number,
+	actor: Actor,
+	// #810: only an admin in the builder copies webhook steps whole (URL, fields, secret); anyone
+	// else's copy keeps them in place, unfinished and empty (`cleared_steps` = the copies' ids).
+	opts: { admin?: boolean } = {}
+): Promise<WriteResult<{ automation_id: number; cleared_steps: number[] }>> {
 	void actor;
 	const src = await db
 		.prepare(
@@ -2526,6 +2865,8 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 		}
 		remaining = remaining.filter((s) => !idMap.has(s.id));
 	}
+	const pairs = steps.results.filter((s) => idMap.has(s.id)).map((s) => [s, idMap.get(s.id)!] as [SpecRow, number]);
+	const cleared = opts.admin ? (await copyActionSecrets(db, pairs), []) : await clearGuardedCopies(db, pairs); // #810
 
 	// Remap opened/clicked email-step refs to the copies (list-member refs are list
 	// ids — left as-is). A ref outside the copy (deleted step) nulls out.
@@ -2561,7 +2902,7 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 	await rewriteTriggerConfigs(db, newId, (json) => remapConfigSteps(json, (id) => idMap.get(id) ?? id));
 
 	await copyLabels(db, automationId, newId);
-	return { ok: true, data: { automation_id: newId } };
+	return { ok: true, data: { automation_id: newId, cleared_steps: cleared } };
 }
 
 /** #347: delete a DRAFT that never ran — no enrollments of any status and no campaign rows
@@ -2598,7 +2939,7 @@ async function discardAutomation(db: D1Database, id: number): Promise<void> {
 	await db.prepare("DELETE FROM automations WHERE id = ? AND status = 'draft'").bind(id).run();
 }
 
-type SpecRow = StepRow & { tag_on_open: string | null; tag_on_click: string | null };
+type SpecRow = StepRow & { tag_on_open: string | null; tag_on_click: string | null; has_secret?: number };
 
 /**
  * An automation as a whole-flow spec, in canonical form (every field of the step's type
@@ -2655,6 +2996,13 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 	for (const t of triggers) {
 		// #808: "Contact replies" names an email the same way.
 		for (const id of triggerConfigEmailIds(t.trigger_type, t.trigger_config)?.steps ?? []) if (own.has(id)) referenced.add(id);
+	}
+	// #810: the steps an admin-only step sits under get refs, so a spec write can tell that it
+	// stayed under the same conditions (see replaceSpec).
+	const byId = new Map(rows.map((r) => [r.id, r]));
+	for (const s of order) {
+		if (!adminOnlyRowsError([s])) continue;
+		for (let p = s.parent_step_id, n = 0; p && n < 20; p = byId.get(p)?.parent_step_id ?? null, n++) referenced.add(p);
 	}
 	const refOf = new Map<number, string>();
 	order.forEach((s, i) => {
@@ -2784,7 +3132,17 @@ export async function storedStepProblem(db: D1Database, automationId: number, s:
 		}
 	} else if (s.type === 'action') {
 		const a = actionSpec(s, () => null);
-		fields.action = a.kind === 'goto_step' ? { kind: 'goto_step', step_id: s.target_step_id } : a;
+		// #810: a webhook step is checked on its stored settings, not its opaque spec entry.
+		const hook = s.action_kind === 'webhook' ? parseWebhook(s.action_config ?? null) : null;
+		const note = s.action_kind === 'notify' ? parseNotify(s.action_config ?? null) : null;
+		fields.action =
+			a.kind === 'goto_step'
+				? { kind: 'goto_step', step_id: s.target_step_id }
+				: s.action_kind === 'webhook'
+					? { kind: 'webhook', ...(hook ? { webhook: hook } : {}) }
+					: s.action_kind === 'notify'
+						? { kind: 'notify', ...(note ? { notify: note } : {}) }
+						: a;
 	} else if (s.type === 'wait') {
 		// #397: the stored JSON as-is, so an invalid config reports its own problem.
 		try {
@@ -2795,7 +3153,7 @@ export async function storedStepProblem(db: D1Database, automationId: number, s:
 	} else {
 		return 'Unknown step type.';
 	}
-	const r = await stepColumns(db, s.type, fields, { automationId, stepId: s.id });
+	const r = await stepColumns(db, s.type, fields, { automationId, stepId: s.id, check: true });
 	return r.ok ? null : r.error;
 }
 
@@ -2916,6 +3274,20 @@ function actionSpec(s: SpecRow, ref: (id: number | null) => string | null): Acti
 			const c = parseAdjustScore(s.action_config ?? null);
 			return { kind: 'adjust_score', score_id: c?.score_id ?? null, points: c?.points ?? null, expires_days: c?.expires_days ?? null };
 		}
+		// #810: the stored settings as written (an unreadable one reads as missing, so a re-check
+		// reports it). A webhook step reads as an opaque entry: its kind and id, nothing else.
+		case 'notify': {
+			// An outside address makes it an admin-only step: an opaque entry, like a webhook step.
+			if (notifyHasOutside(s.action_config)) return { kind: 'notify', id: s.id };
+			const c = parseNotify(s.action_config ?? null);
+			return c ? { kind: 'notify', notify: { user_ids: c.user_ids, emails: c.emails, subject: c.subject, body: c.body } } : { kind: 'notify' };
+		}
+		case 'update_field': {
+			const c = parseUpdateField(s.action_config ?? null);
+			return c ? { kind: 'update_field', update_field: c } : { kind: 'update_field' };
+		}
+		case 'webhook':
+			return { kind: 'webhook', id: s.id };
 		default:
 			return { kind: 'enroll_automation', automation_id: s.target_automation_id };
 	}

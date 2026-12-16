@@ -12,6 +12,7 @@ import { NO_PREVIOUS_EMAIL, previousEmailStep, waitModeHasLanes, waitNeedsEmail,
 import type { EmailRef, ExcludeEntry, LinkPattern } from './engagement-trigger';
 import type { SubscriptionEvent, SubscriptionSource } from './subscription-trigger';
 import type { FormRuleSet } from './form-logic';
+import type { NotifyConfig, UpdateFieldConfig, WebhookSpec } from './automation-actions';
 import { isReentryMode, restartSettingsProblem, type ReentryMode } from './automation-reentry';
 
 export const TRIGGER_TYPES = [
@@ -168,7 +169,10 @@ export const ACTION_KINDS = [
 	'pipeline_move',
 	'pipeline_remove',
 	'set_tier',
-	'adjust_score'
+	'adjust_score',
+	'notify',
+	'update_field',
+	'webhook'
 ] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
 
@@ -183,6 +187,13 @@ export type ActionKind = (typeof ACTION_KINDS)[number];
  *   automatic) and optional `days` (1–365; omitted = until cleared)
  * - adjust_score (#467): `score_id`, `points` (± whole number, not 0) and optional
  *   `expires_days` (omitted = never) — a ledger row `source_type='automation'`
+ * - notify (#810): `notify` { user_ids, emails, subject, body }: an email about the contact to
+ *   team members (typed addresses outside the team only by an admin in the builder)
+ * - update_field (#810): `update_field` { field, mode value|today|clear, value? }
+ * - webhook (#810): a read gives an opaque entry `{ kind: 'webhook', id }` (the stored step's
+ *   id, nothing else). Sent back unchanged, a whole-flow replace keeps the stored step as it is
+ *   (secret included); anything else about a webhook step (`webhook` { url, fields,
+ *   stop_on_failure, secret? }, a changed or missing entry) is for admins only.
  */
 export type ActionSpec = {
 	kind: ActionKind;
@@ -196,6 +207,11 @@ export type ActionSpec = {
 	score_id?: number | null;
 	points?: number | null;
 	expires_days?: number | null;
+	notify?: NotifyConfig;
+	update_field?: UpdateFieldConfig;
+	webhook?: WebhookSpec;
+	/** #810: a webhook entry from a spec read: the stored step's id (read-only). */
+	id?: number;
 };
 
 /**
