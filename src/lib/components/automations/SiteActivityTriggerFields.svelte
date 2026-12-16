@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { START_LIMITS_TEXT } from '$lib/automation-tags';
 	// #434: the trigger drawer's fields for "Visits the site often". Posted as one hidden
 	// `trigger_config` JSON (the write layer validates it): pages / visits, the number, the
 	// window, the site, an optional path filter and the cooldown.
@@ -96,7 +97,7 @@
 	Checked as each page view arrives from the tracking snippet (known contacts only): once a contact's count in the window
 	reaches the number, they are enrolled. After that the trigger waits out the cooldown (default one week) before it can
 	fire for them again; the re-entry setting below still applies. Site events older than {SITE_ACTIVITY_MAX_DAYS} days are
-	deleted, so the window is at most {SITE_ACTIVITY_MAX_DAYS} days.
+	deleted, so the window is at most {SITE_ACTIVITY_MAX_DAYS} days. {START_LIMITS_TEXT}
 	{#if !sites.length}No tracking sites yet — add one in Settings → Tracking.{/if}
 </p>
 

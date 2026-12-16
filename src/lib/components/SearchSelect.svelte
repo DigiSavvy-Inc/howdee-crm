@@ -16,7 +16,8 @@
 		allowEmpty,
 		disabled = false,
 		maxlength,
-		onpick
+		onpick,
+		onquery
 	}: {
 		name?: string;
 		value?: SearchOptionValue | '';
@@ -28,6 +29,8 @@
 		disabled?: boolean;
 		maxlength?: number;
 		onpick?: (value: SearchOptionValue | '', label: string) => void;
+		/** #807: the search text as it is typed (a picker that keeps typed text it wasn't given). */
+		onquery?: (q: string) => void;
 	} = $props();
 
 	let open = $state(false);
@@ -71,6 +74,7 @@
 
 	function onInput() {
 		active = firstEnabled(rows.flat);
+		onquery?.(q);
 	}
 
 	function onKey(e: KeyboardEvent) {

@@ -75,6 +75,8 @@ export type AutomationStepRow = {
 	type: string;
 	tag_action: string | null;
 	tag_name: string | null;
+	tag_changes: string | null; // #807
+	tag_fires_triggers: number; // #807
 	tag_on_open: string | null;
 	tag_on_click: string | null;
 	gate_kind: string | null;
@@ -109,7 +111,7 @@ export type AutomationStepRow = {
 export async function automationStepRows(db: D1Database, automationId: number): Promise<AutomationStepRow[]> {
 	const steps = await db
 		.prepare(
-			`SELECT s.id, s.position, s.delay_before_seconds, s.type, s.tag_action, s.tag_name, s.tag_on_open, s.tag_on_click,
+			`SELECT s.id, s.position, s.delay_before_seconds, s.type, s.tag_action, s.tag_name, s.tag_changes, s.tag_fires_triggers, s.tag_on_open, s.tag_on_click,
 			        s.gate_kind, s.gate_name, s.gate_value, s.gate_rules, s.subject, s.body_md, s.body_blocks, s.preheader, s.from_email,
 			        s.parent_step_id, s.branch_label, s.gate_ref_id, s.split_pct, s.weekday_only,
 			        s.action_kind, s.target_automation_id, ta.name AS target_name, ta.status AS target_status,

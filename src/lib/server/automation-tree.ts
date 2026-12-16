@@ -18,6 +18,8 @@ export type StepRow = {
 	from_email: string;
 	tag_action: string | null; // 'add' | 'remove' (tag steps)
 	tag_name: string | null;
+	tag_changes?: string | null; // #807: JSON { add, remove } (NULL = the one tag_action / tag_name)
+	tag_fires_triggers?: number; // #807: 1 = its real changes may start other automations
 	gate_kind: string | null; // branch conditions (#75; unified with gates #13/0029):
 	//                           tag | no-tag | field-exists | field-not-exists | field-eq |
 	//                           field-contains | field-not-contains | list-member | opened | clicked | split |
@@ -49,7 +51,7 @@ export type StepRow = {
 };
 
 export const STEP_COLS = `id, position, delay_before_seconds, type, subject, body_md, body_blocks, preheader, from_email,
-	tag_action, tag_name, gate_kind, gate_name, gate_value, gate_rules, parent_step_id, branch_label, gate_ref_id, split_pct, weekday_only,
+	tag_action, tag_name, tag_changes, tag_fires_triggers, gate_kind, gate_name, gate_value, gate_rules, parent_step_id, branch_label, gate_ref_id, split_pct, weekday_only,
 	action_kind, target_automation_id, target_step_id, target_stage_id, only_from_stage_id, ready, wait_config, target_tier, tier_days, action_config,
 	ab_enabled, ab_subject, ab_preheader, ab_body_md`;
 

@@ -185,7 +185,10 @@ export type ActionSpec = {
  * - email: `subject`, `from_email` (approved sender; a spec may omit it for the default
  *   From), `body_blocks` (visual-editor blocks, sanitised — wins) or `body_md`, `preheader`,
  *   `tag_on_open` / `tag_on_click` (null = off)
- * - tag: `tag_action` add|remove, `tag_name`
+ * - tag (#807): `tag_add` / `tag_remove` (up to 10 names each, applied together), and
+ *   `tag_fires_triggers` ("Let this change start other automations"; a new step defaults to on,
+ *   an edit that leaves it out keeps the stored value). The one-tag form `tag_action` add|remove +
+ *   `tag_name` is still accepted (used when neither list is given).
  * - branch: `condition`
  * - action: `action`
  * - end: nothing
@@ -208,6 +211,9 @@ export type StepFields = {
 	tag_on_click?: string | null;
 	tag_action?: 'add' | 'remove';
 	tag_name?: string;
+	tag_add?: string[];
+	tag_remove?: string[];
+	tag_fires_triggers?: boolean;
 	condition?: BranchCondition;
 	action?: ActionSpec;
 	wait?: WaitSpec;

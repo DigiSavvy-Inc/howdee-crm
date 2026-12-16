@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { START_LIMITS_TEXT } from '$lib/automation-tags';
 	// #516: the trigger drawer's fields for "Form submitted". Posted as one hidden
 	// `trigger_config` JSON (the write layer validates it): the form (or any form) and an
 	// optional answer filter — a `FormRuleSet` from `$lib/form-logic`, edited with a minimal rule
@@ -93,6 +94,7 @@
 <p class="hint muted">
 	Fires after the contact is saved, for forms with “Enrol in automations” on. Anonymous submissions never enrol; someone
 	who has to confirm first (double opt-in) enrols when they confirm. The re-entry setting below still applies.
+	{START_LIMITS_TEXT}
 </p>
 
 <style>

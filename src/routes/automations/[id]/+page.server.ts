@@ -9,9 +9,11 @@ import { enrollSkipReason, enrollSkipRows } from '$lib/server/enroll-reason';
 import { enrollFromList, listEnrollPreview } from '$lib/server/automation-enroll';
 import { ensureSegmentBaseline, segmentBaselineExists, segmentEligibleCount, segmentTriggersOf } from '$lib/server/segment-trigger';
 import { triggersOf, type TriggerRow } from '$lib/server/automation-triggers';
-import { fromAllowed, getSettings } from '$lib/server/settings';
+import { fromAllowed, getSettings, getTimezone } from '$lib/server/settings';
+import { formatDateTime } from '$lib/report-view';
 import { allLabelsWithCounts, listLabels } from '$lib/server/automation-labels';
 import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt } from '$lib/server/automation-bulk';
+import { tagLoopFor, tagLoopWarning } from '$lib/server/automation-tag-loops';
 import { listStages } from '$lib/server/pipeline';
 import {
 	INSPECTOR_PAGE_SIZE,
@@ -113,6 +115,8 @@ type Automation = {
 	exit_rules: string | null; // #397: exit goals (JSON)
 	trigger_config: string | null; // #412: email_opened / email_clicked config (JSON)
 	entry_rules: string | null; // #412: entry conditions (ConditionRuleSet JSON)
+	chain_capped_count?: number; // #807: tag changes stopped by the chain limit
+	chain_capped_at?: string | null;
 };
 
 /** #472: every group id this automation points at — trigger (column or config), topic, entry
@@ -145,7 +149,7 @@ function automationListRefs(
 
 async function getAutomation(db: D1Database, id: number): Promise<Automation> {
 	const a = await db
-		.prepare('SELECT id, name, status, trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold, trigger_site_id, trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, reentry, restart_window_seconds, resend_guard_days, topic_list_id, created_at, exit_rules, trigger_config, entry_rules FROM automations WHERE id = ?')
+		.prepare('SELECT id, name, status, trigger_type, trigger_list_id, trigger_metric, trigger_direction, trigger_threshold, trigger_site_id, trigger_path_op, trigger_path, trigger_cooldown_hours, trigger_stage_id, reentry, restart_window_seconds, resend_guard_days, topic_list_id, created_at, exit_rules, trigger_config, entry_rules, chain_capped_count, chain_capped_at FROM automations WHERE id = ?')
 		.bind(id)
 		.first<Automation>();
 	if (!a) throw error(404, 'Automation not found');
@@ -235,8 +239,14 @@ export const load: PageServerLoad = async (event) => {
 		.prepare('SELECT id, name, domain, enabled FROM tracking_sites ORDER BY name COLLATE NOCASE')
 		.all<{ id: number; name: string; domain: string; enabled: number }>();
 
+	// #807: a tag-change loop through this automation, shown as a warning in the editor.
+	const tagLoop = await tagLoopFor(db, id);
+
 	return {
 		automation,
+		tagLoopWarning: tagLoop ? tagLoopWarning(tagLoop) : null,
+		// #807: the chain warning's last time, in Settings → Timezone.
+		chainCappedAt: automation.chain_capped_at ? formatDateTime(automation.chain_capped_at, await getTimezone(db)) : null,
 		triggers,
 		// #254: blocks parsed + sanitised for the editor (NULL = a markdown step).
 		steps: steps.map((s) => ({ ...s, body_blocks: storedBlocks(s.body_blocks) })),
@@ -444,10 +454,17 @@ export const actions: Actions = {
 				const members = await segmentEligibleCount(db, sg.rules);
 				if (members > 0) segments.push({ list_id: sg.list_id, name: sg.name, members });
 			}
-			if (overdue > 0 || segments.length > 0) {
-				// `segments` is only present when there's an offer to make, so the plain overdue
-				// confirm keeps its #395 shape.
-				const activateConfirm = segments.length ? { overdue, segments } : { overdue };
+			// #807: a loop of automations starting each other through tag changes is a warning
+			// in the confirm, never a block.
+			const loop = await tagLoopFor(db, id);
+			if (overdue > 0 || segments.length > 0 || loop) {
+				// `segments` / `loop` are only present when there's something to say, so the plain
+				// overdue confirm keeps its #395 shape.
+				const activateConfirm = {
+					overdue,
+					...(segments.length ? { segments } : {}),
+					...(loop ? { loopWarning: tagLoopWarning(loop) } : {})
+				};
 				// checksOk rides along so the confirm post keeps "Activate anyway" past the checks.
 				return checksOk ? { activateConfirm, checksOk } : { activateConfirm };
 			}
@@ -560,6 +577,14 @@ export const actions: Actions = {
 		}
 		await clearPendingTriggers(db, id);
 		return { enrolled, skipped, enrollDone: true, pendingDone: true };
+	},
+
+	// #807: the admin has seen the chain-limit warning; it comes back with the next stop.
+	dismissChainWarning: async (event) => {
+		const db = getDB(event);
+		const id = Number(event.params.id);
+		await db.prepare('UPDATE automations SET chain_capped_count = 0, chain_capped_at = NULL WHERE id = ?').bind(id).run();
+		return { chainWarningDismissed: true };
 	},
 
 	discardPending: async (event) => {
@@ -1253,8 +1278,15 @@ function stepFieldsFromForm(type: string, data: FormData): StepFields {
 		weekday_only: !!data.get('weekday_only')
 	};
 	if (type === 'tag') {
-		fields.tag_action = String(data.get('tag_action') ?? '') === 'remove' ? 'remove' : 'add';
-		fields.tag_name = String(data.get('tag_name') ?? '');
+		if (data.get('tag_lists')) {
+			// #807: the drawer's two lists and its switch.
+			fields.tag_add = data.getAll('tag_add').map(String);
+			fields.tag_remove = data.getAll('tag_remove').map(String);
+			fields.tag_fires_triggers = !!data.get('tag_fires_triggers');
+		} else {
+			fields.tag_action = String(data.get('tag_action') ?? '') === 'remove' ? 'remove' : 'add';
+			fields.tag_name = String(data.get('tag_name') ?? '');
+		}
 	} else if (type === 'action') {
 		fields.action = actionFromForm(data);
 	} else if (type === 'branch') {

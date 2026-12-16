@@ -11,6 +11,7 @@ import {
 } from '../../automation-read';
 import { normalizeLabel } from '../../automation-labels';
 import { triggersOf } from '../../automation-triggers';
+import { stepTagChanges } from '$lib/automation-tags';
 import { LIMIT_PROP, ToolInputError, intArg, limitArg, strArg, type Tool, type ToolContext } from './types';
 
 const STATUSES = ['active', 'paused', 'draft'];
@@ -87,7 +88,8 @@ export const automationTools: Tool[] = [
 					preheader: s.type === 'email' ? s.preheader : undefined,
 					from_email: s.type === 'email' ? s.from_email : undefined,
 					body: s.type === 'email' ? (s.body_md ?? '').slice(0, 1500) : undefined,
-					tag: s.type === 'tag' ? { action: s.tag_action, name: s.tag_name } : undefined,
+					// #807: every tag the step adds / removes, and whether it may start other automations.
+					tag: s.type === 'tag' ? { ...stepTagChanges(s), starts_other_automations: s.tag_fires_triggers === 1 } : undefined,
 					tag_on_open: s.tag_on_open,
 					tag_on_click: s.tag_on_click,
 					condition:

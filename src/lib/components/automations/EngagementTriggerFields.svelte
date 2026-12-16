@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { START_LIMITS_TEXT } from '$lib/automation-tags';
 	// #412: the trigger drawer's fields for "Opens an email" / "Clicks a link in an email".
 	// Everything is posted as one hidden `trigger_config` JSON (the write layer validates it):
 	// the email (any / a broadcast / an email step), the list, the link (clicks), the "is not"
@@ -173,6 +174,7 @@
 <p class="hint muted">
 	Checked as each {clicks ? 'click' : 'open'} arrives from Postmark. “In list” means the contact is in that list, segment or tag
 	at that moment. A paused automation keeps the contacts for you to enroll when you resume it; a draft ignores them.
+	{START_LIMITS_TEXT}
 </p>
 
 <EntryConditions {...entry}>

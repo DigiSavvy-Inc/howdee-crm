@@ -28,6 +28,7 @@ import { DELETED_LIST, parseGateRules, type ConditionRule } from '$lib/condition
 import { compileSegment, parseRules, type SegmentRules } from './segment-query';
 import { segmentAudienceSql } from './active-audience';
 import { snapshot } from './snapshot';
+import { cleanTagNames, legacyTagColumns, stepTagChanges } from '$lib/automation-tags';
 
 /** The snapshot feature's release tag (#608: via the feature seam; null when not installed). */
 const APPROVED_TAG = snapshot.protectedTag;
@@ -552,6 +553,28 @@ export async function rewriteTagRefs(db: D1Database, fromNames: string[], toName
 		]);
 		refs.steps += res.slice(0, 4).reduce((n, r) => n + (r.meta.changes ?? 0), 0);
 		refs.campaigns += res.slice(4).reduce((n, r) => n + (r.meta.changes ?? 0), 0);
+	}
+
+	// #807: the names inside multi-tag steps' `tag_changes`. A tag that lands in both lists (add
+	// Engaged, remove Hot, then Engaged merged into Hot) stays in Add and leaves Remove: the step
+	// still gives the contact that tag, and never deletes and re-adds it.
+	const multi = await db
+		.prepare("SELECT id, tag_changes FROM automation_steps WHERE type = 'tag' AND tag_changes IS NOT NULL")
+		.all<{ id: number; tag_changes: string }>();
+	for (const st of multi.results) {
+		const c = stepTagChanges(st);
+		const swap = (names: string[]) => cleanTagNames(names.map((n) => (from.has(n.trim().toLowerCase()) ? toName : n)));
+		const add = swap(c.add);
+		const adding = new Set(add.map((n) => n.toLowerCase()));
+		const next = { add, remove: swap(c.remove).filter((n) => !adding.has(n.toLowerCase())) };
+		if (JSON.stringify(next) === JSON.stringify(c)) continue;
+		const mirror = legacyTagColumns(next);
+		await db
+			.prepare('UPDATE automation_steps SET tag_changes = ?, tag_action = ?, tag_name = ? WHERE id = ?')
+			.bind(JSON.stringify(next), mirror.tag_action, mirror.tag_name, st.id)
+			.run();
+		// A step whose tag_name mirror (its first change) was rewritten above is already counted.
+		if (!from.has(legacyTagColumns(c).tag_name.trim().toLowerCase())) refs.steps++;
 	}
 
 	// Condition rule sets' tag rules (#221).

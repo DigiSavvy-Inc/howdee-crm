@@ -11,6 +11,7 @@ import {
 import page from '../src/routes/automations/[id]/+page.svelte?raw';
 import engagementFields from '../src/lib/components/automations/EngagementTriggerFields.svelte?raw';
 import searchSelect from '../src/lib/components/SearchSelect.svelte?raw';
+import tagListPicker from '../src/lib/components/automations/TagListPicker.svelte?raw';
 
 // #431: the automation builder's shared searchable picker. The matching is pure
 // ($lib/search-select); the page wiring is checked at source level (no Svelte compiler here).
@@ -85,12 +86,17 @@ describe('#431 builder wiring', () => {
 	});
 
 	it('still posts every adopted field name through a SearchSelect', () => {
-		for (const name of ['tag_name', 'tag_on_open', 'tag_on_click', 'trigger_list_id', 'target_automation_id', 'label']) {
+		for (const name of ['tag_on_open', 'tag_on_click', 'trigger_list_id', 'target_automation_id', 'label']) {
 			expect(page).toMatch(new RegExp(`<SearchSelect\\s+name="${name}"`));
 		}
-		for (const name of ['tag_name', 'tag_on_open', 'tag_on_click']) {
+		for (const name of ['tag_on_open', 'tag_on_click']) {
 			expect(page).toMatch(new RegExp(`name="${name}"[^/]*allowCreate`));
 		}
+		// #807: the tag step's one `tag_name` became two lists, each picked through the shared
+		// SearchSelect (new names allowed) inside TagListPicker, which posts every tag under its name.
+		for (const name of ['tag_add', 'tag_remove']) expect(page).toMatch(new RegExp(`<TagListPicker\\s+name="${name}"`));
+		expect(tagListPicker).toMatch(/<SearchSelect[^/]*allowCreate/);
+		expect(tagListPicker).toContain('<input type="hidden" {name} value={v} />');
 	});
 
 	it('goal, topic and engagement list pickers use SearchSelect', () => {

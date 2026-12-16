@@ -141,7 +141,7 @@ export async function stepTitles(db: D1Database, stepIds: number[]): Promise<Map
 	for (let i = 0; i < ids.length; i += 500) {
 		const rows = await db
 			.prepare(
-				`SELECT id, type, subject, tag_action, tag_name, gate_kind, gate_name, gate_rules, split_pct, action_kind, wait_config
+				`SELECT id, type, subject, tag_action, tag_name, tag_changes, gate_kind, gate_name, gate_rules, split_pct, action_kind, wait_config
 				 FROM automation_steps WHERE id IN (SELECT value FROM json_each(?))`
 			)
 			.bind(JSON.stringify(ids.slice(i, i + 500)))
@@ -229,7 +229,7 @@ export async function funnelStats(
 		.prepare(`SELECT reason, SUM(n) AS n FROM automation_ignored_starts WHERE ${dayWhere.join(' AND ')} GROUP BY reason`)
 		.bind(...dayBinds)
 		.all<{ reason: IgnoredReason; n: number }>();
-	const ignoredBy: Record<IgnoredReason, number> = { window: 0, own_change: 0, too_many: 0, lost: 0 };
+	const ignoredBy: Record<IgnoredReason, number> = { window: 0, own_change: 0, too_many: 0, lost: 0, daily_limit: 0 };
 	for (const r of ignored.results) if (r.reason in ignoredBy) ignoredBy[r.reason] = r.n;
 	const restartsIgnored = Object.values(ignoredBy).reduce((a, b) => a + b, 0);
 	return { steps: rows.results, goals: goals.results, restarts: restarts?.n ?? 0, restartsIgnored, ignoredBy };

@@ -20,6 +20,7 @@ import { getTimezone } from './settings';
 import { startedByFor } from './automation-triggers';
 import { startedByText } from '$lib/automation-trigger';
 import { SUBSCRIPTION_KIND } from '$lib/subscription-trigger';
+import { stepTagChanges } from '$lib/automation-tags';
 
 export type SimStep = {
 	step_id: number;
@@ -299,7 +300,7 @@ export async function simulateContact(
 				row.decision = extra > 0 ? `${waitText(w)} (about ${durationText(extra)})` : `${waitText(w)} — continues right away`;
 			}
 		} else if (s.type === 'tag') {
-			row.decision = s.tag_action === 'remove' ? 'Removes the tag' : 'Adds the tag';
+			row.decision = await tagStepPreview(db, s, contactId, automationId);
 		} else if (s.type === 'action') {
 			if (s.action_kind === 'goto_step') {
 				const target = s.target_step_id ? byId.get(s.target_step_id) : undefined;
@@ -316,4 +317,44 @@ export async function simulateContact(
 		step = decided ? next : await nextStep(db, s);
 	}
 	return result(path, `Completes after ${path[path.length - 1].title}.`);
+}
+
+/** #807: what a tag step would do to this contact today (their tags now; earlier tag steps of the
+ *  walk are not applied) and, with its switch on, which other automations it would start. */
+async function tagStepPreview(db: D1Database, s: StepRow, contactId: number, automationId: number): Promise<string> {
+	const c = stepTagChanges(s);
+	const has = new Set(
+		(
+			await db
+				.prepare("SELECT LOWER(l.name) AS n FROM list_members m JOIN lists l ON l.id = m.list_id AND l.kind = 'tag' WHERE m.contact_id = ?")
+				.bind(contactId)
+				.all<{ n: string }>()
+		).results.map((r) => r.n)
+	);
+	const adds = c.add.filter((n) => !has.has(n.toLowerCase()));
+	const removes = c.remove.filter((n) => has.has(n.toLowerCase()));
+	const q = (names: string[]) => names.map((n) => `“${n}”`).join(', ');
+	const parts: string[] = [];
+	if (adds.length) parts.push(`Adds ${q(adds)}`);
+	if (removes.length) parts.push(`Removes ${q(removes)}`);
+	if (!parts.length) parts.push('No tag would change (they already match)');
+	if (s.tag_fires_triggers === 1 && adds.length) {
+		const starts = await db
+			.prepare(
+				`SELECT a.name, MAX(a.status) AS status FROM automation_triggers t
+				 JOIN automations a ON a.id = t.automation_id AND a.status IN ('active', 'paused') AND a.id != ?
+				 JOIN lists l ON l.id = t.trigger_list_id AND l.kind = 'tag'
+				 WHERE t.trigger_type = 'list_added' AND LOWER(l.name) IN (SELECT value FROM json_each(?))
+				 GROUP BY a.id ORDER BY a.name COLLATE NOCASE`
+			)
+			.bind(automationId, JSON.stringify(adds.map((n) => n.toLowerCase())))
+			.all<{ name: string; status: string }>();
+		const q2 = (rows: { name: string }[]) => rows.map((r) => `“${r.name}”`).join(', ');
+		const active = starts.results.filter((r) => r.status === 'active');
+		const paused = starts.results.filter((r) => r.status === 'paused');
+		if (active.length) parts.push(`starts ${q2(active)}`);
+		// #807: a paused automation records the start for when it resumes.
+		if (paused.length) parts.push(`would be recorded for when ${q2(paused)} ${paused.length === 1 ? 'resumes' : 'resume'}`);
+	}
+	return parts.join(' · ');
 }

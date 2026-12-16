@@ -77,6 +77,8 @@
 	import { SCORE_LIMITS } from '$lib/scoring';
 	import { defaultSubscriptionConfig, parseSubscriptionConfig } from '$lib/subscription-trigger';
 	import EntryConditions from '$lib/components/automations/EntryConditions.svelte';
+	import TagListPicker from '$lib/components/automations/TagListPicker.svelte';
+	import { START_LIMITS_TEXT, TAG_CHAIN_MAX_HOPS, TAG_CHANGES_MAX, chainCappedWarning, stepTagChanges, tagChangesShort, tagChangesText } from '$lib/automation-tags';
 	import SearchSelect from '$lib/components/SearchSelect.svelte';
 	import { groupOptionsFromLists } from '$lib/search-select';
 	import { defaultEngagementConfig, isEngagementKind, parseEngagementConfig } from '$lib/engagement-trigger';
@@ -997,8 +999,10 @@
 	let editDelayUnit = $state('days');
 	// #119: opt-in "weekdays only" on this step's wait.
 	let editWeekdayOnly = $state(false);
-	let editTagAction = $state('add');
-	let editTagName = $state('');
+	// #807: a tag step's lists of tags to add / remove, and "Let this change start other automations".
+	let editTagAdd = $state<string[]>([]);
+	let editTagRemove = $state<string[]>([]);
+	let editTagFires = $state(true);
 	// Condition step (#221): a rule set (match all/any) or an A/B split. An existing single
 	// gate opens as a one-rule set; saving writes gate_rules and clears the legacy columns.
 	let editGateMode = $state<'rules' | 'split'>('rules');
@@ -1097,7 +1101,7 @@
 	function restState(): string {
 		return fingerprint({
 			pre: editPreheader, subject: editSubject, from: editFrom, dv: editDelayValue, du: editDelayUnit, wk: editWeekdayOnly,
-			ta: editTagAction, tn: editTagName, gm: editGateMode, rules: editRules, sp: editSplitPct, ak: editActionKind,
+			tad: editTagAdd, trm: editTagRemove, tf: editTagFires, gm: editGateMode, rules: editRules, sp: editSplitPct, ak: editActionKind,
 			tai: editTargetAutomationId, tsi: editTargetStepId, st: editStageId, of: editOnlyFromStageId, tr: editTier, tu: editTierUntil, td: editTierDays, sc: editScoreId, sd: editScoreDelta, se: editScoreExpires,
 			too: editTagOnOpenEnabled, to: editTagOnOpen, tce: editTagOnClickEnabled, tc: editTagOnClick,
 			wm: editWaitMode, wdv: editWaitDelayValue, wdu: editWaitDelayUnit, wwo: editWaitWeekdaysOnly, we: editWaitEvent, wp: editWaitPath, wtv: editWaitTimeoutValue, wtu: editWaitTimeoutUnit, wdk: editWaitDateKind,
@@ -1473,8 +1477,9 @@
 
 	function stepLabel(s: Step): string {
 		if (s.type === 'tag') {
-			const verb = s.tag_action === 'remove' ? 'Remove tag' : 'Add tag';
-			return s.tag_name ? `${verb} “${s.tag_name}”` : `${verb} (choose one)`;
+			// #807: several tags read as counts ("Add 3 tags, remove 2"); the tooltip and drawer name them all.
+			const tc = stepTagChanges(s);
+			return tc.add.length || tc.remove.length ? tagChangesShort(tc) : 'Add tag (choose one)';
 		}
 		if (s.type === 'branch') {
 			if (s.gate_kind === 'split') return `A/B split — ${s.split_pct ?? 50}% go YES`;
@@ -1538,6 +1543,11 @@
 	};
 	/** Full rule list for a Condition card's tooltip; undefined for anything else. */
 	function stepTooltip(s: Step): string | undefined {
+		if (s.type === 'tag') {
+			// #807: every tag name when the title shows counts.
+			const tc = stepTagChanges(s);
+			return tagChangesShort(tc) !== tagChangesText(tc) ? tagChangesText(tc) : undefined;
+		}
 		if (s.type === 'wait') {
 			// #626: a rules wait's full rule list.
 			const w = parseWait(s.wait_config);
@@ -1626,8 +1636,14 @@
 		editDelayValue = d.value;
 		editDelayUnit = d.unit;
 		editWeekdayOnly = !!s.weekday_only;
-		editTagAction = s.tag_action === 'remove' ? 'remove' : 'add';
-		editTagName = s.tag_name ?? '';
+		{
+			const tc = stepTagChanges(s); // #807
+			editTagAdd = tc.add;
+			editTagRemove = tc.remove;
+			// The stored value: a step added since #807 starts on, every step from before is off
+			// (saved or not), so opening and saving an old step never turns it on by itself.
+			editTagFires = s.tag_fires_triggers === 1;
+		}
 		editGateMode = s.gate_kind === 'split' ? 'split' : 'rules';
 		editRules = parseGateRules(s.gate_rules) ??
 			legacyGateToRules(s) ?? { match: 'all', rules: [{ field: 'tag', op: 'has', value: '' }] };
@@ -2056,6 +2072,19 @@
 			Click <strong>Activate anyway</strong> to go ahead.
 		</p>
 	{/if}
+	{#if form.activateConfirm.loopWarning}
+		<p class="notice warn tag-loop">{form.activateConfirm.loopWarning} Click <strong>Activate anyway</strong> to go ahead.</p>
+	{/if}
+{/if}
+<!-- #807: tag-change loops and chain-limit stops (warnings only). -->
+{#if data.tagLoopWarning && !form?.activateConfirm?.loopWarning}<p class="notice warn tag-loop">{data.tagLoopWarning}</p>{/if}
+{#if (data.automation.chain_capped_count ?? 0) > 0}
+	<div class="notice warn chain-capped" role="status">
+		<span>{chainCappedWarning(data.automation.chain_capped_count ?? 0, data.chainCappedAt)}</span>
+		<form method="POST" action="?/dismissChainWarning" use:enhance class="inline">
+			<button type="submit" class="secondary sm">Dismiss</button>
+		</form>
+	</div>
 {/if}
 {#if form?.labelError}<p class="err">{form.labelError}</p>{/if}
 
@@ -3096,7 +3125,7 @@
 					Checked as each page view arrives from the tracking snippet (known contacts only). After the trigger
 					enrolls a contact it waits out the cooldown before it can fire for them again, so a refresh doesn't
 					re-trigger; the re-entry setting below still applies. <code>*</code> matches anything, e.g.
-					<code>/blog/*</code>.
+					<code>/blog/*</code>. {START_LIMITS_TEXT}
 					{#if !data.trackingSites.length}No tracking sites yet — add one in Settings → Tracking.{/if}
 					{#if et.trigger_type === 'site_visit'}Now: {siteTriggerLabel(et.trigger_path_op, et.trigger_path, data.trackingSites.find((ts) => ts.id === et.trigger_site_id)?.name ?? (et.trigger_site_id ? '(deleted site)' : null), et.trigger_cooldown_hours)}.{/if}
 				</p>
@@ -3617,27 +3646,24 @@
 					{/if}
 					</div>
 				{:else if selected.type === 'tag'}
-					<div class="row two">
-						<label class="field">
-							<span>Action</span>
-							<select name="tag_action" bind:value={editTagAction}>
-								<option value="add">Add tag</option>
-								<option value="remove">Remove tag</option>
-							</select>
-						</label>
-						<div class="field">
-							<span>Tag</span>
-							<SearchSelect
-								name="tag_name"
-								bind:value={() => editTagName, (v) => (editTagName = String(v))}
-								options={tagOptions}
-								allowCreate
-								placeholder="tag name"
-								ariaLabel="Tag"
-							/>
-						</div>
+					<div class="field">
+						<span>Add these tags</span>
+						<TagListPicker name="tag_add" bind:values={editTagAdd} options={tagOptions} max={TAG_CHANGES_MAX} ariaLabel="Tags to add" />
 					</div>
-					<p class="hint muted">Adds or removes this contact tag on the contact when they reach this step. Adding a new name creates the tag. (Not the same as the automation tags next to the name, which only organise automations.)</p>
+					<div class="field">
+						<span>Remove these tags</span>
+						<TagListPicker name="tag_remove" bind:values={editTagRemove} options={tagOptions} max={TAG_CHANGES_MAX} ariaLabel="Tags to remove" />
+					</div>
+					<input type="hidden" name="tag_lists" value="1" />
+					<label class="check">
+						<input type="checkbox" name="tag_fires_triggers" value="1" bind:checked={editTagFires} />
+						Let this change start other automations
+					</label>
+					<p class="hint muted">
+						When a contact reaches this step, every add and remove happens together (up to {TAG_CHANGES_MAX} of each; a new name creates the tag).
+						With the box ticked, a tag this step really adds starts other automations that start on “added to tag”: never this one, and not when the contact already had it.
+						A change can pass through at most {TAG_CHAIN_MAX_HOPS} automations within 24 hours. These are contact tags, not the automation tags next to the name.
+					</p>
 				{:else if selected.type === 'action'}
 					<div class="row">
 						<label class="radio">

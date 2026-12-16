@@ -16,6 +16,7 @@ import { tierActionTitle } from './tier-override';
 import { parseAdjustScore } from './score-trigger';
 import { pointsText } from './scoring';
 import { FREQUENCY_CAP_PREFIX, parseWait, waitText } from './automation-flow';
+import { stepTagChanges, tagChangesShort } from './automation-tags';
 
 /** #395: `automation_enrollments.last_error` for a contact held at a step that isn't
  *  finished (`automation_steps.ready = 0`). Cleared when the step is saved or deleted. */
@@ -90,6 +91,7 @@ export function stepShortTitle(s: {
 	subject?: string | null;
 	tag_action?: string | null;
 	tag_name?: string | null;
+	tag_changes?: string | null;
 	gate_kind?: string | null;
 	gate_name?: string | null;
 	gate_rules?: string | null;
@@ -102,7 +104,7 @@ export function stepShortTitle(s: {
 	action_config?: string | null;
 }): string {
 	if (s.type === 'wait') return waitText(parseWait(s.wait_config ?? null)); // #397
-	if (s.type === 'tag') return `${s.tag_action === 'remove' ? 'Remove tag' : 'Add tag'}${s.tag_name ? ` “${s.tag_name}”` : ''}`;
+	if (s.type === 'tag') return tagChangesShort(stepTagChanges(s)); // #807: several changes read as counts
 	if (s.type === 'branch') {
 		if (s.gate_kind === 'split') return `A/B split ${s.split_pct ?? 50}%`;
 		// #221: a rule set (no names to resolve here — the engine has only the step's columns).

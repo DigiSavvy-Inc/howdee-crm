@@ -23,6 +23,7 @@ import { BODY_PROPS, blocksArg, bodyOf } from './draft-body';
 import { AutomationInput, defaultFrom, outlineLines, prepareSpec, problemLines, stepCountText, waitArg, waitText } from './automation-input';
 import { ToolInputError, UndoRefused, intArg, type Tool, type ToolContext, type WriteOutcome, type WritePlan, type WriteTool } from './types';
 import { containsSql } from '../../sql-match';
+import { cleanTagNames, fieldsTagChanges, stepTagChanges, tagChangesText, tagListProblem } from '$lib/automation-tags';
 
 const LANE_MAX = 100;
 const REVIEW_NOTE = 'Review and activate it in Automations.';
@@ -89,6 +90,8 @@ const CONTENT_COLS = [
 	'tag_on_click',
 	'tag_action',
 	'tag_name',
+	'tag_changes',
+	'tag_fires_triggers',
 	'gate_kind',
 	'gate_name',
 	'gate_value',
@@ -110,6 +113,10 @@ type StepSnap = { step_id: number; type: string; parent_step_id: number | null; 
 
 type SnapRow = Cols & { id: number; type: string; parent_step_id: number | null; branch_label: string | null; position: number };
 const SNAP_SELECT = `id, type, parent_step_id, branch_label, position, ${CONTENT_COLS.join(', ')}`;
+
+/** A column's value to write back. #807: `tag_fires_triggers` is NOT NULL, and a snapshot taken
+ *  before #807 has none (= off, like every step from then). */
+const colValue = (cols: Partial<Cols>, k: (typeof CONTENT_COLS)[number]) => cols[k] ?? (k === 'tag_fires_triggers' ? 0 : null);
 
 function snapOf(r: SnapRow): StepSnap {
 	const cols = {} as Cols;
@@ -146,9 +153,15 @@ async function laneArg(db: D1Database, automationId: number, input: Record<strin
 	return { parent, label: input.branch_label };
 }
 
-function stepTitle(type: string, c: Partial<Cols> & { subject?: unknown; tag_name?: unknown }): string {
+function stepTitle(type: string, c: Partial<Cols> & { subject?: unknown; tag_name?: unknown; tag_add?: unknown; tag_remove?: unknown }): string {
 	if (type === 'email') return `Email “${c.subject ?? ''}”`;
-	if (type === 'tag') return `${c.tag_action === 'remove' ? 'Remove' : 'Add'} tag “${c.tag_name ?? ''}”`;
+	// #807: a stored step (tag_changes) or a spec step (tag_add / tag_remove, else the one-tag form).
+	if (type === 'tag')
+		return tagChangesText(
+			c.tag_changes
+				? stepTagChanges({ tag_changes: String(c.tag_changes) })
+				: fieldsTagChanges({ tag_add: c.tag_add, tag_remove: c.tag_remove, tag_action: c.tag_action, tag_name: c.tag_name })
+		);
 	if (type === 'branch') return 'Condition (yes / no)';
 	if (type === 'action') return `Action (${String(c.action_kind ?? '').replace(/_/g, ' ') || 'not set'})`;
 	if (type === 'wait') return 'Wait'; // #625
@@ -156,7 +169,7 @@ function stepTitle(type: string, c: Partial<Cols> & { subject?: unknown; tag_nam
 }
 
 function specStepTitle(s: StepSpec): string {
-	return stepTitle(s.type, { subject: s.subject, tag_name: s.tag_name, tag_action: s.tag_action ?? null, action_kind: s.action?.kind ?? null });
+	return stepTitle(s.type, { subject: s.subject, tag_name: s.tag_name, tag_action: s.tag_action ?? null, tag_add: s.tag_add, tag_remove: s.tag_remove, action_kind: s.action?.kind ?? null });
 }
 
 const condCols = ['gate_kind', 'gate_name', 'gate_value', 'gate_ref_id', 'split_pct', 'gate_rules'] as const;
@@ -166,8 +179,15 @@ function stepChanges(a: Cols, b: Cols, bodyGiven: boolean): FieldChange[] {
 	const out: FieldChange[] = [];
 	const s = (v: string | number | null) => (v === null ? null : String(v));
 	if (a.delay_before_seconds !== b.delay_before_seconds) out.push({ field: 'wait', from: waitText(Number(a.delay_before_seconds)), to: waitText(Number(b.delay_before_seconds)) });
-	for (const k of ['subject', 'preheader', 'from_email', 'tag_action', 'tag_name'] as const) {
+	for (const k of ['subject', 'preheader', 'from_email'] as const) {
 		if ((a[k] ?? null) !== (b[k] ?? null)) out.push({ field: k, from: s(a[k]), to: s(b[k]) });
+	}
+	// #807: a tag step's changes, in words, and its switch.
+	const tags = (c: Cols) => tagChangesText(stepTagChanges({ tag_changes: c.tag_changes as string | null, tag_action: c.tag_action as string | null, tag_name: c.tag_name as string | null }));
+	if ((a.tag_name ?? null) !== null || (b.tag_name ?? null) !== null) {
+		if (tags(a) !== tags(b)) out.push({ field: 'tags', from: tags(a), to: tags(b) });
+		if ((a.tag_fires_triggers ?? 0) !== (b.tag_fires_triggers ?? 0))
+			out.push({ field: 'starts other automations', from: a.tag_fires_triggers ? 'yes' : 'no', to: b.tag_fires_triggers ? 'yes' : 'no' });
 	}
 	if (a.weekday_only !== b.weekday_only) out.push({ field: 'weekdays only', from: a.weekday_only ? 'yes' : 'no', to: b.weekday_only ? 'yes' : 'no' });
 	if (bodyGiven && (a.body_md !== b.body_md || (a.body_blocks ?? null) !== (b.body_blocks ?? null))) out.push({ field: 'body', from: 'earlier text', to: 'new text' });
@@ -182,7 +202,7 @@ function stepChanges(a: Cols, b: Cols, bodyGiven: boolean): FieldChange[] {
 async function writeCols(db: D1Database, automationId: number, stepId: number, cols: Cols): Promise<void> {
 	await db
 		.prepare(`UPDATE automation_steps SET ${CONTENT_COLS.map((k) => `${k} = ?`).join(', ')} WHERE id = ? AND automation_id = ?`)
-		.bind(...CONTENT_COLS.map((k) => cols[k] ?? null), stepId, automationId)
+		.bind(...CONTENT_COLS.map((k) => colValue(cols, k)), stepId, automationId)
 		.run();
 }
 
@@ -269,7 +289,7 @@ const SPEC_DOC = [
 	'ignore_proxy_opens? (opens; default true), once_per_email? (default true) }. Optional entry_rules: { match: all|any, rules: [{ field, op, value?, value2? }] } — contacts that don\'t match are not enrolled.',
 	'Step (every step): type email|tag|branch|action|end|wait, wait_days / wait_hours / wait_minutes before it (default 0), weekday_only?, ref? (a local name other steps point at).',
 	'email: subject, body_markdown (or body_blocks), preheader?, from_email? (omit = default From), tag_on_open?, tag_on_click?.',
-	'tag: tag_action add|remove, tag_name.',
+	'tag: tag_add: [names] and / or tag_remove: [names] (up to 10 each, applied together; tag_action add|remove + tag_name still works for one tag), tag_fires_triggers? (default true: a tag it really adds starts other automations that start on that tag, never this one; set false when that would loop).',
 	'branch: condition + yes: Step[] + no: Step[] (lanes re-join the flow after the branch when they run out). condition kinds: tag / no-tag (name);',
 	'field-exists / field-not-exists (name); field-eq / field-contains / field-not-contains (name, value); list-member (list: id or name);',
 	'opened / clicked (step_ref = the ref of an earlier email step — put a wait before the branch); split (pct to YES); visited (mode page|event, name, days);',
@@ -368,7 +388,8 @@ async function tagUnused(db: D1Database, t: { id: number; name: string }): Promi
 			      + (SELECT COUNT(*) FROM campaigns WHERE list_id = ?1 OR tag_on_open = ?2 COLLATE NOCASE OR tag_on_click = ?2 COLLATE NOCASE)
 			      + (SELECT COUNT(*) FROM automation_steps
 			          WHERE tag_name = ?2 COLLATE NOCASE OR gate_name = ?2 COLLATE NOCASE OR tag_on_open = ?2 COLLATE NOCASE
-			             OR tag_on_click = ?2 COLLATE NOCASE OR gate_ref_id = ?1 OR ${containsSql('gate_rules', '?3')})
+			             OR tag_on_click = ?2 COLLATE NOCASE OR gate_ref_id = ?1 OR ${containsSql('gate_rules', '?3')}
+			             OR ${containsSql('tag_changes', '?3')})
 			      + (SELECT COUNT(*) FROM lists WHERE ${containsSql('rules', '?3')}) AS n`
 		)
 		.bind(t.id, t.name, quoted)
@@ -432,7 +453,10 @@ const STEP_PROPS = {
 	tag_on_open: { type: ['string', 'null'], description: 'Email steps: tag added when opened.' },
 	tag_on_click: { type: ['string', 'null'], description: 'Email steps: tag added when clicked.' },
 	tag_action: { type: 'string', enum: ['add', 'remove'], description: 'Tag steps.' },
-	tag_name: { type: 'string', description: 'Tag steps: the tag.' },
+	tag_name: { type: 'string', description: 'Tag steps: the tag (one-tag form).' },
+	tag_add: { type: 'array', items: { type: 'string' }, description: 'Tag steps: tags to add (up to 10). Replaces the step\'s whole add list.' },
+	tag_remove: { type: 'array', items: { type: 'string' }, description: 'Tag steps: tags to remove (up to 10). Replaces the step\'s whole remove list.' },
+	tag_fires_triggers: { type: 'boolean', description: 'Tag steps: let a tag it really adds start other automations.' },
 	condition: {
 		type: 'object',
 		description:
@@ -766,7 +790,7 @@ async function stepEdit(ctx: ToolContext, input: Record<string, unknown>) {
 	}
 	const allowed: Record<string, string[]> = {
 		email: ['subject', 'preheader', 'from_email', 'tag_on_open', 'tag_on_click', 'body_markdown', 'body_blocks', 'body_md'],
-		tag: ['tag_action', 'tag_name'],
+		tag: ['tag_action', 'tag_name', 'tag_add', 'tag_remove', 'tag_fires_triggers'],
 		branch: ['condition'],
 		action: ['action']
 	};
@@ -788,9 +812,23 @@ async function stepEdit(ctx: ToolContext, input: Record<string, unknown>) {
 			touched = true;
 		}
 	} else if (before.type === 'tag') {
-		if (has('tag_action')) fields.tag_action = input.tag_action === 'remove' ? 'remove' : 'add';
-		if (has('tag_name')) fields.tag_name = String(input.tag_name ?? '');
-		touched ||= has('tag_action') || has('tag_name');
+		// #807: lists (tag_add / tag_remove) or the one-tag form; whichever is given replaces the other.
+		if (has('tag_add') || has('tag_remove')) {
+			const listProblem = tagListProblem({ tag_add: input.tag_add, tag_remove: input.tag_remove });
+			if (listProblem) throw new ToolInputError(listProblem);
+			const cur = fieldsTagChanges(fields);
+			fields.tag_add = has('tag_add') ? cleanTagNames(input.tag_add) : cur.add;
+			fields.tag_remove = has('tag_remove') ? cleanTagNames(input.tag_remove) : cur.remove;
+			delete fields.tag_action;
+			delete fields.tag_name;
+		} else if (has('tag_action') || has('tag_name')) {
+			if (has('tag_action')) fields.tag_action = input.tag_action === 'remove' ? 'remove' : 'add';
+			if (has('tag_name')) fields.tag_name = String(input.tag_name ?? '');
+			delete fields.tag_add;
+			delete fields.tag_remove;
+		}
+		if (has('tag_fires_triggers')) fields.tag_fires_triggers = input.tag_fires_triggers === true;
+		touched ||= has('tag_action') || has('tag_name') || has('tag_add') || has('tag_remove') || has('tag_fires_triggers');
 	} else if (before.type === 'branch' && has('condition')) {
 		fields.condition = await r.condition(input.condition, 'condition');
 		touched = true;
@@ -869,7 +907,7 @@ async function recreate(db: D1Database, b: DeletedBefore): Promise<void> {
 		if (cols.target_automation_id && !(await db.prepare('SELECT id FROM automations WHERE id = ?').bind(cols.target_automation_id).first())) cols.target_automation_id = null;
 		const parent = s === root ? root.parent_step_id : (ids.get(s.parent_step_id ?? 0) ?? null);
 		const keys = ['automation_id', 'type', 'parent_step_id', 'branch_label', 'position', ...CONTENT_COLS];
-		const values = [b.automation_id, s.type, parent, s.branch_label, s === root ? position : s.position, ...CONTENT_COLS.map((k) => cols[k] ?? null)];
+		const values = [b.automation_id, s.type, parent, s.branch_label, s === root ? position : s.position, ...CONTENT_COLS.map((k) => colValue(cols, k))];
 		const row = await db
 			.prepare(`INSERT INTO automation_steps (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')}) RETURNING id`)
 			.bind(...values)

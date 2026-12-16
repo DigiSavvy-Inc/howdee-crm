@@ -16,6 +16,7 @@ import { ruleText, tierActionTitle } from '$lib/automation-action-labels';
 import { DEFAULT_WAIT, waitText as flowWaitText, type WaitSpec } from '$lib/automation-flow';
 import { specHasLanes, specTriggers, walkSpec, type ActionSpec, type AutomationSpec, type BranchCondition, type SpecProblem, type StepSpec, type TriggerSpec } from '$lib/automation-spec';
 import type { ConditionRule } from '$lib/condition-rules';
+import { fieldsTagChanges, tagChangesText, tagListProblem } from '$lib/automation-tags';
 import { blocksArg, bodyOf } from './draft-body';
 import { ToolInputError } from './types';
 import { containsSql } from '../../sql-match';
@@ -233,9 +234,14 @@ export class AutomationInput {
 				this.problem(path, e.message);
 			}
 		} else if (type === 'tag') {
-			out.tag_action = raw.tag_action === 'remove' ? 'remove' : 'add';
-			out.tag_name = String(raw.tag_name ?? '');
-			if (out.tag_action === 'add') this.tag(raw.tag_name);
+			// #807: tag_add / tag_remove lists (the one-tag form still works); the write layer validates.
+			const listProblem = tagListProblem(raw);
+			if (listProblem) this.problem(path, listProblem);
+			const c = fieldsTagChanges(raw);
+			out.tag_add = c.add;
+			out.tag_remove = c.remove;
+			if (typeof raw.tag_fires_triggers === 'boolean') out.tag_fires_triggers = raw.tag_fires_triggers;
+			for (const n of c.add) this.tag(n);
 		} else if (type === 'branch') {
 			out.condition = await this.condition(raw.condition, `${path}.condition`);
 		} else if (type === 'action') {
@@ -386,7 +392,7 @@ const MANUAL_ROW: TriggerRowFields = {
 
 function stepTitle(s: StepSpec): string {
 	if (s.type === 'email') return `Email “${s.subject ?? ''}”`;
-	if (s.type === 'tag') return `${s.tag_action === 'remove' ? 'Remove' : 'Add'} tag “${s.tag_name ?? ''}”`;
+	if (s.type === 'tag') return tagChangesText(fieldsTagChanges(s)); // #807
 	if (s.type === 'end') return 'End';
 	if (s.type === 'branch') return 'Condition';
 	if (s.type === 'wait') return flowWaitText(s.wait ?? null); // #625

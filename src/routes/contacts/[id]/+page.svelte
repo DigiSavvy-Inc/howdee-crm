@@ -23,6 +23,7 @@
 	import SubscriptionControl from '$lib/components/SubscriptionControl.svelte';
 	import { NO_VALUE, YES_VALUE, displayValue, labelFromKey, type FieldOption } from '$lib/custom-fields';
 	import { MODE_CONFIG, parseWorkspaceMode } from '$lib/workspace-mode';
+	import { stepTagChanges, tagChangesText } from '$lib/automation-tags';
 	let { data, form } = $props();
 	// Engagement card (#114).
 	const eng = $derived(data.engagement);
@@ -68,7 +69,8 @@
 		if (!e.step_type) return 'finishing';
 		if (e.step_type === 'email') return e.step_subject || '(email)';
 		if (e.step_type === 'tag') {
-			return `${e.step_tag_action === 'remove' ? 'remove' : 'add'} tag "${e.step_tag_name ?? ''}"`;
+			// #807: a step may change several tags.
+			return tagChangesText(stepTagChanges({ tag_changes: e.step_tag_changes, tag_action: e.step_tag_action, tag_name: e.step_tag_name }));
 		}
 		return e.step_type; // branch / gate / end
 	}

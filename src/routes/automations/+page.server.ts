@@ -55,6 +55,10 @@ export const load: PageServerLoad = async (event) => {
 
 	const { automations, total, matched, statusCounts } = await automationsListQuery(db, { label: tag, status, q: searchQ || null });
 	const labelMap = await labelsByAutomation(db, automations.map((a) => a.id));
+	// #807: automations whose changes were stopped by the chain limit (warning not dismissed yet).
+	const chainCapped = new Set(
+		(await db.prepare('SELECT id FROM automations WHERE chain_capped_count > 0').all<{ id: number }>()).results.map((r) => r.id)
+	);
 
 	const tickLog = await db
 		.prepare(
@@ -112,7 +116,7 @@ export const load: PageServerLoad = async (event) => {
 		recipeLists,
 		recipeStages,
 		triggerCtx,
-		automations: automations.map((a) => ({ ...a, labels: labelMap.get(a.id) ?? [] })),
+		automations: automations.map((a) => ({ ...a, labels: labelMap.get(a.id) ?? [], chainCapped: chainCapped.has(a.id) })),
 		tickLog: tickLog.results,
 		labelCounts: await allLabelsWithCounts(db),
 		filter: { tag, status },

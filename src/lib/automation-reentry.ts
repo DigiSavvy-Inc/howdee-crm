@@ -77,14 +77,17 @@ export const RESTARTED_REASON = 'restarted';
 /** Most passes one call restarts; the rest of the call's starts are ignored as "too many at once". */
 export const RESTART_CAP = 1000;
 
-/** Why a start trigger in a restart automation was ignored (`automation_ignored_starts.reason`). */
-export const IGNORED_REASONS = ['window', 'own_change', 'too_many', 'lost'] as const;
+/** Why a start trigger in a restart automation was ignored (`automation_ignored_starts.reason`).
+ *  #807: `daily_limit` counts for every automation. */
+export const IGNORED_REASONS = ['window', 'own_change', 'too_many', 'lost', 'daily_limit'] as const;
 export type IgnoredReason = (typeof IGNORED_REASONS)[number];
 export const IGNORED_REASON_LABELS: Record<IgnoredReason, string> = {
 	window: 'inside the restart limit',
 	own_change: 'its own change',
 	too_many: 'too many at once',
-	lost: 'another restart got there first'
+	lost: 'another restart got there first',
+	// #807: any automation (not only restart), see DAILY_STARTS_PER_CONTACT.
+	daily_limit: 'too many starts today'
 };
 
 /** "Restarted by: opened any email": the new pass's first timeline line. */

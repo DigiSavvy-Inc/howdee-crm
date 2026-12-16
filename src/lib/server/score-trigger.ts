@@ -9,9 +9,13 @@
 // a band, a change), never on every tick. Entry rules, re-entry and the one-active-pass rule
 // apply through `enroll()`; paused automations record pending triggers (#397).
 // #552: rows marked `quiet` (the assistant caused the change) are drained and dropped.
+// #807: a change another automation's step caused (`actor_automation_id`, recorded for restart
+// automations) starts this one with that automation's latest pass chain (`nextChain`: hops + 1
+// within 24 hours of the chain's start); past TAG_CHAIN_MAX_HOPS it does not start. Other causes are held by the daily limit in enroll().
 
 import { parseScoreTriggerConfig, scoreChangeMatches, type ScoreChange } from '$lib/score-trigger';
-import { enroll } from './automations';
+import { actorChainHops, enroll, noteChainCapped, wouldStart } from './automations';
+import { TAG_CHAIN_MAX_HOPS } from '$lib/automation-tags';
 import { logEvent, recordPendingTriggers } from './automation-flow';
 import { liveTriggersOfType } from './automation-triggers';
 
@@ -29,6 +33,13 @@ export async function fireScoreTriggers(db: D1Database, events: EventRow[], now:
 	const summary: ScoreTriggerSummary = { events: events.length, matched: 0, enrolled: 0, pending: 0 };
 	if (!events.length) return summary;
 	// #805: one row per "Score changes" trigger (an automation may have several).
+	// #807: the chain each acting automation brings, read once per (automation, contact) per drain.
+	const chains = new Map<string, { hops: number; startedAt: string | null }>();
+	const chainOf = async (actor: number, contactId: number) => {
+		const key = `${actor}:${contactId}`;
+		if (!chains.has(key)) chains.set(key, (await actorChainHops(db, actor, [contactId], now)).get(contactId) ?? { hops: 0, startedAt: null });
+		return chains.get(key)!;
+	};
 	const autos = { results: (await liveTriggersOfType(db, 'score_changed')).map((t) => ({ id: t.automation_id, status: t.status, trigger_config: t.trigger_config, trigger_id: t.id })) };
 	for (const a of autos.results) {
 		const cfg = parseScoreTriggerConfig(a.trigger_config);
@@ -43,12 +54,35 @@ export async function fireScoreTriggers(db: D1Database, events: EventRow[], now:
 			summary.pending += ids.length;
 			continue;
 		}
-		const r = await enroll(db, a.id, ids, { now, trigger: { id: a.trigger_id, type: 'score_changed' }, ownChangeIds });
-		summary.enrolled += r.enrolled;
-		if (!r.created.length) continue;
+		// #807: by chain length (another automation's change carries its chain); past the limit, none.
+		const groups = new Map<string, { hops: number; startedAt: string | null; ids: number[] }>();
+		for (const c of ids) {
+			let chain = { hops: 0, startedAt: null as string | null };
+			let actor: number | null = null;
+			for (const ev of hits) {
+				if (ev.contact_id !== c || !ev.actor_automation_id || ev.actor_automation_id === a.id) continue;
+				const h = await chainOf(ev.actor_automation_id, c);
+				if (h.hops > chain.hops) [chain, actor] = [h, ev.actor_automation_id];
+			}
+			if (actor !== null && chain.hops > TAG_CHAIN_MAX_HOPS) {
+				if (await wouldStart(db, a.id, c)) await noteChainCapped(db, actor, c, now);
+				continue;
+			}
+			const key = `${chain.hops}|${chain.startedAt ?? ''}`;
+			const g = groups.get(key) ?? { ...chain, ids: [] };
+			g.ids.push(c);
+			groups.set(key, g);
+		}
+		const created: number[] = [];
+		for (const g of groups.values()) {
+			const r = await enroll(db, a.id, g.ids, { now, trigger: { id: a.trigger_id, type: 'score_changed' }, ownChangeIds, chainHops: g.hops, chainStartedAt: g.startedAt });
+			summary.enrolled += r.enrolled;
+			created.push(...r.created);
+		}
+		if (!created.length) continue;
 		const passes = await db
 			.prepare('SELECT id, contact_id FROM automation_enrollments WHERE id IN (SELECT value FROM json_each(?))')
-			.bind(JSON.stringify(r.created))
+			.bind(JSON.stringify(created))
 			.all<{ id: number; contact_id: number }>();
 		for (const p of passes.results) {
 			const ev = events.find((e) => e.contact_id === p.contact_id && scoreChangeMatches(cfg, e));

@@ -79,6 +79,7 @@ import { isSubscriptionKind, normalizeSubscriptionConfig, parseSubscriptionConfi
 import { isFormTriggerKind, normalizeFormTriggerConfig, parseFormTriggerConfig } from '$lib/form-trigger';
 import { isScoreTriggerKind, normalizeAdjustScore, normalizeScoreTriggerConfig, parseAdjustScore, parseScoreTriggerConfig } from '$lib/score-trigger';
 import { parseBands } from '$lib/scoring';
+import { fieldsTagChanges, legacyTagColumns, stepTagChanges, tagChangesProblem, tagListProblem } from '$lib/automation-tags';
 import { MAX_TRIGGERS } from '$lib/automation-trigger';
 import { TRIGGER_COLUMNS, legacyMirror, triggersOf } from './automation-triggers';
 import {
@@ -863,11 +864,19 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 		return { ok: true, cols: { wait_config: JSON.stringify(w.wait), ...timing }, fixups: [] };
 	}
 
+	// #807: several tags added and removed together; the legacy columns mirror the first change.
 	if (type === 'tag') {
-		const tagName = String(f.tag_name ?? '').trim();
-		if (!tagName) return fail('Choose a tag for this step.');
-		if (tagName.length > TAG_MAX) return fail('Tag is too long (60 chars max).');
-		return { ok: true, cols: { tag_action: f.tag_action === 'remove' ? 'remove' : 'add', tag_name: tagName, ...timing }, fixups: [] };
+		const listProblem = tagListProblem(f);
+		if (listProblem) return fail(listProblem);
+		const changes = fieldsTagChanges(f);
+		const problem = tagChangesProblem(changes);
+		if (problem) return fail(problem);
+		const cols: Cols = { ...legacyTagColumns(changes), tag_changes: JSON.stringify(changes), ...timing };
+		// "Let this change start other automations": given = stored; left out = kept on an edit,
+		// on for a step a spec creates (a new step).
+		if (f.tag_fires_triggers !== undefined && f.tag_fires_triggers !== null) cols.tag_fires_triggers = f.tag_fires_triggers === true ? 1 : 0;
+		else if (spec) cols.tag_fires_triggers = 1;
+		return { ok: true, cols, fixups: [] };
 	}
 
 	// Action step (#128): act on the contact's membership in ANOTHER automation; #146: or
@@ -1077,6 +1086,8 @@ const WRITABLE = new Set([
 	'tag_on_click',
 	'tag_action',
 	'tag_name',
+	'tag_changes',
+	'tag_fires_triggers',
 	'gate_kind',
 	'gate_name',
 	'gate_value',
@@ -1224,8 +1235,8 @@ export async function addStep(
 			`INSERT INTO automation_steps
 			   (automation_id, position, delay_before_seconds, type, tag_action, tag_name, gate_kind,
 			    subject, body_md, preheader, from_email, parent_step_id, branch_label, action_kind, target_automation_id, target_step_id,
-			    target_stage_id, only_from_stage_id, ready, wait_config)
-			 VALUES (?, ?, 0, ?, ?, '', ?, '', '', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+			    target_stage_id, only_from_stage_id, ready, wait_config, tag_fires_triggers)
+			 VALUES (?, ?, 0, ?, ?, '', ?, '', '', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
 		)
 		// #395: a bare step isn't ready (the engine holds contacts there) until a save passes
 		// validation — `configure` below, or the drawer's updateStep. An end step has nothing to set.
@@ -1245,7 +1256,9 @@ export async function addStep(
 			onlyFromStageId,
 			type === 'end' ? 1 : 0,
 			// #625: a bare wait starts as "A set period of time", 1 day.
-			type === 'wait' ? JSON.stringify(DEFAULT_WAIT) : null
+			type === 'wait' ? JSON.stringify(DEFAULT_WAIT) : null,
+			// #807: a new tag step may start other automations (steps from before #807 keep 0).
+			type === 'tag' ? 1 : 0
 		)
 		.first<{ id: number }>();
 	const stepId = created!.id;
@@ -1477,11 +1490,11 @@ export async function duplicateStep(
 		.prepare(
 			`INSERT INTO automation_steps
 			   (automation_id, position, delay_before_seconds, type, tag_action, tag_name, tag_on_open, tag_on_click, gate_kind, gate_name, gate_value, subject, body_md, preheader, from_email, parent_step_id, branch_label, gate_ref_id, split_pct, weekday_only, action_kind, target_automation_id, target_step_id,
-			    target_stage_id, only_from_stage_id, gate_rules, body_blocks, ready, target_tier, tier_days, action_config)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+			    target_stage_id, only_from_stage_id, gate_rules, body_blocks, ready, target_tier, tier_days, action_config, tag_changes, tag_fires_triggers)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
 		)
 		// #146: a copied goto keeps the same target step (same automation, still valid).
-		.bind(automationId, src.position + 1, src.delay_before_seconds, src.type, src.tag_action, src.tag_name, src.tag_on_open, src.tag_on_click, src.gate_kind, src.gate_name, src.gate_value, src.subject, src.body_md, src.preheader, src.from_email, src.parent_step_id, src.branch_label, src.gate_ref_id, src.split_pct, src.weekday_only, src.action_kind, src.target_automation_id, src.target_step_id, src.target_stage_id, src.only_from_stage_id, src.gate_rules, src.body_blocks ?? null, src.ready ?? 1, src.target_tier ?? null, src.tier_days ?? null, src.action_config ?? null)
+		.bind(automationId, src.position + 1, src.delay_before_seconds, src.type, src.tag_action, src.tag_name, src.tag_on_open, src.tag_on_click, src.gate_kind, src.gate_name, src.gate_value, src.subject, src.body_md, src.preheader, src.from_email, src.parent_step_id, src.branch_label, src.gate_ref_id, src.split_pct, src.weekday_only, src.action_kind, src.target_automation_id, src.target_step_id, src.target_stage_id, src.only_from_stage_id, src.gate_rules, src.body_blocks ?? null, src.ready ?? 1, src.target_tier ?? null, src.tier_days ?? null, src.action_config ?? null, src.tag_changes ?? null, src.tag_fires_triggers ?? 0)
 		.first<{ id: number }>();
 	return { ok: true, data: { step_id: row!.id } };
 }
@@ -1599,7 +1612,7 @@ const SUBTREE_COPY_COLS = [
 	'delay_before_seconds', 'type', 'subject', 'body_md', 'body_blocks', 'preheader', 'from_email', 'tag_action', 'tag_name',
 	'tag_on_open', 'tag_on_click', 'gate_kind', 'gate_name', 'gate_value', 'gate_rules', 'gate_ref_id', 'split_pct', 'weekday_only',
 	'action_kind', 'target_automation_id', 'target_step_id', 'target_stage_id', 'only_from_stage_id', 'wait_config', 'target_tier', 'tier_days',
-	'action_config'
+	'action_config', 'tag_changes', 'tag_fires_triggers'
 ] as const;
 
 /**
@@ -1634,6 +1647,7 @@ async function insertSubtree(
 		if (!isRoot && parentId === null) continue; // orphan (shouldn't happen)
 		const vals: Record<string, unknown> = {};
 		for (const c of SUBTREE_COPY_COLS) vals[c] = (r as Record<string, unknown>)[c] ?? null;
+		vals.tag_fires_triggers ??= 0; // #807: NOT NULL (an undo snapshot from before #807 has none)
 		// Refs inside the set are fixed up below; outside ones only while they still exist.
 		vals.target_step_id = r.target_step_id && !inSet.has(r.target_step_id) && liveSteps.has(r.target_step_id) ? r.target_step_id : null;
 		const gref = stepGateRef(r);
@@ -2179,8 +2193,9 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 					   (automation_id, position, delay_before_seconds, type, tag_action, tag_name, tag_on_open, tag_on_click,
 					    gate_kind, gate_name, gate_value, subject, body_md, preheader, from_email,
 					    parent_step_id, branch_label, gate_ref_id, split_pct, weekday_only, action_kind, target_automation_id,
-					    target_stage_id, only_from_stage_id, gate_rules, body_blocks, ready, wait_config, target_tier, tier_days, action_config)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+					    target_stage_id, only_from_stage_id, gate_rules, body_blocks, ready, wait_config, target_tier, tier_days, action_config,
+					    tag_changes, tag_fires_triggers)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
 				)
 				.bind(
 					newId, s.position, s.delay_before_seconds, s.type, s.tag_action, s.tag_name,
@@ -2204,7 +2219,9 @@ export async function duplicateAutomation(db: D1Database, automationId: number, 
 					s.wait_config ?? null, // #397
 					s.target_tier ?? null, // #460
 					s.tier_days ?? null,
-					s.action_config ?? null // #467
+					s.action_config ?? null, // #467
+					s.tag_changes ?? null, // #807
+					s.tag_fires_triggers ?? 0
 				)
 				.first<{ id: number }>();
 			idMap.set(s.id, row!.id);
@@ -2363,8 +2380,18 @@ export async function readSpec(db: D1Database, automationId: number): Promise<Wr
 			out.tag_on_open = s.tag_on_open ?? null;
 			out.tag_on_click = s.tag_on_click ?? null;
 		} else if (s.type === 'tag') {
-			out.tag_action = s.tag_action === 'remove' ? 'remove' : 'add';
-			out.tag_name = s.tag_name ?? '';
+			// #807: one change reads in the one-tag form, as before; several as tag_add / tag_remove
+			// (the full picture), plus tag_action / tag_name set to the first change so an older
+			// client still sees a tag on the step. A write with tag_add / tag_remove ignores those two.
+			// The switch is written out only when off (on is what a spec step gets when it says nothing).
+			const c = stepTagChanges(s);
+			out.tag_action = c.add.length ? 'add' : c.remove.length ? 'remove' : 'add';
+			out.tag_name = c.add[0] ?? c.remove[0] ?? '';
+			if (c.add.length + c.remove.length > 1) {
+				out.tag_add = c.add;
+				out.tag_remove = c.remove;
+			}
+			if (s.tag_fires_triggers !== 1) out.tag_fires_triggers = false;
 		} else if (s.type === 'branch') {
 			out.condition = conditionSpec(s, ref);
 			out.yes = lane(s.id, 'yes').map(toSpec);
@@ -2442,8 +2469,9 @@ export async function storedStepProblem(db: D1Database, automationId: number, s:
 			tag_on_click: s.tag_on_click
 		});
 	} else if (s.type === 'tag') {
-		fields.tag_action = s.tag_action === 'remove' ? 'remove' : 'add';
-		fields.tag_name = s.tag_name ?? '';
+		const c = stepTagChanges(s); // #807
+		fields.tag_add = c.add;
+		fields.tag_remove = c.remove;
 	} else if (s.type === 'branch') {
 		// Email-step refs stay real ids (the "ref" is the id itself).
 		const c = conditionSpec(s, (id) => (id ? String(id) : null));

@@ -22,8 +22,20 @@
 // automation's triggers are polled, its markers written before the poll began are removed (when
 // entrants were held back by the cap, only the markers of the contacts taken), so a marker lasts
 // exactly until the poll that looks at that contact.
+//
+// #807: a marker also carries the chain of automations starting each other: an entrant whose
+// entry another automation's own change caused (its marker, written in the last
+// MARKER_CHAIN_MINUTES) starts this one with that automation's latest pass chain (`nextChain`:
+// hops + 1 within 24 hours of the chain's start), and past TAG_CHAIN_MAX_HOPS is not started (the
+// path says why, the other automation warns). An older marker is not counted for hops (it still
+// serves its own automation's own-change rule above). Markers exist only for restart automations;
+// any other cause is held by the daily limit in enroll(). So markers of automations without a
+// segment start are read too, and removed once a whole poll has looked at them. Accepted gap: an
+// entrant held back by SEGMENT_TRIGGER_CAP whose marker is removed before the poll that takes it
+// starts at hops 0; the daily limit covers that case too.
 
-import { enroll } from './automations';
+import { actorChainHops, enroll, noteChainCapped, wouldStart } from './automations';
+import { TAG_CHAIN_MAX_HOPS } from '$lib/automation-tags';
 import { recordPendingTriggers } from './automation-flow';
 import { parseRules, segmentMembershipSql, type SegmentRules } from './segment-query';
 import { sqliteUtc } from './businessdays';
@@ -31,6 +43,8 @@ import { sqliteUtc } from './businessdays';
 export const SEGMENT_TRIGGER_CAP = 2000;
 /** #806: own-change markers older than this are removed by the poll's housekeeping. */
 export const OWN_CHANGE_KEEP_DAYS = 7;
+/** #807: another automation's marker only gives an entrant its chain when this recent. */
+export const MARKER_CHAIN_MINUTES = 10;
 const IN_CHUNK = 500;
 
 type Tracked = { id: number; trigger_id: number; status: string; list_id: number; rules: SegmentRules };
@@ -140,11 +154,10 @@ export async function processSegmentTriggers(db: D1Database, now: Date = new Dat
 	await db.batch([
 		db.prepare('DELETE FROM trigger_segment_members WHERE trigger_id NOT IN (SELECT value FROM json_each(?))').bind(keep),
 		db.prepare('DELETE FROM trigger_segment_state WHERE trigger_id NOT IN (SELECT value FROM json_each(?))').bind(keep),
-		// #806: markers of automations without a segment start are never read, and a marker older
-		// than OWN_CHANGE_KEEP_DAYS (a contact a capped poll never took) is housekeeping.
-		db
-			.prepare('DELETE FROM automation_own_changes WHERE automation_id NOT IN (SELECT value FROM json_each(?)) OR at < ?')
-			.bind(JSON.stringify([...new Set(tracked.map((t) => t.id))]), sqliteUtc(new Date(now.getTime() - OWN_CHANGE_KEEP_DAYS * 86_400_000)))
+		// #806: a marker older than OWN_CHANGE_KEEP_DAYS (a contact a capped poll never took) is
+		// housekeeping. #807: markers of automations without a segment start are kept for this poll
+		// (they carry the chain to other automations) and removed after it.
+		db.prepare('DELETE FROM automation_own_changes WHERE at < ?').bind(sqliteUtc(new Date(now.getTime() - OWN_CHANGE_KEEP_DAYS * 86_400_000)))
 	]);
 	// #806: per automation, whether entrants were held back, and who was taken.
 	const polled = new Map<number, { deferred: boolean; taken: number[] }>();
@@ -198,7 +211,25 @@ export async function processSegmentTriggers(db: D1Database, now: Date = new Dat
 			await recordPendingTriggers(db, t.id, take, 'segment_entered', t.trigger_id, { ownChangeIds: own });
 			summary.pending += take.length;
 		} else {
-			summary.enrolled += (await enroll(db, t.id, take, { now, trigger: { id: t.trigger_id, type: 'list_added' }, ownChangeIds: own })).enrolled;
+			// #807: by chain length; past the limit, not started.
+			const chainOf = await markerChains(db, t.id, take, now);
+			const groups = new Map<string, { hops: number; startedAt: string | null; ids: number[] }>();
+			for (const c of take) {
+				const h = chainOf.get(c);
+				if (h && h.hops > TAG_CHAIN_MAX_HOPS) {
+					if (await wouldStart(db, t.id, c)) await noteChainCapped(db, h.actor, c, now);
+					continue;
+				}
+				const key = `${h?.hops ?? 0}|${h?.startedAt ?? ''}`;
+				const g = groups.get(key) ?? { hops: h?.hops ?? 0, startedAt: h?.startedAt ?? null, ids: [] };
+				g.ids.push(c);
+				groups.set(key, g);
+			}
+			for (const g of groups.values()) {
+				summary.enrolled += (
+					await enroll(db, t.id, g.ids, { now, trigger: { id: t.trigger_id, type: 'list_added' }, ownChangeIds: own, chainHops: g.hops, chainStartedAt: g.startedAt })
+				).enrolled;
+			}
 		}
 		// Everyone taken is now "seen", whether enroll() took them or not (unsubscribed,
 		// entry conditions, re-entry) — same as a list add that enrolls nobody.
@@ -212,6 +243,11 @@ export async function processSegmentTriggers(db: D1Database, now: Date = new Dat
 				.run();
 		}
 	}
+	// #807: markers of automations without a segment start were read by every poll above.
+	await db
+		.prepare('DELETE FROM automation_own_changes WHERE at <= ? AND automation_id NOT IN (SELECT value FROM json_each(?))')
+		.bind(pollStart, JSON.stringify([...polled.keys()]))
+		.run();
 	// #806: the poll has looked at these contacts; their own-change markers are used up.
 	for (const [automationId, mark] of polled) {
 		if (!mark.deferred) {
@@ -226,4 +262,30 @@ export async function processSegmentTriggers(db: D1Database, now: Date = new Dat
 		}
 	}
 	return summary;
+}
+
+/** #807: per entrant, the longest chain another automation's recent own-change marker brings with
+ *  it (that automation's latest pass, through nextChain) and that automation. */
+async function markerChains(
+	db: D1Database,
+	automationId: number,
+	contactIds: number[],
+	now: Date
+): Promise<Map<number, { hops: number; startedAt: string | null; actor: number }>> {
+	const out = new Map<number, { hops: number; startedAt: string | null; actor: number }>();
+	const byActor = new Map<number, number[]>();
+	const since = sqliteUtc(new Date(now.getTime() - MARKER_CHAIN_MINUTES * 60_000));
+	for (let i = 0; i < contactIds.length; i += IN_CHUNK) {
+		const rows = await db
+			.prepare('SELECT automation_id, contact_id FROM automation_own_changes WHERE automation_id != ? AND at >= ? AND contact_id IN (SELECT value FROM json_each(?))')
+			.bind(automationId, since, JSON.stringify(contactIds.slice(i, i + IN_CHUNK)))
+			.all<{ automation_id: number; contact_id: number }>();
+		for (const r of rows.results) byActor.set(r.automation_id, [...(byActor.get(r.automation_id) ?? []), r.contact_id]);
+	}
+	for (const [actor, ids] of byActor) {
+		for (const [c, chain] of await actorChainHops(db, actor, ids, now)) {
+			if (chain.hops > (out.get(c)?.hops ?? 0)) out.set(c, { ...chain, actor });
+		}
+	}
+	return out;
 }

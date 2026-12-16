@@ -62,6 +62,7 @@ type EnrollmentRow = {
 	step_subject: string | null;
 	step_tag_name: string | null;
 	step_tag_action: string | null;
+	step_tag_changes: string | null; // #807
 	step_position: number | null;
 	completed_reason: string | null; // #397: 'goal:<kind>'
 };
@@ -243,6 +244,7 @@ export const load: PageServerLoad = async (event) => {
 			        s.subject AS step_subject,
 			        s.tag_name AS step_tag_name,
 			        s.tag_action AS step_tag_action,
+			        s.tag_changes AS step_tag_changes,
 			        s.position AS step_position,
 			        en.completed_reason
 			 FROM automation_enrollments en

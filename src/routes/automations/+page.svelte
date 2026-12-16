@@ -235,7 +235,11 @@
 									onchange={(e) => toggle(a.id, e.currentTarget.checked)}
 								/>
 							</td>
-							<td><a href="/automations/{a.id}">{a.name}</a></td>
+							<td>
+								<a href="/automations/{a.id}">{a.name}</a>
+								<!-- #807: a chain-limit warning waits in the editor. -->
+								{#if a.chainCapped}<span class="badge sending chain-flag" title="Stopped a chain of automations starting each other. Open it to see the warning.">Chain stopped</span>{/if}
+							</td>
 							<td>
 								{#if a.labels.length > 0}
 									<div class="row-labels">

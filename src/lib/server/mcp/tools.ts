@@ -89,7 +89,7 @@ export function toolAllowed(scope: ApiScope, tool: Pick<McpToolDef, 'group' | 'a
 const SPEC_HELP =
 	'Spec format (AutomationSpec): { name, triggers: [up to 10 start triggers; any one enrolls a contact; [] = only by hand; a single trigger: {…} is also accepted], each { type: manual | list_added (list_id) | company_metric | site_visit | pipeline_stage_entered | email_opened | email_clicked (email: any | { campaign_id } | { step_id }, list_id?, link?, exclude?) | site_activity (measure: pages|visits, threshold, days ≤ 180, site_id?, path_op?, path?, cooldown_hours?) | subscription_changed (events: [unsubscribed|resubscribed|bounced|complained|topic_optout|topic_optin], topic_list_id?, sources?; email steps are skipped for unsubscribed contacts) | score_changed (score_id, mode: crosses_above|crosses_below (threshold) | enters_band (band) | any_change), … }, reentry?: once | multiple | restart (restart = a start trigger for a contact mid-flow moves them back to the first step), restart_window_seconds? (restart only, integer 60 to 2592000, default 3600), resend_guard_days? (restart only, integer 0 to 365, default 30: skip an email step it sent them within that many days), labels?: [..], entry_rules?: { match, rules }, steps: [StepSpec] }. ' +
 	'StepSpec: { type: email | tag | branch | action | end, ref? (local name other steps point at), wait_seconds?, weekday_only?, … }. ' +
-	'email: subject, body_md (markdown, merge tags like {{first_name}}), preheader?, from_email? (default From). tag: tag_action add|remove, tag_name. ' +
+	'email: subject, body_md (markdown, merge tags like {{first_name}}), preheader?, from_email? (default From). tag: tag_add and tag_remove (up to 10 names each, applied together; tag_action add|remove + tag_name still works for one tag), tag_fires_triggers (true = a tag it really adds starts other automations, default true for a new step). ' +
 	'branch: condition (e.g. { kind: "opened", step_ref: "welcome" } or { kind: "rules", match: "all", rules: [...] }), yes: [steps], no: [steps]. ' +
 	'action: { kind: enroll_automation | end_automation | end_all_automations | goto_step | pipeline_move | pipeline_remove | set_tier (tier: hot|warm|cool|cold|never|new|clear, days? 1–365) | adjust_score (score_id, points ±, expires_days?), … }. ' +
 	'Call get_automation_spec_format (same as the `automations.vocabulary` block of GET /api/v1, the discovery doc) for every field and a full example before writing a flow.';
@@ -190,7 +190,7 @@ const LIMIT = { type: 'integer', minimum: 1, maximum: 100, description: 'Page si
 const OFFSET = { type: 'integer', minimum: 0 };
 const SPEC = { type: 'object', description: 'An AutomationSpec. ' + SPEC_HELP, additionalProperties: true };
 const STEP_FIELDS =
-	'Step fields of that type: wait_seconds, weekday_only; email: subject, body_md or body_blocks, preheader, from_email, tag_on_open, tag_on_click; tag: tag_action, tag_name; branch: condition; action: action. Step references here are real step ids (step_id), not refs.';
+	'Step fields of that type: wait_seconds, weekday_only; email: subject, body_md or body_blocks, preheader, from_email, tag_on_open, tag_on_click; tag: tag_add, tag_remove, tag_fires_triggers (or tag_action + tag_name for one tag); branch: condition; action: action. Step references here are real step ids (step_id), not refs.';
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
 	type: 'object',

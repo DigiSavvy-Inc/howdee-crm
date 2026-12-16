@@ -135,7 +135,7 @@ describe('simulate a contact', () => {
 		expect(a.end).toMatch(/^Completes after 5\. Bye/);
 
 		const b = (await simulateContact(db, id, plain))!;
-		expect(b.path.map((s) => s.decision)).toEqual(['Sends “Hi”', 'NO', 'Adds the tag', 'Sends “Bye”']);
+		expect(b.path.map((s) => s.decision)).toEqual(['Sends “Hi”', 'NO', 'Adds “regular”', 'Sends “Bye”']); // #807: names the tags
 
 		const after = await one<{ n: number }>('SELECT (SELECT COUNT(*) FROM automation_enrollments) + (SELECT COUNT(*) FROM recipients) + (SELECT COUNT(*) FROM automation_branch_hits) AS n');
 		expect(after.n).toBe(before.n);

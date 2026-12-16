@@ -140,6 +140,9 @@ export const STEP_FIELD_KEYS = [
 	'tag_on_click',
 	'tag_action',
 	'tag_name',
+	'tag_add',
+	'tag_remove',
+	'tag_fires_triggers',
 	'condition',
 	'action',
 	'wait'
@@ -246,7 +249,12 @@ export const AUTOMATION_VOCABULARY = {
 	step_fields: {
 		common: ['wait_seconds (before the step)', 'weekday_only', 'ref (spec only: a local name other steps point at)'],
 		email: ['subject', 'from_email (optional: default From)', 'body_md or body_blocks', 'preheader', 'tag_on_open', 'tag_on_click'],
-		tag: ['tag_action (add|remove)', 'tag_name'],
+		tag: [
+			'tag_add (a list of up to 10 tag names to add; a single text is refused, never split on commas)',
+			'tag_remove (a list of up to 10 tag names to remove; every add and remove lands in one write)',
+			'tag_fires_triggers (true = a tag it really adds starts other automations that start on that tag, never this one; a change can pass through at most 5 automations within 24 hours; default true for a new step, kept on an edit that leaves it out)',
+			'tag_action (add|remove) + tag_name: the one-tag form, still accepted when tag_add and tag_remove are both left out. A read always has them set to the first change; a step with more than one change also has tag_add and tag_remove, the full picture'
+		],
 		branch: ['condition', 'yes (steps)', 'no (steps)'],
 		action: ['action'],
 		end: [],

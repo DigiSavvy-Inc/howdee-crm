@@ -81,6 +81,17 @@ import { SKIPPED_EMAIL_UNSUBSCRIBED, SUBSCRIPTION_KIND } from '$lib/subscription
 import { startedByText, type StartSource } from '$lib/automation-trigger';
 import { liveTriggersOfType, startedByOf } from './automation-triggers';
 import {
+	CHAIN_STOPPED_LABEL,
+	DAILY_LIMIT_TEXT,
+	DAILY_STARTS_PER_CONTACT,
+	STARTS_PER_CONTACT_PER_TICK,
+	nextChain,
+	TAG_CHAIN_MAX_HOPS,
+	chainStoppedText,
+	stepTagChanges,
+	tagAppliedText
+} from '$lib/automation-tags';
+import {
 	RESEND_GUARD_DEFAULT,
 	RESTART_CAP,
 	RESTART_WINDOW_DEFAULT,
@@ -180,6 +191,8 @@ type DueRow = {
 	current_step_id: number | null;
 	attempts: number;
 	jump_count: number; // #146: goto_step jumps taken this pass
+	chain_hops?: number; // #807: hops the change that started this pass had travelled
+	chain_started_at?: string | null; // #807: when that chain began (NULL = this pass began it)
 	enrolled_at?: string; // #397: exit goals count replies / stage moves after this
 	last_error?: string | null;
 	wait_started_at?: string | null; // #397: when the pass started waiting at its current wait step
@@ -285,6 +298,12 @@ export async function enroll(
 		restartable?: number[];
 		actorAutomationId?: number | null;
 		ownChangeIds?: number[];
+		// #807: how many automation-to-automation hops the change behind this start has travelled
+		// (0 = any other start) and when that chain began (NULL = this pass begins it). Both are
+		// written in the INSERT that creates each pass (`chain_hops`, `chain_started_at`); see
+		// `nextChain` for how a caller gets them.
+		chainHops?: number;
+		chainStartedAt?: string | null;
 	} = {}
 ): Promise<{
 	enrolled: number;
@@ -326,6 +345,12 @@ export async function enroll(
 		if (ids.length === 0) return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked };
 	}
 
+	// #807: a start that isn't by hand is held by the daily backstop (see overDailyLimit), checked
+	// below only for contacts who would really get a pass.
+	const automatic = isAutomaticStart(opts);
+	const chainHops = Math.max(0, Math.floor(opts.chainHops ?? 0));
+	const chainStartedAt = chainHops > 0 ? (opts.chainStartedAt ?? null) : null;
+
 	// #119: weekday_only computes the due instant in JS so a weekend landing can be
 	// pushed to Monday; everything else keeps the original SQL-side modifier untouched.
 	// Timezone is read only for that flag, and a failed read cannot fail enrollment.
@@ -346,9 +371,10 @@ export async function enroll(
 		dueParam = `+${Math.max(0, first.delay_before_seconds)} seconds`;
 	}
 
-	// #395: one INSERT OR IGNORE per batch of ENROLL_BATCH ids (≤ 97 bound variables: 6 fixed
-	// + 90 ids + the once-only automation id, under D1's 100 cap) instead of one statement per contact. OR IGNORE covers the partial unique
-	// index ux_enrollments_active (one ACTIVE pass per contact per automation).
+	// #395: one INSERT OR IGNORE per batch of ENROLL_BATCH ids (at most 90 bound variables: 9
+	// fixed with the optional enrolled_at, ENROLL_BATCH ids and the once-only automation id, under
+	// D1's 100 cap) instead of one statement per contact. OR IGNORE covers the partial unique index
+	// ux_enrollments_active (one ACTIVE pass per contact per automation).
 	const once = multiple ? '' : 'AND NOT EXISTS (SELECT 1 FROM automation_enrollments p WHERE p.automation_id = ? AND p.contact_id = c.id)';
 	const subscribedSql = opts.allowUnsubscribed ? '' : 'AND c.subscribed = 1';
 	const source: StartSource | null = opts.trigger ? { kind: 'trigger', id: opts.trigger.id, type: opts.trigger.type } : (opts.source ?? null);
@@ -368,8 +394,23 @@ export async function enroll(
 			source,
 			formSubmissionId: opts.formSubmissionId ?? null,
 			restartable: opts.restartable,
-			own: opts.actorAutomationId === automationId ? ids : (opts.ownChangeIds ?? [])
+			own: opts.actorAutomationId === automationId ? ids : (opts.ownChangeIds ?? []),
+			chainHops,
+			chainStartedAt,
+			dailyLimit: automatic
 		});
+	}
+
+	// #807: the daily limit, only for contacts this INSERT would really give a pass (eligible, no
+	// running pass, not held by "once"), so a start that would be skipped anyway is not counted.
+	if (automatic) {
+		const wouldGetPass = await freshCandidates(db, automationId, ids, { multiple, allowUnsubscribed: opts.allowUnsubscribed === true });
+		const over = await overDailyLimit(db, automationId, wouldGetPass, opts.now ?? new Date());
+		if (over.size) {
+			ids = ids.filter((id) => !over.has(id));
+			await noteDailyLimit(db, automationId, [...over], opts.now ?? new Date(), { count: true });
+			if (ids.length === 0) return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked };
+		}
 	}
 
 	const created = await insertFreshPasses(db, automationId, ids, {
@@ -381,7 +422,9 @@ export async function enroll(
 		multiple,
 		source,
 		// #806: a caller's clock, when it gives one (the restart limit compares pass starts).
-		enrolledAt: opts.now ? sqliteUtc(opts.now) : null
+		enrolledAt: opts.now ? sqliteUtc(opts.now) : null,
+		chainHops,
+		chainStartedAt
 	});
 	const enrolled = created.length;
 	if (opts.formSubmissionId && created.length) {
@@ -412,6 +455,8 @@ async function insertFreshPasses(
 		multiple: boolean;
 		source: StartSource | null;
 		enrolledAt: string | null;
+		chainHops: number; // #807
+		chainStartedAt: string | null;
 	}
 ): Promise<number[]> {
 	const triggerId = o.source?.kind === 'trigger' ? o.source.id : null;
@@ -422,8 +467,8 @@ async function insertFreshPasses(
 	for (const part of chunkArr(ids, ENROLL_BATCH)) {
 		const res = await db
 			.prepare(
-				`INSERT OR IGNORE INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, start_source, trigger_id, trigger_type${atCol})
-				 SELECT ?, c.id, ?, ${o.dueExpr}, 'active', ?, ?, ?${atVal}
+				`INSERT OR IGNORE INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, start_source, trigger_id, trigger_type, chain_hops, chain_started_at${atCol})
+				 SELECT ?, c.id, ?, ${o.dueExpr}, 'active', ?, ?, ?, ?, ?${atVal}
 				 FROM contacts c
 				 WHERE c.id IN (${part.map(() => '?').join(', ')}) ${o.subscribedSql} AND c.archived_at IS NULL
 				   ${o.once}
@@ -436,6 +481,8 @@ async function insertFreshPasses(
 				o.source?.kind ?? null,
 				triggerId,
 				triggerType,
+				o.chainHops,
+				o.chainStartedAt,
 				...(o.enrolledAt ? [o.enrolledAt] : []),
 				...part,
 				...(o.multiple ? [] : [automationId])
@@ -483,6 +530,11 @@ type RestartModeOpts = {
 	restartable?: number[];
 	/** Contacts whose start was caused by this automation's own change. */
 	own: number[];
+	/** #807: hops and chain start stored on each new pass (fresh or restarted). */
+	chainHops: number;
+	chainStartedAt: string | null;
+	/** #807: a start that isn't by hand: the daily limit applies to the passes it would create. */
+	dailyLimit: boolean;
 };
 
 /**
@@ -515,7 +567,7 @@ async function enrollRestartMode(
 	restartsIgnored: number;
 	ignored: Record<IgnoredReason, number>;
 }> {
-	const ignored: Record<IgnoredReason, number> = { window: 0, own_change: 0, too_many: 0, lost: 0 };
+	const ignored: Record<IgnoredReason, number> = { window: 0, own_change: 0, too_many: 0, lost: 0, daily_limit: 0 };
 	const nowSql = sqliteUtc(o.now);
 	const cutoff = sqliteUtc(new Date(o.now.getTime() - Math.max(RESTART_WINDOW_MIN, o.windowSeconds) * 1000));
 	const own = new Set(o.own);
@@ -548,8 +600,22 @@ async function enrollRestartMode(
 		if (l?.active_id) toRestart.push({ oldId: l.active_id, contactId: id });
 		else fresh.push(id);
 	}
-	const batch = toRestart.slice(0, RESTART_CAP);
+	let batch = toRestart.slice(0, RESTART_CAP);
 	ignored.too_many = toRestart.length - batch.length;
+
+	// #807: the daily limit, after the own-change, re-add, restart-limit and cap decisions: only
+	// for the passes this call would really create (a fresh pass for an eligible contact, or a
+	// restart).
+	if (o.dailyLimit) {
+		const eligibleFresh = await freshCandidates(db, automationId, fresh, { multiple: true, allowUnsubscribed: o.allowUnsubscribed });
+		const over = await overDailyLimit(db, automationId, [...eligibleFresh, ...batch.map((b) => b.contactId)], o.now);
+		if (over.size) {
+			ignored.daily_limit = over.size;
+			fresh.splice(0, fresh.length, ...fresh.filter((id) => !over.has(id)));
+			batch = batch.filter((b) => !over.has(b.contactId));
+			await noteDailyLimit(db, automationId, [...over], o.now, { count: false }); // counted below
+		}
+	}
 
 	let startedBy: string | null = null;
 	try {
@@ -566,7 +632,9 @@ async function enrollRestartMode(
 		once: '',
 		multiple: true,
 		source: o.source,
-		enrolledAt: nowSql
+		enrolledAt: nowSql,
+		chainHops: o.chainHops,
+		chainStartedAt: o.chainStartedAt
 	};
 	const afterInsert = async (created: number[], text: string | null) => {
 		if (!created.length) return;
@@ -615,7 +683,7 @@ async function enrollRestartMode(
 	await countIgnoredStarts(db, automationId, { ...ignored, lost: 0 }, o.now);
 	if (freshError) throw freshError;
 	const all = [...created, ...restarted];
-	const restartsIgnored = ignored.window + ignored.own_change + ignored.too_many + ignored.lost;
+	const restartsIgnored = ignored.window + ignored.own_change + ignored.too_many + ignored.lost + ignored.daily_limit;
 	return {
 		enrolled: all.length,
 		skipped: requested - all.length,
@@ -643,6 +711,168 @@ export async function countIgnoredStarts(
 		await db.batch(stmts);
 	} catch (e) {
 		console.error('ignored start count failed:', e);
+	}
+}
+
+/** #807: starts that are not by hand (a start trigger, another automation, a form). The Enroll
+ *  dialog, bulk enroll, the contact page, the Data API, Enroll pending and a manual restart are. */
+const BY_HAND_SOURCES = new Set<StartSource['kind']>(['manual', 'bulk', 'api', 'job', 'restart', 'pending', 'activation']);
+function isAutomaticStart(opts: { trigger?: { id: number; type: string } | null; source?: StartSource | null }): boolean {
+	if (opts.source && BY_HAND_SOURCES.has(opts.source.kind)) return false;
+	return !!opts.trigger || opts.source?.kind === 'automation' || opts.source?.kind === 'form';
+}
+
+/** #807: `start_source` of the passes that count toward the daily limit (the starts it holds). */
+const AUTOMATIC_SOURCE_SQL = "('trigger', 'automation', 'form')";
+
+/** #807: of `ids`, the contacts a fresh INSERT would really give a pass: eligible (subscribed
+ *  unless allowed, not archived), no running pass, and not held by "once". Read-only. */
+async function freshCandidates(
+	db: D1Database,
+	automationId: number,
+	ids: number[],
+	o: { multiple: boolean; allowUnsubscribed: boolean }
+): Promise<number[]> {
+	const out: number[] = [];
+	for (const part of chunkArr(ids, 500)) {
+		const rows = await db
+			.prepare(
+				`SELECT c.id FROM contacts c
+				 WHERE c.id IN (SELECT value FROM json_each(?)) ${o.allowUnsubscribed ? '' : 'AND c.subscribed = 1'} AND c.archived_at IS NULL
+				   AND NOT EXISTS (SELECT 1 FROM automation_enrollments p WHERE p.automation_id = ? AND p.contact_id = c.id ${o.multiple ? "AND p.status = 'active'" : ''})`
+			)
+			.bind(JSON.stringify(part), automationId)
+			.all<{ id: number }>();
+		out.push(...rows.results.map((r) => r.id));
+	}
+	return out;
+}
+
+/** #807: the daily count, one contact (shared with tests: EXPLAIN QUERY PLAN). Passes this
+ *  automation began for the contact after `since` through starts that aren't by hand. */
+export const DAILY_COUNT_SQL = `SELECT COUNT(*) AS n FROM automation_enrollments
+	 WHERE automation_id = ? AND contact_id = ? AND enrolled_at > ? AND start_source IN ${AUTOMATIC_SOURCE_SQL}`;
+
+/** #807: the contacts who already began this automation DAILY_STARTS_PER_CONTACT times in the 24
+ *  hours before `now` through starts that aren't by hand (counted from the enrollments table,
+ *  whatever the pass's status; an operator's "Enroll again" does not use up the allowance). */
+async function overDailyLimit(db: D1Database, automationId: number, ids: number[], now: Date): Promise<Set<number>> {
+	const out = new Set<number>();
+	if (!ids.length) return out;
+	const since = sqliteUtc(new Date(now.getTime() - 86_400_000));
+	for (const part of chunkArr(ids, 500)) {
+		const rows = await db
+			.prepare(
+				`SELECT e.contact_id FROM automation_enrollments e
+				 WHERE e.automation_id = ? AND e.contact_id IN (SELECT value FROM json_each(?)) AND e.enrolled_at > ?
+				   AND e.start_source IN ${AUTOMATIC_SOURCE_SQL}
+				 GROUP BY e.contact_id HAVING COUNT(*) >= ?`
+			)
+			.bind(automationId, JSON.stringify(part), since, DAILY_STARTS_PER_CONTACT)
+			.all<{ contact_id: number }>();
+		for (const r of rows.results) out.add(r.contact_id);
+	}
+	return out;
+}
+
+/** #807: statements per `noteDailyLimit` batch. */
+const DAILY_NOTE_BATCH = 50;
+
+/** #807: starts the daily limit ignored: counted ('daily_limit') unless the caller counts them,
+ *  and said once on each contact's latest pass of this automation. Best-effort. */
+async function noteDailyLimit(db: D1Database, automationId: number, contactIds: number[], now: Date, o: { count: boolean }): Promise<void> {
+	if (o.count) await countIgnoredStarts(db, automationId, { daily_limit: contactIds.length }, now);
+	const at = sqliteUtc(now);
+	for (const part of chunkArr(contactIds, DAILY_NOTE_BATCH)) {
+		try {
+			await db.batch(
+				part.map((c) =>
+					db
+						.prepare(
+							`INSERT INTO automation_enrollment_events (enrollment_id, automation_id, contact_id, step_id, kind, detail, at)
+							 SELECT e.id, e.automation_id, e.contact_id, NULL, 'skipped', ?, ?
+							 FROM automation_enrollments e
+							 WHERE e.id = (SELECT MAX(id) FROM automation_enrollments WHERE automation_id = ? AND contact_id = ?)
+							   AND NOT EXISTS (SELECT 1 FROM automation_enrollment_events v WHERE v.enrollment_id = e.id AND v.kind = 'skipped' AND v.detail = ?)`
+						)
+						.bind(DAILY_LIMIT_TEXT, at, automationId, c, DAILY_LIMIT_TEXT)
+				)
+			);
+		} catch (e) {
+			console.error('daily limit note failed:', e);
+		}
+	}
+}
+
+/**
+ * #807: would a start of `automationId` for this contact begin (or record) a pass? Used only to
+ * decide whether a start refused at the chain limit is worth counting: not when the automation is
+ * off, takes each contact once and they've been through, or they're in it now and it doesn't
+ * restart. Entry conditions and the daily limit are not checked (the refusal still counts).
+ */
+export async function wouldStart(db: D1Database, automationId: number, contactId: number): Promise<boolean> {
+	const r = await db
+		.prepare(
+			`SELECT a.status, a.reentry,
+			        EXISTS (SELECT 1 FROM automation_enrollments e WHERE e.automation_id = a.id AND e.contact_id = ?) AS any_pass,
+			        EXISTS (SELECT 1 FROM automation_enrollments e WHERE e.automation_id = a.id AND e.contact_id = ? AND e.status = 'active') AS running
+			 FROM automations a WHERE a.id = ?`
+		)
+		.bind(contactId, contactId, automationId)
+		.first<{ status: string; reentry: string | null; any_pass: number; running: number }>();
+	if (!r || (r.status !== 'active' && r.status !== 'paused')) return false;
+	if (!reentersAfterFinish(r.reentry) && r.any_pass) return false;
+	if (r.running && r.reentry !== 'restart') return false;
+	return true;
+}
+
+/** #807: the chain a start caused by `actorAutomationId`'s own change carries, per contact: from
+ *  that automation's latest pass for the contact (the pass that made the change), see nextChain. */
+export async function actorChainHops(
+	db: D1Database,
+	actorAutomationId: number,
+	contactIds: number[],
+	now: Date
+): Promise<Map<number, { hops: number; startedAt: string | null }>> {
+	const out = new Map<number, { hops: number; startedAt: string | null }>();
+	for (const part of chunkArr(contactIds, 500)) {
+		const rows = await db
+			.prepare(
+				`SELECT e.contact_id, e.chain_hops, e.chain_started_at, e.enrolled_at FROM automation_enrollments e
+				 WHERE e.id IN (SELECT MAX(id) FROM automation_enrollments WHERE automation_id = ? AND contact_id IN (SELECT value FROM json_each(?)) GROUP BY contact_id)`
+			)
+			.bind(actorAutomationId, JSON.stringify(part))
+			.all<{ contact_id: number; chain_hops: number; chain_started_at: string | null; enrolled_at: string }>();
+		for (const r of rows.results) out.set(r.contact_id, nextChain(r, now));
+	}
+	return out;
+}
+
+/** #807: a start refused because the change had passed through TAG_CHAIN_MAX_HOPS automations:
+ *  a line on the pass that made the change (`pass`, else the actor's latest pass for the contact)
+ *  and the actor's editor warning. Call only when a start would really have happened. */
+export async function noteChainCapped(
+	db: D1Database,
+	actorAutomationId: number,
+	contactId: number,
+	now: Date,
+	o: { pass?: { id: number; automation_id: number; contact_id: number }; stepId?: number | null; kind?: string; log?: boolean } = {}
+): Promise<void> {
+	try {
+		let pass = o.pass ?? null;
+		if (!pass && o.log !== false) {
+			pass = await db
+				.prepare('SELECT id, automation_id, contact_id FROM automation_enrollments WHERE automation_id = ? AND contact_id = ? ORDER BY id DESC LIMIT 1')
+				.bind(actorAutomationId, contactId)
+				.first<{ id: number; automation_id: number; contact_id: number }>();
+		}
+		if (pass && o.log !== false) await logEvent(db, pass, o.stepId ?? null, o.kind ?? 'skipped', chainStoppedText('hops'), { at: sqliteUtc(now) });
+		await db
+			.prepare('UPDATE automations SET chain_capped_count = chain_capped_count + 1, chain_capped_at = ? WHERE id = ?')
+			.bind(sqliteUtc(now), actorAutomationId)
+			.run();
+	} catch (e) {
+		console.error('chain limit note failed:', e);
 	}
 }
 
@@ -703,10 +933,10 @@ async function restartSweep(
 					.bind(RESTARTED_REASON, o.nowSql, p.oldId, o.cutoff),
 				db
 					.prepare(
-						`INSERT INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, enrolled_at, start_source, trigger_id, trigger_type, started_by, form_submission_id)
+						`INSERT INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, enrolled_at, start_source, trigger_id, trigger_type, started_by, form_submission_id, chain_hops, chain_started_at)
 						 SELECT ?, ?, ?,
 						        CASE WHEN (SELECT o.claimed_until FROM automation_enrollments o WHERE o.id = ?) > ? THEN MAX(?, ?) ELSE ? END,
-						        'active', ?, 'trigger', ?, ?, ?, ? WHERE changes() > 0
+						        'active', ?, 'trigger', ?, ?, ?, ?, ?, ? WHERE changes() > 0
 						 RETURNING id`
 					)
 					.bind(
@@ -722,7 +952,9 @@ async function restartSweep(
 						triggerId,
 						triggerType,
 						o.startedBy,
-						o.formSubmissionId
+						o.formSubmissionId,
+						o.chainHops,
+						o.chainStartedAt
 					),
 				db
 					.prepare(
@@ -778,7 +1010,7 @@ export async function markOwnChange(db: D1Database, automationId: number, contac
 }
 
 /** #395: contact ids per enroll() INSERT. */
-export const ENROLL_BATCH = 90;
+export const ENROLL_BATCH = 80; // #807: 80 ids + up to 10 other bound values = 90
 
 export type EnrollResult =
 	| { ok: true; enrolled: number; skipped: number; entryBlocked: number; skips: EnrollSkips; automationName: string }
@@ -967,7 +1199,7 @@ export async function tick(
 	const tickNow = opts.now ?? new Date();
 	const due = await db
 		.prepare(
-			`SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count,
+			`SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count, e.chain_hops, e.chain_started_at,
 			        e.enrolled_at, e.last_error, e.wait_started_at, a.exit_rules, a.reentry, a.resend_guard_days,
 			        COALESCE(e.trigger_type, CASE WHEN e.trigger_id IS NULL AND EXISTS (
 			          SELECT 1 FROM automation_triggers t WHERE t.automation_id = a.id AND t.trigger_type = 'subscription_changed')
@@ -1163,16 +1395,32 @@ async function processEnrollment(
 		return { outcome: 'completed', sent: false };
 	}
 
-	// 3b. Tag-action step: add/remove a tag, then advance. No campaign/send. Idempotent.
+	// 3b. Tag-action step: add / remove its tags (#807: several, in one atomic write), then
+	//     advance. No campaign/send. Idempotent.
 	if (step.type === 'tag') {
 		// #806: the tag rows it writes carry this automation to the score queue, and the segment
 		// poller is told this automation changed the contact (its own segment start ignores it).
 		// Only a restart automation needs it (the others never skip their own starts).
-		if (e.reentry === 'restart') {
-			await withActorScoreSources(db, e.automation_id, () => applyTagAction(db, step, contact.id), stepNow(ctx));
-			await markOwnChange(db, e.automation_id, contact.id, stepNow(ctx));
-		} else await applyTagAction(db, step, contact.id);
-		await logEvent(db, e, step.id, 'tag', `${step.tag_action === 'remove' ? 'Removed tag' : 'Added tag'} “${step.tag_name ?? ''}”`);
+		const restartMode = e.reentry === 'restart';
+		const applied = restartMode
+			? await withActorScoreSources(db, e.automation_id, () => applyTagAction(db, step, contact.id), stepNow(ctx))
+			: await applyTagAction(db, step, contact.id);
+		// #807: with the step's switch on, its real changes may start other automations. Fired
+		// straight from the committed changes, before anything else can fail: a retry of this step
+		// finds every tag already as the step wants it, so `applied` is empty and it fires nothing
+		// (the batch is the only write that can report a change). For most targets a second start
+		// would also meet the one-running-pass rule (ux_enrollments_active); a restart-mode target
+		// would restart instead, and what stops that is the already-applied tags (the retry fires
+		// nothing) together with its restart limit (a start within it is ignored).
+		if (step.tag_fires_triggers === 1 && (applied.added.length || applied.removed.length)) {
+			try {
+				await fireTagStepTriggers(db, e, step.id, applied, ctx);
+			} catch (err) {
+				console.error('tag step trigger failed:', err);
+			}
+		}
+		if (restartMode) await markOwnChange(db, e.automation_id, contact.id, stepNow(ctx));
+		await logEvent(db, e, step.id, 'tag', tagAppliedText(applied.added.map((t) => t.name), applied.removed.map((t) => t.name)));
 		return { outcome: await advance(db, e, step), sent: false, tagged: true };
 	}
 
@@ -1241,7 +1489,7 @@ async function processEnrollment(
 			await recordDecision(db, step.id, e, t);
 			return { outcome: await advance(db, e, step), sent: false, action: t.startsWith('skipped') ? 'skipped' : 'score' };
 		}
-		const label = await runActionStep(db, step, e, actionEnrollGuard);
+		const label = await runActionStep(db, step, e, ctx);
 		await recordDecision(db, step.id, e, label);
 		const endAllCount = endAllAutomationsCount(label);
 		const action: 'enrolled' | 'ended' | 'skipped' =
@@ -1743,8 +1991,9 @@ async function runActionStep(
 	db: D1Database,
 	step: StepRow,
 	e: DueRow,
-	actionEnrollGuard: Map<number, number>
+	ctx: TickCtx
 ): Promise<string> {
+	const { actionEnrollGuard } = ctx;
 	const target = step.target_automation_id
 		? await db
 				.prepare('SELECT id, name, status FROM automations WHERE id = ?')
@@ -1769,9 +2018,24 @@ async function runActionStep(
 	if (target.status !== 'active') return `skipped: ${target.status}`;
 
 	const guardCount = actionEnrollGuard.get(e.contact_id) ?? 0;
-	if (guardCount >= 5) return 'skipped: loop guard';
+	if (guardCount >= STARTS_PER_CONTACT_PER_TICK) return 'skipped: loop guard';
 
-	const { enrolled } = await enroll(db, target.id, [e.contact_id], { source: { kind: 'automation', automationId: e.automation_id } });
+	// #807: the start carries this pass's chain (hops + 1 within 24 hours of its start, else a
+	// fresh chain), like a tag step's; past the limit it is refused (counted and logged only when
+	// it would really have started).
+	const chain = nextChain(e, stepNow(ctx));
+	if (chain.hops > TAG_CHAIN_MAX_HOPS) {
+		if (!(await wouldStart(db, target.id, e.contact_id))) return 'skipped: not enrolled';
+		// The step's own decision line (recordDecision) says why; this only counts the warning.
+		await noteChainCapped(db, e.automation_id, e.contact_id, stepNow(ctx), { log: false });
+		return CHAIN_STOPPED_LABEL;
+	}
+	const { enrolled } = await enroll(db, target.id, [e.contact_id], {
+		source: { kind: 'automation', automationId: e.automation_id },
+		now: stepNow(ctx),
+		chainHops: chain.hops,
+		chainStartedAt: chain.startedAt
+	});
 	if (enrolled === 1) {
 		actionEnrollGuard.set(e.contact_id, guardCount + 1);
 		return 'enrolled';
@@ -2154,25 +2418,108 @@ function gateCondition(step: StepRow): string | null {
 	return null;
 }
 
-/** Apply a tag-action step to the contact. `add` = find-or-create the tag list +
- *  INSERT OR IGNORE membership; `remove` = DELETE membership. Idempotent. No autoEnroll
- *  — tag steps don't trigger other automations in v1 (no chaining). */
-async function applyTagAction(db: D1Database, step: StepRow, contactId: number): Promise<void> {
-	const name = (step.tag_name ?? '').trim();
-	if (!name) return; // misconfigured step → no-op
+/** #807: the tags a tag step really changed (a tag the contact already had, or didn't have to
+ *  remove, is not listed). */
+export type AppliedTags = { added: { id: number; name: string }[]; removed: { id: number; name: string }[] };
 
-	if (step.tag_action === 'remove') {
-		await db
-			.prepare(
-				`DELETE FROM list_members
-				 WHERE contact_id = ? AND list_id IN (SELECT id FROM lists WHERE name = ? COLLATE NOCASE AND kind = 'tag')`
-			)
-			.bind(contactId, name)
-			.run();
+/** Apply a tag step to the contact: every remove and add in ONE `db.batch` (atomic), so a contact
+ *  never holds a tag the step removes together with one it adds. Each statement says whether it
+ *  changed a row (`RETURNING`). Tags to add are found or created first. Idempotent. Firing other
+ *  automations is the caller's (fireTagStepTriggers), only with the step's switch on. */
+export async function applyTagAction(db: D1Database, step: Pick<StepRow, 'tag_changes' | 'tag_action' | 'tag_name'>, contactId: number): Promise<AppliedTags> {
+	const changes = stepTagChanges(step);
+	// Whatever is stored (a merge or rename, an old write), a tag the step also adds is never
+	// removed: removing and re-adding it would report a change the contact never saw.
+	const adding = new Set(changes.add.map((n) => n.toLowerCase()));
+	const removes = changes.remove.filter((n) => !adding.has(n.toLowerCase()));
+	const out: AppliedTags = { added: [], removed: [] };
+	if (!changes.add.length && !removes.length) return out; // misconfigured step → no-op
+
+	const adds: { id: number; name: string }[] = [];
+	for (const name of changes.add) {
+		const id = await ensureTag(db, name);
+		if (id != null && !adds.some((t) => t.id === id)) adds.push({ id, name });
+	}
+	const stmts = [
+		...removes.map((name) =>
+			db
+				.prepare(
+					`DELETE FROM list_members
+					 WHERE contact_id = ? AND list_id IN (SELECT id FROM lists WHERE name = ? COLLATE NOCASE AND kind = 'tag')
+					 RETURNING list_id`
+				)
+				.bind(contactId, name)
+		),
+		...adds.map((t) => db.prepare('INSERT OR IGNORE INTO list_members (list_id, contact_id) VALUES (?, ?) RETURNING list_id').bind(t.id, contactId))
+	];
+	const res = await db.batch<{ list_id: number }>(stmts);
+	removes.forEach((name, i) => {
+		const rows = res[i]?.results ?? [];
+		if (rows.length) out.removed.push({ id: rows[0].list_id, name });
+	});
+	adds.forEach((t, i) => {
+		if ((res[removes.length + i]?.results ?? []).length) out.added.push(t);
+	});
+	// A tag both removed and added in this one step is where it started: not a change.
+	const both = new Set(out.added.filter((t) => out.removed.some((r) => r.id === t.id)).map((t) => t.id));
+	if (both.size) {
+		out.added = out.added.filter((t) => !both.has(t.id));
+		out.removed = out.removed.filter((t) => !both.has(t.id));
+	}
+	return out;
+}
+
+/**
+ * #807: a tag step's real changes start other automations' "added to tag" starts. Never the
+ * automation that made the change. Each new pass is inserted with this pass's chain (`nextChain`:
+ * hops + 1 and the same start within 24 hours of the chain's start, else a fresh chain);
+ * past TAG_CHAIN_MAX_HOPS nothing starts and, when a start was really refused (some target would
+ * have begun or recorded a pass), the contact's path says why and the automation counts it (an
+ * admin warning in the editor). The per-contact, per-tick cap of "Start an automation" action steps
+ * (`actionEnrollGuard`) counts these starts too. A paused automation records the start like any
+ * other (enrolled on resume by hand, which begins a new chain).
+ * Removed tags: the "removed from tag" start comes with #808; `applied.removed` is where it plugs in.
+ */
+async function fireTagStepTriggers(db: D1Database, e: DueRow, stepId: number, applied: AppliedTags, ctx: TickCtx): Promise<void> {
+	const targets: { automationId: number; status: string; triggerId: number }[] = [];
+	for (const tag of applied.added) {
+		for (const a of await listAddedAutomations(db, tag.id)) {
+			if (a.id !== e.automation_id) targets.push({ automationId: a.id, status: a.status, triggerId: a.trigger_id });
+		}
+	}
+	if (!targets.length) return;
+	const contactId = e.contact_id;
+
+	const chain = nextChain(e, stepNow(ctx));
+	if (chain.hops > TAG_CHAIN_MAX_HOPS) {
+		for (const t of targets) {
+			if (!(await wouldStart(db, t.automationId, contactId))) continue;
+			await noteChainCapped(db, e.automation_id, contactId, stepNow(ctx), { pass: e, stepId, kind: 'tag' });
+			return;
+		}
 		return;
 	}
 
-	await addTag(db, name, contactId);
+	for (const t of targets) {
+		if (t.status === 'paused') {
+			await recordPendingTriggers(db, t.automationId, [contactId], 'list_added', t.triggerId, { restartable: [contactId], actorAutomationId: e.automation_id });
+			continue;
+		}
+		const count = ctx.actionEnrollGuard.get(contactId) ?? 0;
+		if (count >= STARTS_PER_CONTACT_PER_TICK) {
+			await logEvent(db, e, stepId, 'tag', chainStoppedText('tick'));
+			return;
+		}
+		const r = await enroll(db, t.automationId, [contactId], {
+			now: stepNow(ctx),
+			trigger: { id: t.triggerId, type: 'list_added' },
+			restartable: [contactId],
+			actorAutomationId: e.automation_id,
+			chainHops: chain.hops,
+			chainStartedAt: chain.startedAt
+		});
+		if (r.enrolled > 0) ctx.actionEnrollGuard.set(contactId, count + 1);
+	}
 }
 
 /** Find a tag by name, or create it. Lookup is case-insensitive so a second spelling
