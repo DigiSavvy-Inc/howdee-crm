@@ -18,6 +18,8 @@ import { dismissFailingTriggers, failingTriggers } from '$lib/server/contact-tri
 import { allLabelsWithCounts, listLabels } from '$lib/server/automation-labels';
 import { activationProblems, deleteAutomations, noteStatusChange, overdueEnrollments, statusChangedAt, webhookNotes } from '$lib/server/automation-bulk';
 import { tagLoopFor, tagLoopWarning } from '$lib/server/automation-tag-loops';
+import { ageAutomation, logRowText, recentTestToolLog, skipStatus, skipWait, testToolsOn, userActor } from '$lib/server/test-tools';
+import { shiftSeconds, SHIFT_RANGE_ERROR } from '$lib/test-tools';
 import { GOTO_MAX_JUMPS_PER_PASS, gotoLoopWarnings } from '$lib/automation-action-labels';
 import { listStages } from '$lib/server/pipeline';
 import {
@@ -258,9 +260,14 @@ export const load: PageServerLoad = async (event) => {
 	const tagLoop = await tagLoopFor(db, id);
 	// #808: a start trigger that keeps failing (the heartbeat retries it, backing off).
 	const failing = await failingTriggers(db, id);
+	// #811: the test tools (admins, only while the install turns them on).
+	const testTools = testToolsOn(event.platform?.env) && isAdminUser(event);
+	const testLog = testTools ? (await recentTestToolLog(db, { type: 'automation', id })).map((r) => ({ at: r.created_at, text: logRowText(r) })) : [];
 
 	return {
 		automation,
+		testTools,
+		testLog,
 		tagLoopWarning: tagLoop ? tagLoopWarning(tagLoop) : null,
 		// #807: the chain warning's last time, in Settings → Timezone.
 		chainCappedAt: automation.chain_capped_at ? formatDateTime(automation.chain_capped_at, await getTimezone(db)) : null,
@@ -1147,6 +1154,37 @@ export const actions: Actions = {
 		]);
 		if (!reopened.meta?.changes) return fail(409, { error: 'Cannot retry: this pass is no longer failed.' });
 		return { ok: true };
+	},
+
+	// #811: "Skip this wait" — any install, admins only, a pass parked in a wait step. The engine
+	// ends the waiting at the next heartbeat after running the wait's own check.
+	skipWait: async (event) => {
+		if (!isAdminUser(event)) return fail(403, { error: 'Only an admin can skip a wait.' });
+		const db = getDB(event);
+		const id = Number(event.params.id);
+		const enrollmentId = Number((await event.request.formData()).get('enrollment_id'));
+		if (!enrollmentId) return fail(400, { error: 'Missing enrollment_id.' });
+		const res = await skipWait(db, enrollmentId, userActor(event.locals?.user ?? null), { automationId: id });
+		if (!res.ok) return fail(skipStatus(res.reason), { error: res.message });
+		return { ok: true, skipNote: 'Wait skipped. At the next heartbeat (within a minute) the wait checks what already happened and the contact takes that lane.' };
+	},
+
+	// #811: "Move time forward" — test tools only (AUTOMATION_TEST_TOOLS=1 and an allowlist),
+	// admins only. Everything that happened to the contacts in this automation becomes older.
+	shiftTime: async (event) => {
+		if (!testToolsOn(event.platform?.env)) error(404, 'Not found');
+		if (!isAdminUser(event)) return fail(403, { error: 'Only an admin can move time forward.' });
+		const fd = await event.request.formData();
+		const seconds = shiftSeconds(fd.get('amount'), fd.get('unit'));
+		if (seconds === null) return fail(400, { error: SHIFT_RANGE_ERROR });
+		const res = await ageAutomation(getDB(event), Number(event.params.id), seconds, userActor(event.locals?.user ?? null));
+		if (!res.ok) return fail(res.status, { error: res.error });
+		const n = (k: number, w: string) => `${k} ${w}${k === 1 ? '' : 's'}`;
+		const skipped = res.skipped ? ` ${n(res.skipped, 'contact')} skipped: the heartbeat was working on them, try again.` : '';
+		return {
+			ok: true,
+			shiftNote: `Moved time forward for ${n(res.contacts, 'contact')}.${skipped} Waits that have now ended are due at once and move on at the next heartbeat.`
+		};
 	},
 
 	cancelEnrollment: async (event) => {

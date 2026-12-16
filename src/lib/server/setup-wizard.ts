@@ -10,6 +10,7 @@
 //
 // Nothing here sends mail except `sendWizardTest`, which only runs when the admin asks for it.
 
+import { HELD_TEST_SEND_TEXT, isHeldMessageId } from '$lib/recipient-allowlist';
 import { isEmail } from '$lib/csv';
 import { fromAllowed, getSettings, setSettings } from './settings';
 import { mailSetup, toMailResult, type SendResult } from './mail';
@@ -137,6 +138,8 @@ export async function sendWizardTest(
 	}
 	const r = toMailResult(res);
 	if (!r || r.ErrorCode !== 0) return { ok: false, error: `${provider.label} refused it: ${r?.Message ?? 'no response'}` };
+	// #811: the test recipient allowlist held it: never reported as sent.
+	if (isHeldMessageId(r.MessageID)) return { ok: false, error: HELD_TEST_SEND_TEXT };
 	return { ok: true, to };
 }
 

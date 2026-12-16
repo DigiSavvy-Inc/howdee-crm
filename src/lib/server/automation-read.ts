@@ -3,6 +3,7 @@
 // enrolls, ticks or writes — keep it that way (the assistant imports this module).
 
 import { reentersAfterFinish } from '$lib/automation-reentry';
+import { SKIP_SETTLING_TEXT } from '$lib/automation-flow';
 import { labelsByAutomation } from './automation-labels';
 import { triggersByAutomation } from './automation-triggers';
 import { classifyProxyOpen } from './engagement';
@@ -264,7 +265,28 @@ export type EnrollmentRow = {
 	wait_started_at?: string | null; // #397
 	completed_reason?: string | null; // #397: 'goal:<kind>'
 	started_by?: string | null; // #805: what started the pass, in words; null = not recorded (before #805)
+	can_skip?: number; // #811: parked in a wait step ("Skip this wait" is offered)
+	skip_state?: 'pending' | 'settling' | null; // #811: a pressed skip not acted on yet
 };
+
+/** #811: SQL — pass `e` is parked IN a wait step, so "Skip this wait" is offered: active, at a
+ *  wait step whose waiting has started, not in a retry backoff, not already skipped and not being
+ *  worked on by the heartbeat (`now` = a bound value or SQL). A step delay, a retry, a best-time
+ *  slot, a frequency-cap or setup hold and a rate-limited action are not waits. */
+export function skippableSql(e: string, now: string): string {
+	return `(${e}.status = 'active' AND ${e}.next_run_at IS NOT NULL AND ${e}.wait_started_at IS NOT NULL
+	  AND COALESCE(${e}.attempts, 0) = 0 AND ${e}.wait_skip_by IS NULL
+	  AND (${e}.claimed_until IS NULL OR ${e}.claimed_until <= ${now})
+	  AND EXISTS (SELECT 1 FROM automation_steps ws WHERE ws.id = ${e}.current_step_id AND ws.type = 'wait'))`;
+}
+
+/** #811: SQL — a pressed skip not yet acted on: 'settling' (holding for a recent click to be
+ *  checked), 'pending' (moves on at the next heartbeat), else NULL. */
+export function skipStateSql(e: string): string {
+	return `(CASE WHEN ${e}.wait_skip_by IS NULL OR ${e}.status != 'active' THEN NULL
+	  WHEN EXISTS (SELECT 1 FROM automation_enrollment_events sn WHERE sn.enrollment_id = ${e}.id AND sn.kind = 'note'
+	    AND sn.detail = '${SKIP_SETTLING_TEXT}' AND sn.at >= ${e}.wait_skip_at) THEN 'settling' ELSE 'pending' END)`;
+}
 
 export const INSPECTOR_PAGE_SIZE = 50;
 /** #806: 'restarted' is a filter of its own (a cancelled pass a restart ended); 'cancelled' leaves them out. */
@@ -322,7 +344,7 @@ export async function enrollmentPage(
 		.prepare(
 			`SELECT e.id, e.status, e.current_step_id, e.next_run_at, e.attempts, e.last_error,
 			        e.enrolled_at, e.last_step_at, e.ended_at, c.email, c.id AS contact_id, e.wait_started_at, e.completed_reason,
-			        e.started_by
+			        e.started_by, ${skippableSql('e', "datetime('now')")} AS can_skip, ${skipStateSql('e')} AS skip_state
 			 FROM automation_enrollments e
 			 JOIN contacts c ON c.id = e.contact_id
 			 WHERE ${sqlWhere}

@@ -18,6 +18,7 @@ import { CLOCK_KEY, SENDS_SKIPPED_KEY, SKIP_KEY, TICK_SKIPPED_NO_PUBLIC_URL, TIC
 import { sendingUnconfigured } from './db';
 import { SEEN_BASE_URL_KEY } from './public-url';
 import { FINISH_SETUP_FROM, FINISH_SETUP_SENDING } from '$lib/finish-setup';
+import { allowlistNotice, allowlistStatus } from '$lib/recipient-allowlist';
 
 /** #770: `cleanup` = housekeeping (something left over that can be removed). Never counted. */
 export type SetupState = 'ready' | 'attention' | 'optional' | 'cleanup';
@@ -166,7 +167,7 @@ async function defaultFromCheck(db: D1Database, env: AnyEnv): Promise<SetupCheck
 /** The last tick: when, how long ago, and which clock ran it (#729: `cron` = the app's own Cron
  *  Trigger, `http` = the CRON_KEY endpoint; null for ticks recorded before #729). The clock has its
  *  own key (CLOCK_KEY), so a long or cut-off `last_tick` summary never hides it. */
-async function lastTick(db: D1Database): Promise<{ at: string; age: number; clock: 'cron' | 'http' | null } | null> {
+async function lastTick(db: D1Database): Promise<{ at: string; age: number; clock: 'cron' | 'http' | 'test' | null } | null> {
 	const row = await db
 		.prepare(
 			`SELECT t.updated_at, CAST((julianday('now') - julianday(t.updated_at)) * 1440 AS INTEGER) AS age, c.value AS clock
@@ -176,7 +177,7 @@ async function lastTick(db: D1Database): Promise<{ at: string; age: number; cloc
 		.bind(CLOCK_KEY)
 		.first<{ updated_at: string | null; age: number | null; clock: string | null }>();
 	if (!row?.updated_at) return null;
-	const clock = row.clock === 'cron' || row.clock === 'http' ? row.clock : null;
+	const clock = row.clock === 'cron' || row.clock === 'http' || row.clock === 'test' ? row.clock : null;
 	return { at: row.updated_at, age: row.age ?? 0, clock };
 }
 
@@ -186,7 +187,7 @@ async function lastTick(db: D1Database): Promise<{ at: string; age: number; cloc
 export const FIRST_TICK_NOTE =
 	'The built-in clock runs once a minute. On Cloudflare a new schedule can take up to 15 minutes to start after the first deploy.';
 
-const CLOCK_TEXT = { cron: ' by the built-in clock', http: ' by the heartbeat endpoint' } as const;
+const CLOCK_TEXT = { cron: ' by the built-in clock', http: ' by the heartbeat endpoint', test: ' by a test run (Run the engine now), not by a clock' } as const;
 
 export async function heartbeatCheck(db: D1Database): Promise<SetupCheck> {
 	const base = { id: 'heartbeat', group: 'required' as const, label: 'Background clock', name: 'last tick' };
@@ -664,8 +665,26 @@ export function attentionCount(checks: SetupCheck[]): number {
 	return checks.filter((c) => c.group !== 'optional' && c.state === 'attention').length;
 }
 
+/** #811: an active test recipient allowlist: a warning row (other or all email is held). Null when
+ *  off. Optional group, so it never counts toward "needs attention" but always shows. */
+export function mailAllowlistCheck(env: AnyEnv): SetupCheck | null {
+	const notice = allowlistNotice(allowlistStatus(env));
+	if (!notice) return null;
+	return {
+		id: 'mail_allowlist',
+		group: 'optional',
+		label: 'Test recipient list',
+		name: 'MAIL_RECIPIENT_ALLOWLIST',
+		state: 'attention',
+		detail: notice,
+		fix: `For a live install, remove it. ${CLOUDFLARE_ONLY}: ${CF_VARIABLES}, delete MAIL_RECIPIENT_ALLOWLIST and deploy.`
+	};
+}
+
 export async function runSetupChecks(db: D1Database, env: AnyEnv, fetchFn: typeof fetch = fetch): Promise<SetupReport> {
-	const [local, pm, opt] = await Promise.all([localRequiredChecks(db, env), sendingProviderRows(db, env, fetchFn), optionalChecks(db, env)]);
+	const [local, pm, opt0] = await Promise.all([localRequiredChecks(db, env), sendingProviderRows(db, env, fetchFn), optionalChecks(db, env)]);
+	const allow = mailAllowlistCheck(env);
+	const opt = allow ? [allow, ...opt0] : opt0;
 	// The verified token row (and the streams row after it) replace the local "is it set" row; with
 	// no provider connected they go, and the Sending provider section asks for one instead.
 	const verified = pm.filter((c) => c.group === 'required');

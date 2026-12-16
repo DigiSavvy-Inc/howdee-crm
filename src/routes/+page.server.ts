@@ -20,6 +20,8 @@ import { salesDashboardFor } from '$lib/server/pipeline-dashboard';
 import { loadPipelineInsights } from '$lib/server/pipeline-insights';
 import { listedThreads } from '$lib/server/conversations';
 import { parseWorkspaceMode } from '$lib/workspace-mode';
+import { testToolsNeedAllowlist } from '$lib/test-tools';
+import { allowlistNotice, allowlistStatus } from '$lib/recipient-allowlist';
 
 // The send log + campaign tiles moved to /campaigns (#132); the dashboard revamp is a
 // follow-up under #131.
@@ -111,6 +113,10 @@ export const load: PageServerLoad = async (event) => {
 			: 0;
 
 	return {
+		// #811: AUTOMATION_TEST_TOOLS=1 but no recipient allowlist: the tools stay off (admins see why).
+		testToolsNeedAllowlist: event.locals.user?.role === 'admin' && testToolsNeedAllowlist(event.platform?.env),
+		// #811: an active test recipient allowlist (admins).
+		mailAllowlist: event.locals.user?.role === 'admin' ? allowlistNotice(allowlistStatus(event.platform?.env)) : null,
 		mode,
 		sales,
 		insights,

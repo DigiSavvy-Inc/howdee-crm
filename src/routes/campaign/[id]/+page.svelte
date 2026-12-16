@@ -631,6 +631,10 @@
 		href={data.who === 'bounces' ? '?' : '?who=bounces'}
 	/>
 </StatGroup>
+{#if data.heldForTesting > 0}
+	<!-- #811: the test recipient allowlist. -->
+	<p class="notice warn" role="status">Held for testing: {data.heldForTesting}. These are counted in Sent but were never delivered: the addresses are outside the test allowlist.</p>
+{/if}
 
 <!-- #246: the tiles above stay combined; this splits them by pass once a resend went out. -->
 {#if data.passes}

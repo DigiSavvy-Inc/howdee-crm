@@ -92,9 +92,10 @@ import {
 	latestPassEmail,
 	windowNextOpen
 } from './automation-flow';
-import { FIELD_DATE_EXIT_REASON, FIELD_DATE_RECHECK_SECONDS, FREQUENCY_CAP_PREFIX, jumpLimitText, parseExitRules, parseWait, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, waitLengthSeconds, type FrequencyCap } from '$lib/automation-flow';
+import { FIELD_DATE_EXIT_REASON, FIELD_DATE_RECHECK_SECONDS, FREQUENCY_CAP_PREFIX, jumpLimitText, SKIP_SETTLING_TEXT, parseExitRules, parseWait, WAIT_DELAY_DEFAULT, WAIT_TIMEOUT_DEFAULT, waitLaneLabels, waitLengthSeconds, type FrequencyCap } from '$lib/automation-flow';
 import { activityWaitCheck } from './activity-wait';
 import { getSettings, getTimezone } from './settings';
+import { HELD_TIMELINE_TEXT, isHeldMessageId } from '$lib/recipient-allowlist';
 import { FINISH_SETUP_FROM, FINISH_SETUP_SENDING, isFinishSetupMessage } from '$lib/finish-setup';
 import { abVariantFor } from '$lib/automation-ab';
 import { applyWeekdayOnly, sqliteUtc } from './businessdays';
@@ -251,6 +252,8 @@ type DueRow = {
 	last_error?: string | null;
 	wait_started_at?: string | null; // #397: when the pass started waiting at its current wait step
 	wait_length_seconds?: number | null; // #809: that wait's length when it started (NULL = the step's)
+	wait_skip_by?: string | null; // #811: an admin skipped the wait in progress (who did it)
+	wait_skip_at?: string | null; // #811: when they pressed it (the skipped wait's end)
 	exit_rules?: string | null; // #397: the automation's exit goals (JSON)
 	trigger_type?: string | null; // #444: `subscription_changed` passes may run for unsubscribed contacts (#805: the pass's trigger)
 	reentry?: string | null; // #806: the automation's re-entry choice
@@ -1261,7 +1264,7 @@ export async function tick(
 	const due = await db
 		.prepare(
 			`SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count, e.chain_hops, e.chain_started_at,
-			        e.enrolled_at, e.last_error, e.wait_started_at, e.wait_length_seconds, a.exit_rules, a.reentry, a.resend_guard_days,
+			        e.enrolled_at, e.last_error, e.wait_started_at, e.wait_length_seconds, e.wait_skip_by, e.wait_skip_at, a.exit_rules, a.reentry, a.resend_guard_days,
 			        COALESCE(e.trigger_type, CASE WHEN e.trigger_id IS NULL AND EXISTS (
 			          SELECT 1 FROM automation_triggers t WHERE t.automation_id = a.id AND t.trigger_type = 'subscription_changed')
 			          THEN 'subscription_changed' END) AS trigger_type
@@ -1681,7 +1684,7 @@ async function processEnrollment(
 	// 5'. #397: frequency cap (Settings → Automations) — hold the email, with the reason in
 	//     last_error, until the contact's oldest counted automation email ages out of the window.
 	if (ctx.cap.per_day || ctx.cap.per_week) {
-		const hold = await frequencyHold(db, contact.id, ctx.cap);
+		const hold = await frequencyHold(db, contact.id, ctx.cap, stepNow(ctx)); // #811: the step's clock
 		if (hold) {
 			if (!(e.last_error ?? '').startsWith(FREQUENCY_CAP_PREFIX)) await logEvent(db, e, step.id, 'held', hold.reason);
 			const write = db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ?, last_error = ? WHERE id = ? AND status = 'active'`).bind(hold.until, hold.reason, e.id);
@@ -1730,6 +1733,8 @@ async function processEnrollment(
 	if (res.accepted === 1) {
 		await bumpCampaignSent(db, campaignId);
 		await logEvent(db, e, step.id, 'sent', variant ? `${subject} (variant ${variant.toUpperCase()})` : subject);
+		// #811: the test recipient allowlist held it back: recorded as sent, so the flow carries on.
+		if (isHeldMessageId(res.results?.[0]?.MessageID)) await logEvent(db, e, step.id, 'note', HELD_TIMELINE_TEXT);
 		if ((e.last_error ?? '').startsWith(FREQUENCY_CAP_PREFIX) || isFinishSetupMessage(e.last_error)) {
 			await db.prepare('UPDATE automation_enrollments SET last_error = NULL WHERE id = ?').bind(e.id).run();
 		}
@@ -1881,14 +1886,108 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		started = sqliteUtc(now);
 		length = waitLengthSeconds(w);
 		const stamp = db
-			.prepare(`UPDATE automation_enrollments SET wait_started_at = ?, wait_length_seconds = ? WHERE id = ? AND status = 'active'`)
+			.prepare(`UPDATE automation_enrollments SET wait_started_at = ?, wait_length_seconds = ?, wait_skip_by = NULL, wait_skip_at = NULL WHERE id = ? AND status = 'active'`)
 			.bind(started, length, e.id);
 		if (!(await changedRow(stamp))) return { outcome: 'lost', sent: false };
 	}
-	const park = async (until: Date) => {
-		const write = db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ? WHERE id = ? AND status = 'active'`).bind(sqliteUtc(until), e.id);
+	// #811: a "Skip this wait" pressed after the tick read this pass (before its claim) is seen here.
+	const flag = await db.prepare('SELECT wait_skip_by, wait_skip_at FROM automation_enrollments WHERE id = ?').bind(e.id).first<{ wait_skip_by: string | null; wait_skip_at: string | null }>();
+	if (flag) {
+		e.wait_skip_by = flag.wait_skip_by;
+		e.wait_skip_at = flag.wait_skip_at;
+	}
+	// #811: parking never buries a skip: when the flag is set by the time this write runs, the
+	// pass is due now instead (decided inside the write, no read-then-write gap). `holdSkip` = the
+	// skip itself is holding the pass (a click still settling): keep the wake time.
+	const park = async (until: Date, holdSkip = false) => {
+		const write = holdSkip
+			? db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ? WHERE id = ? AND status = 'active'`).bind(sqliteUtc(until), e.id)
+			: db
+					.prepare(
+						`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = CASE WHEN wait_skip_by IS NOT NULL THEN ?2 ELSE ?1 END WHERE id = ?3 AND status = 'active'`
+					)
+					.bind(sqliteUtc(until), sqliteUtc(now), e.id);
 		return { outcome: ((await changedRow(write)) ? 'waiting' : 'lost') as Outcome, sent: false };
 	};
+
+	// The lane taken is also a yes / no hit, so the canvas lane percentages work as for a branch.
+	const hit = async (label: 'yes' | 'no') =>
+		db
+			.prepare(
+				`INSERT INTO automation_branch_hits (step_id, enrollment_id, label) VALUES (?, ?, ?)
+				 ON CONFLICT(step_id, enrollment_id) DO UPDATE SET label = excluded.label, decided_at = datetime('now')`
+			)
+			.bind(step.id, e.id, label)
+			.run();
+
+	// #811: "Skip this wait" on a wait in progress. The waiting ends at the moment it was pressed,
+	// but the wait's own check runs first, exactly as at a real time-out: an event or rules wait
+	// takes its YES lane when the thing already happened, an activity wait counts what happened
+	// before the skip (a click or visit still inside its settle time holds the pass until it
+	// settles, then decides), else the time-out lane. A date field wait keeps its rule for a
+	// missing date; every other kind continues. The flag is cleared (changed-row check) before
+	// the pass moves, so it is acted on once.
+	if (e.wait_started_at && e.wait_skip_by) {
+		const who = e.wait_skip_by;
+		const skipAt = e.wait_skip_at ? new Date(sqlMs(e.wait_skip_at)) : now;
+		const lanes = waitLaneLabels(w.mode);
+		let decision: { lane: 'yes' | 'no'; why: string } | { lane: 'continue'; why: string } | { lane: 'exit'; why: string } | null = null;
+		if (w.mode === 'rules') {
+			const since = w.since_start === true ? started : undefined;
+			const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id, since }) : { pass: false };
+			decision = pass ? { lane: 'yes', why: 'conditions met' } : { lane: 'no', why: 'conditions not met' };
+		} else if (w.mode === 'event') {
+			const noEmail = (w.event === 'opened' || w.event === 'clicked') && (await latestPassEmail(db, e.id)) === null;
+			const happened = !noEmail && (await waitEventHappened(db, w, e, started, sqliteUtc(skipAt)));
+			decision = happened ? { lane: 'yes', why: `${w.event}` } : { lane: 'no', why: noEmail ? 'no previous email' : `not ${w.event}` };
+		} else if (w.mode === 'activity') {
+			const check = await activityWaitCheck(db, w, e.contact_id, started, now, skipAt);
+			if (check.did) decision = { lane: 'yes', why: `did something (${check.did})` };
+			else if (check.recheckAt) {
+				// A click or visit before the skip is still inside its settle time: hold until it
+				// settles (the path says so once), then decide.
+				const seen = await db
+					.prepare(`SELECT 1 FROM automation_enrollment_events WHERE enrollment_id = ? AND kind = 'note' AND detail = ? AND at >= ? LIMIT 1`)
+					.bind(e.id, SKIP_SETTLING_TEXT, e.wait_skip_at ?? sqliteUtc(skipAt))
+					.first();
+				if (!seen) await logEvent(db, e, step.id, 'note', SKIP_SETTLING_TEXT, { at: sqliteUtc(now) });
+				return await park(new Date(Math.max(check.recheckAt.getTime(), now.getTime() + 1000)), true);
+			} else decision = { lane: 'no', why: 'did nothing' };
+		} else if (w.mode === 'field_date') {
+			ctx.tz ??= await getTimezone(db);
+			const row = await db.prepare('SELECT meta FROM contacts WHERE id = ?').bind(e.contact_id).first<{ meta: string | null }>();
+			let value: unknown = null;
+			try {
+				value = (JSON.parse(row?.meta ?? '{}') ?? {})[w.field ?? ''];
+			} catch {
+				/* malformed meta — missing */
+			}
+			const missing = !fieldDateTarget(w, value, ctx.tz);
+			decision = missing && w.if_passed === 'exit' ? { lane: 'exit', why: 'date missing or unreadable' } : { lane: 'continue', why: missing ? 'date missing or unreadable' : 'date treated as reached' };
+		} else {
+			decision = { lane: 'continue', why: w.mode === 'window' ? 'send window not waited for' : 'time treated as passed' };
+		}
+		const clear = db
+			.prepare(`UPDATE automation_enrollments SET wait_skip_by = NULL, wait_skip_at = NULL WHERE id = ? AND status = 'active' AND wait_skip_by IS NOT NULL`)
+			.bind(e.id);
+		if (!(await changedRow(clear))) return { outcome: 'lost', sent: false };
+		const by = `skipped by ${who}`;
+		if (decision.lane === 'yes' || decision.lane === 'no') {
+			await hit(decision.lane);
+			await logEvent(db, e, step.id, 'wait', `${by}, took «${lanes[decision.lane]}» (${decision.why})`);
+			return { outcome: await enterLane(db, e, step, decision.lane), sent: false };
+		}
+		if (decision.lane === 'exit') {
+			const write = db
+				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', completed_reason=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
+				.bind(FIELD_DATE_EXIT_REASON, e.id);
+			if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
+			await logEvent(db, e, step.id, 'exit', `${by}: ${decision.why}, ended`);
+			return { outcome: 'completed', sent: false };
+		}
+		await logEvent(db, e, step.id, 'wait', `${by}, continued (${decision.why})`);
+		return { outcome: await advance(db, e, step), sent: false };
+	}
 
 	if (w.mode === 'delay') {
 		// #625: a set period of time from when the contact reached the step; weekdays_only moves a
@@ -1904,16 +2003,6 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		}
 		return park(target);
 	}
-
-	// The lane taken is also a yes / no hit, so the canvas lane percentages work as for a branch.
-	const hit = async (label: 'yes' | 'no') =>
-		db
-			.prepare(
-				`INSERT INTO automation_branch_hits (step_id, enrollment_id, label) VALUES (?, ?, ?)
-				 ON CONFLICT(step_id, enrollment_id) DO UPDATE SET label = excluded.label, decided_at = datetime('now')`
-			)
-			.bind(step.id, e.id, label)
-			.run();
 
 	if (w.mode === 'rules') {
 		// #626: until the contact matches the rule set (the Condition step's evaluator; a rule that

@@ -42,6 +42,9 @@ export async function ingestMailEvent(
 		via?: string;
 		/** #808: the clock for the click settle time (tests). */
 		now?: Date;
+		/** #811: the stored `recorded_at` (the test tools' simulated events, on their clock). Left
+		 *  out = the database's own clock, as for every real event. */
+		recordedAt?: string;
 	}
 ): Promise<{ duplicate: boolean; eventId?: number }> {
 	const { payload, type, messageId, email, recipient } = input;
@@ -51,8 +54,8 @@ export async function ingestMailEvent(
 	const dedupeKey = await webhookDedupeKey(payload);
 	const inserted = await db
 		.prepare(
-			`INSERT OR IGNORE INTO events (campaign_id, recipient_id, contact_id, type, message_id, detail, dedupe_key)
-			 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`
+			`INSERT OR IGNORE INTO events (campaign_id, recipient_id, contact_id, type, message_id, detail, dedupe_key, recorded_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now'))) RETURNING id`
 		)
 		.bind(
 			recipient?.campaign_id ?? null,
@@ -62,7 +65,8 @@ export async function ingestMailEvent(
 			messageId,
 			// #412: valid JSON even for long payloads (was a 4,000-character slice).
 			compactEventDetail(payload),
-			dedupeKey
+			dedupeKey,
+			input.recordedAt ?? null
 		)
 		.first<{ id: number }>();
 	// #542: already stored = a retry of the same record. #570: it is a no-op only when that row

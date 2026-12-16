@@ -18,6 +18,7 @@ import {
 import { safeEqual } from '../auth';
 import { checkUnsubscribeHandling, fetchPostmarkDomains } from '../domain-auth';
 import { webhookDedupeKey } from '../webhook-dedupe';
+import { withRecipientAllowlist } from './allowlist';
 import {
 	WebhookAuthError,
 	type DomainStatus,
@@ -311,7 +312,8 @@ export function postmarkProvider(opts: PostmarkProviderOptions): MailProvider {
 	const streams = { broadcast: opts.broadcast ?? '', transactional: opts.transactional || 'outbound' };
 	const scopes = () => suppressionStreams(streams.broadcast || undefined, streams.transactional);
 
-	return {
+	// #811: the test recipient allowlist wraps sendBatch (./allowlist.ts).
+	return withRecipientAllowlist({
 		id: 'postmark',
 		label: 'Postmark',
 		maxBatch: POSTMARK_MAX_BATCH,
@@ -390,5 +392,5 @@ export function postmarkProvider(opts: PostmarkProviderOptions): MailProvider {
 			const ok = required.every((r) => r.state === 'ready');
 			return { ok, summary: ok ? `Postmark accepted the token; "${streams.broadcast || 'broadcast'}" and "${streams.transactional}" exist.` : required.find((r) => r.state !== 'ready')!.detail, rows };
 		}
-	};
+	});
 }

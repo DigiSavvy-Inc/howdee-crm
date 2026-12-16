@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { IconName } from '$lib/icons/glyphs';
 	import Icon from '$lib/components/Icon.svelte';
+	import { SHIFT_UNITS } from '$lib/test-tools';
 	import {
 		STANDARD_UPDATE_FIELDS,
 		WEBHOOK_SIGNATURE_HEADER,
@@ -1916,6 +1917,10 @@
 		const s = data.steps.find((x) => x.id === e.current_step_id);
 		if (!s || s.type !== 'wait') return null;
 		return waitingText(parseWait(s.wait_config), e.wait_started_at ?? null, e.next_run_at, data.now);
+	}
+	// #811: only a pass parked IN a wait step (the server decides: skippableSql).
+	function canSkipWait(e: (typeof data.enrollments)[number]): boolean {
+		return !!e.can_skip;
 	}
 	function stepTitleById(id: number | null): string | null {
 		if (id === null) return null;
@@ -4517,6 +4522,27 @@
 			</form>
 		{/if}
 	</div>
+	{#if form && 'skipNote' in form && form.skipNote}<p class="muted" role="status">{form.skipNote}</p>{/if}
+	{#if data.testTools}
+		<!-- #811: test tools (AUTOMATION_TEST_TOOLS=1, admins). docs/automation-testing.md -->
+		<div class="insp-test">
+			<form method="POST" action="?/shiftTime" use:enhance class="inline insp-shift"
+				onsubmit={(ev) => { if (!confirm('Make everything that happened to the contacts in this automation older by this amount? Test tools only.')) ev.preventDefault(); }}>
+				<span>Move time forward by</span>
+				<input type="number" name="amount" min="1" step="1" value="1" required aria-label="Amount" />
+				<select name="unit" aria-label="Unit">
+					{#each SHIFT_UNITS as u (u.value)}<option value={u.value} selected={u.value === 'days'}>{u.label}</option>{/each}
+				</select>
+				<button type="submit" class="secondary sm">Move time forward</button>
+			</form>
+			{#if form && 'shiftNote' in form && form.shiftNote}<p class="muted" role="status">{form.shiftNote}</p>{/if}
+			{#if data.testLog.length > 0}
+				<ul class="insp-test-log muted">
+					{#each data.testLog as l, li (li)}<li>{l.at} UTC · {l.text}</li>{/each}
+				</ul>
+			{/if}
+		</div>
+	{/if}
 	<div class="table-wrap">
 		<table>
 			<thead>
@@ -4567,6 +4593,16 @@
 								<form method="POST" action="?/retryEnrollment" use:enhance class="inline">
 									<input type="hidden" name="enrollment_id" value={e.id} />
 									<button type="submit" class="secondary sm">Retry</button>
+								</form>
+							{/if}
+							{#if data.isAdmin && e.skip_state}
+								<!-- #811: a pressed skip not acted on yet. -->
+								<button type="button" class="secondary sm" disabled>{e.skip_state === 'settling' ? 'Skip is waiting for a recent click to be checked' : 'Skipped: moves on at the next heartbeat'}</button>
+							{:else if data.isAdmin && canSkipWait(e)}
+								<!-- #811: the wait ends now; its own check decides the lane, like a time-out. -->
+								<form method="POST" action="?/skipWait" use:enhance class="inline">
+									<input type="hidden" name="enrollment_id" value={e.id} />
+									<button type="submit" class="secondary sm">Skip this wait</button>
 								</form>
 							{/if}
 							{#if e.status === 'active'}
@@ -6716,6 +6752,27 @@
 	.perf-step { font-weight: var(--weight-ui-medium); }
 	.perf-note { margin: var(--space-xs) 0 0; font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
 
+	/* #811: test tools in the inspector */
+	.insp-test {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-xs, 0.25rem);
+		margin: 0 0 var(--space-s, 0.5rem);
+	}
+	.insp-shift {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-xs, 0.25rem);
+	}
+	.insp-shift input {
+		width: 5rem;
+	}
+	.insp-test-log {
+		margin: 0;
+		padding-left: 1rem;
+		font-size: var(--text-sm, 0.875rem);
+	}
 	/* Enrollment inspector (#80) */
 	.insp { scroll-margin-top: 4rem; }
 	.insp-filters {

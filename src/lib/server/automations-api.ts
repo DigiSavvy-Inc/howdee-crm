@@ -182,6 +182,9 @@ export const EXAMPLE_SPEC: AutomationSpec = {
 
 /** The spec format, for discovery (`GET /api/v1`) — enough for an agent to write a flow. */
 export const AUTOMATION_VOCABULARY = {
+	// #811: what a scripted tester reads back.
+	contact_passes:
+		'GET /api/v1/contacts/:id/automations lists the contact\'s passes (read). With ?timeline=1 (read_write keys only) it returns { data, passes_more, before }: the 20 most recent passes (pass ?before=<enrollment id> for older ones), each with timeline (the 200 most recent lines, oldest first: { at, kind, step_id, text }; events_more = lines left out), current_step (in words), lanes ([{ step_id, step, lane, label, at }]: the lane taken at each condition, wait or action step; lane is the step\'s own name such as "Did something" or "Timed out"), last_error, hold_reason, end_reason, hop_count and started_by. A webhook step is only "Send a webhook"; a notify step names team members, never an outside address; an error is the app\'s own short reason, else "the provider refused it" or "an internal error".',
 	spec: 'POST /api/v1/automations and PUT /api/v1/automations/:id/spec take { name, triggers (or one trigger), reentry?, labels?, entry_rules?, steps }. GET /api/v1/automations/:id returns the same shape as `spec`.',
 	// #805: several start triggers.
 	triggers:

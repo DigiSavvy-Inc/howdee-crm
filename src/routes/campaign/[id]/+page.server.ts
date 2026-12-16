@@ -1,4 +1,5 @@
 import { visibleCampaignSql } from '$lib/server/system-mail';
+import { HELD_MESSAGE_PREFIX, HELD_SENDS_KEY, allowlistStatus } from '$lib/recipient-allowlist';
 import { getArchiveSettings, isArchivable, publishIssue, unpublishIssue } from '$lib/server/newsletter-archive';
 import { ARCHIVE_PATH } from '$lib/newsletter-archive';
 import { error, fail, redirect, type Actions } from '@sveltejs/kit';
@@ -279,6 +280,9 @@ export const load: PageServerLoad = async (event) => {
 		activity: { ...activity, filter: activityFilter, size: activityRows },
 		links,
 		scannerFetches,
+		// #811: sends the test recipient allowlist held back (counted in Sent, never delivered).
+		// Only counted while an allowlist is active or once the install has ever held a send.
+		heldForTesting: await heldForTesting(db, id, event.platform?.env),
 		errors: errors.results,
 		replies,
 		who,
@@ -308,6 +312,16 @@ export const load: PageServerLoad = async (event) => {
 		aiSubject: await aiResendSubjectAvailable(db, event.platform?.env)
 	};
 };
+
+/** #811: this campaign's held sends; 0 without a query on an install that never held one. */
+async function heldForTesting(db: D1Database, id: number, env: unknown): Promise<number> {
+	if (allowlistStatus(env).state === 'off' && !(await db.prepare('SELECT 1 FROM app_state WHERE key = ?').bind(HELD_SENDS_KEY).first())) return 0;
+	const row = await db
+		.prepare(`SELECT COUNT(*) AS n FROM recipients WHERE campaign_id = ? AND status = 'accepted' AND message_id LIKE '${HELD_MESSAGE_PREFIX}%'`)
+		.bind(id)
+		.first<{ n: number }>();
+	return row?.n ?? 0;
+}
 
 export const actions: Actions = {
 	// Withdraw a scheduled send (#35). Only valid while still 'scheduled'.

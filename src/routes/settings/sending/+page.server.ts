@@ -1,3 +1,4 @@
+import { HELD_TEST_SEND_TEXT, isHeldMessageId } from '$lib/recipient-allowlist';
 import { error, fail, type Actions, type RequestEvent } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
@@ -242,6 +243,8 @@ export const actions: Actions = {
 		}
 		const r = toMailResult(res);
 		if (!r || r.ErrorCode !== 0) return fail(502, { sendError: `${provider.label} refused it: ${r?.Message ?? 'no response'}` });
+		// #811: the test recipient allowlist held it: never reported as sent.
+		if (isHeldMessageId(r.MessageID)) return fail(409, { sendError: HELD_TEST_SEND_TEXT });
 		return { testSent: { to, messageId: r.MessageID ?? null } };
 	}
 };

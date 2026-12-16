@@ -13,6 +13,7 @@ export const snapshot: SnapshotFeature = {
 	enabled: () => false,
 	protectedTag: null,
 	contactReferences: [],
+	ageingExclusions: {},
 	approvedHook: () => async () => {},
 	afterContactUpsert: async () => {},
 	releaseApproved: async () => {},

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { TEST_TOOLS_BANNER } from '$lib/test-tools';
 	// #558: the block editor's default tokens + base control styles, once for the app;
 	// app.css comes after and its :root tokens win.
 	import '@digisavvy/block-editor/styles.css';
@@ -594,6 +595,10 @@
 			</div>
 		{/if}
 		<main class:wide={page.data.wideLayout === true}>
+			<!-- #811: the test tools are on (AUTOMATION_TEST_TOOLS=1 and an allowlist): say so on every signed-in page. -->
+			{#if data.testTools}<p class="notice warn test-tools-banner" role="status">{TEST_TOOLS_BANNER}. Admins can move time forward and simulate events. Use this install for testing only.</p>{/if}
+			<!-- #811: an active test recipient allowlist, shown to admins on every page. -->
+			{#if data.mailAllowlist}<p class="notice warn mail-allowlist-banner" role="status">{data.mailAllowlist}</p>{/if}
 			{@render children()}
 		</main>
 	</div>

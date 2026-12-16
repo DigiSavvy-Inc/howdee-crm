@@ -2,10 +2,7 @@ import { json, type RequestHandler } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
 import { sessionSecret } from '$lib/server/token';
 import { verifyVisitorId } from '$lib/server/track-token';
-import { markDirty } from '$lib/server/engagement';
-import { fireSiteVisitTriggers } from '$lib/server/site-trigger';
-import { fireSiteActivityTriggers } from '$lib/server/site-activity-trigger';
-import { wakeActivityWaitsSettled } from '$lib/server/activity-wait';
+import { storeSiteEvent } from '$lib/server/site-event-store';
 import {
 	corsHeaders,
 	findSiteByKey,
@@ -87,54 +84,8 @@ export const POST: RequestHandler = async (event) => {
 	const rawCountry = typeof cf?.country === 'string' ? cf.country : headers.get('cf-ipcountry');
 	const country = rawCountry && /^[A-Za-z]{2}$/.test(rawCountry) ? rawCountry.toUpperCase() : null;
 
-	await db.batch([
-		db
-			.prepare(
-				`INSERT INTO site_events (site_id, contact_id, kind, name, path, title, referrer_host, utm, props, country, occurred_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-			)
-			.bind(
-				site.id,
-				visitor.c,
-				input.kind,
-				input.name,
-				input.path,
-				input.title,
-				input.referrer_host,
-				input.utm,
-				input.props,
-				country,
-				at
-			),
-		db.prepare(`UPDATE tracking_sites SET last_event_at = datetime('now') WHERE id = ?`).bind(site.id)
-	]);
-
-	try {
-		await markDirty(db, [visitor.c]);
-	} catch (e) {
-		console.error('site tracking markDirty failed:', e);
-	}
-	// #154: "Visits a page" automation triggers — best-effort, never fails the beacon.
-	if (input.kind === 'pageview') {
-		try {
-			await fireSiteVisitTriggers(db, { siteId: site.id, contactId: visitor.c, path: input.path });
-		} catch (e) {
-			console.error('site_visit trigger failed:', e);
-		}
-		// #434: "Visits the site often" — counts include this (already stored) pageview.
-		try {
-			await fireSiteActivityTriggers(db, { siteId: site.id, contactId: visitor.c, path: input.path });
-		} catch (e) {
-			console.error('site_activity trigger failed:', e);
-		}
-		// #809: wake this contact's passes waiting for any activity, once the visit has settled
-		// (a security scanner's click next to it is recognised first).
-		try {
-			await wakeActivityWaitsSettled(db, visitor.c, 'visited');
-		} catch (e) {
-			console.error('activity wait wake failed:', e);
-		}
-	}
+	// #811: shared with the test tools' simulated visit.
+	await storeSiteEvent(db, { siteId: site.id, contactId: visitor.c, input, country, at });
 	return done();
 };
 

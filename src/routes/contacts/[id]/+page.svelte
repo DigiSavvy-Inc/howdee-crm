@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Icon from '$lib/components/Icon.svelte';
+	import { SHIFT_UNITS, SIMULATED_EVENTS } from '$lib/test-tools';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { enhance } from '$app/forms';
 	import { viewEmailHref } from '$lib/view-email-href';
@@ -111,6 +112,12 @@
 	const headAddStage = $derived(
 		mode === 'sales' && !pc ? (data.pipelineStages.find((s) => s.kind === 'open') ?? data.pipelineStages[0] ?? null) : null
 	);
+	// #811: the event and the email picked in the test tools' simulate form.
+	let simType = $state<string>('opened');
+	let simCampaign = $state<string>('');
+	const simNeedsEmail = $derived(SIMULATED_EVENTS.find((e) => e.value === simType)?.needsEmail ?? false);
+	const simIsReply = $derived(simType === 'replied' || simType === 'auto_reply' || simType === 'reply_other');
+	const simSend = $derived(data.testTools?.sends.find((x) => String(x.campaign_id) === simCampaign) ?? data.testTools?.sends[0] ?? null);
 </script>
 
 <svelte:head><title>{c.email}</title></svelte:head>
@@ -509,6 +516,16 @@
 						<p class="auto-detail muted">
 							at: {stepSummary(e)}{#if e.next_run_at}{' '}· next run {e.next_run_at} UTC{/if}
 						</p>
+						{#if data.isAdmin && e.skip_state}
+							<!-- #811: a pressed skip not acted on yet. -->
+							<button type="button" class="secondary sm" disabled>{e.skip_state === 'settling' ? 'Skip is waiting for a recent click to be checked' : 'Skipped: moves on at the next heartbeat'}</button>
+						{:else if data.isAdmin && e.can_skip}
+							<!-- #811: the pass comes due now; a wait with lanes takes its time-out lane. -->
+							<form method="POST" action="?/skipWait" use:enhance class="auto-skip">
+								<input type="hidden" name="enrollment_id" value={e.id} />
+								<button type="submit" class="secondary sm">Skip this wait</button>
+							</form>
+						{/if}
 					{:else}
 						<p class="auto-detail muted">
 							went through {e.enrolled_at} → {e.ended_at ?? e.enrolled_at} UTC{#if e.completed_reason}{' '}· {completedReasonText(e.completed_reason)}{/if}
@@ -538,6 +555,91 @@
 		</ul>
 	{:else}
 		<p class="muted">Not in any automation yet.</p>
+	{/if}
+	{#if form?.skipNote}<p class="muted" role="status">{form.skipNote}</p>{/if}
+
+	{#if data.testTools}
+		<!-- #811: test tools (AUTOMATION_TEST_TOOLS=1, admins). docs/automation-testing.md -->
+		<details class="auto-test" open={!!(form?.simNote || form?.simError || form?.ageNote || form?.ageError)}>
+			<summary>Test tools: simulate an event, move time forward</summary>
+			<form
+				method="POST"
+				action="?/simulateEvent"
+				class="auto-test-form"
+				use:enhance={() =>
+					async ({ update }) => {
+						await update({ reset: false });
+					}}
+			>
+				<label>
+					<span>Event</span>
+					<select name="type" bind:value={simType}>
+						{#each SIMULATED_EVENTS as ev (ev.value)}<option value={ev.value}>{ev.label}</option>{/each}
+					</select>
+				</label>
+				{#if simNeedsEmail || simIsReply}
+					<label>
+						<span>Email</span>
+						<select name="campaign_id" bind:value={simCampaign}>
+							{#each data.testTools.sends as sd (sd.recipient_id)}<option value={String(sd.campaign_id)}>{sd.subject} · {sd.sent_at ?? 'not dated'} UTC{sd.held ? ' · held for testing' : ''}</option>{:else}<option value="">No email sent to them yet</option>{/each}
+						</select>
+					</label>
+				{/if}
+				{#if simType === 'clicked'}
+					<label>
+						<span>Link</span>
+						<select name="url">
+							{#each simSend?.links ?? [] as link (link)}<option value={link}>{link}</option>{:else}<option value="">No links in this email</option>{/each}
+						</select>
+					</label>
+				{:else if simType === 'visited'}
+					<label>
+						<span>Site</span>
+						<select name="site_id">
+							{#each data.testTools.sites as st (st.id)}<option value={st.id}>{st.name}</option>{:else}<option value="">No tracking site</option>{/each}
+						</select>
+					</label>
+					<label><span>Path</span><input type="text" name="path" value="/" /></label>
+				{:else if simType === 'submitted_form'}
+					<label>
+						<span>Form</span>
+						<select name="form_id">
+							{#each data.testTools.forms as f (f.id)}<option value={f.id}>{f.name}</option>{:else}<option value="">No published form</option>{/each}
+						</select>
+					</label>
+					<label><span>Other answers (optional, JSON)</span><input type="text" name="answers" placeholder={'{"role": "Developer"}'} /></label>
+				{:else if simIsReply}
+					{#if simType === 'reply_other'}<label><span>From (optional)</span><input type="email" name="from_email" placeholder="someone.else@example.test" /></label>{/if}
+					<label><span>Subject (optional)</span><input type="text" name="subject" /></label>
+					<label><span>Text (optional)</span><input type="text" name="text" /></label>
+				{/if}
+				<button type="submit" class="secondary sm">Simulate</button>
+			</form>
+			<p class="muted auto-test-hint">Runs the same code a real event does. Nothing is sent.</p>
+			{#if form?.simError}<p class="err">{form.simError}</p>{/if}
+			{#if form?.simNote}<p class="ok" role="status">{form.simNote}</p>{/if}
+			<form
+				method="POST"
+				action="?/ageContact"
+				class="auto-test-form"
+				use:enhance
+				onsubmit={(ev) => { if (!confirm('Make everything that happened to this contact older by this amount? Test tools only.')) ev.preventDefault(); }}
+			>
+				<span>Move time forward for this contact by</span>
+				<input type="number" name="amount" min="1" step="1" value="1" required aria-label="Amount" />
+				<select name="unit" aria-label="Unit">
+					{#each SHIFT_UNITS as u (u.value)}<option value={u.value} selected={u.value === 'days'}>{u.label}</option>{/each}
+				</select>
+				<button type="submit" class="secondary sm">Move time forward</button>
+			</form>
+			{#if form?.ageError}<p class="err">{form.ageError}</p>{/if}
+			{#if form?.ageNote}<p class="ok" role="status">{form.ageNote}</p>{/if}
+			{#if data.testTools.log.length > 0}
+				<ul class="muted auto-test-log">
+					{#each data.testTools.log as l, li (li)}<li>{l.at} UTC · {l.text}</li>{/each}
+				</ul>
+			{/if}
+		</details>
 	{/if}
 </section>
 {/snippet}
@@ -1103,5 +1205,32 @@
 	.archived-banner :global(svg) {
 		color: var(--warn);
 		flex: none;
+	}
+	/* #811: test tools on the Automations card */
+	.auto-skip {
+		margin: 0.25rem 0 0;
+	}
+	.auto-test {
+		margin-top: var(--space-s, 0.75rem);
+	}
+	.auto-test-form {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-end;
+		gap: var(--space-xs, 0.5rem);
+		margin-top: var(--space-xs, 0.5rem);
+	}
+	.auto-test-form label {
+		display: flex;
+		flex-direction: column;
+		gap: 0.125rem;
+	}
+	.auto-test-hint,
+	.auto-test-log {
+		font-size: var(--text-sm, 0.875rem);
+	}
+	.auto-test-log {
+		margin: 0.25rem 0 0;
+		padding-left: 1rem;
 	}
 </style>

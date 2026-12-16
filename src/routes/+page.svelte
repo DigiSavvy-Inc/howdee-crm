@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { TEST_TOOLS_NEED_ALLOWLIST } from '$lib/test-tools';
 	import { enhance } from '$app/forms';
 	import type { SubmitFunction } from '$app/forms';
 	import { page } from '$app/state';
@@ -133,6 +134,14 @@
 				{/each}
 			</ul>
 		</div>
+	{/if}
+
+	{#if data.mailAllowlist}
+		<p class="notice warn" role="status">{data.mailAllowlist}</p>
+	{/if}
+
+	{#if data.testToolsNeedAllowlist}
+		<p class="notice warn" role="status">{TEST_TOOLS_NEED_ALLOWLIST}</p>
 	{/if}
 
 	{#if data.setupAttention > 0}

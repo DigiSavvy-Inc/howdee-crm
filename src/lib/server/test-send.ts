@@ -3,6 +3,7 @@
 // carries the same unsubscribe link + List-Unsubscribe headers as the real send (#373) and is
 // refused when they'd be incomplete.
 
+import { HELD_TEST_SEND_TEXT, isHeldMessageId } from '$lib/recipient-allowlist';
 import { companyMergeFields } from './company-metrics';
 import { fillRecipientTemplates, UNSUB_PLACEHOLDER } from './email';
 import { buildCondCtx } from '$lib/conditionals';
@@ -103,5 +104,7 @@ export async function sendTestEmail(db: D1Database, env: TestSendEnv, input: Tes
 
 	const res = toMailResult(results[0]);
 	if (!res || res.ErrorCode !== 0) return { ok: false, error: `${provider.label} error: ${res?.Message ?? 'no response'}` };
+	// #811: the test recipient allowlist held it: never reported as sent.
+	if (isHeldMessageId(res.MessageID)) return { ok: false, error: HELD_TEST_SEND_TEXT };
 	return { ok: true };
 }

@@ -253,6 +253,9 @@ export function parseWait(raw: string | null | undefined): WaitSpec | null {
 	}
 }
 
+/** #811: a skipped activity wait holding for a click or visit made before the skip to settle. */
+export const SKIP_SETTLING_TEXT = 'Skip is waiting for a recent click to be checked';
+
 /** Wait modes with YES / NO lanes: `event`, (#626) `rules` and (#809) `activity`. */
 export const LANE_WAIT_MODES: readonly string[] = ['event', 'rules', 'activity'];
 
@@ -667,6 +670,9 @@ export function timelineText(ev: { kind: string; detail: string | null }, stepTi
 			return `Cancelled${ev.detail ? ` (${ev.detail})` : ''}`;
 		case 'failed':
 			return `Failed${ev.detail ? `: ${ev.detail}` : ''}`;
+		case 'note':
+			// #811: a line for the tester: a send the test allowlist held, time moved forward.
+			return ev.detail ?? '';
 		default:
 			// #412: what started the pass, e.g. kind `trigger:email_clicked`, detail `clicked https://…`.
 			if (ev.kind.startsWith('trigger:')) return `Triggered: ${ev.detail ?? ev.kind.slice('trigger:'.length)}`;

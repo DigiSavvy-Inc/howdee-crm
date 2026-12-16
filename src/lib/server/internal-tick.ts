@@ -26,6 +26,10 @@ import { withEnv } from 'cloudflare:workers';
 /** The env marker of a tick started by the app's own Cron Trigger. */
 export const INTERNAL_TICK: unique symbol = Symbol.for('howdee-crm.internal-tick');
 
+/** #811: also on the env of a test tools "Run the engine now" (POST /api/v1/test/tick), next to
+ *  INTERNAL_TICK, so the tick records its clock as a test run, not as the built-in clock. */
+export const TEST_TICK: unique symbol = Symbol.for('howdee-crm.test-tick');
+
 /** Path the scheduled handler calls (the same route the heartbeat Worker POSTs with CRON_KEY). */
 export const TICK_PATH = '/api/automations/tick';
 
@@ -58,6 +62,11 @@ export const SENDS_SKIPPED_KEY = 'last_tick_sends_skipped';
 /** True only for a tick started by the `scheduled` handler of the wrapped Worker. */
 export function isInternalTick(env: unknown): boolean {
 	return !!env && typeof env === 'object' && (env as Record<symbol, unknown>)[INTERNAL_TICK] === true;
+}
+
+/** #811: a tick started by the test tools' "Run the engine now". */
+export function isTestTick(env: unknown): boolean {
+	return !!env && typeof env === 'object' && (env as Record<symbol, unknown>)[TEST_TICK] === true;
 }
 
 /**

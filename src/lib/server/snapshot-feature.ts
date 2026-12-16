@@ -67,6 +67,10 @@ export interface SnapshotFeature {
 	 *  checks (the assistant's create_contact Undo). */
 	contactReferences: readonly { table: string; label: string }[];
 
+	/** #811: contact-keyed tables the feature owns that the test tools' ageing leaves alone, with
+	 *  why (merged into `AGE_EXCLUDED`, test-ageing.ts). Empty in the stand-in. */
+	ageingExclusions: Readonly<Record<string, string>>;
+
 	/** Contact upsert / API v1 writes: run after `snapshot:approved` lands on a contact. */
 	approvedHook(db: D1Database, env: Env_, options?: { allowReenroll?: boolean }): SnapshotTagHook;
 

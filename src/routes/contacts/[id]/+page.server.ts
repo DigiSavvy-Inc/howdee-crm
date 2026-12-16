@@ -25,6 +25,11 @@ import { cardFor, historyFor, listStages } from '$lib/server/pipeline';
 import { historyByText, historyMoveText } from '$lib/pipeline';
 import { runPipelineAction } from '$lib/server/pipeline-form';
 import { stepTitles, timelineFor } from '$lib/server/automation-flow';
+import { ageContact, contactSends, logRowText, parseSimulateInput, recentTestToolLog, simulateEvent, skipStatus, skipWait, testToolsOn, userActor } from '$lib/server/test-tools';
+import { skippableSql, skipStateSql } from '$lib/server/automation-read';
+import { shiftSeconds, SHIFT_RANGE_ERROR } from '$lib/test-tools';
+import { publicBaseUrlFor } from '$lib/server/public-url';
+import { waitUntilFor } from '$lib/server/form-submit';
 import { adjustScore, contactScores } from '$lib/server/scoring/contact';
 import { contactRatings } from '$lib/server/contact-ratings';
 import { contactFormSubmissions } from '$lib/server/form-reads';
@@ -66,6 +71,8 @@ type EnrollmentRow = {
 	step_tag_changes: string | null; // #807
 	step_position: number | null;
 	completed_reason: string | null; // #397: 'goal:<kind>'
+	can_skip: number; // #811: parked in a wait step ("Skip this wait" is offered)
+	skip_state: 'pending' | 'settling' | null; // #811: a pressed skip not acted on yet
 };
 
 export const load: PageServerLoad = async (event) => {
@@ -247,7 +254,9 @@ export const load: PageServerLoad = async (event) => {
 			        s.tag_action AS step_tag_action,
 			        s.tag_changes AS step_tag_changes,
 			        s.position AS step_position,
-			        en.completed_reason
+			        en.completed_reason,
+			        ${skippableSql('en', "datetime('now')")} AS can_skip,
+			        ${skipStateSql('en')} AS skip_state
 			 FROM automation_enrollments en
 			 JOIN automations a ON a.id = en.automation_id
 			 LEFT JOIN automation_steps s ON s.id = en.current_step_id
@@ -290,6 +299,16 @@ export const load: PageServerLoad = async (event) => {
 	const definedKeys = new Set(defs.map((f) => f.key));
 	formData = formData.filter(([k]) => !definedKeys.has(k));
 
+	const testOn = testToolsOn(event.platform?.env) && event.locals?.user?.role === 'admin';
+	const testPickers = testOn
+		? {
+				forms: (await db.prepare("SELECT id, name FROM forms WHERE status = 'published' ORDER BY name").all<{ id: number; name: string }>()).results,
+				sites: (await db.prepare('SELECT id, name FROM tracking_sites WHERE enabled = 1 ORDER BY name').all<{ id: number; name: string }>()).results,
+				// The contact's sends, newest first: which email an open / click / bounce is on.
+				sends: await contactSends(db, id)
+			}
+		: { forms: [], sites: [], sends: [] };
+
 	return {
 		contact,
 		companyGroupId,
@@ -326,6 +345,8 @@ export const load: PageServerLoad = async (event) => {
 		// Forms card (#516): their form submissions, newest first (card hidden when none).
 		formSubmissions: await contactFormSubmissions(db, id),
 		isAdmin: event.locals?.user?.role === 'admin',
+		// #811: the test tools (admins, only while the install turns them on).
+		testTools: testOn ? { log: (await recentTestToolLog(db, { type: 'contact', id })).map((r) => ({ at: r.created_at, text: logRowText(r) })), ...testPickers } : null,
 		// #510: double opt-in — sent date + re-sends for the Pending confirmation badge.
 		confirmation: contact.confirm_pending ? await pendingInfo(db, id) : null,
 		summary
@@ -583,6 +604,73 @@ export const actions: Actions = {
 
 	// Enroll this one contact into an active automation (#98) — same helper the bulk
 	// bars (#97) use, scoped to a single contact id from the route params.
+	// #811: "Skip this wait" on one of this contact's passes — any install, admins only.
+	skipWait: async (event) => {
+		if (event.locals?.user?.role !== 'admin') return fail(403, { enrollError: 'Only an admin can skip a wait.' });
+		const db = getDB(event);
+		const id = Number(event.params.id);
+		const enrollmentId = Number((await event.request.formData()).get('enrollment_id'));
+		if (!enrollmentId) return fail(400, { enrollError: 'Missing enrollment_id.' });
+		const res = await skipWait(db, enrollmentId, userActor(event.locals?.user ?? null), { contactId: id });
+		if (!res.ok) return fail(skipStatus(res.reason), { enrollError: res.message });
+		return { skipNote: 'Wait skipped. At the next heartbeat (within a minute) the wait checks what already happened and they take that lane.' };
+	},
+
+	// #811: "Simulate an event" — test tools only (AUTOMATION_TEST_TOOLS=1), admins only.
+	simulateEvent: async (event) => {
+		if (!testToolsOn(event.platform?.env)) error(404, 'Not found');
+		if (event.locals?.user?.role !== 'admin') return fail(403, { simError: 'Only an admin can simulate an event.' });
+		const fd = await event.request.formData();
+		const get = (k: string) => {
+			const v = fd.get(k);
+			return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+		};
+		let answers: unknown;
+		const rawAnswers = get('answers');
+		if (rawAnswers) {
+			try {
+				answers = JSON.parse(rawAnswers);
+			} catch {
+				return fail(400, { simError: 'Answers must be a JSON object, for example {"role": "Developer"}.' });
+			}
+		}
+		const input = parseSimulateInput({
+			type: get('type'),
+			campaign_id: get('campaign_id'),
+			url: get('url'),
+			path: get('path'),
+			site_id: get('site_id'),
+			form_id: get('form_id'),
+			subject: get('subject'),
+			text: get('text'),
+			from_email: get('from_email'),
+			answers
+		});
+		if (typeof input === 'string') return fail(400, { simError: input });
+		const env = event.platform?.env;
+		const res = await simulateEvent(getDB(event), Number(event.params.id), input, {
+			actor: userActor(event.locals?.user ?? null),
+			env: (env ?? {}) as Record<string, string>,
+			baseUrl: await publicBaseUrlFor(event),
+			waitUntil: waitUntilFor(event)
+		});
+		if (!res.ok) return fail(res.status, { simError: res.error });
+		return { simNote: 'Event recorded. Automations react as they would to a real one; waiting contacts move on at the next heartbeat.' };
+	},
+
+	// #811: "Age this contact" — test tools only, admins only. Everything that happened to this
+	// contact becomes older by the amount, so their waits and windows age together.
+	ageContact: async (event) => {
+		if (!testToolsOn(event.platform?.env)) error(404, 'Not found');
+		if (event.locals?.user?.role !== 'admin') return fail(403, { ageError: 'Only an admin can move time forward.' });
+		const fd = await event.request.formData();
+		const seconds = shiftSeconds(fd.get('amount'), fd.get('unit'));
+		if (seconds === null) return fail(400, { ageError: SHIFT_RANGE_ERROR });
+		const res = await ageContact(getDB(event), Number(event.params.id), seconds, userActor(event.locals?.user ?? null));
+		if (!res.ok) return fail(res.status, { ageError: res.error });
+		return { ageNote: 'Moved time forward for this contact. Waits that have now ended are due at once and move on at the next heartbeat.' };
+	},
+
 	enrollInAutomation: async (event) => {
 		const db = getDB(event);
 		const id = Number(event.params.id);

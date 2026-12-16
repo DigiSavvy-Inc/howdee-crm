@@ -353,17 +353,20 @@ export async function latestPassEmail(db: D1Database, enrollmentId: number): Pro
 }
 
 /** Did the contact open (a real open, or a click) / click this sent email, at any time since it went out? */
-export async function recipientEngaged(db: D1Database, recipientId: number, event: 'opened' | 'clicked'): Promise<boolean> {
+export async function recipientEngaged(db: D1Database, recipientId: number, event: 'opened' | 'clicked', until?: string): Promise<boolean> {
+	// #811: `until` = only what was recorded by then (a skipped wait ends at the press).
+	const upTo = until ? ' AND ev.recorded_at <= ?' : '';
+	const upBind = until ? [until] : [];
 	if (event === 'clicked') {
-		return !!(await db.prepare(`SELECT 1 FROM events WHERE recipient_id = ? AND type = 'click' LIMIT 1`).bind(recipientId).first());
+		return !!(await db.prepare(`SELECT 1 FROM events ev WHERE ev.recipient_id = ? AND ev.type = 'click'${upTo} LIMIT 1`).bind(recipientId, ...upBind).first());
 	}
 	const rows = await db
 		.prepare(
 			`SELECT ev.type, ev.detail, ev.recorded_at,
 			        (SELECT MIN(d.recorded_at) FROM events d WHERE d.recipient_id = ev.recipient_id AND d.type = 'delivery') AS delivered_at
-			 FROM events ev WHERE ev.recipient_id = ? AND ev.type IN ('open', 'click') ORDER BY ev.type = 'click' DESC LIMIT 50`
+			 FROM events ev WHERE ev.recipient_id = ? AND ev.type IN ('open', 'click')${upTo} ORDER BY ev.type = 'click' DESC LIMIT 50`
 		)
-		.bind(recipientId)
+		.bind(recipientId, ...upBind)
 		.all<{ type: string; detail: string | null; recorded_at: string; delivered_at: string | null }>();
 	// Apple Mail / prefetch auto-opens don't count (the opened condition's rule, #395).
 	return rows.results.some((x) => {
@@ -378,24 +381,30 @@ export async function recipientEngaged(db: D1Database, recipientId: number, even
 	});
 }
 
-/** Has an `event` wait's event happened for this pass (since `since`, for reply / visit)? */
-export async function waitEventHappened(db: D1Database, w: WaitSpec, e: PassRef, since: string): Promise<boolean> {
+/** Has an `event` wait's event happened for this pass (since `since`, for reply / visit)? #811:
+ *  `until` = no later than then (a skipped wait ends at the moment of the press). */
+export async function waitEventHappened(db: D1Database, w: WaitSpec, e: PassRef, since: string, until?: string): Promise<boolean> {
 	if (w.event === 'opened' || w.event === 'clicked') {
 		// "The previous email" = the latest email this pass was sent (#806: or the earlier send a
 		// resend-limit skip stood in for, judged on its real opens / clicks since it went out).
 		const r = await latestPassEmail(db, e.id);
 		if (r === null) return false;
-		return recipientEngaged(db, r, w.event);
+		return recipientEngaged(db, r, w.event, until);
 	}
+	const upTo = until ? ' AND {col} <= ?' : '';
+	const upBind = until ? [until] : [];
 	if (w.event === 'replied') {
-		return !!(await db.prepare('SELECT 1 FROM replies WHERE contact_id = ? AND received_at >= ? LIMIT 1').bind(e.contact_id, since).first());
+		return !!(await db
+			.prepare(`SELECT 1 FROM replies WHERE contact_id = ? AND received_at >= ?${upTo.replace('{col}', 'received_at')} LIMIT 1`)
+			.bind(e.contact_id, since, ...upBind)
+			.first());
 	}
 	if (w.event === 'visited') {
 		return !!(await db
 			.prepare(
-				`SELECT 1 FROM site_events WHERE contact_id = ? AND kind = 'pageview' AND ${containsSql('path')} AND occurred_at >= ? LIMIT 1`
+				`SELECT 1 FROM site_events WHERE contact_id = ? AND kind = 'pageview' AND ${containsSql('path')} AND occurred_at >= ?${upTo.replace('{col}', 'occurred_at')} LIMIT 1`
 			)
-			.bind(e.contact_id, w.path ?? '', since) // #485: no LIKE pattern cap (URLs run long)
+			.bind(e.contact_id, w.path ?? '', since, ...upBind) // #485: no LIKE pattern cap (URLs run long)
 			.first());
 	}
 	return false;

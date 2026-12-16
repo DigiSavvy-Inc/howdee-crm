@@ -43,6 +43,7 @@ import {
 	type TrackingMode
 } from './provider';
 import { USER_AGENT } from '../user-agent';
+import { withRecipientAllowlist } from './allowlist';
 
 export const RESEND_API = 'https://api.resend.com';
 /** Resend's batch limit (messages per `POST /emails/batch`). */
@@ -910,5 +911,5 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 		return done(last ?? failAll(batch.length, 'Resend request failed.', { permanent: false, transport: true }), false, rateWait);
 	}
 
-	return provider;
+	return withRecipientAllowlist(provider);
 }

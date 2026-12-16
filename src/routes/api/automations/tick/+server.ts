@@ -35,7 +35,7 @@ import { runBackupTick } from '$lib/server/backups';
 import { runDeliverabilityChecks } from '$lib/server/deliverability-alerts';
 import { snapshotReportHistory } from '$lib/server/reports/history';
 import { runSuggestions } from '$lib/server/suggestions/engine';
-import { CLOCK_KEY, SENDS_SKIPPED_KEY, SKIP_KEY, TICK_SKIPPED_NO_PUBLIC_URL, TICK_SKIPPED_NO_SENDING, isInternalOrigin, isInternalTick } from '$lib/server/internal-tick';
+import { CLOCK_KEY, SENDS_SKIPPED_KEY, SKIP_KEY, TICK_SKIPPED_NO_PUBLIC_URL, TICK_SKIPPED_NO_SENDING, isInternalOrigin, isInternalTick, isTestTick } from '$lib/server/internal-tick';
 
 /**
  * Heartbeat entrypoint for the automation engine (#5). The external heartbeat Worker
@@ -412,7 +412,7 @@ export const POST: RequestHandler = async (event) => {
 					jobErrors
 				)
 			),
-		db.prepare(upsert).bind(CLOCK_KEY, internal ? 'cron' : 'http'),
+		db.prepare(upsert).bind(CLOCK_KEY, internal ? (isTestTick(event.platform?.env) ? 'test' : 'cron') : 'http'), // #811: 'test' = Run the engine now
 		db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(SKIP_KEY),
 		sendsOff ? db.prepare(upsert).bind(SENDS_SKIPPED_KEY, TICK_SKIPPED_NO_SENDING) : db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(SENDS_SKIPPED_KEY)
 	]);

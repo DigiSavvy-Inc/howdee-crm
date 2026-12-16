@@ -2,6 +2,8 @@ import type { LayoutServerLoad } from './$types';
 import { brandingFor } from '$lib/server/branding';
 import { brandKitFor } from '$lib/server/brand-kit';
 import { panelSummary } from '$lib/server/suggestions/panel';
+import { testToolsOn } from '$lib/test-tools';
+import { allowlistNotice, allowlistStatus } from '$lib/recipient-allowlist';
 import { assistantVisible, draftReplyVisible, editorAskVisible, getAssistantConfig } from '$lib/server/ai/config';
 
 export const load: LayoutServerLoad = async (event) => {
@@ -30,5 +32,10 @@ export const load: LayoutServerLoad = async (event) => {
 			suggestions = null;
 		}
 	}
-	return { authed: locals.authed, user: locals.user, showAssistant, draftReply, editorAsk, suggestions, branding: await brandingFor(event), brandKit };
+	// #811: the "Test tools are on" banner on every signed-in page.
+	const testTools = !!(event.locals?.user ?? null) && testToolsOn(event.platform?.env);
+	// #811: an active test recipient allowlist (whatever the test tools switch says): admins see it
+	// on every page, so held mail is never a surprise.
+	const mailAllowlist = locals.user?.role === 'admin' ? allowlistNotice(allowlistStatus(event.platform?.env)) : null;
+	return { authed: locals.authed, user: locals.user, showAssistant, draftReply, editorAsk, suggestions, testTools, mailAllowlist, branding: await brandingFor(event), brandKit };
 };

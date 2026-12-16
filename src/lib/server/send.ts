@@ -1,4 +1,5 @@
 import { fillRecipientTemplates } from './email';
+import { HELD_SENDS_KEY, isHeldMessageId } from '$lib/recipient-allowlist';
 import { signUnsub } from './token';
 import { postmarkProvider, streamFields, toMailResult, type LinkTracking, type MailProvider, type MailResult, type MailStream, type OutboundMessage } from './mail';
 import { buildCondCtx, hasConditionals } from '$lib/conditionals';
@@ -345,6 +346,11 @@ export async function sendCampaignEmail(
 			);
 		});
 		for (const rowPart of chunk(rows, 50)) await db.batch(rowPart);
+		// #811: the test allowlist held some of these: remember that held rows exist (one key), so
+		// the campaign page counts them only on an install that ever held mail.
+		if (toSend.some((i) => isHeldMessageId(results[i]?.MessageID))) {
+			await db.prepare(`INSERT OR IGNORE INTO app_state (key, value) VALUES ('${HELD_SENDS_KEY}', '1')`).run();
+		}
 	}
 
 	return { accepted, skipped, failed: recipients.length - accepted - skipped, firstError, results };

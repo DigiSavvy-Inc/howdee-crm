@@ -1,6 +1,8 @@
 import type { RequestHandler } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
 import { requireKey, apiData, apiError } from '$lib/server/api-v1';
+import { json } from '@sveltejs/kit';
+import { passesWithTimeline } from '$lib/server/pass-timeline-api';
 
 function parseId(raw: string | undefined): number | null {
 	const id = Number(raw);
@@ -21,11 +23,19 @@ type ContactAutomationRow = {
 	end_reason: string | null;
 };
 
+
 // GET /api/v1/contacts/:id/automations — one contact's enrollment passes (read scope),
 // active passes first, then most-recently-enrolled first. 404 if the contact doesn't exist.
+// #811: `?timeline=1` (read_write keys) returns `{ data, passes_more, before }`: the 20 most recent
+// passes (`?before=<enrollment id>` for older ones), each with `timeline` (≤ 200 most recent lines,
+// `events_more`), `current_step`, `lanes`, `last_error`, `hold_reason`, `hop_count`, `started_by`.
+// What it may show: src/lib/server/pass-timeline-api.ts.
 export const GET: RequestHandler = async (event) => {
 	const gate = await requireKey(event, 'read');
 	if ('response' in gate) return gate.response;
+	// #811: the full path (?timeline=1) needs a read_write key; plain reads keep working with read.
+	const withTimeline = event.url.searchParams.get('timeline') === '1';
+	if (withTimeline && gate.key.scope !== 'read_write') return apiError(403, 'timeline=1 needs a read_write key.');
 
 	const id = parseId(event.params.id);
 	if (id === null) return apiError(400, 'Invalid contact id.');
@@ -33,6 +43,13 @@ export const GET: RequestHandler = async (event) => {
 	const db = getDB(event);
 	const contact = await db.prepare('SELECT id FROM contacts WHERE id = ?').bind(id).first<{ id: number }>();
 	if (!contact) return apiError(404, 'Contact not found.');
+
+	if (withTimeline) {
+		const rawBefore = event.url.searchParams.get('before');
+		const before = rawBefore === null ? null : parseId(rawBefore);
+		if (rawBefore !== null && before === null) return apiError(400, 'before must be an enrollment id.');
+		return json(await passesWithTimeline(db, id, before));
+	}
 
 	const rows = await db
 		.prepare(

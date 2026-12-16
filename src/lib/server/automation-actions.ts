@@ -28,6 +28,7 @@ import { notifyPeople } from './automation-action-config';
 import { customFieldByKey } from './custom-fields';
 import { companyMergeFields } from './company-metrics';
 import { fillRecipientTemplates, renderEmailHtml, renderEmailText, type MergeRecipient } from './email';
+import { isHeldMessageId } from '$lib/recipient-allowlist';
 import { sendCampaignEmail } from './send';
 import { applyContactMeta } from './contact-write';
 import { syncCompanyMembership } from './companies';
@@ -164,6 +165,7 @@ export async function runNotify(
 		.first<{ id: number }>();
 	const campaignId = row!.id;
 	let accepted = 0;
+	let held = 0;
 	let error: string | null = null;
 	try {
 		const res = await deliver(db, {
@@ -185,6 +187,8 @@ export async function runNotify(
 		});
 		accepted = res.accepted;
 		error = res.firstError ?? null;
+		// #811: held back by the test recipient allowlist (recorded as sent, never delivered).
+		held = (res.results ?? []).filter((r) => isHeldMessageId(r?.MessageID)).length;
 	} catch (e) {
 		error = e instanceof Error ? e.message : 'send failed';
 	}
@@ -193,7 +197,8 @@ export async function runNotify(
 		.bind(accepted > 0 ? 'sent' : 'failed', accepted, accepted > 0 ? null : (error ?? 'not sent').slice(0, 300), campaignId)
 		.run();
 	if (!accepted) return { label: `notify failed: ${(error ?? 'not sent').slice(0, 200)}`, failed: (error ?? 'not sent').slice(0, 300), attempted: true };
-	return { label: notifiedLabel(to, skipped), sent: true, attempted: true };
+	const label = notifiedLabel(to, skipped);
+	return { label: held ? `${label} · ${held} held for testing (outside the test allowlist)`.slice(0, 300) : label, sent: true, attempted: true };
 }
 
 // ── Update a field ──────────────────────────────────────────────────────────────────────────
