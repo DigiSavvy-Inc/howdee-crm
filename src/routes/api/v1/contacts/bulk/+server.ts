@@ -4,6 +4,7 @@ import { getDB } from '$lib/server/db';
 import { getMailProvider } from '$lib/server/mail';
 import { requireKey, apiData, apiError } from '$lib/server/api-v1';
 import { contactsFilterQuery, resolveSelection, runBulk, BULK_CAP, type BulkOp } from '$lib/server/contact-bulk';
+import { FilterTooBigError } from '$lib/server/contacts-query';
 
 const ACTIONS = [
 	'add_list',
@@ -113,7 +114,15 @@ export const POST: RequestHandler = async (event) => {
 			if (v !== null && v !== undefined && typeof v !== 'object') params.set(k, String(v));
 		}
 		// #705: no `status` in an API filter still means every status (not the page's `active`).
-		sel = await resolveSelection(db, { query: await contactsFilterQuery(db, params, { defaultStatus: 'all' }) });
+		let query;
+		try {
+			query = await contactsFilterQuery(db, params, { defaultStatus: 'all' });
+		} catch (e) {
+			// #825: a filter that binds more values than D1 allows (two big rule segments).
+			if (e instanceof FilterTooBigError) return apiError(400, e.message);
+			throw e;
+		}
+		sel = await resolveSelection(db, { query });
 	} else {
 		sel = await resolveSelection(db, { ids: body.ids as unknown[] });
 	}

@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { enhance } from '$app/forms';
 	import type { ReportSpec } from '$lib/report-spec';
+	import { audienceWideNote } from '$lib/report-audience';
 	import type { AudienceForm, AudienceLoad } from '$lib/server/reports/audience';
 
 	let {
@@ -31,6 +32,9 @@
 			{spec.entity === 'companies' ? '— every contact of every matching company.' : '— every matching contact, not only the rows shown.'}
 		</span>
 	</p>
+	{#if audience.tableCountsEveryone}
+		<p class="note" role="note">{audienceWideNote(contactsLabel)}</p>
+	{/if}
 	{#if audience.savedAs.length}
 		<p class="saved">
 			Saved as:
@@ -125,6 +129,12 @@
 	}
 	p {
 		margin: 0 0 var(--space-xs);
+	}
+	.note {
+		margin: 0 0 var(--space-s);
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		letter-spacing: var(--letter-spacing-s);
 	}
 	.muted {
 		color: var(--muted);

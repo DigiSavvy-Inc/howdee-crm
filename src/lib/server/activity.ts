@@ -194,7 +194,9 @@ export const CONTACT_ACTIVITY_TYPES: ActivityType[] = DEFAULT_ACTIVITY_TYPES.fil
 );
 
 export async function recentActivity(db: D1Database, opts: ActivityOptions = {}): Promise<ActivityItem[]> {
-	const limit = Math.max(1, Math.min(ACTIVITY_MAX, Math.floor(opts.limit ?? 25)));
+	// An integer from 1 to ACTIVITY_MAX (it is written into the SQL, so never NaN).
+	const asked = Math.floor(Number(opts.limit ?? 25));
+	const limit = Number.isFinite(asked) ? Math.max(1, Math.min(ACTIVITY_MAX, asked)) : 25;
 	const types = new Set(opts.types ?? DEFAULT_ACTIVITY_TYPES);
 	const sources: Source[] = [];
 
@@ -223,6 +225,9 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 		}
 		return { sql, binds };
 	};
+	// #825: a source binds only the scope's values (once) and `since`: the event types, the
+	// unsubscribe kinds (fixed whitelists) and the limit (a clamped integer) are written into the
+	// SQL. So a scope that fits `contactsWhere`'s cap (98) stays within D1's 100 per statement.
 	// A scoped feed only has contact rows: the app-wide sources (no contact) are skipped.
 	const contactless = !!opts.scope || !!opts.contactIds;
 	if (opts.contactIds && !opts.contactIds.length) return [];
@@ -251,9 +256,9 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      LEFT JOIN contacts c ON c.id = COALESCE(e.contact_id, r.contact_id)
 			      LEFT JOIN campaigns cp ON cp.id = e.campaign_id
 			      LEFT JOIN automations a ON a.id = cp.automation_id
-			      WHERE e.type IN (${eventTypes.map(() => '?').join(', ')})${x.sql}
-			      ORDER BY e.recorded_at DESC, e.id DESC LIMIT ?`,
-			params: [...eventTypes, ...x.binds, limit]
+			      WHERE e.type IN (${eventTypes.map((t) => `'${t}'`).join(', ')})${x.sql}
+			      ORDER BY e.recorded_at DESC, e.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -270,8 +275,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      LEFT JOIN campaigns cp ON cp.id = rp.campaign_id
 			      LEFT JOIN automations a ON a.id = cp.automation_id
 			      WHERE 1 = 1${x.sql}
-			      ORDER BY rp.received_at DESC, rp.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY rp.received_at DESC, rp.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -292,9 +297,9 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			        LEFT JOIN campaigns cp ON cp.id = u.campaign_id
 			        LEFT JOIN automations a ON a.id = cp.automation_id
 			        WHERE 1 = 1${x.sql}
-			      ) WHERE type IN (${kinds.map(() => '?').join(', ')})
-			      ORDER BY at DESC, sort_id DESC LIMIT ?`,
-			params: [...x.binds, ...kinds, limit]
+			      ) WHERE type IN (${kinds.map((k) => `'${k}'`).join(', ')})
+			      ORDER BY at DESC, sort_id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -310,8 +315,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      LEFT JOIN webhook_keys k ON k.id = w.key_id
 			      LEFT JOIN contacts c ON c.email = w.email
 			      WHERE w.status IN ('added', 'updated')${x.sql}
-			      ORDER BY w.created_at DESC, w.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY w.created_at DESC, w.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 		// #509: hosted forms — accepted submissions that created / updated a contact; detail =
 		// the form's name. Spam / rejected stay on the form's Submissions tab. #589: plus the
@@ -326,8 +331,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      JOIN forms f ON f.id = s.form_id
 			      LEFT JOIN contacts c ON c.id = s.contact_id
 			      WHERE s.status IN ('added', 'updated')${xf.sql}
-			      ORDER BY s.created_at DESC, s.id DESC LIMIT ?`,
-			params: [...xf.binds, limit]
+			      ORDER BY s.created_at DESC, s.id DESC LIMIT ${limit}`,
+			params: xf.binds
 		});
 	}
 
@@ -339,8 +344,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			             c.source AS detail, c.id AS sort_id
 			      FROM contacts c
 			      WHERE 1 = 1${x.sql}
-			      ORDER BY c.created_at DESC, c.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY c.created_at DESC, c.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -354,8 +359,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      FROM subscription_confirmations sc
 			      JOIN contacts c ON c.id = sc.contact_id
 			      WHERE 1 = 1${x.sql}
-			      ORDER BY sc.created_at DESC, sc.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY sc.created_at DESC, sc.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 	if (types.has('confirmed')) {
@@ -367,8 +372,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      FROM subscription_confirmations sc
 			      JOIN contacts c ON c.id = sc.contact_id
 			      WHERE sc.confirmed_at IS NOT NULL${x.sql}
-			      ORDER BY sc.confirmed_at DESC, sc.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY sc.confirmed_at DESC, sc.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -382,8 +387,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      JOIN contacts c ON c.id = en.contact_id
 			      LEFT JOIN automations a ON a.id = en.automation_id
 			      WHERE 1 = 1${x.sql}
-			      ORDER BY en.enrolled_at DESC, en.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY en.enrolled_at DESC, en.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -397,8 +402,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      JOIN contacts c ON c.id = en.contact_id
 			      LEFT JOIN automations a ON a.id = en.automation_id
 			      WHERE en.status = 'completed' AND en.ended_at IS NOT NULL${x.sql}
-			      ORDER BY en.ended_at DESC, en.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY en.ended_at DESC, en.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -413,8 +418,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      JOIN contacts c ON c.id = se.contact_id
 			      LEFT JOIN tracking_sites ts ON ts.id = se.site_id
 			      WHERE 1 = 1${x.sql}
-			      ORDER BY se.occurred_at DESC, se.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY se.occurred_at DESC, se.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -437,8 +442,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			      LEFT JOIN pipeline_stages ts ON ts.id = h.to_stage_id
 			      LEFT JOIN automations a ON a.id = h.actor_id AND h.actor_kind = 'automation'
 			      WHERE 1 = 1${x.sql}
-			      ORDER BY h.created_at DESC, h.id DESC LIMIT ?`,
-			params: [...x.binds, limit]
+			      ORDER BY h.created_at DESC, h.id DESC LIMIT ${limit}`,
+			params: x.binds
 		});
 	}
 
@@ -452,8 +457,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			             json_extract(j.value, '$.text') AS detail, CAST(j.key AS INTEGER) AS sort_id
 			      FROM app_state s, json_each(CASE WHEN json_valid(s.value) AND json_type(s.value) = 'array' THEN s.value ELSE '[]' END) j
 			      WHERE s.key = 'domain_auth_events'${sinceSql("json_extract(j.value, '$.at')")}
-			      ORDER BY at DESC, sort_id DESC LIMIT ?`,
-			params: [...sinceBinds, limit]
+			      ORDER BY at DESC, sort_id DESC LIMIT ${limit}`,
+			params: [...sinceBinds]
 		});
 	}
 
@@ -467,8 +472,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			             d.level AS detail, d.check_key AS check_key, d.id AS sort_id
 			      FROM deliverability_checks d
 			      WHERE d.level IN ('warning', 'critical')${sinceSql('d.checked_at')}
-			      ORDER BY d.checked_at DESC, d.id DESC LIMIT ?`,
-			params: [...sinceBinds, limit]
+			      ORDER BY d.checked_at DESC, d.id DESC LIMIT ${limit}`,
+			params: [...sinceBinds]
 		});
 		// #479: a scheduled send held by its pre-send checks (check_key 'preflight'), while held.
 		sources.push({
@@ -477,8 +482,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			             'held' AS detail, 'preflight' AS check_key, c.id AS sort_id
 			      FROM campaigns c
 			      WHERE c.held_at IS NOT NULL AND c.held_reason = 'preflight'${sinceSql('c.held_at')}
-			      ORDER BY c.held_at DESC, c.id DESC LIMIT ?`,
-			params: [...sinceBinds, limit]
+			      ORDER BY c.held_at DESC, c.id DESC LIMIT ${limit}`,
+			params: [...sinceBinds]
 		});
 	}
 
@@ -495,8 +500,8 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			             json_extract(j.value, '$.setting') AS setting, CAST(j.key AS INTEGER) AS sort_id
 			      FROM app_state s, json_each(CASE WHEN json_valid(s.value) AND json_type(s.value) = 'array' THEN s.value ELSE '[]' END) j
 			      WHERE s.key = 'ai_setting_events'${sinceSql("json_extract(j.value, '$.at')")}
-			      ORDER BY at DESC, sort_id DESC LIMIT ?`,
-			params: [...sinceBinds, limit]
+			      ORDER BY at DESC, sort_id DESC LIMIT ${limit}`,
+			params: [...sinceBinds]
 		});
 	}
 

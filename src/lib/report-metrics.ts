@@ -42,7 +42,42 @@ export type MetricDef = {
 	/** Replace a campaign open count with human opens (`classifyProxyOpen`). */
 	proxyOpens?: boolean;
 	groupAgg?: GroupAgg;
+	/**
+	 * #827: which way is good when the value changes against the previous period. `up` = more
+	 * is better (opens), `down` = less is better (bounce rate), null = neither (hours tracked).
+	 * Filled from {@link betterDirection} for every catalog entry.
+	 */
+	better?: Better;
+	/**
+	 * #827: whether the value belongs to the report's time window, so the same report for the
+	 * window before is a fair comparison. False = a running total, a value as it stands today or
+	 * something counted back from today: it is never given a previous value or a change.
+	 */
+	windowed: boolean;
+	/** #827: the one-line reason shown when `windowed` is false (see {@link NOT_WINDOWED}). */
+	notWindowed?: string;
 };
+
+/** #827: why a number is not compared with the previous period, in plain words. */
+export const NOT_WINDOWED = {
+	text: 'Text or a date, not a number for the period.',
+	lifetime: 'A running total for each contact over all time, not a figure for the period.',
+	lifetimeRate: "A rate over each contact's whole history, not a figure for the period.",
+	snapshot: 'A value as it stands today, not a figure for the period.',
+	fromToday: "Counted back from today, so it doesn't belong to a period.",
+	timing: "A Timing total counted back from today, not the report's period.",
+	github: "A GitHub figure from the last sync, not the report's period.",
+	billing: "A billing figure from the last sync, not the report's period.",
+	noRange: 'Segment reports have no time range.',
+	survivors: 'Counts only cards still in the stage they entered in the period; cards that moved on since are missing.',
+	companyLinks:
+		"Counts only contacts linked to the company and not archived today, so earlier activity by people who left is missing.",
+	pipelineRows:
+		"Rows are cards as they stand today, so an earlier period can't be rebuilt here. Use the Pipeline movement report to compare periods.",
+	unknown: 'Not a figure the report measures for the period.'
+} as const;
+
+export type Better = 'up' | 'down' | null;
 
 /**
  * A report rate, as a percent with one decimal (#453). Unsubscribe, bounce and
@@ -76,6 +111,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Email',
 		entity: 'contacts',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The contact email address.',
 		select: lit('c.email')
 	},
@@ -84,6 +121,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Name',
 		entity: 'contacts',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The contact name.',
 		select: lit(
 			"COALESCE(NULLIF(TRIM(c.name), ''), NULLIF(TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')), ''))"
@@ -94,6 +133,7 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Contacts',
 		entity: 'contacts',
 		format: 'count',
+		windowed: true,
 		definition: 'How many contacts are in the row.',
 		select: lit('c.id'),
 		groupAgg: 'count-distinct'
@@ -103,6 +143,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Sent',
 		entity: 'contacts',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetime,
 		definition: 'Accepted sends, from the engagement rollup (contact_engagement.sent_count).',
 		select: lit('COALESCE(ce.sent_count, 0)')
 	},
@@ -111,6 +153,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Delivered',
 		entity: 'contacts',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetime,
 		definition: 'Delivered messages, from contact_engagement.delivered_count.',
 		select: lit('COALESCE(ce.delivered_count, 0)')
 	},
@@ -119,6 +163,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Opens',
 		entity: 'contacts',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetime,
 		definition: 'Opens excluding proxy (Apple MPP) opens: open_count minus proxy_open_count.',
 		select: lit('COALESCE(ce.open_count, 0) - COALESCE(ce.proxy_open_count, 0)')
 	},
@@ -127,6 +173,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Unique opens',
 		entity: 'contacts',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetime,
 		definition: 'Campaigns with an open, from contact_engagement.unique_open_campaigns.',
 		select: lit('COALESCE(ce.unique_open_campaigns, 0)')
 	},
@@ -135,6 +183,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Clicks',
 		entity: 'contacts',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetime,
 		definition: 'Clicks, from contact_engagement.click_count.',
 		select: lit('COALESCE(ce.click_count, 0)')
 	},
@@ -143,6 +193,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Replies',
 		entity: 'contacts',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetime,
 		definition: 'Replies, from contact_engagement.reply_count.',
 		select: lit('COALESCE(ce.reply_count, 0)')
 	},
@@ -151,6 +203,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Open rate',
 		entity: 'contacts',
 		format: 'pct',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetimeRate,
 		definition: 'Unique campaigns opened ÷ campaigns sent (contact_engagement open rate).',
 		rate: { num: 'COALESCE(ce.unique_open_campaigns, 0)', den: 'COALESCE(ce.sent_count, 0)' }
 	},
@@ -159,6 +213,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Click rate',
 		entity: 'contacts',
 		format: 'pct',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetimeRate,
 		definition: 'Unique campaigns clicked ÷ campaigns sent (contact_engagement click rate).',
 		rate: { num: 'COALESCE(ce.unique_click_campaigns, 0)', den: 'COALESCE(ce.sent_count, 0)' }
 	},
@@ -167,6 +223,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Last open',
 		entity: 'contacts',
 		format: 'date',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'When the contact last opened, from contact_engagement.last_open_at.',
 		select: lit('ce.last_open_at')
 	},
@@ -175,6 +233,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Last click',
 		entity: 'contacts',
 		format: 'date',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'When the contact last clicked, from contact_engagement.last_click_at.',
 		select: lit('ce.last_click_at')
 	},
@@ -183,6 +243,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Last reply',
 		entity: 'contacts',
 		format: 'date',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'When the contact last replied, from contact_engagement.last_reply_at.',
 		select: lit('ce.last_reply_at')
 	},
@@ -191,6 +253,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Days since engagement',
 		entity: 'contacts',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.fromToday,
 		definition: 'Days since the latest open, click or reply on the engagement rollup.',
 		groupAgg: 'min',
 		select: lit(
@@ -202,6 +266,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Engagement score',
 		entity: 'contacts',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.snapshot,
 		definition: 'The 0–100 engagement score from contact_engagement.',
 		select: lit('COALESCE(ce.score, 0)')
 	},
@@ -210,6 +276,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Engagement tier',
 		entity: 'contacts',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'Engagement tier from contact_engagement (new when there is no row yet).',
 		select: lit("COALESCE(ce.tier, 'new')")
 	},
@@ -218,6 +286,7 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Site visits',
 		entity: 'contacts',
 		format: 'count',
+		windowed: true,
 		definition: 'Page views in the report window (last 90 days when the report has no range).',
 		select: pageviewWindow
 	},
@@ -226,6 +295,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Last site visit',
 		entity: 'contacts',
 		format: 'date',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The newest page view for the contact.',
 		select: lit(
 			"(SELECT MAX(se.occurred_at) FROM site_events se WHERE se.contact_id = c.id AND se.kind = 'pageview')"
@@ -236,6 +307,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Pipeline stage',
 		entity: 'contacts',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The contact\'s current pipeline stage, if they are on the board.',
 		select: lit(
 			'(SELECT ps.name FROM pipeline_cards pc JOIN pipeline_stages ps ON ps.id = pc.stage_id WHERE pc.contact_id = c.id)'
@@ -246,6 +319,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Pipeline value',
 		entity: 'contacts',
 		format: 'currency',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.snapshot,
 		sensitive: true,
 		definition: 'The contact\'s pipeline card value, in whole currency units.',
 		select: lit('(SELECT pc.value FROM pipeline_cards pc WHERE pc.contact_id = c.id)')
@@ -255,6 +330,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Created',
 		entity: 'contacts',
 		format: 'date',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'When the contact was created.',
 		select: lit('c.created_at')
 	},
@@ -263,6 +340,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Source',
 		entity: 'contacts',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The contact source.',
 		select: lit('c.source')
 	},
@@ -271,6 +350,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Tags',
 		entity: 'contacts',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'Tag names on the contact.',
 		select: lit(
 			"(SELECT GROUP_CONCAT(l.name, ', ') FROM list_members lm JOIN lists l ON l.id = lm.list_id AND l.kind = 'tag' WHERE lm.contact_id = c.id)"
@@ -281,6 +362,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		label: 'Lists',
 		entity: 'contacts',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'List names on the contact.',
 		select: lit(
 			"(SELECT GROUP_CONCAT(l.name, ', ') FROM list_members lm JOIN lists l ON l.id = lm.list_id AND l.kind = 'list' WHERE lm.contact_id = c.id)"
@@ -294,6 +377,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Company',
 		entity: 'companies',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The company name.',
 		select: lit('co.name')
 	},
@@ -302,6 +387,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Contacts',
 		entity: 'companies',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.snapshot,
 		definition: 'Active contacts linked to the company: not archived, subscribed or pending confirmation.',
 		// #705: = activeContactSql('c') from $lib/server/active-audience (a universal module can't
 		// import it; tests/active-audience-705.test.ts pins the two together).
@@ -314,6 +401,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Avg open rate',
 		entity: 'companies',
 		format: 'pct',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetimeRate,
 		definition: 'Average of linked contacts\' contact_engagement.open_rate.',
 		select: lit(
 			'(SELECT AVG(ce.open_rate) FROM contacts c JOIN contact_engagement ce ON ce.contact_id = c.id WHERE c.company_id = co.id AND c.archived_at IS NULL AND ce.open_rate IS NOT NULL)'
@@ -324,6 +413,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Median open rate',
 		entity: 'companies',
 		format: 'pct',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.lifetimeRate,
 		definition: 'Median of linked contacts\' contact_engagement.open_rate.',
 		select: lit('NULL')
 	},
@@ -332,6 +423,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Opens',
 		entity: 'companies',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.companyLinks,
 		definition: 'Opens by linked contacts in the report window, excluding proxy (Apple MPP) opens.',
 		select: lit('0'),
 		proxyOpens: true
@@ -341,6 +434,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Clicks',
 		entity: 'companies',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.companyLinks,
 		definition: 'Clicks by linked contacts in the report window.',
 		select: (ctx) => {
 			const w = ctx.window('e.recorded_at');
@@ -359,6 +454,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Open issues',
 		entity: 'companies',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.github,
 		definition: 'Open GitHub issues, from company_metrics.issues_open.',
 		select: lit('cm.issues_open')
 	},
@@ -367,6 +464,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Closed issues',
 		entity: 'companies',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.github,
 		definition: 'Closed GitHub issues, from company_metrics.issues_closed.',
 		select: lit('cm.issues_closed')
 	},
@@ -375,6 +474,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Issues opened (30 days)',
 		entity: 'companies',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.github,
 		definition: 'GitHub issues opened in 30 days, from company_metrics.issues_opened_30d.',
 		select: lit('cm.issues_opened_30d')
 	},
@@ -383,6 +484,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Issues closed (30 days)',
 		entity: 'companies',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.github,
 		definition: 'GitHub issues closed in 30 days, from company_metrics.issues_closed_30d.',
 		select: lit('cm.issues_closed_30d')
 	},
@@ -391,6 +494,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Last GitHub activity',
 		entity: 'companies',
 		format: 'date',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'Last GitHub issue activity, from company_metrics.last_issue_at.',
 		select: lit('cm.last_issue_at')
 	},
@@ -399,6 +504,8 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		label: 'Pipeline value',
 		entity: 'companies',
 		format: 'currency',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.snapshot,
 		sensitive: true,
 		definition: 'Sum of pipeline card values for the company\'s active contacts.',
 		select: lit(
@@ -416,6 +523,8 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Subject',
 		entity: 'campaigns',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The campaign subject.',
 		select: lit('cp.subject')
 	},
@@ -424,6 +533,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Sent',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Recipients Postmark accepted, the denominator of every campaign rate.',
 		select: lit("(SELECT COUNT(*) FROM recipients r WHERE r.campaign_id = cp.id AND r.status = 'accepted')")
 	},
@@ -432,6 +542,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Rejected',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Recipients Postmark refused at send time (recipients.status = error). Not in the rate denominators.',
 		select: lit("(SELECT COUNT(*) FROM recipients r WHERE r.campaign_id = cp.id AND r.status = 'error')")
 	},
@@ -440,6 +551,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Delivered',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Distinct recipients with a delivery event.',
 		select: lit(
 			"(SELECT COUNT(DISTINCT e.recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'delivery')"
@@ -450,6 +562,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Opens',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition:
 			'Unique openers: distinct recipients with a human open or a click (a click proves the email was opened, even with images blocked). Proxy (Apple MPP) opens are excluded, so this is human opens only; the campaign page shows all opens.',
 		proxyOpens: true,
@@ -462,6 +575,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Open rate',
 		entity: 'campaigns',
 		format: 'pct',
+		windowed: true,
 		definition: 'Unique openers (human open or click) ÷ sent. Human opens only; the campaign page counts all opens.',
 		proxyOpens: true,
 		select: lit('NULL')
@@ -471,6 +585,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Clicks',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Unique clickers: distinct recipients with a click.',
 		select: lit(
 			"(SELECT COUNT(DISTINCT e.recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'click')"
@@ -481,6 +596,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Total opens',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Every open event, repeat and proxy (Apple MPP) opens included.',
 		select: lit("(SELECT COUNT(*) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'open')")
 	},
@@ -489,6 +605,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Total clicks',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Every click event, repeat clicks included.',
 		select: lit("(SELECT COUNT(*) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'click')")
 	},
@@ -497,6 +614,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Click rate',
 		entity: 'campaigns',
 		format: 'pct',
+		windowed: true,
 		definition: 'Unique clickers ÷ sent.',
 		select: lit('NULL')
 	},
@@ -505,6 +623,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'CTOR',
 		entity: 'campaigns',
 		format: 'pct',
+		windowed: true,
 		definition: 'Unique clickers ÷ unique openers (click-to-open rate). Never above 100 %: every clicker counts as an opener.',
 		proxyOpens: true,
 		select: lit('NULL')
@@ -514,6 +633,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Unsubscribes',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Distinct recipients with an unsubscribe event.',
 		select: lit(
 			"(SELECT COUNT(DISTINCT e.recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'unsubscribe')"
@@ -524,6 +644,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Unsub rate',
 		entity: 'campaigns',
 		format: 'pct',
+		windowed: true,
 		definition: 'Unsubscribes ÷ sent. Two decimals below 1 %.',
 		select: lit('NULL')
 	},
@@ -532,6 +653,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Bounces',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Distinct recipients with a bounce event.',
 		select: lit(
 			"(SELECT COUNT(DISTINCT e.recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'bounce')"
@@ -542,6 +664,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Bounce rate',
 		entity: 'campaigns',
 		format: 'pct',
+		windowed: true,
 		definition: 'Bounces ÷ sent. Two decimals below 1 %.',
 		select: lit('NULL')
 	},
@@ -550,6 +673,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Spam complaints',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Distinct recipients with a spam complaint event.',
 		select: lit(
 			"(SELECT COUNT(DISTINCT e.recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'spam')"
@@ -560,6 +684,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Complaint rate',
 		entity: 'campaigns',
 		format: 'pct',
+		windowed: true,
 		definition: 'Spam complaints ÷ sent. Two decimals below 1 %.',
 		select: lit('NULL')
 	},
@@ -568,6 +693,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Replies',
 		entity: 'campaigns',
 		format: 'count',
+		windowed: true,
 		definition: 'Replies captured for the campaign.',
 		select: lit('(SELECT COUNT(*) FROM replies rp WHERE rp.campaign_id = cp.id)')
 	},
@@ -576,6 +702,8 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Sent on',
 		entity: 'campaigns',
 		format: 'date',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'When the campaign was sent.',
 		select: lit('cp.sent_at')
 	},
@@ -584,6 +712,8 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Audience',
 		entity: 'campaigns',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'Included audiences (campaign_audiences).',
 		select: lit(
 			"(SELECT GROUP_CONCAT(name, ', ') FROM (SELECT l.name AS name FROM campaign_audiences ca JOIN lists l ON l.id = ca.list_id WHERE ca.campaign_id = cp.id AND ca.mode = 'include' ORDER BY ca.position, l.name))"
@@ -594,6 +724,8 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		label: 'Kind',
 		entity: 'campaigns',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'Campaign, automation step (a step since deleted included), or direct 1:1 send.',
 		select: lit(`CASE WHEN cp.automation_step_id IS NOT NULL OR cp.automation_id IS NOT NULL THEN 'automation' WHEN cp.list_id IS NULL THEN 'direct' ELSE 'campaign' END`)
 	}
@@ -605,6 +737,8 @@ const SEGMENT_METRICS: MetricDef[] = [
 		label: 'Name',
 		entity: 'segments',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The list or segment name.',
 		select: lit('l.name')
 	},
@@ -613,6 +747,8 @@ const SEGMENT_METRICS: MetricDef[] = [
 		label: 'Members',
 		entity: 'segments',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.noRange,
 		definition: 'Active contacts in the list, or matching a dynamic segment.',
 		select: lit('0')
 	},
@@ -621,6 +757,8 @@ const SEGMENT_METRICS: MetricDef[] = [
 		label: 'Subscribed',
 		entity: 'segments',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.noRange,
 		definition: 'Subscribed active members.',
 		select: lit('0')
 	},
@@ -629,6 +767,8 @@ const SEGMENT_METRICS: MetricDef[] = [
 		label: 'Avg open rate',
 		entity: 'segments',
 		format: 'pct',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.noRange,
 		definition: 'Average contact_engagement.open_rate of the members.',
 		select: lit('NULL')
 	},
@@ -637,6 +777,8 @@ const SEGMENT_METRICS: MetricDef[] = [
 		label: 'Avg click rate',
 		entity: 'segments',
 		format: 'pct',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.noRange,
 		definition: 'Average contact_engagement.click_rate of the members.',
 		select: lit('NULL')
 	},
@@ -645,6 +787,8 @@ const SEGMENT_METRICS: MetricDef[] = [
 		label: 'Campaigns sent',
 		entity: 'segments',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.noRange,
 		definition: 'Sent campaigns that include this group (campaign_audiences).',
 		select: lit('0')
 	},
@@ -653,6 +797,8 @@ const SEGMENT_METRICS: MetricDef[] = [
 		label: 'Campaign open rate',
 		entity: 'segments',
 		format: 'pct',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.noRange,
 		definition: 'Human opens ÷ accepted recipients, pooled across campaigns sent to this group.',
 		select: lit('NULL')
 	}
@@ -664,6 +810,8 @@ const PIPELINE_METRICS: MetricDef[] = [
 		label: 'Stage',
 		entity: 'pipeline',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'The pipeline stage name.',
 		select: lit('ps.name')
 	},
@@ -672,6 +820,8 @@ const PIPELINE_METRICS: MetricDef[] = [
 		label: 'Cards',
 		entity: 'pipeline',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.survivors,
 		definition: 'Pipeline cards.',
 		select: lit('1'),
 		groupAgg: 'sum'
@@ -681,6 +831,8 @@ const PIPELINE_METRICS: MetricDef[] = [
 		label: 'Value',
 		entity: 'pipeline',
 		format: 'currency',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.snapshot,
 		sensitive: true,
 		definition: 'Pipeline card value, in whole currency units.',
 		select: lit('pc.value')
@@ -690,6 +842,8 @@ const PIPELINE_METRICS: MetricDef[] = [
 		label: 'Avg days in stage',
 		entity: 'pipeline',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.fromToday,
 		definition: 'Days since the card entered its stage (entered_stage_at).',
 		groupAgg: 'max',
 		select: lit("CAST(julianday('now') - julianday(pc.entered_stage_at) AS INTEGER)")
@@ -699,6 +853,8 @@ const PIPELINE_METRICS: MetricDef[] = [
 		label: 'Moves',
 		entity: 'pipeline',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.pipelineRows,
 		definition: 'Stage entries recorded in pipeline_history during the report window.',
 		select: lit('0')
 	},
@@ -707,6 +863,8 @@ const PIPELINE_METRICS: MetricDef[] = [
 		label: 'Won',
 		entity: 'pipeline',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.pipelineRows,
 		definition: 'Moves into a won stage during the report window (pipeline_history).',
 		select: lit('0')
 	},
@@ -715,6 +873,8 @@ const PIPELINE_METRICS: MetricDef[] = [
 		label: 'Lost',
 		entity: 'pipeline',
 		format: 'count',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.pipelineRows,
 		definition: 'Moves into a lost stage during the report window (pipeline_history).',
 		select: lit('0')
 	}
@@ -726,6 +886,8 @@ const SITE_METRICS: MetricDef[] = [
 		label: 'Path',
 		entity: 'site_pages',
 		format: 'text',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.text,
 		definition: 'Page path, without the query string.',
 		select: lit("COALESCE(se.path, '')")
 	},
@@ -734,6 +896,7 @@ const SITE_METRICS: MetricDef[] = [
 		label: 'Views',
 		entity: 'site_pages',
 		format: 'count',
+		windowed: true,
 		definition: 'Page views in the report window.',
 		select: lit('1'),
 		groupAgg: 'sum'
@@ -743,6 +906,7 @@ const SITE_METRICS: MetricDef[] = [
 		label: 'Unique contacts',
 		entity: 'site_pages',
 		format: 'count',
+		windowed: true,
 		definition: 'Distinct contacts with a page view in the report window.',
 		select: lit('se.contact_id'),
 		groupAgg: 'count-distinct'
@@ -755,6 +919,8 @@ function hour(key: string, label: string, definition: string): MetricDef {
 		label,
 		entity: 'companies',
 		format: 'hours',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.timing,
 		sensitive: true,
 		definition,
 		select: lit(`cm.${key}`)
@@ -767,6 +933,8 @@ function zoho(key: string, label: string, definition: string): MetricDef {
 		label,
 		entity: 'companies',
 		format: 'currency',
+		windowed: false,
+		notWindowed: NOT_WINDOWED.billing,
 		sensitive: true,
 		feature: 'zoho',
 		definition,
@@ -776,6 +944,40 @@ function zoho(key: string, label: string, definition: string): MetricDef {
 	};
 }
 
+/** #827: a rise in these is bad news (built-in columns of the same name included). */
+const LOWER_IS_BETTER: ReadonlySet<string> = new Set([
+	'zoho_ar',
+	'rejected',
+	'bounces',
+	'bounce_rate',
+	'spam',
+	'complaint_rate',
+	'unsubs',
+	'unsub_rate',
+	'lost',
+	'days_since_engagement',
+	'avg_days_in_stage'
+]);
+
+/** #827: neither direction is good or bad (effort, open work, a snapshot of size). */
+const NO_DIRECTION: ReadonlySet<string> = new Set([
+	'hours_7d',
+	'hours_30d',
+	'hours_90d',
+	'hours_total',
+	'issues_open',
+	'issues_opened_30d',
+	'issues_closed',
+	'issues_closed_30d'
+]);
+
+/** #827: which direction is good for a metric key (catalog or a built-in's own column). */
+export function betterDirection(key: string): Better {
+	if (LOWER_IS_BETTER.has(key)) return 'down';
+	if (NO_DIRECTION.has(key)) return null;
+	return 'up';
+}
+
 export const REPORT_METRICS: readonly MetricDef[] = [
 	...CONTACT_METRICS,
 	...COMPANY_METRICS_COLS,
@@ -783,7 +985,7 @@ export const REPORT_METRICS: readonly MetricDef[] = [
 	...SEGMENT_METRICS,
 	...PIPELINE_METRICS,
 	...SITE_METRICS
-];
+].map((metric) => ({ ...metric, better: metric.format === 'text' || metric.format === 'date' ? null : betterDirection(metric.key) }));
 
 const BY_ENTITY = new Map<ReportEntity, Map<string, MetricDef>>();
 for (const metric of REPORT_METRICS) {
@@ -813,6 +1015,17 @@ export function isFieldColumn(key: string): boolean {
  */
 export function zohoReportsEnabled(): boolean {
 	return false;
+}
+
+/**
+ * #827: whether a catalog column can be compared with the previous period, and why not. A key the
+ * catalog doesn't know (a custom field, a built-in's own column) is not comparable unless the
+ * built-in says so on its column.
+ */
+export function metricComparability(entity: ReportEntity, key: string): { comparable: boolean; reason: string | null } {
+	const metric = findMetric(entity, key);
+	if (!metric) return { comparable: false, reason: NOT_WINDOWED.unknown };
+	return metric.windowed ? { comparable: true, reason: null } : { comparable: false, reason: metric.notWindowed ?? NOT_WINDOWED.unknown };
 }
 
 /** Hours, billing (including Zoho) and pipeline value. */

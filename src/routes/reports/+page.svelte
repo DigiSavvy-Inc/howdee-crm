@@ -14,7 +14,11 @@
 			if (folder && item.folder !== folder) return false;
 			const q = query.trim().toLowerCase();
 			if (!q) return true;
-			return item.name.toLowerCase().includes(q) || (item.description ?? '').toLowerCase().includes(q);
+			return (
+				item.name.toLowerCase().includes(q) ||
+				(item.question ?? '').toLowerCase().includes(q) ||
+				(item.description ?? '').toLowerCase().includes(q)
+			);
 		})
 	);
 	const groups = $derived(
@@ -38,6 +42,7 @@
 			{#each data.pinned as card (card.id)}
 				<a class="card pin" href={card.href}>
 					<span class="name">{card.name}</span>
+					{#if card.question}<span class="question">{card.question}</span>{/if}
 					{#if card.error}
 						<p class="err">{card.error}</p>
 					{:else if card.chart === 'stat' && card.result}
@@ -110,6 +115,7 @@
 						<li>
 							<a href={item.href}>{item.name}</a>
 							{#if item.builtIn}<span class="badge">Built-in</span>{/if}
+							{#if item.question}<span class="question">{item.question}</span>{/if}
 							{#if item.description}<span class="desc">{item.description}</span>{/if}
 						</li>
 					{/each}
@@ -238,6 +244,13 @@
 		align-items: baseline;
 		gap: var(--space-xs);
 		min-width: 0;
+	}
+	.question {
+		flex-basis: 100%;
+		font-weight: var(--weight-ui-medium);
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		letter-spacing: var(--letter-spacing-s);
 	}
 	.desc {
 		flex-basis: 100%;

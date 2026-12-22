@@ -124,8 +124,11 @@ export async function runReportRef(
 	viewer: ReportViewer,
 	params?: ParamSource | null,
 	now: Date = new Date(),
-	/** #456: a built-in's row limit for this run (raised up to the engine cap). */
-	opts: { limit?: number | null } = {}
+	/**
+	 * #456: a built-in's row limit for this run (raised up to the engine cap). #827: `compare`
+	 * overrides a saved report's comparison (`previous` on, `off` off; a built-in reads `p_compare`).
+	 */
+	opts: { limit?: number | null; compare?: 'previous' | 'off' | null } = {}
 ): Promise<RanReport | null> {
 	if (ref.kind === 'builtin') {
 		const def = builtInByKey(ref.key);
@@ -141,7 +144,17 @@ export async function runReportRef(
 	}
 	const report = await getReport(db, ref.id);
 	if (!report) return null;
-	return { id: String(report.id), name: report.name, result: await runReport(db, report.spec, viewer) };
+	const spec = { ...report.spec };
+	if (opts.compare === 'previous') spec.compare = 'previous';
+	else if (opts.compare === 'off') delete spec.compare;
+	return { id: String(report.id), name: report.name, result: await runReport(db, parseReportSpec(spec), viewer, { now }) };
+}
+
+/** #827: a `compare` query / tool value: `previous` / `true` → on, `off` / `false` → off, else null (as saved). */
+export function compareChoice(raw: unknown): 'previous' | 'off' | null {
+	if (raw === true || raw === 'previous' || raw === 'true' || raw === 'on') return 'previous';
+	if (raw === false || raw === 'off' || raw === 'false' || raw === 'none') return 'off';
+	return null;
 }
 
 /** Run an ad-hoc spec (validated by `parseReportSpec`; refused for admin-only keys). */
@@ -154,13 +167,16 @@ export function capRows(result: ReportResult, max: number): ReportResult {
 	if (result.rows.length <= max) return result;
 	const out: ReportResult = { ...result, rows: result.rows.slice(0, max), truncated: true };
 	if (result.recordIds) out.recordIds = result.recordIds.slice(0, max);
+	// #827: the comparison's rows stay parallel to the rows kept.
+	if (result.compare) out.compare = { ...result.compare, rows: result.compare.rows.slice(0, max), partial: true };
 	return out;
 }
 
 export type MetricCatalog = {
 	entities: {
 		entity: ReportEntity;
-		columns: { key: string; label: string; format: string; definition: string }[];
+		/** #827: `windowed` false = not compared with the previous period, `not_comparable` says why. */
+		columns: { key: string; label: string; format: string; definition: string; windowed: boolean; not_comparable?: string }[];
 		group_by: readonly string[];
 	}[];
 	filter_rules: Record<string, readonly string[]>;
@@ -177,7 +193,14 @@ export function metricCatalog(viewer: ReportViewer, entity?: ReportEntity): Metr
 		entity: e,
 		columns: metricsFor(e)
 			.filter((metric) => metricOffered(e, metric.key, viewer.role) && (viewer.role === 'admin' || !isAdminOnlyField(e, metric.key)))
-			.map((metric) => ({ key: metric.key, label: metric.label, format: metric.format, definition: metric.definition })),
+			.map((metric) => ({
+				key: metric.key,
+				label: metric.label,
+				format: metric.format,
+				definition: metric.definition,
+				windowed: metric.windowed,
+				...(metric.windowed || metric.format === 'text' || metric.format === 'date' ? {} : { not_comparable: metric.notWindowed })
+			})),
 		group_by: groupByOptions(e)
 	}));
 	const notes = [
@@ -185,6 +208,8 @@ export function metricCatalog(viewer: ReportViewer, entity?: ReportEntity): Metr
 		'filters = { match: "all"|"any", rules: [{ field, op, value?, value2? }] }: contact rules, the same shape as dynamic segments. company_metric rules name the metric in value2; numeric metrics take gt|gte|lt|lte|eq|ne, dates older|within (days).',
 		'Contacts also take custom-field columns and groups as "field:<key>".',
 		'timeRange = { preset } or { from, to } (UTC dates). groupBy "week" buckets by UTC Monday, "month" by UTC month.',
+		'compare: "previous" also runs the previous window (not with "all", no range or segments): the same length just before; grouped by week, moved back by whole weeks; by month, by whole months; a range past today is cut off at now. The result then has a compare block: previous value and change for each number that belongs to the period (percent for counts, points for rates, "new" when the previous value was 0, "no_data" when there was none, "partial" for a week or month not whole in both windows). Running totals and values as of today (each metric\'s windowed: false) are listed in compare.not_comparable with the reason instead.',
+		'question: an optional plain question the report answers (display only, up to 160 characters).',
 		'Built-in reports with history (hours per client, GitHub activity, list growth) read the daily snapshots and only have data from the first snapshot on.'
 	];
 	if (viewer.role !== 'admin') notes.push('Hours, billing and pipeline value are admin-only and are not listed.');

@@ -27,6 +27,7 @@ import { legacyMirror } from './automation-triggers';
 import { DELETED_LIST, parseGateRules, type ConditionRule } from '$lib/condition-rules';
 import { compileSegment, parseRules, type SegmentRules } from './segment-query';
 import { segmentAudienceSql } from './active-audience';
+import { segmentRulesCount } from './segment-counts';
 import { snapshot } from './snapshot';
 import { cleanTagNames, legacyTagColumns, stepTagChanges } from '$lib/automation-tags';
 import { parseExitRules } from '$lib/automation-flow';
@@ -141,7 +142,7 @@ export function deleteProblem(g: Pick<GroupInfo, 'kind' | 'campaigns'>): string 
  * not) loses its list (the automation keeps the trigger, so the activation check names what to
  * fix); each such automation that was active is paused, every one gets the "trigger deleted"
  * label, and the copy of the first trigger in the old columns follows. Returns the paused ones.
- * Used by every group delete (Groups pages, the Contacts page's segment delete).
+ * Used by every group delete (deleteGroups: the Groups pages, a group's own page, the Contacts rail).
  */
 export async function releaseTriggerGroups(db: D1Database, ids: number[]): Promise<{ id: number; name: string }[]> {
 	const goalPaused = await releaseGoalTags(db, ids);
@@ -242,6 +243,62 @@ export async function deleteGroups(db: D1Database, rawIds: unknown[], kind?: str
 		result.deleted += lists.meta.changes ?? 0;
 	}
 	return result;
+}
+
+/** Typed `delete` is required past this many members (or when an automation is affected).
+ *  Shared by /groups/[kind], a group's own page and the Contacts page's groups rail (#825). */
+export const DELETE_CONFIRM_MEMBERS = 100;
+
+export type DeletePlan = {
+	groups: GroupInfo[];
+	/** Stored members of the groups of this kind (a rules segment has none). */
+	members: number;
+	automations: TriggerAutomation[];
+	/** Typed `delete` is needed: more than DELETE_CONFIRM_MEMBERS members, or an automation starts from one. */
+	needsTyped: boolean;
+};
+
+/** #826: what deleting `ids` (of `kind`) would touch, and whether a typed `delete` is needed.
+ *  The one rule both `/groups/[kind]` and a group's own page use. */
+export async function planGroupDelete(db: D1Database, rawIds: unknown[], kind: string): Promise<DeletePlan> {
+	const groups = (await loadGroups(db, rawIds)).filter((g) => g.kind === kind);
+	const members = groups.reduce((n, g) => n + g.members, 0);
+	const automations = await triggeringAutomations(db, groups.map((g) => g.id));
+	return { groups, members, automations, needsTyped: members > DELETE_CONFIRM_MEMBERS || automations.length > 0 };
+}
+
+function plural(n: number, word: string): string {
+	return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+/** #826: the banner for a delete (shared by `/groups/[kind]` and a group's own page). */
+export function deleteGroupsMessage(r: DeleteResult, kind: string): string {
+	let msg = `Deleted ${plural(r.deleted, kind)} and removed ${plural(r.membersRemoved, 'membership')} (contacts kept).`;
+	const inv = r.rulesInvalidated;
+	if (inv.segmentRules || inv.conditions) {
+		const parts = [];
+		if (inv.segmentRules) parts.push(plural(inv.segmentRules, 'segment rule'));
+		if (inv.conditions) parts.push(plural(inv.conditions, 'condition'));
+		msg += ` Marked ${parts.join(' and ')} as using a deleted list.`;
+	}
+	if (r.automationsPaused.length) {
+		msg += ` Paused ${r.automationsPaused.map((a) => a.name).join(', ')}: their trigger was deleted.`;
+	}
+	if (r.skipped.length) msg += ` Skipped: ${r.skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`;
+	return msg;
+}
+
+export type ConfirmedDelete = { ok: true; result: DeleteResult; message: string } | { ok: false; error: string };
+
+/** #826: delete with the confirmation rule re-checked on the server (`confirm` = what was typed). */
+export async function deleteGroupsConfirmed(db: D1Database, rawIds: unknown[], kind: string, confirm: string): Promise<ConfirmedDelete> {
+	if (!isManageableKind(kind)) return { ok: false, error: 'That group type cannot be deleted here.' };
+	if (cleanGroupIds(rawIds).length === 0) return { ok: false, error: `Select at least one ${kind}.` };
+	const plan = await planGroupDelete(db, rawIds, kind);
+	if (plan.needsTyped && confirm.trim().toLowerCase() !== 'delete') return { ok: false, error: 'Type “delete” to confirm.' };
+	// All the ids go to deleteGroups, so one of another kind is reported "Skipped: X (not a <kind>)".
+	const result = await deleteGroups(db, rawIds, kind);
+	return { ok: true, result, message: deleteGroupsMessage(result, kind) };
 }
 
 // #472: archive / restore lists and segments. `lists.archived_at` (NULL = active) hides a group
@@ -417,7 +474,7 @@ export async function invalidateGroupRules(db: D1Database, rawIds: number[]): Pr
 		const n = rules.rules.filter(hits).length;
 		if (!n) continue;
 		const next: SegmentRules = { match: rules.match, rules: rules.rules.map((r) => (hits(r) ? { ...r, invalid: DELETED_LIST } : r)) };
-		await db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(JSON.stringify(next), s.id).run();
+		await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next), s.id).run(); // #825: cached count stale
 		out.segmentRules += n;
 	}
 
@@ -565,7 +622,7 @@ export async function rewriteTagRefs(db: D1Database, fromNames: string[], toName
 			})
 		};
 		if (changed) {
-			await db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(JSON.stringify(next), s.id).run();
+			await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next), s.id).run(); // #825: cached count stale
 			refs.segments++;
 		}
 	}
@@ -823,7 +880,7 @@ export async function mergeGroups(db: D1Database, target: MergeTarget, rawFromId
 			match: rules.match,
 			rules: rules.rules.map((r) => (r.field === 'list' && merged.has((r.value ?? '').trim()) ? { ...r, value: intoId } : r))
 		};
-		await db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(JSON.stringify(next), s.id).run();
+		await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next), s.id).run(); // #825: cached count stale
 		refs.segments++;
 	}
 
@@ -840,11 +897,40 @@ export async function mergeGroups(db: D1Database, target: MergeTarget, rawFromId
 	};
 }
 
-/** A rules segment's member count — the active audience (#705: unsubscribed members not counted). */
+/** A rules segment's member count — the active audience (#705: unsubscribed members not counted).
+ *  #825: one copy of the count, `segmentRulesCount` (segment-counts.ts, also behind the cache). */
 export async function dynamicMemberCount(db: D1Database, rules: string | null): Promise<number> {
 	const parsed = parseRules(rules);
 	if (!parsed) return 0;
+	return segmentRulesCount(db, parsed);
+}
+
+/** #826: how many people the rules match, counted like a saved segment's member count (the
+ *  `/lists/[id]` header and the Segments page): the live count while editing rules.
+ *  #825: the one count, defined in segment-counts.ts (also behind the cached count). */
+export { segmentRulesCount };
+
+/**
+ * #826: turn a rule-based segment into a hand-picked one. The people who match now (the member
+ * count's rule) become its stored members — any rows it kept from before it had rules are
+ * replaced — and the rules are removed, in one batch. Nobody is enrolled. Returns the new member
+ * count, or null when the group isn't a rule-based segment.
+ */
+export async function rulesToHandPicked(db: D1Database, id: number): Promise<number | null> {
+	const g = await db.prepare('SELECT kind, rules FROM lists WHERE id = ?').bind(id).first<{ kind: string; rules: string | null }>();
+	const parsed = g?.kind === 'segment' ? parseRules(g.rules) : null;
+	if (!g || !parsed) return null;
 	const c = compileSegment(parsed);
-	const row = await db.prepare(`SELECT COUNT(*) AS n FROM contacts c WHERE c.id IN (${c.sql}) AND ${segmentAudienceSql(parsed, 'c')}`).bind(...c.binds).first<{ n: number }>();
-	return row?.n ?? 0;
+	const [, inserted] = await db.batch([
+		db.prepare('DELETE FROM list_members WHERE list_id = ?').bind(id),
+		db
+			.prepare(
+				`INSERT OR IGNORE INTO list_members (list_id, contact_id)
+				 SELECT ?, c.id FROM contacts c WHERE c.id IN (${c.sql}) AND ${segmentAudienceSql(parsed, 'c')}`
+			)
+			.bind(id, ...c.binds),
+		// #825: no rules, no cached rules count (a hand-picked count comes from its member rows).
+		db.prepare('UPDATE lists SET rules = NULL, member_count = NULL, member_count_at = NULL WHERE id = ?').bind(id)
+	]);
+	return inserted.meta.changes ?? 0;
 }

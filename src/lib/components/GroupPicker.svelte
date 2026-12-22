@@ -5,8 +5,9 @@
 
 	// #583: Lists · Segments · Tags in one searchable menu next to the /contacts search. Picking a
 	// row navigates to `hrefFor(id)` (the page sets `in=` and resets the page); each row also links
-	// to the group's own page. Live (rule-based) segments have no memberships for `in=` to match,
-	// so their row opens the segment's page instead.
+	// to the group's own page. #825: rule-based segments filter too (marked "Rules"); `in=` matches
+	// their rules.
+	import { countLabel } from '$lib/groups-rail';
 	let {
 		groups,
 		active,
@@ -58,7 +59,6 @@
 		const next = e.key === 'ArrowDown' ? (i + 1) % links.length : (i - 1 + links.length) % links.length;
 		links[next].focus();
 	}
-	const fmt = (n: number) => n.toLocaleString('en-US');
 </script>
 
 <svelte:window onclick={onWindowClick} />
@@ -107,21 +107,14 @@
 						<ul>
 							{#each s.items as g (g.id)}
 								<li class:cur={active === g.id}>
-									{#if g.dynamic}
-										<a class="gp-pick" href={groupPageHref(g.id)} title="Live segment: opens its page">
-											<span class="gp-label">{g.name}</span>
-											<span class="gp-live">live</span>
-											<span class="gp-count">{fmt(g.count)}</span>
-										</a>
-									{:else}
-										<a class="gp-pick" href={hrefFor(g.id)} aria-current={active === g.id ? 'true' : undefined} onclick={() => close(false)}>
-											<span class="gp-label">{g.name}</span>
-											<span class="gp-count">{fmt(g.count)}</span>
-										</a>
-										<a class="gp-open" href={groupPageHref(g.id)} aria-label="Open {g.name}" title="Open {s.title.toLowerCase().slice(0, -1)} page">
-											<Icon name="external" size={16} />
-										</a>
-									{/if}
+									<a class="gp-pick" href={hrefFor(g.id)} aria-current={active === g.id ? 'true' : undefined} onclick={() => close(false)}>
+										<span class="gp-label">{g.name}</span>
+										{#if g.dynamic}<span class="gp-live" title="Rule-based segment: it fills itself from its rules">Rules</span>{/if}
+										<span class="gp-count">{countLabel(g.count)}</span>
+									</a>
+									<a class="gp-open" href={groupPageHref(g.id)} aria-label="Open {g.name}" title="Open {s.title.toLowerCase().slice(0, -1)} page">
+										<Icon name="external" size={16} />
+									</a>
 								</li>
 							{/each}
 						</ul>

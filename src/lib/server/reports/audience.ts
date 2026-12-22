@@ -20,6 +20,8 @@ import { groupNameProblem } from '$lib/server/groups-bulk';
 import { reportAudienceQuery, specToSegmentRules } from '$lib/server/reports/engine';
 import { reportViewer } from '$lib/server/reports/page';
 import { compileSegment } from '$lib/server/segment-query';
+import { comparisonWindows, widensContacts } from '$lib/report-compare';
+import { refreshSegmentCount } from '$lib/server/segment-counts';
 
 export type AudienceLoad = {
 	total: number;
@@ -32,7 +34,13 @@ export type AudienceLoad = {
 	tags: string[];
 	/** Groups created from this saved report. */
 	savedAs: { id: number; name: string; kind: string }[];
+	/**
+	 * #827: the compared table counts everyone who joined (unsubscribed and archived included), while
+	 * saving takes today's active contacts only, `total`. The panel says so next to the actions.
+	 */
+	tableCountsEveryone: boolean;
 };
+
 
 export type AudienceForm = { audienceSuccess?: string; audienceHref?: string; audienceError?: string };
 
@@ -80,8 +88,17 @@ export async function loadAudience(
 			liveSegmentBlocker(spec) ?? (specToSegmentRules(spec, viewer) ? null : 'This report can’t be saved as a live segment.'),
 		lists: lists.results ?? [],
 		tags: (tags.results ?? []).map((row) => row.name),
-		savedAs: savedAs.results ?? []
+		savedAs: savedAs.results ?? [],
+		tableCountsEveryone: tableCountsEveryone(spec)
 	};
+}
+
+/** #827: whether the report's table runs the wide contacts comparison (one clock reading here). */
+function tableCountsEveryone(spec: ReportSpec): boolean {
+	if (!spec.compare) return false;
+	const now = new Date();
+	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null });
+	return windows != null && widensContacts(spec, windows, now);
 }
 
 function readSpec(data: FormData): ReportSpec {
@@ -140,6 +157,7 @@ export function audienceAction(op: Op) {
 					.bind(name, JSON.stringify(rules), describe(reportId, field('report_name')))
 					.first<{ id: number }>();
 				if (!row) return fail(500, { audienceError: 'The segment was not saved.' });
+				await refreshSegmentCount(db, row.id); // #825: a first cached count; never throws
 				const compiled = compileSegment(rules);
 				const count = await db
 					.prepare(`SELECT COUNT(*) AS n FROM (${compiled.sql})`)

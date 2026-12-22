@@ -23,12 +23,14 @@ import {
 	type ReportViewer
 } from '$lib/report-spec';
 import { encodeSpec, folderOf } from '$lib/report-view';
+import { compareJson } from '$lib/report-compare';
 import { getAssistantConfig, spendCheck } from '../config';
 import { loadPickers } from '../../reports/page';
 import { runReport, type ReportResult } from '../../reports/engine';
 import { buildReportFromText } from '../../reports/nl';
 import {
 	capRows,
+	compareChoice,
 	metricCatalog,
 	paramSource,
 	parseReportRef,
@@ -90,10 +92,13 @@ const suggestReport: ReadTool = {
 const getReportPreview: ReadTool = {
 	name: 'get_report_preview',
 	tier: 'read',
-	description: `Run a report spec (from suggest_report) and return up to ${RUN_REPORT_MAX_ROWS} rows. Read-only; uses the user's report permissions.`,
+	description: `Run a report spec (from suggest_report) and return up to ${RUN_REPORT_MAX_ROWS} rows. Read-only; uses the user's report permissions. compare "previous" also returns the previous period and the change for the numbers that belong to the period; compare.not_comparable lists the others with the reason (running totals, values as of today), compare.notes carries caveats, and compare_unavailable says why no comparison ran.`,
 	input_schema: {
 		type: 'object',
-		properties: { spec: { type: 'object', description: 'A report spec, as suggest_report returns it.' } },
+		properties: {
+			spec: { type: 'object', description: 'A report spec, as suggest_report returns it.' },
+			compare: { type: 'string', enum: ['previous', 'off'], description: 'Optional: turn comparison to the previous period on or off (needs a time range other than all).' }
+		},
 		required: ['spec']
 	},
 	summarize: (input) => {
@@ -105,13 +110,15 @@ const getReportPreview: ReadTool = {
 		try {
 			const raw = input.spec as Record<string, unknown>;
 			const asked = typeof raw.limit === 'number' && Number.isInteger(raw.limit) && raw.limit > 0 ? raw.limit : RUN_REPORT_MAX_ROWS;
-			const spec = parseReportSpec({ ...raw, limit: Math.min(asked, RUN_REPORT_MAX_ROWS) });
-			const result = await runReport(ctx.db, spec, { role: ctx.user.role });
+			const spec = parseReportSpec(withCompare({ ...raw, limit: Math.min(asked, RUN_REPORT_MAX_ROWS) }, input.compare));
+			const result = await runReport(ctx.db, spec, { role: ctx.user.role }, { now: ctx.now });
 			return {
 				columns: result.columns.map((c) => ({ key: c.key, label: c.label, format: c.format })),
 				rows: result.rows,
 				total: result.total,
 				truncated: result.truncated,
+				compare: compareJson(result.compare),
+				...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {}),
 				url: `/reports/new?spec=${encodeSpec(spec)}`
 			};
 		} catch (e) {
@@ -120,6 +127,16 @@ const getReportPreview: ReadTool = {
 		}
 	}
 };
+
+/** #827: a spec with the tool's `compare` choice applied (absent = as the spec says). */
+function withCompare(spec: Record<string, unknown>, raw: unknown): Record<string, unknown> {
+	const choice = compareChoice(raw);
+	if (choice == null) return spec;
+	const out = { ...spec };
+	if (choice === 'previous') out.compare = 'previous';
+	else delete out.compare;
+	return out;
+}
 
 const ROWS_DEFAULT = 50;
 const ROWS_MAX = 200;
@@ -135,7 +152,9 @@ function rowsOut(result: ReportResult, max: number) {
 		rows: capped.rows,
 		total: result.total,
 		truncated: capped.truncated,
-		...(capped.recordIds ? { record_ids: capped.recordIds } : {})
+		...(capped.recordIds ? { record_ids: capped.recordIds } : {}),
+		...(capped.compare ? { compare: compareJson(capped.compare) } : {}),
+		...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {})
 	};
 }
 
@@ -188,13 +207,14 @@ const readTools: Tool[] = [
 		name: 'get_report_results',
 		tier: 'read',
 		description:
-			'Run a report and return its rows. Give "report" (a built-in "builtin:<key>" or a saved report id from list_reports, with optional "params" for a built-in) or an ad-hoc "spec" (see get_report_metrics). Read-only; hours, billing and pipeline value are admins only.',
+			'Run a report and return its rows. Give "report" (a built-in "builtin:<key>" or a saved report id from list_reports, with optional "params" for a built-in) or an ad-hoc "spec" (see get_report_metrics). "compare": "previous" also returns the previous period and the change for each number that belongs to the period ("off" turns it off; absent = as the report is set). Numbers in compare.not_comparable are running totals or values as of today: never describe them as a change. Read compare.notes and compare_unavailable when present. Read-only; hours, billing and pipeline value are admins only.',
 		input_schema: {
 			type: 'object',
 			properties: {
 				report: { type: 'string', description: '"builtin:<key>" or a saved report id.' },
 				params: { type: 'object', description: 'Built-in params by key, e.g. { "range": "30d" }.' },
 				spec: { type: 'object', description: 'An ad-hoc report spec instead of "report".' },
+				compare: { type: 'string', enum: ['previous', 'off'], description: 'Compare to the previous period: on ("previous") or off. Absent = as the report is set.' },
 				limit: { type: 'integer', minimum: 1, maximum: ROWS_MAX, description: `Max rows returned (default ${ROWS_DEFAULT}).` }
 			}
 		},
@@ -205,15 +225,21 @@ const readTools: Tool[] = [
 			if (input.report != null && input.report !== '') {
 				const ref = parseReportRef(input.report);
 				if (!ref) throw new ToolInputError('"report" must be "builtin:<key>" or a saved report id.');
-				const p = input.params && typeof input.params === 'object' && !Array.isArray(input.params) ? (input.params as Record<string, unknown>) : {};
+				const p: Record<string, unknown> =
+					input.params && typeof input.params === 'object' && !Array.isArray(input.params) ? { ...(input.params as Record<string, unknown>) } : {};
+				const choice = compareChoice(input.compare);
+				if (choice != null) p.p_compare = choice; // a built-in reads it like its other params
 				const ran = await guarded(() =>
-					runReportRef(ctx.db, ref, viewer, paramSource((name) => (p[name] == null ? null : String(p[name]))), ctx.now)
+					runReportRef(ctx.db, ref, viewer, paramSource((name) => (p[name] == null ? null : String(p[name]))), ctx.now, {
+						compare: ref.kind === 'saved' ? choice : null
+					})
 				);
 				if (!ran) throw new ToolInputError(`No report "${String(input.report)}". Use list_reports.`);
 				const url = ref.kind === 'builtin' ? `${ctx.baseUrl}/reports/b/${ref.key}` : `${ctx.baseUrl}/reports/${ref.id}`;
 				return { report: ran.id, name: ran.name, url, ...rowsOut(ran.result, max) };
 			}
-			const spec = specArg(input);
+			const raw = specArg(input);
+			const spec = raw && typeof raw === 'object' && !Array.isArray(raw) ? withCompare(raw as Record<string, unknown>, input.compare) : raw;
 			const result = await guarded(() => runAdHoc(ctx.db, spec, viewer));
 			return { report: null, ...rowsOut(result, max) };
 		}
@@ -239,7 +265,7 @@ const createReportDraft: WriteTool = {
 	name: 'create_report_draft',
 	tier: 'write',
 	description:
-		'Save a report spec as a new report (not pinned) in the Reports library, so the user can open, adjust and pin it. Changes no contacts. Check the spec with get_report_results first.',
+		'Save a report spec as a new report (not pinned) in the Reports library, so the user can open, adjust and pin it. Changes no contacts. Check the spec with get_report_results first. A spec may set compare "previous" (compare to the previous period) and an optional question.',
 	input_schema: {
 		type: 'object',
 		properties: {

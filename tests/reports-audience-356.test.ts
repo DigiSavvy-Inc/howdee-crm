@@ -94,6 +94,10 @@ describe('save report results as a segment', () => {
 		expect(seg?.kind).toBe('segment');
 		expect(res.audienceHref).toBe(`/lists/${seg!.id}`);
 		expect(seg!.description).toBe(`From report #${report.id}: r356-report`);
+		// #825: saved with a first cached count (the active audience: a, not the unsubscribed b).
+		const cached = await db.prepare('SELECT member_count, member_count_at FROM lists WHERE id = ?').bind(seg!.id).first<{ member_count: number | null; member_count_at: string | null }>();
+		expect(cached?.member_count).toBe(1);
+		expect(cached?.member_count_at).not.toBeNull();
 		const compiled = compileSegment(parseRules(seg!.rules));
 		const rows = await db.prepare(compiled.sql).bind(...compiled.binds).all<{ id: number }>();
 		const segIds = rows.results.map((row) => row.id).sort((x, y) => x - y);

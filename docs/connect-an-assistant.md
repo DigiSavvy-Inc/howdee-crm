@@ -138,6 +138,12 @@ Paging: `limit` (default 50, max 200) and `offset`.
 
 All paths are under `/api/v1`. Some notes:
 
+- `POST /contacts/bulk` with a `filter`: `in` / `notin` naming a rule-based segment match the
+  people its rules match now (the same as the segment's own page and the Contacts table), not
+  stored member rows, which a rule-based segment does not have. A filter that combines too many
+  segment rules for one query is refused with a 400 and "This filter combines too many segment
+  rules. Remove a filter and try again."
+
 - Campaign draft endpoints never send or schedule. `scheduled_at` on a draft records the intended
   time only; scheduling is its own endpoint (below).
 - `POST /automations/:id/enrollments/:enrollmentId/cancel` ends one **active** pass of a contact
@@ -148,6 +154,12 @@ All paths are under `/api/v1`. Some notes:
 - Automation write endpoints refuse a `status`, `activate` or `enroll` field, and only touch
   automations in draft (or paused, when nobody is mid-flow).
 - Keys carry no user role, so reports run as a non-admin member: admin-only figures are refused.
+- Report runs can compare to the previous period: `"compare": "previous"` in a
+  `POST /reports/run` spec, `?compare=previous|off` on a saved report, `p_compare=previous|off` on
+  a built-in. The response then has a `compare` block: previous values and the change for the
+  numbers that belong to the period, and `not_comparable` (running totals, values as of today)
+  with the reason, which must never be read as a change. See
+  [reports.md](reports.md#compare-to-the-previous-period).
 - `POST /automations/:id/enroll` starts contacts on a live automation, and contact writes can too:
   adding a tag fires "added to tag" triggers, and `enroll: true` with a `list` enrolls the contact
   in that list's automations. Don't give an assistant a `read_write` key unless you want it to be

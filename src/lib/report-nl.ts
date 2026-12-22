@@ -97,6 +97,8 @@ export type ReportCatalog = {
 	timePresets: { id: string; label: string }[];
 	charts: string[];
 	limit: { default: number; max: number };
+	/** #827: the values `compare` takes. */
+	compare: string[];
 	records: NlRecords;
 };
 
@@ -157,6 +159,7 @@ export function reportCatalog(viewer: ReportViewer, records: NlRecords = EMPTY_R
 		timePresets: TIME_PRESET_OPTIONS.filter((o) => TIME_PRESETS.includes(o.id)).map((o) => ({ id: o.id, label: o.label })),
 		charts: [...REPORT_CHARTS],
 		limit: { default: DEFAULT_REPORT_LIMIT, max: MAX_REPORT_LIMIT },
+		compare: ['previous'],
 		records
 	};
 }
@@ -167,7 +170,9 @@ export const NL_INSTRUCTIONS = [
 	'Reply with ONE JSON object and nothing else — no prose, no code fence. Either:',
 	'  {"spec": <ReportSpec>}  or  {"questions": ["…"]} (at most 2 short questions)',
 	'Ask questions only when a required piece is missing and no sensible default exists (for example the request needs a time window and gives none). Otherwise build the spec.',
-	'ReportSpec keys (no others): entity, filters {match: "all"|"any", rules: [{field, op, value?, value2?}]}, entityFilters [{field, op, value?, value2?}], columns [metric keys, at least one], groupBy, timeRange ({preset} or {from, to} as YYYY-MM-DD), sort {key, dir: "asc"|"desc"}, limit, chart, thresholds {minSent}.',
+	'ReportSpec keys (no others): entity, filters {match: "all"|"any", rules: [{field, op, value?, value2?}]}, entityFilters [{field, op, value?, value2?}], columns [metric keys, at least one], groupBy, timeRange ({preset} or {from, to} as YYYY-MM-DD), sort {key, dir: "asc"|"desc"}, limit, chart, thresholds {minSent}, compare, question.',
+	'compare: "previous" compares with the window of equal length just before timeRange. Set it when the request compares with an earlier period ("compared to last month", "vs the previous quarter", "than last week", "growth"). It needs a timeRange other than all, and never for segments: "compared to last month" with no other window means timeRange {preset: "30d"} plus compare; a week means 7d, a quarter 90d, a year 12m.',
+	'question: optional, one short plain question the report answers, for example "Which campaigns earned the most clicks?".',
 	'filters.rules narrow the CONTACTS involved, for every entity (contacts themselves; companies with such a contact; campaigns sent to them; pipeline cards and page views of them). entityFilters are per entity and listed under each entity.',
 	'Use only entities, columns, groupBy keys, rule fields, ops, metrics and record ids from the catalog. Contacts also accept "field:<key>" custom-field columns and groupBy for keys in records.fieldKeys.',
 	'sort.key must be one of the columns or the groupBy key. "Worst first" for a rate means ascending. Values are strings.',
@@ -306,6 +311,7 @@ export function readback(spec: ReportSpec, records: NlRecords = EMPTY_RECORDS): 
 		parts.push(`sorted by ${key.toLowerCase()} ${spec.sort.dir === 'asc' ? 'ascending' : 'descending'}`);
 	}
 	if (spec.thresholds?.minSent != null) parts.push(`at least ${spec.thresholds.minSent} sends`);
+	if (spec.compare) parts.push('compared with the previous period of the same length');
 	// #457: a short limit on rows sorted newest first is part of what the report is ("the last
 	// 10 campaigns"); otherwise (#456) the row limit cuts results, so the readback says so.
 	const newestFirst = spec.sort?.dir === 'desc' && metricsFor(spec.entity).find((m) => m.key === spec.sort?.key)?.format === 'date';

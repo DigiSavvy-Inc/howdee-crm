@@ -1,6 +1,6 @@
 <script lang="ts">
 	// The /contacts Overview (#423): KPI tiles, growth, by source / by list, engagement mix,
-	// needs attention, groups and the filter-aware activity feed — all over the contacts the
+	// needs attention and the filter-aware activity feed — all over the contacts the
 	// page's filter matches. Collapsible (localStorage `contacts.overview`, open by default);
 	// the period lives in the URL (`?period=`). Tiles and rows are links to the matching
 	// /contacts filter.
@@ -29,7 +29,6 @@
 		group: boolean;
 		typeOptions: { key: string; label: string }[];
 	};
-	type GroupCount = { kind: 'list' | 'segment' | 'tag' | 'company'; label: string; count: number };
 
 	let {
 		overview,
@@ -37,22 +36,18 @@
 		actions,
 		scopeLabel,
 		filterParams,
-		groupCounts,
 		urlWith,
 		clearHref,
-		onCreate,
 		form = null,
 		mode = 'email'
 	}: {
 		overview: ContactsOverview;
 		feed: Feed;
-		actions: { live: boolean; unmapped: string[]; reportHref: string };
+		actions: { live: boolean; unmapped: string[]; reportHref: string | null; reportBlocked: string | null };
 		scopeLabel: string | null;
 		filterParams: Record<string, string>;
-		groupCounts: GroupCount[];
 		urlWith: (o: Record<string, string | number | null>) => string;
 		clearHref: string;
-		onCreate: (kind: 'list' | 'segment' | 'tag') => void;
 		form?: { viewSaved?: boolean; bulkSuccess?: string; bulkError?: string; bulkHref?: string | null } | null;
 		/** #776: the viewer's workspace mode — orders the tiles (Email = as before). */
 		mode?: WorkspaceMode;
@@ -135,18 +130,23 @@
 					{#each Object.entries(filterParams) as [k, v] (k)}<input type="hidden" name={k} value={v} />{/each}
 					<label>Segment name <input name="new_segment" required maxlength="60" placeholder="e.g. Hot leads, no deal" /></label>
 					{#if actions.live}
-						<label class="radio"><input type="radio" name="live" value="1" bind:group={saveMode} /> Live segment — keeps matching as contacts change</label>
+						<label class="radio"><input type="radio" name="live" value="1" bind:group={saveMode} /> Live segment: keeps matching as contacts change</label>
 						<label class="radio"><input type="radio" name="live" value="0" bind:group={saveMode} /> Snapshot of today's {fmt(overview.scopeCount)}</label>
 					{:else}
 						<input type="hidden" name="live" value="0" />
 						<p class="muted note">
-							Saved as a hand-picked snapshot of the {fmt(overview.scopeCount)} contacts{#if actions.unmapped.length} — {actions.unmapped.join(', ')} can't be a segment rule{/if}.
+							This view is saved as a fixed snapshot of today's {fmt(overview.scopeCount)} contacts. It will not update by itself as contacts change.{#if actions.unmapped.length}
+								These filters can't be segment rules: {actions.unmapped.join(', ')}.{/if}
 						</p>
 					{/if}
 					<button type="submit">Save segment</button>
 				</form>
 			</details>
-			<a class="btn-link" href={actions.reportHref}>Create report</a>
+			{#if actions.reportHref}
+				<a class="btn-link" href={actions.reportHref}>Create report</a>
+			{:else if actions.reportBlocked}
+				<span class="muted report-off">{actions.reportBlocked}</span>
+			{/if}
 		</span>
 	</div>
 
@@ -173,6 +173,9 @@
 			{/each}
 		</StatGroup>
 
+		<!-- #825: a size container, so the cards lay out by the Overview's own width (it sits beside
+		     the groups rail): 1, 2 or 3 columns; Engagement mix spans two, so its table fits. -->
+		<div class="ov-grid-wrap">
 		<div class="ov-grid">
 			<section class="card sub">
 				<h3>Growth <span class="muted">· {periodLabel}</span></h3>
@@ -215,7 +218,7 @@
 				{/if}
 			</section>
 
-			<section class="card sub">
+			<section class="card sub ov-wide">
 				<h3>Engagement mix</h3>
 				<TierTrend tiers={overview.engagement.tiers} trend={overview.trend} tierHref={(t) => urlWith({ tier: t, page: null })} />
 				<p class="muted note">
@@ -241,24 +244,7 @@
 				{/if}
 			</section>
 
-			<section class="card sub">
-				<h3>Groups</h3>
-				<ul class="rows">
-					{#each groupCounts as g (g.kind)}
-						<li>
-							<a class="row-label" href="/groups/{g.kind}">{g.label}</a>
-							<strong>{fmt(g.count)}</strong>
-							{#if g.kind !== 'company'}
-								<a class="manage" href="/groups/{g.kind}" aria-label="Manage {g.label.toLowerCase()}">Manage</a>
-								<button type="button" class="mini-add" title="New {g.kind}" aria-label="New {g.kind}" onclick={() => onCreate(g.kind as 'list' | 'segment' | 'tag')}>+</button>
-							{:else}
-								<span class="manage spacer" aria-hidden="true">Manage</span>
-								<span class="mini-add-spacer"></span>
-							{/if}
-						</li>
-					{/each}
-				</ul>
-			</section>
+		</div>
 		</div>
 
 		<section class="card sub feed">
@@ -372,6 +358,7 @@
 		align-items: center;
 		gap: var(--space-xs);
 	}
+	.report-off { font-size: var(--size-s); line-height: var(--line-s); max-width: 28rem; }
 	.btn-link {
 		padding: var(--space-xxs) var(--space-s);
 		font-size: var(--size-s);
@@ -461,12 +448,33 @@
 	#ov-body {
 		margin-top: var(--space-m);
 	}
+	.ov-grid-wrap {
+		container-type: inline-size;
+	}
+	/* #825: five cards. One column when narrow; two from 600px (Engagement mix takes a whole row,
+	   \`dense\` lets Needs attention fill in beside By list); three from 920px (Engagement mix
+	   spans two beside Needs attention). Its table needs about 370px of card, so it never sits in
+	   a single third or half (that overflowed by 35 to 49px). */
 	.ov-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+		grid-template-columns: minmax(0, 1fr);
+		grid-auto-flow: row dense;
 		gap: var(--space-m);
 		margin: var(--space-m) 0;
 		align-items: start;
+	}
+	@container (min-width: 600px) {
+		.ov-grid {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+		.ov-wide {
+			grid-column: span 2;
+		}
+	}
+	@container (min-width: 920px) {
+		.ov-grid {
+			grid-template-columns: repeat(3, minmax(0, 1fr));
+		}
 	}
 	.sub {
 		min-width: 0;
@@ -535,29 +543,6 @@
 	.row-label {
 		margin-right: auto;
 		min-width: 0;
-	}
-	.mini-add {
-		padding: 0 var(--space-xs);
-		line-height: var(--line-s);
-		background: transparent;
-		color: var(--muted);
-		border: var(--border-s) dashed var(--border);
-		border-radius: var(--radius-xs);
-		box-shadow: none;
-	}
-	.mini-add:hover {
-		color: var(--text);
-		border-style: solid;
-	}
-	.manage {
-		font-size: var(--size-xs);
-		line-height: var(--line-xs);
-	}
-	.manage.spacer {
-		visibility: hidden;
-	}
-	.mini-add-spacer {
-		width: 1.6rem;
 	}
 	.feed-head {
 		display: flex;

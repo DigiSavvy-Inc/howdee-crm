@@ -1,15 +1,31 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { untrack } from 'svelte';
+	import { afterNavigate, goto } from '$app/navigation';
+	import { deletedNoteAfter, withoutDeleted } from '$lib/deleted-note';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import type { SubmitFunction } from '$app/forms';
 	import Modal from '$lib/components/Modal.svelte';
 	import BulkBar from '$lib/components/BulkBar.svelte';
 	import SortCaret from '$lib/components/SortCaret.svelte';
+	import { NOT_COUNTED } from '$lib/groups-rail';
 	let { data, form } = $props();
 	const canCreate = $derived(data.kind !== 'company'); // companies derive from contacts.company
 	const kindWord = $derived(data.label.toLowerCase());
 
 	let createOpen = $state(false);
+
+	// #826: "?deleted=<name>" (a group deleted from its own page): shown for that arrival only. The
+	// server render reads it from the load; every real navigation re-reads it from its URL
+	// (`deletedNoteAfter`), and the parameter is then dropped with a shallow, replacing goto, which
+	// keeps the note. A reload, a later navigation or an action (form result) hides it.
+	let deletedNote = $state(untrack(() => data.deleted));
+	afterNavigate((nav) => {
+		deletedNote = deletedNoteAfter(deletedNote, nav);
+		const next = nav.shallow || !nav.to ? null : withoutDeleted(nav.to.url);
+		// Only the address bar changes; if it fails the note still shows and the parameter stays.
+		if (next) goto(next, { shallow: true, replace: true, state: {} }).catch(() => {});
+	});
 
 	// Bulk selection (#215) — pruned to the rows on screen whenever the page reloads.
 	let selected = $state<number[]>([]);
@@ -32,7 +48,9 @@
 	// from the selection (the server re-checks).
 	let deleteOpen = $state(false);
 	let deleteConfirm = $state('');
-	const deleteMembers = $derived(selectedRows.reduce((n, g) => n + (g.dynamic ? 0 : g.count), 0));
+	const deleteMembers = $derived(selectedRows.reduce((n, g) => n + (g.dynamic ? 0 : (g.count ?? 0)), 0));
+	// #825: a rules segment's count is cached; never counted yet = a dash.
+	const countText = (n: number | null) => (n === null ? NOT_COUNTED : n.toLocaleString('en-US'));
 	// #805: an automation with start triggers on two of the selected groups is listed once.
 	const deleteAutos = $derived([...new Map(data.automations.filter((a) => selected.includes(a.trigger_list_id)).map((a) => [a.id, a])).values()]);
 	const deleteActive = $derived(deleteAutos.filter((a) => a.status === 'active'));
@@ -164,7 +182,8 @@
 	</Modal>
 {/if}
 
-{#if form?.bulkMessage}<p class="bulk-flash" role="status">{form.bulkMessage}</p>{/if}
+{#if form?.bulkMessage}<p class="bulk-flash" role="status">{form.bulkMessage}</p>
+{:else if deletedNote && !form}<p class="bulk-flash" role="status">Deleted “{deletedNote}”. Contacts kept.</p>{/if}
 {#if form?.bulkError}<p class="bulk-flash err" role="alert">{form.bulkError}</p>{/if}
 
 <section class="card">
@@ -243,7 +262,7 @@
 								{/if}
 							</td>
 							<td><span class="badge">{g.dynamic ? 'dynamic segment' : kindWord}</span></td>
-							<td>{g.count}</td>
+							<td title={g.count === null ? 'Not counted yet' : undefined}>{countText(g.count)}</td>
 							<td class="muted">
 								{g.created_at.slice(0, 10)}
 								{#if g.archived_at}<div class="desc">Archived {g.archived_at.slice(0, 10)}</div>{/if}
@@ -296,7 +315,7 @@
 				<li>
 					<span class="item-name">{g.name}</span>
 					<span class="muted">
-						{g.count} contact{g.count === 1 ? '' : 's'}{#if g.dynamic} (by rules){/if}
+						{countText(g.count)} contact{g.count === 1 ? '' : 's'}{#if g.dynamic} (by rules){/if}
 						· {autos.filter((a) => a.status === 'active').length} active automation{autos.filter((a) => a.status === 'active').length === 1 ? '' : 's'}
 						{#if g.campaign_count > 0}· sent to by {g.campaign_count} campaign{g.campaign_count === 1 ? '' : 's'}, will be skipped{/if}
 					</span>
@@ -387,7 +406,7 @@
 					<li>
 						<span class="item-name">{g.name}</span>
 						<span class="muted">
-							{#if data.archiveBlocks[g.id]}can't be archived: {data.archiveBlocks[g.id]}{:else}{g.count} contact{g.count === 1 ? '' : 's'}{/if}
+							{#if data.archiveBlocks[g.id]}can't be archived: {data.archiveBlocks[g.id]}{:else}{countText(g.count)} contact{g.count === 1 ? '' : 's'}{/if}
 						</span>
 					</li>
 				{/each}

@@ -3,7 +3,8 @@
 // this segment" appends the condition itself. A tag becomes the segment `tag` rule (by name),
 // any other hand-picked group the `list` rule (by id). No SvelteKit imports (tests call it).
 
-import { compileSegment, parseRules, type SegmentRule, type SegmentRules } from './segment-query';
+import { compileSegment, parseRules, SEGMENT_RULES_MAX, SEGMENT_RULES_MAX_CHARS, type SegmentRule, type SegmentRules } from './segment-query';
+import { refreshSegmentCount } from './segment-counts';
 
 export type FilterCond = 'in' | 'notin';
 export type RuleMode = 'exclude' | 'require';
@@ -37,6 +38,7 @@ export function ruleMember(cond: FilterCond, mode: RuleMode): boolean {
 /**
  * Append one rule. A segment matching ANY of several rules can't take it — an extra OR'd rule
  * would widen it, not narrow it. With one rule, ANY and ALL are the same, so it becomes ALL.
+ * #826: refused past SEGMENT_RULES_MAX conditions or SEGMENT_RULES_MAX_CHARS of JSON (the editor's limits).
  */
 export function appendRule(rules: SegmentRules, rule: SegmentRule): { ok: true; rules: SegmentRules } | { ok: false; error: string } {
 	if (rules.match === 'any' && rules.rules.length > 1) {
@@ -45,7 +47,15 @@ export function appendRule(rules: SegmentRules, rule: SegmentRule): { ok: true; 
 			error: 'This segment matches ANY of its rules, so another rule would widen it. Edit the rules instead.'
 		};
 	}
-	return { ok: true, rules: { match: 'all', rules: [...rules.rules, rule] } };
+	// #826: the same limits as saving in the rule editor, so the segment stays editable.
+	if (rules.rules.length >= SEGMENT_RULES_MAX) {
+		return { ok: false, error: `This segment already has ${rules.rules.length} conditions, the most it can have is ${SEGMENT_RULES_MAX}. Edit the rules instead.` };
+	}
+	const next: SegmentRules = { match: 'all', rules: [...rules.rules, rule] };
+	if (JSON.stringify(next).length > SEGMENT_RULES_MAX_CHARS) {
+		return { ok: false, error: `Adding this condition would make the rules too long to save (at most ${SEGMENT_RULES_MAX_CHARS.toLocaleString('en-US')} characters). Edit the rules instead.` };
+	}
+	return { ok: true, rules: next };
 }
 
 /** Every contact the rules match (subscribed or not) — the page header's count. */
@@ -119,9 +129,9 @@ export async function applyFilterRule(
 	if (!group || group.id === segmentId) return { ok: false, error: 'That group no longer exists.' };
 	const next = appendRule(rules, groupRule(group, ruleMember(input.cond, input.mode)));
 	if (!next.ok) return next;
-	const json = JSON.stringify(next.rules);
-	if (json.length > 8000) return { ok: false, error: 'This segment has too many rules to add another.' };
+	const json = JSON.stringify(next.rules); // #826: appendRule already enforced the length limit
 	const before = await segmentCount(db, rules);
-	await db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(json, segmentId).run();
+	await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(json, segmentId).run();
+	await refreshSegmentCount(db, segmentId); // #825: the cached count follows the rules
 	return { ok: true, before, after: await segmentCount(db, next.rules), rules: next.rules };
 }

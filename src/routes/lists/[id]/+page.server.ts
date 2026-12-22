@@ -3,7 +3,8 @@ import { fireTagRemovedTriggers } from '$lib/server/contact-triggers';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { getMailProvider } from '$lib/server/mail';
-import { parseRules, segmentMembershipSql, type SegmentRules } from '$lib/server/segment-query';
+import { checkSegmentRules, parseRules, segmentMembershipSql, type SegmentRules } from '$lib/server/segment-query';
+import { refreshSegmentCount, segmentRulesCount } from '$lib/server/segment-counts';
 import {
 	contactsFilterParams,
 	contactsOrder,
@@ -28,7 +29,19 @@ import { topicPicker } from '$lib/server/topics';
 import { scorePicker } from '$lib/server/scoring/query';
 import { fieldPicker } from '$lib/server/custom-fields';
 import { formPicker } from '$lib/server/form-reads';
-import { archiveGroups, archiveProblem, healDanglingListRules, loadArchiveChecks, restoreGroups } from '$lib/server/groups-bulk';
+import {
+	archiveGroups,
+	archiveProblem,
+	deleteGroupsConfirmed,
+	deleteProblem,
+	healDanglingListRules,
+	isManageableKind,
+	loadArchiveChecks,
+	planGroupDelete,
+	renameGroup,
+	restoreGroups,
+	rulesToHandPicked
+} from '$lib/server/groups-bulk';
 import { forPicker, ruleListIds } from '$lib/server/group-archive';
 import { isDeletedListRule } from '$lib/condition-rules';
 import { cleanTopicFields } from '$lib/topics';
@@ -121,6 +134,27 @@ async function bulkPickers(db: D1Database, pageIds: number[], matched: number, a
 	};
 }
 
+/** #826: what Rename / Delete need on this page. `deleteBlock` = why it can't be deleted (a
+ *  campaign was sent to it); `needsTyped` = the shared typed-`delete` rule. */
+async function manageInfo(db: D1Database, id: number, kind: string) {
+	if (!isManageableKind(kind)) {
+		return { manageable: false, deleteBlock: null, needsTyped: false, members: 0, automations: [] as string[], pausing: [] as string[], unlinking: [] as string[] };
+	}
+	const plan = await planGroupDelete(db, [id], kind);
+	const g = plan.groups[0];
+	const names = (list: typeof plan.automations) => [...new Set(list.map((a) => a.name))];
+	return {
+		manageable: true,
+		deleteBlock: g ? deleteProblem(g) : null,
+		needsTyped: plan.needsTyped,
+		members: plan.members,
+		automations: names(plan.automations),
+		// Deleting pauses only the active ones; a draft or paused one just loses the trigger.
+		pausing: names(plan.automations.filter((a) => a.status === 'active')),
+		unlinking: names(plan.automations.filter((a) => a.status !== 'active'))
+	};
+}
+
 export const load: PageServerLoad = async (event) => {
 	const db = getDB(event);
 	const id = Number(event.params.id);
@@ -187,6 +221,10 @@ export const load: PageServerLoad = async (event) => {
 			? archiveProblem((await loadArchiveChecks(db, [id]))[0]!)
 			: null;
 	const archive = { isAdmin, archivable: group.kind === 'list' || group.kind === 'segment', block: archiveBlock };
+	// #826: Rename / Delete here, with the same rules as /groups/[kind] (planGroupDelete).
+	const manage = await manageInfo(db, id, group.kind);
+	// #826: "Build with rules" on /contacts lands here with the rule editor open.
+	const openRules = group.kind === 'segment' && event.url.searchParams.get('rules') === 'open';
 
 	// Tags for the rows on this page (optional column) — chunked, well under D1's 100-var cap.
 	async function tagsFor(ids: number[]): Promise<Record<number, string[]>> {
@@ -216,16 +254,18 @@ export const load: PageServerLoad = async (event) => {
 		// #705: the header count is the active audience (or what the rules ask for); `hidden` =
 		// matching but unsubscribed.
 		const audience = segmentAudienceSql(segRules);
-		// Split into unsubscribed (not archived) and archived, as on the list path below.
-		const [totalRes, unsubRes, archRes] = await db.batch<{ n: number }>([
-			db.prepare(`SELECT COUNT(*) AS n FROM contacts WHERE ${seg.sql} AND ${audience}`).bind(...seg.params),
-			db
-				.prepare(`SELECT COUNT(*) AS n FROM contacts WHERE ${seg.sql} AND NOT ${audience} AND archived_at IS NULL`)
-				.bind(...seg.params),
-			db.prepare(`SELECT COUNT(*) AS n FROM contacts WHERE ${seg.sql} AND ${hiddenArchivedSql()}`).bind(...seg.params)
+		// Split into unsubscribed (not archived) and archived, as on the list path below. #825: the
+		// header count is `segmentRulesCount`, the one count the rail's cache and the live count use.
+		const [total, [unsubRes, archRes]] = await Promise.all([
+			segmentRulesCount(db, segRules!),
+			db.batch<{ n: number }>([
+				db
+					.prepare(`SELECT COUNT(*) AS n FROM contacts WHERE ${seg.sql} AND NOT ${audience} AND archived_at IS NULL`)
+					.bind(...seg.params),
+				db.prepare(`SELECT COUNT(*) AS n FROM contacts WHERE ${seg.sql} AND ${hiddenArchivedSql()}`).bind(...seg.params)
+			])
 		]);
-		const total = totalRes.results[0]?.n ?? 0;
-		// No links: a rules segment's members aren't list_members, so /contacts?in= can't find them.
+		// No links: `in=` on a rules segment never matches archived contacts (#825), so that link would be empty.
 		const hidden = hiddenNote(unsubRes.results[0]?.n ?? 0, archRes.results[0]?.n ?? 0, null);
 
 		const { where, params } = dynamicWhere(segRules!, cfilter);
@@ -274,6 +314,8 @@ export const load: PageServerLoad = async (event) => {
 			tagsByContact: await tagsFor(ids),
 			groups,
 			archive,
+			manage,
+			openRules,
 			activeAutomations,
 			total,
 			hidden,
@@ -364,6 +406,8 @@ export const load: PageServerLoad = async (event) => {
 		tagsByContact,
 		groups,
 		archive,
+		manage,
+		openRules,
 		activeAutomations,
 		total,
 		hidden,
@@ -430,16 +474,54 @@ async function bulk(event: RequestEvent, action: BulkFormAction) {
 }
 
 export const actions: Actions = {
-	// Save dynamic-segment rules (#66). Empty rules clears them → back to hand-picked.
+	// Save dynamic-segment rules (#66). #826: every condition is checked with the segment's own
+	// compiler; anything refused leaves the stored rules untouched (never truncated, and never a
+	// silent switch to hand-picked — that is ?/clearRules).
 	saveRules: async (event) => {
 		const db = getDB(event);
 		const id = Number(event.params.id);
 		const g = await db.prepare('SELECT kind FROM lists WHERE id = ?').bind(id).first<{ kind: string }>();
 		if (g?.kind !== 'segment') return fail(400, { rulesError: 'Only segments can have rules.' });
-		const parsed = parseRules(String((await event.request.formData()).get('rules') ?? ''));
-		const value = parsed && parsed.rules.length ? JSON.stringify(parsed).slice(0, 8000) : null;
-		await db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(value, id).run();
+		const checked = checkSegmentRules(String((await event.request.formData()).get('rules') ?? ''));
+		if (!checked.ok) return fail(400, { rulesError: checked.error });
+		await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(checked.json, id).run();
+		await refreshSegmentCount(db, id); // #825: the cached count follows the rules
 		return { rulesOk: true };
+	},
+
+	// #826: the explicit way back to a hand-picked segment — the people who match now become its
+	// stored members, the rules are removed. Nobody is enrolled.
+	clearRules: async (event) => {
+		const db = getDB(event);
+		const id = Number(event.params.id);
+		const kept = await rulesToHandPicked(db, id);
+		if (kept === null) return fail(400, { rulesError: 'This is not a rule-based segment.' });
+		return { rulesCleared: kept };
+	},
+
+	// #826: rename / delete this list, segment or tag — the /groups/[kind] code and rules.
+	renameGroup: async (event) => {
+		const db = getDB(event);
+		const id = Number(event.params.id);
+		const data = await event.request.formData();
+		const r = await renameGroup(db, id, String(data.get('name') ?? ''));
+		if (!r.ok) return fail(400, { renameError: r.error });
+		return { renameOk: r.name };
+	},
+	deleteGroup: async (event) => {
+		const db = getDB(event);
+		const id = Number(event.params.id);
+		const g = await db.prepare('SELECT name, kind FROM lists WHERE id = ?').bind(id).first<{ name: string; kind: string }>();
+		if (!g) return fail(404, { deleteError: 'That group no longer exists.' });
+		const data = await event.request.formData();
+		const r = await deleteGroupsConfirmed(db, [id], g.kind, String(data.get('confirm') ?? ''));
+		if (!r.ok) return fail(400, { deleteError: r.error });
+		if (!r.result.deleted) {
+			// The reason it was skipped (e.g. a campaign was sent to it), not a "Deleted 0" banner.
+			const reason = r.result.skipped[0]?.reason;
+			return fail(400, { deleteError: reason ? `Can't delete “${g.name}”: ${reason}.` : r.message });
+		}
+		redirect(303, `/groups/${g.kind}?deleted=${encodeURIComponent(g.name)}`);
 	},
 
 	// #224: "Exclude these from this segment" / "Require this for this segment" — append the

@@ -11,6 +11,7 @@
 	import ContactFilters from '$lib/components/ContactFilters.svelte';
 	import RuleBuilder from '$lib/components/RuleBuilder.svelte';
 	import type { SegmentRules } from '$lib/server/segment-query';
+	import { createLiveCounter, postRulesCount } from '$lib/live-count';
 	import { conditionLabel, encodeCondition, groupMetrics, opsFor, visibleMetrics, type MetricCondition } from '$lib/company-metrics';
 
 	let { data, form } = $props();
@@ -37,8 +38,39 @@
 		});
 	});
 	const topicShown = $derived(topicDisplay({ name: g.name, topic_label: topicLabelIn, topic_blurb: topicBlurbIn }));
-	let rulesOpen = $state(false);
+	// #826: "Build with rules" on /contacts lands here with the editor open (?rules=open). Set again
+	// for each group the page shows (navigating to another one), and otherwise toggled by the user.
+	const groupId = $derived(g.id); // a number: unchanged by a reload of the same group
+	let rulesOpen = $derived.by(() => {
+		void groupId;
+		return untrack(() => data.openRules);
+	});
 	let rules = $state<SegmentRules>(data.segRules as SegmentRules);
+
+	// #826: live "N people match" while editing — debounced, last request wins ($lib/live-count).
+	let liveCount = $state<number | null>(null);
+	let liveError = $state('');
+	let counting = $state(false);
+	const counter = createLiveCounter({
+		fetcher: postRulesCount(() => `/lists/${g.id}/count`),
+		onChange: (s) => {
+			liveCount = s.count;
+			liveError = s.error;
+			counting = s.counting;
+		}
+	});
+	$effect(() => {
+		if (!rulesOpen) return;
+		counter.schedule(rules.rules.length === 0 ? null : JSON.stringify(rules));
+		return () => counter.cancel();
+	});
+	$effect(() => () => counter.dispose());
+
+	// #826: Rename / Delete this group (same rules as the Lists, Segments and Tags pages).
+	let renameOpen = $state(false);
+	let deleteOpen = $state(false);
+	let deleteTyped = $state('');
+	const deleteReady = $derived(!data.manage.deleteBlock && (!data.manage.needsTyped || deleteTyped.trim().toLowerCase() === 'delete'));
 
 	// --- optional columns (per-browser preference) ---
 	type ColKey = 'name' | 'status' | 'added' | 'source' | 'created' | 'tags';
@@ -273,6 +305,17 @@
 		{/if}
 	</span>
 	<button type="button" class="secondary meta-btn" onclick={() => (metaOpen = true)}>Edit details</button>
+	{#if data.manage.manageable}
+		<button type="button" class="secondary meta-btn follow" onclick={() => (renameOpen = true)}>Rename</button>
+		<button
+			type="button"
+			class="secondary meta-btn follow"
+			onclick={() => {
+				deleteTyped = '';
+				deleteOpen = true;
+			}}>Delete</button
+		>
+	{/if}
 	<!-- #822: import straight into this list / hand-picked segment (opens the Contacts import on it). -->
 	{#if !g.archived_at && (g.kind === 'list' || (g.kind === 'segment' && !data.dynamic))}
 		<a class="btnlink import-btn" href="/contacts?import={g.id}">Import CSV into this {g.kind}</a>
@@ -310,6 +353,7 @@
 {/if}
 {#if form?.archiveError}<p class="notice err" role="alert">{form.archiveError}</p>{/if}
 {#if form?.archiveOk}<p class="notice ok" role="status">{form.archiveOk}</p>{/if}
+{#if form?.renameOk}<p class="notice ok" role="status">Renamed to “{form.renameOk}”.</p>{/if}
 
 {#if g.description || g.origin}
 	<div class="meta-block">
@@ -379,6 +423,72 @@
 	{#if form?.metaError}<p class="err">{form.metaError}</p>{/if}
 </Modal>
 
+{#if data.manage.manageable}
+	<!-- #826: the same rename / delete rules as the Lists, Segments and Tags pages. -->
+	<Modal title="Rename {kindLabel.toLowerCase()}" bind:open={renameOpen}>
+		<form
+			method="POST"
+			action="?/renameGroup"
+			use:enhance={() =>
+				async ({ update, result }) => {
+					await update({ reset: false });
+					if (result.type === 'success') renameOpen = false;
+				}}
+			class="meta-form"
+		>
+			<label>
+				Name
+				<input name="name" value={g.name} required maxlength="60" autocomplete="off" />
+			</label>
+			<button type="submit">Rename</button>
+		</form>
+		{#if form?.renameError}<p class="err" role="alert">{form.renameError}</p>{/if}
+	</Modal>
+
+	<Modal title="Delete {kindLabel.toLowerCase()}" bind:open={deleteOpen}>
+		<form method="POST" action="?/deleteGroup" use:enhance class="meta-form">
+			{#if data.manage.deleteBlock}
+				<p class="err">Can't delete “{g.name}”: {data.manage.deleteBlock}.</p>
+			{:else}
+				{#if data.dynamic}
+					<p>
+						Delete “{g.name}”? It is a rule-based segment, so it has no stored members. The contacts are kept.
+						Rules and conditions that use it are marked as using a deleted list.
+					</p>
+				{:else}
+					<p>
+						Delete “{g.name}”? {data.manage.members === 0
+							? 'It has no members.'
+							: `Its ${data.manage.members.toLocaleString('en-US')} ${data.manage.members === 1 ? 'membership is' : 'memberships are'} removed; the contacts are kept.`} Rules and conditions that use it are marked as using a deleted list.
+					</p>
+				{/if}
+				{#if data.manage.pausing.length}
+					<p class="warn-text">
+						{data.manage.pausing.length === 1 ? 'This active automation starts from it and will be paused:' : 'These active automations start from it and will be paused:'}
+						{data.manage.pausing.join(', ')}.
+					</p>
+				{/if}
+				{#if data.manage.unlinking.length}
+					<p class="warn-text">
+						{data.manage.unlinking.length === 1
+							? 'This draft or paused automation starts from it. It stays as it is but loses this trigger:'
+							: 'These draft or paused automations start from it. They stay as they are but lose this trigger:'}
+						{data.manage.unlinking.join(', ')}.
+					</p>
+				{/if}
+				{#if data.manage.needsTyped}
+					<label class="delete-confirm">
+						Type <strong>delete</strong> to confirm
+						<input name="confirm" bind:value={deleteTyped} autocomplete="off" />
+					</label>
+				{/if}
+			{/if}
+			<button type="submit" class="danger danger-btn" disabled={!deleteReady}>Delete {kindLabel.toLowerCase()}</button>
+		</form>
+		{#if form?.deleteError}<p class="err" role="alert">{form.deleteError}</p>{/if}
+	</Modal>
+{/if}
+
 {#if isSegment}
 	<section class="card seg-rules">
 		<div class="sr-head">
@@ -415,12 +525,51 @@
 					metrics={visibleMetrics(data.billing)}
 				/>
 				<input type="hidden" name="rules" value={JSON.stringify(rules)} />
+				<!-- #826: counted like the member count above, so it doesn't change on save. -->
+				<!-- One live region; only its text changes. -->
+				<p
+					class="sr-count"
+					class:muted={rules.rules.length === 0}
+					class:err={rules.rules.length > 0 && !!liveError}
+					aria-live="polite"
+					aria-busy={counting}
+				>
+					{#if rules.rules.length === 0}Add a condition to see how many people match.
+					{:else if liveError}{liveError}
+					{:else if liveCount === null}<span class="muted">Counting…</span>
+					{:else}<strong>{liveCount.toLocaleString('en-US')}</strong> {liveCount === 1 ? 'person matches' : 'people match'}{#if counting}{' '}<span class="muted">(updating…)</span>{/if}{/if}
+				</p>
 				<div class="sr-actions">
 					<button type="submit">Save rules</button>
-					<span class="muted">Save with no conditions to revert to a hand-picked segment.</span>
 				</div>
 			</form>
-			{#if form?.rulesError}<p class="err">{form.rulesError}</p>{/if}
+			{#if form?.rulesError}<p class="err" role="alert">{form.rulesError}</p>{/if}
+			{#if data.dynamic}
+				<!-- #826: the only way back to hand-picked; says what happens to the members first. -->
+				<form
+					method="POST"
+					action="?/clearRules"
+					class="sr-clear"
+					use:enhance={({ cancel }) => {
+						const n = data.total.toLocaleString('en-US');
+						if (
+							!confirm(
+								`Turn “${g.name}” into a hand-picked segment? The ${n} ${data.total === 1 ? 'person who matches' : 'people who match'} now become its members and stay until you remove them. The rules are removed and it no longer updates by itself.`
+							)
+						)
+							return cancel();
+						return async ({ update, result }) => {
+							await update();
+							if (result.type === 'success') rulesOpen = false;
+						};
+					}}
+				>
+					<button type="submit" class="secondary">Turn into a hand-picked segment</button>
+				</form>
+			{/if}
+		{/if}
+		{#if form?.rulesCleared !== undefined}
+			<p class="ok" role="status">Now a hand-picked segment with {form.rulesCleared.toLocaleString('en-US')} member{form.rulesCleared === 1 ? '' : 's'}.</p>
 		{/if}
 	</section>
 {/if}
@@ -782,7 +931,7 @@
 	.sr-head .small { margin-left: auto; padding: var(--space-xxs) var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
 	.sr-note { margin: var(--space-xs) 0 0; font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.sr-form { margin-top: var(--space-s); display: flex; flex-direction: column; gap: var(--space-s); }
-	.sr-actions { display: flex; align-items: center; gap: var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
+	.sr-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
 	.topic-toggle { display: flex; gap: var(--space-xs); align-items: flex-start; font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.topic-toggle input { margin-top: var(--space-xxs); }
 	.topic-fields { display: flex; flex-direction: column; gap: var(--space-s); padding-left: var(--space-l); }
@@ -792,6 +941,14 @@
 	.warn-text { color: var(--warn); }
 	.archive-form { margin: 0; }
 	.archive-form .meta-btn { margin-left: 0; }
+	.meta-btn.follow { margin-left: 0; }
+	/* #826: live count + rule actions. */
+	.sr-count { margin: 0; font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
+	.sr-count.err { margin: 0; }
+	.sr-clear { margin: var(--space-s) 0 0; }
+	.sr-clear button { padding: var(--space-xxs) var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
+	.delete-confirm { display: flex; flex-direction: column; gap: var(--space-xxs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
+	.danger-btn { align-self: flex-start; }
 	.import-btn {
 		padding: var(--space-xs) var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s);
 		border-radius: var(--radius-s); box-shadow: 0 0 0 var(--border-s) var(--border); color: var(--text); white-space: nowrap;

@@ -22,6 +22,7 @@ import { scoreBandClause, scoreValueClause } from './scoring/query';
 import { formSubmittedClause } from './form-reads';
 import { activeSubscriptionSql } from './active-audience';
 import { containsSql } from './sql-match';
+import { parseRules, segmentMembershipSql, type SegmentRules } from './segment-query';
 
 // pending = double opt-in not confirmed yet (#510). #705: `active` = subscribed or pending — the
 // default outside the Archived view; `all` (an explicit `status=all`) adds the unsubscribed.
@@ -45,6 +46,13 @@ export type ContactsFilter = {
 	addedTo: string; // YYYY-MM-DD (inclusive)
 	inGroup: number | null; // also a member of this list/segment/tag/company
 	notInGroup: number | null; // NOT a member of this list/segment/tag/company
+	// #825: resolved by `resolveContactsFilter` — the rules of a rule-based segment named by
+	// `in` / `notin` (null = hand-picked, matched on list_members; undefined = not resolved yet).
+	inRules?: SegmentRules | null;
+	notInRules?: SegmentRules | null;
+	// #825: set by `guardContactsFilter` when the WHERE would bind more than D1 allows (two big
+	// rule segments): the filter then matches nobody and the page shows this message.
+	blocked?: string;
 	visited: string; // site tracking (#153): a pageview whose path contains this…
 	visitedDays: number | null; // …within the last N days (null = any time)
 	site: 'all' | 'any' | 'none'; // has / has no site activity at all
@@ -349,13 +357,41 @@ export function contactsOrder(src: Source): { sort: string; dir: 'ASC' | 'DESC';
 	return { sort, dir, orderExpr: `(${col} IS NULL OR ${col} = '') ASC, ${col} ${dir}, id DESC` };
 }
 
+/** D1 binds at most 100 values per statement; 2 are kept for a caller's LIMIT / OFFSET. */
+export const CONTACTS_WHERE_MAX_BINDS = 98;
+export const FILTER_TOO_BIG_MESSAGE = 'This filter combines too many segment rules. Remove a filter and try again.';
+
+/** `contactsWhere` would bind more than `CONTACTS_WHERE_MAX_BINDS` values (#825). */
+export class FilterTooBigError extends Error {
+	constructor() {
+		super(FILTER_TOO_BIG_MESSAGE);
+		this.name = 'FilterTooBigError';
+	}
+}
+
+/** The filter, or (when its WHERE would bind too many values) the same filter marked `blocked`:
+ *  it then matches nobody instead of failing the page. Pass a resolved filter. */
+export function guardContactsFilter(f: ContactsFilter): ContactsFilter {
+	if (f.blocked) return f;
+	try {
+		contactsWhere(f);
+		return f;
+	} catch (e) {
+		if (e instanceof FilterTooBigError) return { ...f, blocked: e.message };
+		throw e;
+	}
+}
+
 /**
  * SQL fragments over `contacts` alone (no alias, no join) — a full `WHERE ...` clause ready
  * to splice after `FROM contacts` (`''` only for `archived: 'all'` with nothing else set).
  * Archived contacts (#280) are excluded unless `f.archived` asks for them; unsubscribed ones
  * (#705) unless `f.status` is `all` or `unsubscribed` (the default `active` hides them).
+ * #825: throws `FilterTooBigError` past `CONTACTS_WHERE_MAX_BINDS` bound values (callers that
+ * show a page use `guardContactsFilter` first); a `blocked` filter matches nobody.
  */
 export function contactsWhere(f: ContactsFilter): { where: string; params: (string | number)[] } {
+	if (f.blocked) return { where: 'WHERE 0', params: [] };
 	const clauses: string[] = [];
 	const params: (string | number)[] = [];
 
@@ -391,17 +427,27 @@ export function contactsWhere(f: ContactsFilter): { where: string; params: (stri
 		clauses.push('date(created_at) <= ?');
 		params.push(f.addedTo);
 	}
+	// #825: a rule-based segment (resolved rules) is matched by its compiled rules — the same
+	// membership its own page, sends and counts use; any other group by its list_members rows.
 	if (f.inGroup) {
-		clauses.push(
-			'EXISTS (SELECT 1 FROM list_members x WHERE x.contact_id = contacts.id AND x.list_id = ?)'
-		);
-		params.push(f.inGroup);
+		if (f.inRules) {
+			const seg = segmentMembershipSql(f.inRules, 'contacts.id');
+			clauses.push(seg.sql);
+			params.push(...(seg.params as (string | number)[]));
+		} else {
+			clauses.push('EXISTS (SELECT 1 FROM list_members x WHERE x.contact_id = contacts.id AND x.list_id = ?)');
+			params.push(f.inGroup);
+		}
 	}
 	if (f.notInGroup) {
-		clauses.push(
-			'NOT EXISTS (SELECT 1 FROM list_members x WHERE x.contact_id = contacts.id AND x.list_id = ?)'
-		);
-		params.push(f.notInGroup);
+		if (f.notInRules) {
+			const seg = segmentMembershipSql(f.notInRules, 'contacts.id');
+			clauses.push(`NOT (${seg.sql})`);
+			params.push(...(seg.params as (string | number)[]));
+		} else {
+			clauses.push('NOT EXISTS (SELECT 1 FROM list_members x WHERE x.contact_id = contacts.id AND x.list_id = ?)');
+			params.push(f.notInGroup);
+		}
 	}
 	// Site tracking (#153). `site_events.path` is stored without a query string.
 	if (f.visited) {
@@ -511,16 +557,34 @@ export function contactsWhere(f: ContactsFilter): { where: string; params: (stri
 	const arch = archivedClause(f.archived);
 	if (arch) clauses.push(arch);
 
+	if (params.length > CONTACTS_WHERE_MAX_BINDS) throw new FilterTooBigError();
 	if (clauses.length === 0) return { where: '', params: [] };
 	return { where: `WHERE ${clauses.join(' AND ')}`, params };
 }
 
 /**
  * #423: fill in what `contactsWhere` can't compute in SQL — the `awaiting` contact ids
- * (conversation threading runs in JS). Call before `contactsWhere` wherever a filter may carry
- * `awaiting=1`; a no-op otherwise.
+ * (conversation threading runs in JS), and (#825) the rules of a rule-based segment named by
+ * `in` / `notin`. Call before `contactsWhere` wherever a filter comes from a URL or a form;
+ * a no-op when neither is set (or both are already resolved).
  */
 export async function resolveContactsFilter(db: D1Database, f: ContactsFilter): Promise<ContactsFilter> {
-	if (!f.awaiting || f.awaitingIds) return f;
-	return { ...f, awaitingIds: await awaitingContactIds(db, { olderThanDays: f.awaitingDays ?? 0 }) };
+	let out = f;
+	// #825: `in` / `notin` naming a rule-based segment carry its rules (one lookup for both).
+	if ((f.inGroup && f.inRules === undefined) || (f.notInGroup && f.notInRules === undefined)) {
+		const ids = [f.inGroup, f.notInGroup].filter((n): n is number => !!n);
+		const rows = await db
+			.prepare(`SELECT id, kind, rules FROM lists WHERE id IN (SELECT value FROM json_each(?))`)
+			.bind(JSON.stringify(ids))
+			.all<{ id: number; kind: string; rules: string | null }>();
+		const rulesOf = (id: number | null): SegmentRules | null => {
+			const g = id ? rows.results.find((r) => r.id === id) : undefined;
+			return g?.kind === 'segment' ? parseRules(g.rules) : null;
+		};
+		out = { ...out, inRules: rulesOf(f.inGroup), notInRules: rulesOf(f.notInGroup) };
+	}
+	if (out.awaiting && !out.awaitingIds) {
+		out = { ...out, awaitingIds: await awaitingContactIds(db, { olderThanDays: out.awaitingDays ?? 0 }) };
+	}
+	return out;
 }

@@ -15,7 +15,7 @@ import { pointsText, validateAdjust } from '$lib/scoring';
 import { autoEnroll, enrollContactsInAutomation, ensureTag } from './automations';
 import { deleteContactsByIds } from './contacts';
 import { archiveContacts, restoreContacts } from './contact-archive';
-import { contactsWhere, parseContactsFilter, resolveContactsFilter } from './contacts-query';
+import { FilterTooBigError, contactsWhere, parseContactsFilter, resolveContactsFilter } from './contacts-query';
 import { snapshot } from './snapshot';
 import { asMailProvider, isHardSuppression, type MailSource } from './mail';
 import { subscriptionChanged } from './subscription-trigger';
@@ -23,6 +23,7 @@ import type { SubscriptionSource } from '$lib/subscription-trigger';
 import { exclusionTagName } from '$lib/segment-exclusion';
 import { appendRule } from './segment-filter-rule';
 import { parseRules } from './segment-query';
+import { refreshSegmentCount } from './segment-counts';
 import { setTierOverride } from './tier-override';
 import { TIER_LABELS, type TierName } from '$lib/engagement-view';
 import { normalizeTierOverride } from '$lib/tier-override';
@@ -279,11 +280,11 @@ export async function bulkExcludeFromSegment(db: D1Database, sel: Selection & { 
 	if (!hasRule) {
 		const next = appendRule(rules, { field: 'tag', op: 'not', value: tag.name });
 		if (!next.ok) return { ok: false, status: 400, error: next.error };
-		const json = JSON.stringify(next.rules);
-		if (json.length > 8000) return { ok: false, status: 400, error: 'This segment has too many rules to add another.' };
-		await db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(json, group.id).run();
+		// #826: appendRule enforces the editor's condition and length limits.
+		await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next.rules), group.id).run();
 	}
 	const { added, already } = await addMembers(db, sel.ids, tag.id);
+	await refreshSegmentCount(db, group.id); // #825: the rule and the tag changed who matches
 	return {
 		ok: true,
 		affected: added,
@@ -734,7 +735,17 @@ export async function runBulkForm(
 	action: BulkFormAction,
 	opts: { query: () => IdQuery | Promise<IdQuery>; currentGroup?: number; postmark?: SuppressionSource; actor?: string }
 ): Promise<BulkOutcome> {
-	const sel = await resolveSelection(db, wantsAll(data) ? { query: await opts.query() } : { ids: formIds(data) });
+	let query: IdQuery | null = null;
+	if (wantsAll(data)) {
+		try {
+			query = await opts.query();
+		} catch (e) {
+			// #825: "all matching" over a filter that binds more than D1 allows: say so, change nothing.
+			if (e instanceof FilterTooBigError) return { ok: false, status: 400, error: e.message };
+			throw e;
+		}
+	}
+	const sel = await resolveSelection(db, query ? { query } : { ids: formIds(data) });
 	if (!sel.ok) return { ok: false, status: 400, error: sel.error };
 	const field = (k: string) => String(data.get(k) ?? '').trim();
 	switch (action) {

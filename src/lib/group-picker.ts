@@ -3,7 +3,7 @@
  * sections, links), so the component stays presentational and the links are testable.
  */
 
-export type PickerGroup = { id: number; name: string; count: number; dynamic?: boolean };
+export type PickerGroup = { id: number; name: string; count: number | null; dynamic?: boolean; asksSubscription?: boolean };
 export type PickerKind = 'list' | 'segment' | 'tag';
 export type PickerSection = { kind: PickerKind; title: string; allLabel: string; allHref: string; items: PickerGroup[] };
 

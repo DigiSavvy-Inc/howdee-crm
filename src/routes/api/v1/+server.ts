@@ -99,7 +99,8 @@ export const GET: RequestHandler = async (event) => {
 			},
 			// #358: GET /reports, GET /reports/{id|builtin:key}/run, POST /reports/run (spec body).
 			// Keys carry no role, so reports run as a member: hours, billing and pipeline value → 403.
-			reports: { read: true, run: true, write: false, admin_only_metrics: false },
+			// #827: compare = "previous" in a spec, ?compare=previous|off on a saved report, p_compare on a built-in.
+			reports: { read: true, run: true, write: false, admin_only_metrics: false, compare: ['previous', 'off'] },
 			// #481: GET /api/v1/newsletter — published newsletter archive issues. Publishing is admin-UI only.
 			newsletter: { read: true, write: false },
 			// #620: GET /api/v1/forms, GET /api/v1/forms/:id/submissions?since=&limit= (≤ 200). Read-only.

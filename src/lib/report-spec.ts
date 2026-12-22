@@ -75,7 +75,19 @@ export type ReportSpec = {
 	limit: number;
 	chart?: ReportChart;
 	thresholds?: ReportThresholds;
+	/** #827: also run the window of equal length just before `timeRange`. Absent = off. */
+	compare?: ReportCompare;
+	/** #827: the plain question the report answers (display only, ≤ {@link QUESTION_MAX}). */
+	question?: string;
 };
+
+export type ReportCompare = 'previous';
+
+/** #827: the longest question a report may carry. */
+export const QUESTION_MAX = 160;
+
+export const COMPARE_RANGE_ERROR = 'Compare to the previous period needs a time range other than All time.';
+export const COMPARE_SEGMENTS_ERROR = "Segment reports have no time range, so they can't be compared to a previous period.";
 
 export type ReportViewer = { role: 'admin' | 'member' };
 
@@ -139,7 +151,9 @@ const TOP_KEYS = new Set([
 	'sort',
 	'limit',
 	'chart',
-	'thresholds'
+	'thresholds',
+	'compare',
+	'question'
 ]);
 
 /** Operators `compileRule` actually honours, made explicit so a typo is an error.
@@ -367,6 +381,8 @@ export function parseReportSpec(input: unknown): ReportSpec {
 	const chart = parseChart(raw.chart);
 	const thresholds = parseThresholds(raw.thresholds);
 	const sort = parseSort(entity, columns, groupBy, raw.sort);
+	const compare = parseCompare(entity, timeRange, raw.compare);
+	const question = parseQuestion(raw.question);
 
 	const spec: ReportSpec = { entity, filters, columns, limit };
 	if (entityFilters.length) spec.entityFilters = entityFilters;
@@ -375,7 +391,30 @@ export function parseReportSpec(input: unknown): ReportSpec {
 	if (sort) spec.sort = sort;
 	if (chart) spec.chart = chart;
 	if (thresholds) spec.thresholds = thresholds;
+	if (compare) spec.compare = compare;
+	if (question) spec.question = question;
 	return spec;
+}
+
+/** #827: `'previous'` (or `true`) turns comparison on; null / `'off'` / `false` leave it off. */
+function parseCompare(entity: ReportEntity, range: TimeRange | undefined, value: unknown): ReportCompare | undefined {
+	if (value == null || value === false || value === 'off' || value === '') return undefined;
+	if (value !== 'previous' && value !== true) throw new ReportError(`Unknown compare "${String(value)}". Use "previous".`);
+	if (entity === 'segments') throw new ReportError(COMPARE_SEGMENTS_ERROR);
+	if (!range || ('preset' in range && range.preset === 'all')) throw new ReportError(COMPARE_RANGE_ERROR);
+	return 'previous';
+}
+
+/** #827: trimmed plain text, control characters refused, at most {@link QUESTION_MAX}. */
+function parseQuestion(value: unknown): string | undefined {
+	if (value == null) return undefined;
+	if (typeof value !== 'string') throw new ReportError('question must be text.');
+	const text = value.replace(/\s+/g, ' ').trim();
+	if (!text) return undefined;
+	// eslint-disable-next-line no-control-regex
+	if (/[\u0000-\u001f\u007f]/.test(text)) throw new ReportError('question must be plain text.');
+	if (text.length > QUESTION_MAX) throw new ReportError(`question is longer than ${QUESTION_MAX} characters.`);
+	return text;
 }
 
 /** A column the catalog knows about, or a `field:<key>` custom field on contacts. */

@@ -1,0 +1,32 @@
+import { error, json, type RequestHandler } from '@sveltejs/kit';
+import { getDB } from '$lib/server/db';
+import { checkSegmentRules, SEGMENT_RULES_MAX_RAW } from '$lib/server/segment-query';
+import { segmentRulesCount } from '$lib/server/groups-bulk';
+
+// #826: the rule editor's live "N people match" — the rules being edited, checked exactly like
+// ?/saveRules, counted like the saved segment's member count. Read-only. Session-gated (not in
+// PUBLIC_PREFIXES; hooks.server.ts also refuses a cross-site POST). Form field `rules` (JSON).
+
+/** Bytes: the most rules text the check reads, plus room for the form encoding. Larger → 413 unread. */
+const COUNT_BODY_MAX = SEGMENT_RULES_MAX_RAW + 4096;
+
+export const POST: RequestHandler = async (event) => {
+	if (!(event.locals?.user ?? null)) throw error(401, 'Sign in first.');
+	const db = getDB(event);
+	const id = Number(event.params.id);
+	const g = Number.isInteger(id) && id > 0 ? await db.prepare('SELECT kind FROM lists WHERE id = ?').bind(id).first<{ kind: string }>() : null;
+	if (g?.kind !== 'segment') throw error(404, 'Segment not found.');
+	const length = Number(event.request.headers.get('content-length') ?? '');
+	if (Number.isFinite(length) && length > COUNT_BODY_MAX) throw error(413, 'These rules are too long to count.');
+	let data: FormData;
+	try {
+		data = await event.request.formData();
+	} catch {
+		throw error(400, 'Expected form data.');
+	}
+	const checked = checkSegmentRules(String(data.get('rules') ?? ''));
+	const headers = { 'cache-control': 'no-store' };
+	if (!checked.ok) return json({ error: checked.error }, { status: 400, headers });
+	const count = await segmentRulesCount(db, checked.rules);
+	return json({ count }, { headers });
+};

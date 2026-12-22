@@ -305,6 +305,18 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 }
 
 /**
+ * #825: `a OR b OR c …` parses as a left-deep tree, one level per condition, and SQLite (D1)
+ * refuses an expression more than 100 levels deep, which a 20-condition segment nested in the
+ * Contacts feed's queries reached. Joining in halves gives the same result at a depth of
+ * log2(n). Binds stay in the order of `parts`.
+ */
+export function balancedJoin(parts: string[], joiner: string): string {
+	if (parts.length <= 2) return parts.join(joiner);
+	const mid = Math.ceil(parts.length / 2);
+	return `(${balancedJoin(parts.slice(0, mid), joiner)})${joiner}(${balancedJoin(parts.slice(mid), joiner)})`;
+}
+
+/**
  * Compile a rule group to a SQL fragment selecting matching contact ids. The returned
  * `sql` is a full `SELECT c.id FROM contacts c WHERE …` (or selects all when the group is
  * empty), always excluding archived contacts (#280). Callers either run it directly or
@@ -328,7 +340,7 @@ export function compileSegment(rules: SegmentRules | null | undefined, opts: { i
 		}
 	}
 	const joiner = rules?.match === 'any' ? ' OR ' : ' AND ';
-	const where = parts.length ? parts.join(joiner) : ignored ? '0=1' : '1=1';
+	const where = parts.length ? balancedJoin(parts, joiner) : ignored ? '0=1' : '1=1';
 	// #280: archived contacts are never in a dynamic segment (sends, counts, enroll,
 	// branch conditions all resolve through here).
 	// `includeArchived` (#535's restore guard only): who would match once restored.
@@ -346,6 +358,84 @@ export function segmentMembershipSql(
 ): { sql: string; params: unknown[] } {
 	const c = compileSegment(rules);
 	return { sql: `${idExpr} IN (${c.sql})`, params: c.binds };
+}
+
+/** #826: the most conditions a segment's rules may hold (each binds up to 3 values; D1 allows 100 per statement). */
+export const SEGMENT_RULES_MAX = 30;
+/** #826: the longest rules JSON that is stored (refused above it, never cut short). */
+export const SEGMENT_RULES_MAX_CHARS = 8000;
+/** #826: the longest posted rules text `checkSegmentRules` reads at all (before cleaning). */
+export const SEGMENT_RULES_MAX_RAW = SEGMENT_RULES_MAX_CHARS * 4;
+
+export type SegmentRulesCheck = { ok: true; rules: SegmentRules; json: string } | { ok: false; error: string };
+
+const UNREADABLE_RULES = 'The rules could not be read. Reload the page and try again.';
+
+function ruleText(v: unknown): string | undefined | null {
+	if (v === undefined || v === null) return undefined;
+	if (typeof v === 'string') return v;
+	if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+	return null;
+}
+
+/**
+ * #826: check posted rules JSON the way the segment will use it — every condition (except one
+ * marked as using a deleted list, #228) must compile with `compileRule`. Returns the cleaned
+ * rules and the JSON to store, or a message. Shared by `?/saveRules` and the live count.
+ */
+export function checkSegmentRules(raw: string): SegmentRulesCheck {
+	if (raw.length > SEGMENT_RULES_MAX_RAW) {
+		return { ok: false, error: `These rules are too long to save (at most ${SEGMENT_RULES_MAX_CHARS.toLocaleString('en-US')} characters). Remove some conditions.` };
+	}
+	let v: unknown;
+	try {
+		v = JSON.parse(raw);
+	} catch {
+		return { ok: false, error: UNREADABLE_RULES };
+	}
+	if (!v || typeof v !== 'object' || Array.isArray(v)) return { ok: false, error: UNREADABLE_RULES };
+	const obj = v as { match?: unknown; rules?: unknown };
+	if (!Array.isArray(obj.rules)) return { ok: false, error: UNREADABLE_RULES };
+	if (obj.rules.length === 0) {
+		return { ok: false, error: 'Add at least one condition. To stop using rules, choose Turn into a hand-picked segment.' };
+	}
+	if (obj.rules.length > SEGMENT_RULES_MAX) {
+		return { ok: false, error: `Too many conditions (${obj.rules.length}; at most ${SEGMENT_RULES_MAX}).` };
+	}
+	const rules: SegmentRule[] = [];
+	let working = 0;
+	for (let i = 0; i < obj.rules.length; i++) {
+		const r = obj.rules[i] as Record<string, unknown> | null;
+		const n = i + 1;
+		if (!r || typeof r !== 'object' || typeof r.field !== 'string' || typeof r.op !== 'string') {
+			return { ok: false, error: `Condition ${n} could not be read.` };
+		}
+		const value = ruleText(r.value);
+		const value2 = ruleText(r.value2);
+		if (value === null || value2 === null) return { ok: false, error: `Condition ${n} could not be read.` };
+		const rule: SegmentRule = { field: r.field, op: r.op };
+		if (value !== undefined) rule.value = value;
+		if (value2 !== undefined) rule.value2 = value2;
+		if (typeof r.invalid === 'string' && r.invalid) {
+			// #228: kept as it is (ignored when compiled) until another list is picked.
+			rule.invalid = r.invalid;
+		} else if (!compileRule(rule)) {
+			return { ok: false, error: `Condition ${n} is not finished. Fill in every box, or remove it.` };
+		} else {
+			working++;
+		}
+		rules.push(rule);
+	}
+	if (!working) return { ok: false, error: 'Every condition uses a deleted list. Pick another list or add a condition.' };
+	const out: SegmentRules = { match: obj.match === 'any' ? 'any' : 'all', rules };
+	const json = JSON.stringify(out);
+	if (json.length > SEGMENT_RULES_MAX_CHARS) {
+		return {
+			ok: false,
+			error: `These rules are too long to save (${json.length.toLocaleString('en-US')} characters, at most ${SEGMENT_RULES_MAX_CHARS.toLocaleString('en-US')}). Remove some conditions or shorten their values.`
+		};
+	}
+	return { ok: true, rules: out, json };
 }
 
 /** Parse stored rules JSON defensively. Returns null for non-dynamic segments. */

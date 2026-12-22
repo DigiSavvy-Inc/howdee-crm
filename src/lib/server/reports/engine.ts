@@ -40,12 +40,31 @@ import { compileSegment, parseRules, type SegmentRules } from '$lib/server/segme
 import { visibleCampaignSql } from '$lib/server/system-mail';
 import { activeContactSql, segmentAudienceSql } from '$lib/server/active-audience';
 import { containsSql } from '$lib/server/sql-match';
+import {
+	attachComparison,
+	compareModeFor,
+	compareOverrides,
+	comparisonWindows,
+	widensContacts,
+	currentGroupKeys,
+	CONTACTS_COMPARE_NOTE,
+	RECENT_SENDS_NOTE,
+	type AttachOptions,
+	type CompareWindows,
+	type ReportComparison
+} from '$lib/report-compare';
 
 export type ReportColumn = {
 	key: string;
 	label: string;
 	format: MetricFormat;
 	definition: string;
+	/**
+	 * #827: a built-in's own column says whether it is a figure for the period (catalog columns
+	 * read `windowed` from the metric catalog). False needs `notComparable`, the reason.
+	 */
+	windowed?: boolean;
+	notComparable?: string;
 };
 
 export type ChartSeries = {
@@ -88,7 +107,23 @@ export type ReportResult = {
 	note?: string;
 	/** #457: a second small table under the main one (e.g. Best send times' top slots). #468: optional per-column links. */
 	secondary?: { title: string; columns: ReportColumn[]; rows: Record<string, unknown>[]; links?: Record<string, (string | null)[]> };
+	/** #827: the previous period's values and the change, when the run compared. Rows / columns stay as they are. */
+	compare?: ReportComparison;
+	/** #827: why the run didn't compare though it was asked to (All time, or a report with no comparison). */
+	compareUnavailable?: string;
+	/** #827: row identities to match the previous period on, when they aren't the group column (stage ids). */
+	rowKeys?: string[];
+	/** #827: this run was restricted to given groups (`PassOptions.onlyGroups`). */
+	restricted?: boolean;
 };
+
+/**
+ * #827: how one pass runs, outside the spec. `onlyGroups` restricts a grouped run to these
+ * group values (the previous period of a cut report reads exactly this period's groups);
+ * `allContacts` counts every contact that still exists, unsubscribed and archived included
+ * (New contacts built-ins: a cohort count that later unsubscribes must not shrink).
+ */
+export type PassOptions = { onlyGroups?: unknown[]; allContacts?: boolean };
 
 type Bind = string | number | null;
 
@@ -104,12 +139,123 @@ export function compileReportQuery(input: ReportSpec, viewer: ReportViewer): Bui
 	return statementFor(spec);
 }
 
-export async function runReport(db: D1Database, input: ReportSpec, viewer: ReportViewer): Promise<ReportResult> {
+/**
+ * Run a spec. With `compare: 'previous'` (#827) it also runs the previous window (see
+ * `comparisonWindows`), both from one clock reading (`opts.now`), and attaches the comparison
+ * (`runCompared`). The viewer check runs on the spec, whose columns both passes share, so
+ * admin-only keys are refused for both periods.
+ */
+export async function runReport(db: D1Database, input: ReportSpec, viewer: ReportViewer, opts: { now?: Date } = {}): Promise<ReportResult> {
 	const spec = parseReportSpec(input);
 	assertViewer(spec, viewer);
+	if (!spec.compare) return await runSpec(db, spec);
+	const now = opts.now ?? new Date();
+	const base: ReportSpec = { ...spec };
+	delete base.compare;
+	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null });
+	if (!windows) return { ...(await runSpec(db, base)), compareUnavailable: noWindowReason(spec.timeRange) };
+	return await runCompared((s, pass) => runSpec(db, s, pass), base, windows, {
+		key: spec.groupBy ?? null,
+		chart: spec.chart ?? 'table',
+		entity: spec.entity,
+		pass: comparePass(base, windows, now),
+		override: compareOverrides(base, windows, now),
+		notes: () => comparisonNotes(db, { ...base, timeRange: windows.current }, now, widensContacts(base, windows, now))
+	});
+}
+
+/** #827: what a run says when the range has no earlier period. */
+export const NO_EARLIER_PERIOD = 'All time has no earlier period to compare with.';
+
+/** #827: what a run says when its range starts after now. */
+export const FUTURE_RANGE = 'The range starts after today, so there is nothing to compare yet.';
+
+/** #827: why a range has no previous period (All time, or a range that hasn't started). */
+export function noWindowReason(range: TimeRange | undefined): string {
+	return range && !('preset' in range) ? FUTURE_RANGE : NO_EARLIER_PERIOD;
+}
+
+/**
+ * #827: one pass of a parsed spec with pass options (the built-in runner's way in). The viewer
+ * check runs here too, so admin-only keys are refused in every pass.
+ */
+export async function runReportPass(db: D1Database, input: ReportSpec, viewer: ReportViewer, pass: PassOptions = {}): Promise<ReportResult> {
+	const spec = parseReportSpec(input);
+	assertViewer(spec, viewer);
+	delete spec.compare;
+	return await runSpec(db, spec, pass);
+}
+
+/**
+ * #827: run this window, then the previous one, and merge them. The previous pass is the one
+ * extra pass: for a grouped table cut by its row limit it reads exactly this period's groups;
+ * otherwise it reads every group (up to the engine cap), so groups only in the previous period
+ * can be listed too.
+ */
+export async function runCompared(
+	run: (spec: ReportSpec, pass: PassOptions) => Promise<ReportResult>,
+	spec: ReportSpec,
+	windows: CompareWindows,
+	opts: Omit<AttachOptions, 'windows' | 'previousExact' | 'notes'> & { pass?: PassOptions; notes?: () => Promise<string[]> }
+): Promise<ReportResult> {
+	const pass = opts.pass ?? {};
+	const current = await run({ ...spec, timeRange: windows.current }, pass);
+	const key = opts.key && current.columns.some((column) => column.key === opts.key) ? opts.key : null;
+	let previous: ReportResult;
+	if (key && compareModeFor(key) === 'keyed' && current.truncated) {
+		const keys = currentGroupKeys(current, key);
+		previous = await run({ ...spec, timeRange: windows.previous, limit: Math.max(1, keys.length) }, { ...pass, onlyGroups: keys });
+	} else if (key && compareModeFor(key) === 'keyed') {
+		previous = await run({ ...spec, timeRange: windows.previous, limit: CAMPAIGN_FETCH_CAP }, pass);
+	} else {
+		previous = await run({ ...spec, timeRange: windows.previous }, pass);
+	}
+	const notes = opts.notes ? await opts.notes() : [];
+	return attachComparison(current, previous, {
+		windows,
+		key: opts.key,
+		chart: opts.chart,
+		entity: opts.entity,
+		direction: opts.direction,
+		previousExact: previous.restricted === true,
+		override: opts.override,
+		notes
+	});
+}
+
+/**
+ * #827: a compared contacts report counts everyone created in each window who still exists,
+ * unsubscribed and archived included, in both passes: today's audience would drop people who left
+ * after joining, and drop more of the older period. Only when a comparison of its people actually
+ * runs (`widensContacts`); otherwise the report keeps today's active audience, as without compare.
+ */
+export function comparePass(spec: ReportSpec, windows: CompareWindows, now: Date): PassOptions {
+	return widensContacts(spec, windows, now) ? { allContacts: true } : {};
+}
+
+/** #827: how recently a send must be to still be collecting opens and clicks. */
+export const RECENT_SEND_DAYS = 3;
+
+/**
+ * #827: notes a comparison carries. Contacts counted wide: who is counted. Campaigns: a campaign
+ * in this window sent in the last {@link RECENT_SEND_DAYS} days is still collecting opens and clicks.
+ */
+export async function comparisonNotes(db: D1Database, current: ReportSpec, now: Date, widened = false): Promise<string[]> {
+	if (current.entity === 'contacts') return widened ? [CONTACTS_COMPARE_NOTE] : [];
+	if (current.entity !== 'campaigns') return [];
+	const where = campaignWhere(current);
+	const since = new Date(now.getTime() - RECENT_SEND_DAYS * 86_400_000).toISOString().slice(0, 19).replace('T', ' ');
+	const row = await queryFirst(db, `SELECT 1 AS hit FROM campaigns cp WHERE ${where.sql} AND COALESCE(cp.sent_at, cp.created_at) >= ? LIMIT 1`, [
+		...where.binds,
+		since
+	]);
+	return row ? [RECENT_SENDS_NOTE] : [];
+}
+
+function runSpec(db: D1Database, spec: ReportSpec, pass: PassOptions = {}): Promise<ReportResult> {
 	switch (spec.entity) {
 		case 'contacts':
-			return runContacts(db, spec);
+			return runContacts(db, spec, pass);
 		case 'companies':
 			return runCompanies(db, spec);
 		case 'campaigns':
@@ -117,14 +263,22 @@ export async function runReport(db: D1Database, input: ReportSpec, viewer: Repor
 		case 'segments':
 			return runSegments(db, spec);
 		case 'pipeline':
-			return runPipeline(db, spec);
+			return runPipeline(db, spec, pass);
 		case 'site_pages':
-			return runSitePages(db, spec);
+			return runSitePages(db, spec, pass);
 		default: {
 			const never: never = spec.entity;
 			throw new ReportError(`Unknown entity "${String(never)}".`);
 		}
 	}
+}
+
+/** #827: `HAVING g IN (…)` for a pass restricted to some groups, one JSON array bind (no 100-variable cap). */
+function onlyGroupsSql(pass: PassOptions, grouped: boolean): Built {
+	if (!grouped || !pass.onlyGroups) return { sql: '', binds: [] };
+	// The keys keep the type the query returned (a custom field's 5.0 comes back as the number 5),
+	// and json_each hands them back typed, so SQL compares number with number and text with text.
+	return { sql: ' HAVING g IN (SELECT value FROM json_each(?))', binds: [JSON.stringify(pass.onlyGroups)] };
 }
 
 /**
@@ -212,17 +366,23 @@ function statementFor(spec: ReportSpec): Built {
 
 // --- contacts ------------------------------------------------------------------------
 
-async function runContacts(db: D1Database, spec: ReportSpec): Promise<ReportResult> {
-	const built = contactStatement(spec);
-	const where = contactWhere(spec);
+async function runContacts(db: D1Database, spec: ReportSpec, pass: PassOptions = {}): Promise<ReportResult> {
+	const built = contactStatement(spec, pass);
+	const where = contactWhere(spec, pass);
 	const group = spec.groupBy ? contactGroup(spec.groupBy) : null;
 	const total = await countGrouped(db, contactFrom(spec), where, group != null, group?.expr ?? null, group?.binds ?? []);
 	const rows = mapPieces(await queryAll(db, built.sql, built.binds), spec);
-	return finish(spec, rows, total);
+	return restrictedMark(finish(spec, rows, total), pass, group != null);
 }
 
-function contactStatement(spec: ReportSpec): Built {
-	const where = contactWhere(spec);
+/** #827: a restricted pass says so, so the comparison knows a missing group had nothing then. */
+function restrictedMark(result: ReportResult, pass: PassOptions, grouped: boolean): ReportResult {
+	if (grouped && pass.onlyGroups) result.restricted = true;
+	return result;
+}
+
+function contactStatement(spec: ReportSpec, pass: PassOptions = {}): Built {
+	const where = contactWhere(spec, pass);
 	const group = spec.groupBy ? contactGroup(spec.groupBy) : null;
 	const pieces = selectPieces(spec, metricContext(spec), spec.groupBy != null);
 	const select: string[] = [];
@@ -239,10 +399,11 @@ function contactStatement(spec: ReportSpec): Built {
 	if (!group) select.unshift('c.id AS __id');
 	if (!select.length) select.push('c.id AS id');
 	const order = orderBy(spec, pieces, 'c.id ASC');
+	const only = onlyGroupsSql(pass, group != null);
 	const sql = `SELECT ${select.join(', ')} ${contactFrom(spec, group?.join ?? '')} WHERE ${where.sql}${
 		group ? ' GROUP BY g' : ''
-	}${order} LIMIT ?`;
-	return { sql, binds: [...binds, ...where.binds, spec.limit] };
+	}${only.sql}${order} LIMIT ?`;
+	return { sql, binds: [...binds, ...where.binds, ...only.binds, spec.limit] };
 }
 
 function contactFrom(spec: ReportSpec, extraJoin = ''): string {
@@ -250,10 +411,11 @@ function contactFrom(spec: ReportSpec, extraJoin = ''): string {
 	return `FROM contacts c LEFT JOIN contact_engagement ce ON ce.contact_id = c.id ${groupJoin}`;
 }
 
-function contactWhere(spec: ReportSpec): Built {
-	const compiled = compileSegment(spec.filters as SegmentRules);
+function contactWhere(spec: ReportSpec, pass: PassOptions = {}): Built {
+	const compiled = compileSegment(spec.filters as SegmentRules, pass.allContacts ? { includeArchived: true } : {});
 	// #705: a report's people are the active audience, unless its rules ask about subscription.
-	const parts = [segmentAudienceSql(spec.filters as SegmentRules, 'c'), `c.id IN (${compiled.sql})`];
+	// #827: a New contacts count takes every contact that still exists (`allContacts`).
+	const parts = [pass.allContacts ? '1=1' : segmentAudienceSql(spec.filters as SegmentRules, 'c'), `c.id IN (${compiled.sql})`];
 	const binds: Bind[] = compiled.binds.map(asBind);
 	const extra = contactEntitySql(spec.entityFilters);
 	if (extra.sql) {
@@ -819,8 +981,8 @@ async function fillSegmentCampaigns(db: D1Database, rows: Record<string, unknown
 
 // --- pipeline ------------------------------------------------------------------------
 
-async function runPipeline(db: D1Database, spec: ReportSpec): Promise<ReportResult> {
-	const built = pipelineStatement(spec);
+async function runPipeline(db: D1Database, spec: ReportSpec, pass: PassOptions = {}): Promise<ReportResult> {
+	const built = pipelineStatement(spec, pass);
 	const where = pipelineWhere(spec);
 	const from = 'FROM pipeline_cards pc JOIN pipeline_stages ps ON ps.id = pc.stage_id JOIN contacts c ON c.id = pc.contact_id';
 	const total = spec.groupBy
@@ -833,10 +995,10 @@ async function runPipeline(db: D1Database, spec: ReportSpec): Promise<ReportResu
 			)
 		: await scalarCount(db, `SELECT COUNT(*) AS n FROM (SELECT 1 ${from} WHERE ${where.sql}) q`, where.binds);
 	const rows = mapPieces(await queryAll(db, built.sql, built.binds), spec);
-	return finish(spec, rows, total);
+	return restrictedMark(finish(spec, rows, total), pass, spec.groupBy != null);
 }
 
-function pipelineStatement(spec: ReportSpec): Built {
+function pipelineStatement(spec: ReportSpec, pass: PassOptions = {}): Built {
 	const where = pipelineWhere(spec);
 	const group = spec.groupBy ? pipelineGroupExpr(spec.groupBy) : null;
 	const select: string[] = [];
@@ -855,12 +1017,13 @@ function pipelineStatement(spec: ReportSpec): Built {
 	if (!select.length) select.push('pc.id AS id');
 	const from = 'FROM pipeline_cards pc JOIN pipeline_stages ps ON ps.id = pc.stage_id JOIN contacts c ON c.id = pc.contact_id';
 	const groupBySql = spec.groupBy === 'pipeline_stage' ? 'ps.id' : group ? 'g' : '';
-	const sql = `SELECT ${select.join(', ')} ${from} WHERE ${where.sql}${groupBySql ? ` GROUP BY ${groupBySql}` : ''}${orderBy(
+	const only = onlyGroupsSql(pass, group != null);
+	const sql = `SELECT ${select.join(', ')} ${from} WHERE ${where.sql}${groupBySql ? ` GROUP BY ${groupBySql}` : ''}${only.sql}${orderBy(
 		spec,
 		[],
 		group ? 'g ASC' : 'ps.position ASC, pc.position ASC, pc.id ASC'
 	)} LIMIT ?`;
-	return { sql, binds: [...binds, ...where.binds, spec.limit] };
+	return { sql, binds: [...binds, ...where.binds, ...only.binds, spec.limit] };
 }
 
 function pipelineWhere(spec: ReportSpec): Built {
@@ -898,6 +1061,9 @@ function pipelineGroupExpr(groupBy: string | undefined): string | null {
 	throw new ReportError(`Unknown group "${groupBy}" for pipeline.`);
 }
 
+/** #827: a stage deletion writes a history row with from = to; it is not a move. */
+const REAL_MOVE = 'h.from_stage_id IS NOT h.to_stage_id';
+
 function pipelineExpr(key: string, spec: ReportSpec, grouped: boolean): Built {
 	const history = timeSql('h.created_at', spec.timeRange, 'raw');
 	const stageMatch =
@@ -923,17 +1089,17 @@ function pipelineExpr(key: string, spec: ReportSpec, grouped: boolean): Built {
 			};
 		case 'moves':
 			return {
-				sql: `(SELECT COUNT(*) FROM pipeline_history h WHERE ${stageMatch} AND (${history.sql}))`,
+				sql: `(SELECT COUNT(*) FROM pipeline_history h WHERE ${stageMatch} AND ${REAL_MOVE} AND (${history.sql}))`,
 				binds: history.binds
 			};
 		case 'won':
 			return {
-				sql: `(SELECT COUNT(*) FROM pipeline_history h JOIN pipeline_stages ks ON ks.id = h.to_stage_id AND ks.kind = 'won' WHERE ${stageMatch} AND (${history.sql}))`,
+				sql: `(SELECT COUNT(*) FROM pipeline_history h JOIN pipeline_stages ks ON ks.id = h.to_stage_id AND ks.kind = 'won' WHERE ${stageMatch} AND ${REAL_MOVE} AND (${history.sql}))`,
 				binds: history.binds
 			};
 		case 'lost':
 			return {
-				sql: `(SELECT COUNT(*) FROM pipeline_history h JOIN pipeline_stages ks ON ks.id = h.to_stage_id AND ks.kind = 'lost' WHERE ${stageMatch} AND (${history.sql}))`,
+				sql: `(SELECT COUNT(*) FROM pipeline_history h JOIN pipeline_stages ks ON ks.id = h.to_stage_id AND ks.kind = 'lost' WHERE ${stageMatch} AND ${REAL_MOVE} AND (${history.sql}))`,
 				binds: history.binds
 			};
 		default:
@@ -943,18 +1109,18 @@ function pipelineExpr(key: string, spec: ReportSpec, grouped: boolean): Built {
 
 // --- site pages ----------------------------------------------------------------------
 
-async function runSitePages(db: D1Database, spec: ReportSpec): Promise<ReportResult> {
-	const built = siteStatement(spec);
+async function runSitePages(db: D1Database, spec: ReportSpec, pass: PassOptions = {}): Promise<ReportResult> {
+	const built = siteStatement(spec, pass);
 	const where = siteWhere(spec);
 	const dim = spec.groupBy ? siteDim(spec.groupBy) : null;
 	const total = dim
 		? await countGrouped(db, 'FROM site_events se', where, true, dim.sql, dim.binds)
 		: 1;
 	const rows = mapPieces(await queryAll(db, built.sql, built.binds), spec);
-	return finish(spec, rows, dim ? total : rows.length);
+	return restrictedMark(finish(spec, rows, dim ? total : rows.length), pass, dim != null);
 }
 
-function siteStatement(spec: ReportSpec): Built {
+function siteStatement(spec: ReportSpec, pass: PassOptions = {}): Built {
 	const where = siteWhere(spec);
 	const dim = spec.groupBy ? siteDim(spec.groupBy) : null;
 	const select: string[] = [];
@@ -971,12 +1137,13 @@ function siteStatement(spec: ReportSpec): Built {
 		else throw new ReportError(`Unknown column "${key}" for site_pages.`);
 	}
 	if (!select.length) select.push('COUNT(*) AS views');
-	const sql = `SELECT ${select.join(', ')} FROM site_events se WHERE ${where.sql}${dim ? ' GROUP BY g' : ''}${orderBy(
+	const only = onlyGroupsSql(pass, dim != null);
+	const sql = `SELECT ${select.join(', ')} FROM site_events se WHERE ${where.sql}${dim ? ' GROUP BY g' : ''}${only.sql}${orderBy(
 		spec,
 		[],
 		dim ? 'g ASC' : ''
 	)} LIMIT ?`;
-	return { sql, binds: [...binds, ...where.binds, spec.limit] };
+	return { sql, binds: [...binds, ...where.binds, ...only.binds, spec.limit] };
 }
 
 function siteWhere(spec: ReportSpec): Built {

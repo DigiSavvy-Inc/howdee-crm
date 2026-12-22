@@ -6,6 +6,7 @@ import { ReportError, type ReportViewer } from '$lib/report-spec';
 import { apiData, apiError } from '$lib/server/api-v1';
 import { capRows } from '$lib/server/reports/access';
 import type { ReportResult } from '$lib/server/reports/engine';
+import { compareJson } from '$lib/report-compare';
 
 export const API_VIEWER: ReportViewer = { role: 'member' };
 export const API_ROWS_MAX = 5000;
@@ -30,7 +31,10 @@ export function resultData(result: ReportResult, max: number, extra: Record<stri
 		rows: capped.rows,
 		total: result.total,
 		truncated: capped.truncated,
-		record_ids: capped.recordIds ?? null
+		record_ids: capped.recordIds ?? null,
+		// #827: previous period + change (null without comparison); `rows` inside it are parallel to `rows`.
+		compare: compareJson(capped.compare),
+		...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {})
 	});
 }
 

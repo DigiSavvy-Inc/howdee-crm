@@ -87,6 +87,8 @@ export type BuilderLoad = {
 export type LibraryItem = {
 	id: string;
 	name: string;
+	/** #827: the question the report answers (a built-in's, or a saved spec's own; null = none). */
+	question: string | null;
 	description: string | null;
 	folder: ReportFolder;
 	href: string;
@@ -97,6 +99,7 @@ export type PinnedCard = {
 	/** A saved report's id, or `b:<key>` for a pinned built-in (#456). */
 	id: number | string;
 	name: string;
+	question: string | null;
 	href: string;
 	chart: NonNullable<ReportSpec['chart']> | 'table';
 	/** #454: the chart reads oldest → newest when the table is sorted newest first. */
@@ -303,6 +306,7 @@ export async function loadHome(
 		...(await builtInsFor(db, viewer)).map((report) => ({
 			id: `b:${report.key}`,
 			name: report.name,
+			question: report.question,
 			description: report.description,
 			folder: report.folder,
 			href: `/reports/b/${report.key}`,
@@ -311,6 +315,7 @@ export async function loadHome(
 		...saved.map((report) => ({
 			id: `s:${report.id}`,
 			name: report.name,
+			question: report.spec.question ?? null,
 			description: report.description,
 			folder: folderOf(report.folder, report.spec.entity),
 			href: `/reports/${report.id}`,
@@ -322,7 +327,9 @@ export async function loadHome(
 		if (!report.pinned) continue;
 		let run: { result: ReportResult | null; error: string | null };
 		try {
+			// #827: a home card shows no comparison, so it never runs the previous-period pass.
 			const preview = parseReportSpec({ ...report.spec, limit: previewLimit(report.spec) });
+			delete preview.compare;
 			run = await runSafe(db, preview, viewer);
 		} catch (err) {
 			run = { result: null, error: runErrorMessage(err) };
@@ -330,6 +337,7 @@ export async function loadHome(
 		pinned.push({
 			id: report.id,
 			name: report.name,
+			question: report.spec.question ?? null,
 			href: `/reports/${report.id}`,
 			chart: report.spec.chart ?? 'table',
 			sort: report.spec.sort ?? null,
@@ -342,11 +350,13 @@ export async function loadHome(
 		if (!def || !(await builtInVisible(db, def, viewer))) continue;
 		const params = resolveParams(def, pinSource(pin.params));
 		const spec = builtInSpec(def, params, viewer);
-		const run = await runSafe(db, spec, viewer, { def, params });
+		// #827: the card shows no comparison, so it runs this period only; the link keeps the pinned choice.
+		const run = await runSafe(db, spec, viewer, { def, params: def.compare ? { ...params, compare: 'off' } : params });
 		const query = paramQuery(def, params);
 		pinned.push({
 			id: `b:${def.key}`,
 			name: def.name,
+			question: def.question,
 			href: `/reports/b/${def.key}${query ? `?${query}` : ''}`,
 			chart: def.chart,
 			sort: spec.sort ?? null,
@@ -466,6 +476,8 @@ export async function pinBuiltInAction(event: RequestEvent) {
 		if (param.when && params[param.when.key] !== param.when.value) continue;
 		stored[param.key] = params[param.key] ?? param.default;
 	}
+	// #827: a compare choice that isn't the built-in's default is part of the pin.
+	if (new URLSearchParams(paramQuery(def, params)).has('p_compare') && params.compare) stored.compare = params.compare;
 	await setBuiltInPin(db, def.key, data.get('pinned') === '1' ? stored : null);
 	const query = paramQuery(def, params);
 	redirect(303, `/reports/b/${def.key}${query ? `?${query}` : ''}`);
@@ -499,7 +511,7 @@ export async function deleteReportAction(event: RequestEvent) {
 }
 
 function csvResponse(result: ReportResult, filename: string, tz: string): Response {
-	return new Response(reportCsv(result.columns, result.rows, { tz }), {
+	return new Response(reportCsv(result.columns, result.rows, { tz, compare: result.compare ?? null }), {
 		headers: {
 			'content-type': 'text/csv; charset=utf-8',
 			'content-disposition': `attachment; filename="${filename}"`,

@@ -16,7 +16,8 @@
 	import ContactFilters from '$lib/components/ContactFilters.svelte';
 	import ContactsOverview from '$lib/components/ContactsOverview.svelte';
 	import GroupPicker from '$lib/components/GroupPicker.svelte';
-	import GroupsMenu from '$lib/components/GroupsMenu.svelte';
+	import GroupsRail from '$lib/components/GroupsRail.svelte';
+	import { groupLinkStatus, railToggle } from '$lib/groups-rail';
 	import SearchSelect from '$lib/components/SearchSelect.svelte';
 	import { bulkTargetOptions } from '$lib/bulk-targets';
 	import type { SearchOption } from '$lib/search-select';
@@ -248,6 +249,12 @@
 	] as const;
 	const defaultStatus = $derived(archivedView === 'archived' ? 'all' : 'active');
 	const pickerGroups = $derived({ list: data.lists, segment: data.segments, tag: data.tags });
+	// #825: a rules segment that asks about subscription is shown with every status (as on its page).
+	const asksSubscription = $derived(new Set(data.segments.filter((g) => g.asksSubscription).map((g) => g.id)));
+	function groupFilterHref(target: number | null): string {
+		const st = groupLinkStatus(target !== null && asksSubscription.has(target), data.filter.status);
+		return urlWith({ in: target, page: null, ...(st === undefined ? {} : { status: st }) });
+	}
 
 	// Modal state (#51): add/import/create-group live in dialogs, not always-open cards.
 	let addOpen = $state(false);
@@ -388,13 +395,11 @@
 		data.segments.map((s) => ({ id: s.id, name: s.name, kind: 'segment', count: s.count, dynamic: !!s.dynamic }))
 	);
 
-	// #423: the Overview's Groups card (replaces the four group boxes).
-	const groupCounts = $derived([
-		{ kind: 'list' as const, label: 'Lists', count: data.lists.length },
-		{ kind: 'segment' as const, label: 'Segments', count: data.segments.length },
-		{ kind: 'tag' as const, label: 'Tags', count: data.tags.length },
-		{ kind: 'company' as const, label: 'Companies', count: data.companies.length }
-	]);
+	// #825: the groups rail (beside the table at 1024px and up, a drawer below that).
+	// #825: starts from the cookie the server read, so the first paint has the final layout.
+	let railCollapsed = $state(untrack(() => data.railCollapsed));
+	let railDrawer = $state(false);
+	let groupsButton = $state<HTMLButtonElement | null>(null);
 
 	const allSelected = $derived(
 		data.contacts.length > 0 && selected.length === data.contacts.length
@@ -470,10 +475,40 @@
 	<span class="head-actions">
 		<button type="button" onclick={() => (addOpen = true)}>+ Add contacts</button>
 		<button type="button" class="secondary" onclick={() => openImport()}>Import CSV</button>
-		<GroupsMenu onCreate={openCreate} />
+		<!-- #825: under 1024px the groups rail is a drawer opened here (it has New list / segment /
+		     tag and Manage all for each kind, so the old "Lists and segments" menu is gone). -->
+		<button
+			type="button"
+			class="groups-btn secondary"
+			bind:this={groupsButton}
+			aria-haspopup="dialog"
+			aria-expanded={railDrawer}
+			aria-controls="contacts-groups-rail"
+			onclick={() => (railDrawer = true)}
+		>
+			<Icon name="list" size={16} /> Groups
+		</button>
 		<a class="export-btn" href="/contacts/export" download title="Download every contact (with lists, tags, custom fields) as CSV">Export CSV</a>
 	</span>
 </div>
+
+<!-- #825: two columns at 1024px and up: the groups rail (sticky, its own scroll) beside everything
+     else, starting level with the Overview; under 1024px the rail is a drawer opened by the header's
+     Groups button. The right column holds the banners, the Overview and the table card. -->
+<div class="contacts-layout" class:rail-collapsed={railCollapsed}>
+<GroupsRail
+	groups={{ list: data.lists, segment: data.segments, tag: data.tags }}
+	active={data.filter.inGroup}
+	hrefFor={(id) => groupFilterHref(railToggle(id, data.filter.inGroup))}
+	isAdmin={data.isAdmin}
+	companies={data.companies.length}
+	bind:collapsed={railCollapsed}
+	bind:drawerOpen={railDrawer}
+	onCreate={openCreate}
+	onImport={(id) => openImport({ id })}
+	onDrawerClosed={() => groupsButton?.focus()}
+/>
+<div class="contacts-col">
 
 {#if form?.success}
 	<p class="ok banner">
@@ -521,10 +556,8 @@
 	actions={data.overviewActions}
 	scopeLabel={data.scopeLabel}
 	filterParams={data.filterParams}
-	{groupCounts}
 	{urlWith}
 	clearHref={urlClearAll()}
-	onCreate={openCreate}
 	form={form && 'viewSaved' in form ? form : null}
 	{mode}
 />
@@ -785,11 +818,24 @@
 				placeholder={createKind === 'list' ? 'e.g. Newsletter subscribers' : createKind === 'segment' ? 'e.g. VIP customers' : 'e.g. hot'}
 			/>
 		</label>
-		<p class="muted hint">
-			{#if createKind === 'list'}Lists are audiences you import into and send campaigns to.{/if}
-			{#if createKind === 'segment'}This makes a hand-picked segment: you fill it by importing a CSV into it or by ticking contacts in the table. For a rule-based segment, filter the table, then choose “Save as segment” in the Overview.{/if}
-			{#if createKind === 'tag'}Tags are lightweight labels. Adding one can also start an automation.{/if}
-		</p>
+		{#if createKind === 'segment'}
+			<!-- #826: hand-picked (the default) or rules; rules lands on the new segment's rule editor. -->
+			<fieldset class="build-choice">
+				<legend>How do people get into it?</legend>
+				<label>
+					<input type="radio" name="build" value="hand" checked />
+					<span><strong>Pick people by hand</strong> <span class="muted">Import a CSV into it or tick contacts in the table.</span></span>
+				</label>
+				<label>
+					<input type="radio" name="build" value="rules" />
+					<span><strong>Build with rules</strong> <span class="muted">It fills itself with everyone who matches. You set the rules next.</span></span>
+				</label>
+			</fieldset>
+		{:else}
+			<p class="muted hint">
+				{#if createKind === 'list'}Lists are audiences you import into and send campaigns to.{:else}Tags are lightweight labels. Adding one can also start an automation.{/if}
+			</p>
+		{/if}
 		<label class="listname">
 			Description <span class="muted">(optional)</span>
 			<input name="description" maxlength="500" placeholder="What is this {createKind} for?" autocomplete="off" />
@@ -803,17 +849,12 @@
 	{#if form?.groupError}<p class="err">{form.groupError}</p>{/if}
 </Modal>
 
-{#if form?.segError}<p class="err">{form.segError}</p>{/if}
-{#if form?.automationsPaused?.length}
-	<!-- #805: deleting a segment that started an automation pauses it (like the Groups page). -->
-	<p class="notice warn">
-		Segment deleted. Paused {form.automationsPaused.length === 1 ? 'the automation' : 'these automations'} it started:
-		{#each form.automationsPaused as a, i (a.id)}{i > 0 ? ', ' : ''}<a href="/automations/{a.id}">{a.name}</a>{/each}. Choose a new start before turning
-		{form.automationsPaused.length === 1 ? 'it' : 'them'} back on.
-	</p>
+{#if form?.groupMessage}<p class="ok banner" role="status">{form.groupMessage}</p>{/if}
+{#if form?.groupError}
+	<p class="err banner" role="alert">{form.groupError}{#if 'groupHref' in form && typeof form.groupHref === 'string'}{' '}<a href={form.groupHref}>Open the Groups page</a>{/if}</p>
 {/if}
 
-<section class="card">
+<section class="card contacts-main">
 	<!-- #283: title + count | view toggle; search · Filters · columns; chips (when any). -->
 	<div class="contacts-toolbar">
 		<div class="contacts-head">
@@ -841,8 +882,8 @@
 			<GroupPicker
 				groups={pickerGroups}
 				active={data.filter.inGroup}
-				hrefFor={(id) => urlWith({ in: id, page: null })}
-				clearHref={urlWith({ in: null, page: null })}
+				hrefFor={(id) => groupFilterHref(id)}
+				clearHref={groupFilterHref(null)}
 			/>
 
 			<ContactFilters
@@ -902,8 +943,12 @@
 				<a class="clear-all" href={urlClearFilters()}>Clear all</a>
 			</div>
 		{/if}
+		{#if data.filter.inGroup && data.filter.inGroup === data.filter.notInGroup}
+			<p class="muted same-group-hint" role="status">The same group is both In group and Not in group, so nobody can match. Remove one of the two.</p>
+		{/if}
 	</div>
 
+	{#if data.filterError}<p class="err flash" role="alert">{data.filterError}</p>{/if}
 	{#if form?.bulkError && !('viewSaved' in form)}<p class="err flash">{form.bulkError}</p>{/if}
 	{#if form?.bulkSuccess && !('viewSaved' in form)}
 		<p class="ok flash" role="status">{form.bulkSuccess}.{#if form.bulkHref}{' '}<a href={form.bulkHref}>Open</a>{/if}</p>
@@ -1039,8 +1084,26 @@
 		{/if}
 	{/if}
 </section>
+</div>
+</div>
 
 <style>
+	/* #825: rail | (banners, Overview, table) at 1024px and up, in a wider page (wideLayout);
+	   one column below, the rail being a drawer opened by the header's Groups button. The Overview's
+	   tiles (StatGroup, its own size container) and its auto-fit card grid size to this column. */
+	.contacts-layout { display: block; min-width: 0; }
+	.contacts-col { min-width: 0; }
+	.contacts-main { min-width: 0; }
+	.groups-btn { display: inline-flex; align-items: center; gap: var(--space-xxs); white-space: nowrap; }
+	@media (min-width: 1024px) {
+		.contacts-layout {
+			display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: var(--space-m); align-items: start;
+			margin-bottom: var(--space-l);
+		}
+		.contacts-layout.rail-collapsed { grid-template-columns: auto minmax(0, 1fr); }
+		.contacts-layout .contacts-main { margin-bottom: 0; }
+		.groups-btn { display: none; }
+	}
 	.pagehead { display: flex; align-items: center; gap: var(--space-s); }
 	.company-chip {
 		display: inline-flex; align-items: center; gap: var(--space-xs); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs);
@@ -1049,15 +1112,22 @@
 	.chip-x { color: var(--muted); padding: 0 var(--space-xs); }
 	.chip-x:hover { color: var(--text); text-decoration: none; }
 	.pagehead h1 { margin-right: auto; }
-	.head-actions { display: inline-flex; gap: var(--space-xs); align-items: center; flex-wrap: wrap; }
+	.head-actions { display: inline-flex; gap: var(--space-xs); align-items: center; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 	@media (max-width: 640px) {
-		.pagehead { flex-direction: column; align-items: flex-start; gap: var(--space-s); }
-		.head-actions button, .head-actions .export-btn, .head-actions :global(.gm-btn) { padding: var(--space-xxs) var(--space-s); }
+		/* The stacked header ends with its buttons, so it gets the bottom space the title's own
+		   margin gives it on wide screens (#825: the buttons sat flush on the Overview card). */
+		.pagehead { flex-direction: column; align-items: flex-start; gap: var(--space-s); margin-bottom: var(--space-l); }
+		.head-actions button, .head-actions .export-btn { padding: var(--space-xxs) var(--space-s); }
 	}
 	.banner { margin: var(--space-s) 0 0; }
 	.linkish { background: none; border: 0; padding: 0; min-height: 0; color: var(--text); font: inherit; text-decoration: underline; text-decoration-color: var(--link-underline); cursor: pointer; }
 	.create-group { display: flex; flex-direction: column; gap: var(--space-s); margin: 0; }
 	.create-group button { align-self: flex-start; }
+	/* #826: New segment's "how do people get into it" choice. */
+	.build-choice { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-xs); min-width: 0; }
+	.build-choice legend { padding: 0; margin-bottom: var(--space-xxs); }
+	.build-choice label { display: flex; gap: var(--space-xs); align-items: flex-start; }
+	.build-choice label input { margin-top: 0.2em; flex: none; }
 	.hint { font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); margin: 0; }
 	.export-btn {
 		padding: var(--space-xs) var(--space-m); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); border: 0; box-shadow: 0 0 0 var(--border-s) var(--border);
@@ -1105,7 +1175,9 @@
 	.contacts-head h2 { margin: 0; display: flex; align-items: baseline; gap: var(--space-xs); white-space: nowrap; min-width: 0; }
 	.contacts-head h2 .muted { font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); font-weight: var(--weight-ui-regular); font-family: var(--font-ui); }
 	.view-seg { flex: none; }
-	.contacts-tools { display: flex; align-items: center; gap: var(--space-s); position: relative; }
+	.same-group-hint { margin: 0; font-size: var(--size-s); line-height: var(--line-s); }
+	/* #825: wraps at every width (769px to 1023px also has the Groups button), so nothing overflows. */
+	.contacts-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-s); position: relative; }
 	.contacts-tools :global(.menu > summary), .contacts-tools .gear, .search input { box-sizing: border-box; height: 38px; }
 	.contacts-tools :global(.menu > summary) { display: inline-flex; align-items: center; }
 	.contacts-tools .gear { display: inline-flex; align-items: center; justify-content: center; width: 38px; padding: 0; }
@@ -1132,7 +1204,7 @@
 	}
 	.ok.flash { color: var(--text); background: color-mix(in srgb, var(--success) 12%, transparent); box-shadow: 0 0 0 var(--border-s) color-mix(in srgb, var(--success) 35%, var(--border)); }
 	.err.flash { color: var(--text); background: color-mix(in srgb, var(--danger) 10%, transparent); box-shadow: 0 0 0 var(--border-s) color-mix(in srgb, var(--danger) 35%, var(--border)); }
-	.search { position: relative; flex: 1 1 240px; min-width: 240px; }
+	.search { position: relative; flex: 1 1 240px; min-width: min(240px, 100%); }
 	.search input { width: 100%; padding-right: var(--space-xl); }
 	.search .clear {
 		position: absolute; right: 0.3rem; top: 50%; transform: translateY(-50%);

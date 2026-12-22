@@ -11,6 +11,7 @@
 import {
 	contactsFilterParams,
 	contactsWhere,
+	guardContactsFilter,
 	isFiltered,
 	parseContactsFilter,
 	resolveContactsFilter,
@@ -130,8 +131,9 @@ export async function loadContactsOverview(
 	const period = opts.period;
 	const def = periodDef(period);
 	const start = periodStartDate(period, now);
-	// A page filter that itself asks for `awaiting` must be resolved before it can scope anything.
-	const base = filter.awaiting ? await resolveContactsFilter(db, filter) : filter;
+	// A page filter that asks for `awaiting` (or names a rule-based segment, #825) must be
+	// resolved before it can scope anything; an already resolved one comes back as it is.
+	const base = await resolveContactsFilter(db, filter);
 	const scope = contactsWhere(base);
 	const filtered = isFiltered(base) || !!base.q;
 
@@ -176,13 +178,19 @@ export async function loadContactsOverview(
 	const [addedRows, unsubRows, sourceRows, listRows] = charts;
 
 	// Round 2: every count — the scope itself, then each tile and attention row's merged filter.
-	const resolve = (f: ContactsFilter): ContactsFilter =>
-		f.awaiting ? { ...f, awaitingIds: awaitingIdsFrom(threads, f.awaitingDays ?? 0, now) } : f;
+	// #825: a merged filter comes back through URL params, so it gets the page's resolved segment
+	// rules back (the tile / attention extras never change `in` / `notin`).
+	const resolve = (f: ContactsFilter): ContactsFilter => {
+		const g = { ...f, inRules: base.inRules, notInRules: base.notInRules, blocked: base.blocked };
+		return g.awaiting ? { ...g, awaitingIds: awaitingIdsFrom(threads, g.awaitingDays ?? 0, now) } : g;
+	};
 	const tiles = tileDefs(period, start);
 	const counted = [...tiles.map((t) => t.extra), ...ATTENTION.map((a) => a.extra)];
 	const merged = counted.map((extra) => resolve(mergedFilter(base, extra)));
 	const counts = await db.batch<{ n: number }>(
-		[scope, ...merged.map((f) => contactsWhere(f))].map((w) => db.prepare(`SELECT COUNT(*) AS n FROM contacts ${w.where}`).bind(...w.params))
+		// #825: a tile whose merged filter binds too many values counts nobody (no 500); the page
+		// says why when the filter itself is too big (`guardContactsFilter`).
+		[scope, ...merged.map((f) => contactsWhere(guardContactsFilter(f)))].map((w) => db.prepare(`SELECT COUNT(*) AS n FROM contacts ${w.where}`).bind(...w.params))
 	);
 	const scopeCount = counts[0].results[0]?.n ?? 0;
 	const approximate = scopeCount > OVERVIEW_SCOPE_CAP;
@@ -252,7 +260,15 @@ export async function loadContactsOverview(
  * The contacts filter as dynamic-segment / report rules (segment-query's vocabulary).
  * `unmapped` lists the filter keys the rule set can't say (search, company text, the overview
  * keys, …) — with any of those the view is saved as a hand-picked snapshot instead.
+ * #825: `in` / `notin` naming a rule-based segment are unmapped too (the `list` rule only sees
+ * stored member rows, which a rules segment has none of), so the snapshot path, which runs the
+ * table's own resolved query, saves exactly what the table shows. Pass a resolved filter
+ * (`resolveContactsFilter`); unresolved, a rules segment would be read as hand-picked.
  */
+/** `unmapped` entries for a rule-based segment in `in` / `notin` (shown in the Save as segment note). */
+export const RULES_IN_GROUP = 'In group (a rule-based segment)';
+export const RULES_NOT_IN_GROUP = 'Not in group (a rule-based segment)';
+
 export function filterToRules(f: ContactsFilter): { rules: SegmentRule[]; unmapped: string[] } {
 	const rules: SegmentRule[] = [];
 	const unmapped: string[] = [];
@@ -267,8 +283,14 @@ export function filterToRules(f: ContactsFilter): { rules: SegmentRule[]; unmapp
 		const next = new Date(Date.parse(`${f.addedTo}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 		rules.push({ field: 'created', op: 'before', value: next });
 	}
-	if (f.inGroup) rules.push({ field: 'list', op: 'in', value: String(f.inGroup) });
-	if (f.notInGroup) rules.push({ field: 'list', op: 'not', value: String(f.notInGroup) });
+	if (f.inGroup) {
+		if (f.inRules) unmapped.push(RULES_IN_GROUP);
+		else rules.push({ field: 'list', op: 'in', value: String(f.inGroup) });
+	}
+	if (f.notInGroup) {
+		if (f.notInRules) unmapped.push(RULES_NOT_IN_GROUP);
+		else rules.push({ field: 'list', op: 'not', value: String(f.notInGroup) });
+	}
 	if (f.visited) rules.push({ field: 'visited', op: 'contains', value: f.visited, ...(f.visitedDays ? { value2: String(f.visitedDays) } : {}) });
 	if (f.site !== 'all') unmapped.push('site');
 	if (f.hasCompany) rules.push({ field: 'company_id', op: f.hasCompany === 'yes' ? 'exists' : 'missing' });
@@ -315,9 +337,11 @@ export async function feedExportCsv(
 	db: D1Database,
 	src: URLSearchParams,
 	opts: { cap?: number; now?: Date } = {}
-): Promise<{ csv: string; rows: number }> {
+): Promise<{ csv: string; rows: number; error?: string }> {
 	const cap = Math.max(1, Math.min(FEED_EXPORT_CAP, opts.cap ?? FEED_EXPORT_CAP));
-	const filter = await resolveContactsFilter(db, parseContactsFilter(src));
+	// #825: a filter that binds more values than D1 allows is refused with the page's message.
+	const filter = guardContactsFilter(await resolveContactsFilter(db, parseContactsFilter(src)));
+	if (filter.blocked) return { csv: '', rows: 0, error: filter.blocked };
 	const { where, params } = contactsWhere(filter);
 	const picked = parseFeedTypes(src.get('feed_types'));
 	const items = await recentActivity(db, {

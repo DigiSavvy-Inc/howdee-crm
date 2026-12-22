@@ -16,6 +16,7 @@ import {
 } from '../../groups-bulk';
 import { compileRule, parseRules, type SegmentRules } from '../../segment-query';
 import { memberCount } from '../../segments';
+import { refreshSegmentCount } from '../../segment-counts';
 import { segmentRuleChange, segmentTriggerNotes } from './trigger-guard';
 import { ToolInputError, UndoRefused, intArg, strArg, type ToolContext, type WriteTool } from './types';
 
@@ -163,7 +164,8 @@ export const groupWriteTools: WriteTool[] = [
 			if (dup) throw new ToolInputError(`A segment named “${dup.name}” already exists (id ${dup.id}).`);
 			const g = await ensureGroup(ctx.db, name, 'segment');
 			if (!g) throw new ToolInputError('Enter a name.');
-			await ctx.db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(rules, g.id).run();
+			await ctx.db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(rules, g.id).run();
+			await refreshSegmentCount(ctx.db, g.id); // #825
 			const members = await memberCount(ctx.db, { id: g.id, kind: 'segment', rules });
 			return {
 				summary: `Created segment “${g.name}” · ${members.toLocaleString('en-US')} matching`,
@@ -207,7 +209,8 @@ export const groupWriteTools: WriteTool[] = [
 			const g = await dynamicSegment(ctx, input);
 			const rules = JSON.stringify(rulesArg(input));
 			const before = await memberCount(ctx.db, { id: g.id, kind: 'segment', rules: g.rules });
-			await ctx.db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(rules, g.id).run();
+			await ctx.db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(rules, g.id).run();
+			await refreshSegmentCount(ctx.db, g.id); // #825
 			const after = await memberCount(ctx.db, { id: g.id, kind: 'segment', rules });
 			const fmt = (n: number) => n.toLocaleString('en-US');
 			return {
@@ -225,7 +228,8 @@ export const groupWriteTools: WriteTool[] = [
 			const g = await groupById(ctx.db, a.segment_id);
 			if (!g) throw new UndoRefused('That segment no longer exists.');
 			if ((g.rules ?? null) !== a.rules) throw new UndoRefused(`The rules of “${g.name}” were changed since — nothing was undone.`);
-			await ctx.db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(b.rules, g.id).run();
+			await ctx.db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(b.rules, g.id).run();
+			await refreshSegmentCount(ctx.db, g.id); // #825
 		}
 	},
 	createTool('tag'),

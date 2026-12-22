@@ -9,7 +9,7 @@ import {
 	type ContactRow,
 	type SerializedContact
 } from '../../api-v1';
-import { contactsOrder, contactsWhere, parseContactsFilter } from '../../contacts-query';
+import { contactsOrder, contactsWhere, parseContactsFilter, resolveContactsFilter } from '../../contacts-query';
 import { engagementProfile } from '../../engagement-query';
 import { conversationsFor } from '../../conversations';
 import { siteTimeline } from '../../site-activity';
@@ -101,7 +101,7 @@ export const contactTools: Tool[] = [
 				const v = raw[k];
 				if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
 			}
-			const filter = parseContactsFilter(params);
+			const filter = await resolveContactsFilter(ctx.db, parseContactsFilter(params)); // #825: in/notin a rules segment
 			const { where, params: binds } = contactsWhere(filter);
 			const { orderExpr } = contactsOrder(params);
 			const limit = limitArg(input);

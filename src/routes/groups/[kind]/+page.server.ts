@@ -6,20 +6,20 @@ import {
 	MERGEABLE_KINDS,
 	archiveGroups,
 	archiveProblem,
+	DELETE_CONFIRM_MEMBERS,
 	cleanGroupIds,
-	deleteGroups,
-	dynamicMemberCount,
+	deleteGroupsConfirmed,
 	emptyGroup,
 	groupRuleRefs,
 	isManageableKind,
 	loadArchiveChecks,
-	loadGroups,
 	mergeGroups,
 	renameGroup,
-	restoreGroups,
-	triggeringAutomations
+	restoreGroups
 } from '$lib/server/groups-bulk';
 import { parseRules } from '$lib/server/segment-query';
+import { refreshStaleSegmentCounts } from '$lib/server/segment-counts';
+import { deletedParam } from '$lib/deleted-note';
 import { activeContactSql } from '$lib/server/active-audience';
 import { containsSql } from '$lib/server/sql-match';
 
@@ -30,8 +30,9 @@ const KINDS: Record<string, { label: string; plural: string }> = {
 	company: { label: 'Company', plural: 'Companies' }
 };
 
-/** Typed `delete` is required past this many members (or when an automation is affected). */
-const CONFIRM_MEMBERS = 100;
+/** Typed `delete` is required past this many members (or when an automation is affected). #826: shared
+ *  (groups-bulk), also with the Contacts page's groups rail (#825). */
+const CONFIRM_MEMBERS = DELETE_CONFIRM_MEMBERS;
 
 type GroupRow = {
 	id: number;
@@ -43,6 +44,7 @@ type GroupRow = {
 	last_used: string | null;
 	campaign_count: number;
 	archived_at: string | null;
+	member_count: number | null;
 };
 
 export const load: PageServerLoad = async (event) => {
@@ -58,9 +60,18 @@ export const load: PageServerLoad = async (event) => {
 	const archived = archivable && event.url.searchParams.get('archived') === '1';
 
 	const db = getDB(event);
+	// #825: rules segments show their cached count; this load recounts a few stale ones first.
+	// The Archived view lets its own (archived) segments be recounted too.
+	let fresh = new Map<number, { count: number }>();
+	if (kind === 'segment') {
+		const keep = archived
+			? (await db.prepare(`SELECT id FROM lists WHERE kind = 'segment' AND archived_at IS NOT NULL`).all<{ id: number }>()).results.map((r) => r.id)
+			: [];
+		fresh = await refreshStaleSegmentCounts(db, { keep });
+	}
 	const rows = await db
 		.prepare(
-			`SELECT l.id, l.name, l.description, l.created_at, l.rules, l.archived_at,
+			`SELECT l.id, l.name, l.description, l.created_at, l.rules, l.archived_at, l.member_count,
 			        (SELECT COUNT(*) FROM list_members lm JOIN contacts ct ON ct.id = lm.contact_id
 			           WHERE lm.list_id = l.id AND ${activeContactSql('ct')}) AS count,
 			        (SELECT MAX(COALESCE(c.sent_at, c.scheduled_at, c.created_at)) FROM campaigns c WHERE c.list_id = l.id) AS last_used,
@@ -83,7 +94,8 @@ export const load: PageServerLoad = async (event) => {
 			campaign_count: r.campaign_count,
 			archived_at: r.archived_at,
 			dynamic,
-			count: dynamic ? await dynamicMemberCount(db, r.rules) : r.count
+			// A rules segment never counted yet is null (the page shows a dash).
+			count: dynamic ? (fresh.get(r.id)?.count ?? r.member_count) : r.count
 		});
 	}
 	const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
@@ -92,7 +104,7 @@ export const load: PageServerLoad = async (event) => {
 			? collator.compare(a.name, b.name)
 			: sort === 'created'
 				? b.created_at.localeCompare(a.created_at) || collator.compare(a.name, b.name)
-				: b.count - a.count || collator.compare(a.name, b.name)
+				: (b.count ?? -1) - (a.count ?? -1) || collator.compare(a.name, b.name)
 	);
 
 	// Automations whose list_added trigger is one of these groups (for the count column and
@@ -134,7 +146,9 @@ export const load: PageServerLoad = async (event) => {
 		isAdmin: isAdmin(event),
 		manageable: isManageableKind(kind),
 		mergeable: MERGEABLE_KINDS.includes(kind),
-		confirmMembers: CONFIRM_MEMBERS
+		confirmMembers: CONFIRM_MEMBERS,
+		// #826: a group deleted from its own page lands here with its name.
+		deleted: deletedParam(event.url)
 	};
 };
 
@@ -193,28 +207,10 @@ export const actions: Actions = {
 		if (!isManageableKind(kind)) return fail(400, { bulkError: 'That group type cannot be deleted here.' });
 		const { data, ids } = await idsFrom(event);
 		if (ids.length === 0) return fail(400, { bulkError: `Select at least one ${kind}.` });
-
-		const groups = (await loadGroups(db, ids)).filter((g) => g.kind === kind);
-		const members = groups.reduce((n, g) => n + g.members, 0);
-		const autos = await triggeringAutomations(db, groups.map((g) => g.id));
-		const typed = String(data.get('confirm') ?? '').trim().toLowerCase() === 'delete';
-		if ((members > CONFIRM_MEMBERS || autos.length > 0) && !typed) {
-			return fail(400, { bulkError: 'Type “delete” to confirm.' });
-		}
-
-		const r = await deleteGroups(db, ids, kind);
-		let msg = `Deleted ${plural(r.deleted, kind)} and removed ${plural(r.membersRemoved, 'membership')} (contacts kept).`;
-		const inv = r.rulesInvalidated;
-		if (inv.segmentRules || inv.conditions) {
-			const parts = [];
-			if (inv.segmentRules) parts.push(plural(inv.segmentRules, 'segment rule'));
-			if (inv.conditions) parts.push(plural(inv.conditions, 'condition'));
-			msg += ` Marked ${parts.join(' and ')} as using a deleted list.`;
-		}
-		if (r.automationsPaused.length) {
-			msg += ` Paused ${r.automationsPaused.map((a) => a.name).join(', ')} — their trigger was deleted.`;
-		}
-		return { bulkMessage: msg + skippedText(r.skipped) };
+		// #826: the plan, the typed-confirm rule and the banner are shared with a group's own page.
+		const r = await deleteGroupsConfirmed(db, ids, kind, String(data.get('confirm') ?? ''));
+		if (!r.ok) return fail(400, { bulkError: r.error });
+		return { bulkMessage: r.message };
 	},
 
 	// #472: archive lists / segments (admin-only). Refused ones come back with the reason;

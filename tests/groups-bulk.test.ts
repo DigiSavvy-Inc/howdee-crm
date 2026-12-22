@@ -130,6 +130,13 @@ describe('deleteGroups', () => {
 		expect(await exists(a)).toBe(false);
 	});
 
+	it('the action reports a group of another kind as skipped (#826 kept this)', async () => {
+		const tag = await group('hot', 'tag');
+		const res = (await actions.delete!(formEvent('list', 'delete', [['id', String(tag)]]))) as any;
+		expect(res.bulkMessage).toContain('Skipped: hot (not a list).');
+		expect(await exists(tag)).toBe(true);
+	});
+
 	it('a member can delete a small unreferenced tag without typing', async () => {
 		const t = await group('cold', 'tag');
 		await add(t, await contact('a@x.example.net'));

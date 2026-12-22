@@ -1,6 +1,6 @@
 // #822: import a CSV into a segment (existing or new), "also add to segment", refused targets,
-// the legacy bare list_name, enrolment only for new segment members, createGroup's id, and the
-// Contacts page's "Lists and segments" header menu.
+// the legacy bare list_name, enrolment only for new segment members, createGroup's id, and where
+// the Contacts page creates and manages groups (#825: the groups rail replaced the header menu).
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { env } from 'cloudflare:test';
 import { createAutomation } from '../src/lib/server/automation-write';
@@ -10,7 +10,8 @@ import { planAlsoSegment, planMainTarget, resolveTargets } from '../src/lib/serv
 import { clearMxCache } from '../src/lib/server/hygiene';
 import { actions } from '../src/routes/contacts/+page.server';
 import contactsPage from '../src/routes/contacts/+page.svelte?raw';
-import groupsMenu from '../src/lib/components/GroupsMenu.svelte?raw';
+import railSrc from '../src/lib/components/GroupsRail.svelte?raw';
+import { RAIL_KINDS, railSections } from '../src/lib/groups-rail';
 import overviewSrc from '../src/lib/components/ContactsOverview.svelte?raw';
 import listPage from '../src/routes/lists/[id]/+page.svelte?raw';
 
@@ -368,14 +369,17 @@ describe('createGroup returns the new group (#822)', () => {
 });
 
 describe('Contacts page markup (#822)', () => {
-	it('has the Lists and segments header control with six entries', () => {
-		expect(contactsPage).toContain('<GroupsMenu onCreate={openCreate} />');
-		expect(groupsMenu).toContain('aria-haspopup="menu"');
-		expect(groupsMenu).toContain('role="menu"');
-		for (const label of ['New segment', 'New list', 'New tag', 'Manage segments', 'Manage lists', 'Manage tags']) {
-			expect(groupsMenu, label).toContain(`label: '${label}'`);
-		}
-		for (const href of ['/groups/segment', '/groups/list', '/groups/tag']) expect(groupsMenu).toContain(`href: '${href}'`);
+	it('the groups rail offers the six entries of the old header menu (#825)', () => {
+		// New list / segment / tag: each section's "+" opens the page's create modal.
+		expect(contactsPage).not.toContain('GroupsMenu');
+		expect(contactsPage).toContain('onCreate={openCreate}');
+		expect(railSrc).toContain('onCreate(s.kind)');
+		expect(railSrc).toContain('aria-label="New {SINGULAR[s.kind]}"');
+		// Manage all: one per kind, to /groups/<kind>.
+		expect(railSrc).toContain('href={s.manageHref}>Manage all</a>');
+		const empty = { list: [], segment: [], tag: [] };
+		expect(railSections(empty).map((s) => s.manageHref)).toEqual(['/groups/list', '/groups/segment', '/groups/tag']);
+		expect(RAIL_KINDS.map((k) => k.kind)).toEqual(['list', 'segment', 'tag']);
 	});
 
 	it('the import picker posts ids and offers new lists and segments', () => {
@@ -388,8 +392,8 @@ describe('Contacts page markup (#822)', () => {
 		expect(contactsPage).not.toContain('hand-picked subsets —');
 	});
 
-	it('the Overview has Manage links and group pages link to the import', () => {
-		expect(overviewSrc).toContain('class="manage" href="/groups/{g.kind}"');
+	it('group pages link to the import; the Overview has no Groups card (#825: the rail has it)', () => {
+		expect(overviewSrc).not.toContain('<h3>Groups</h3>');
 		expect(listPage).toContain('href="/contacts?import={g.id}"');
 	});
 });

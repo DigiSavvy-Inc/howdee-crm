@@ -30,9 +30,15 @@
 
 	const count = $derived(view.labels.length);
 	const multi = $derived(view.series.length > 1);
+	// #827: the previous period, drawn on lines only, muted and dashed behind this period.
+	const prev = $derived(kind === 'line' ? (view.previous ?? null) : null);
+	const legend = $derived(multi || prev != null);
 	const rotate = $derived(kind === 'bar' && count > 6);
 	const peak = $derived(
-		Math.max(0, ...view.series.flatMap((series) => series.values.filter((value): value is number => value != null)))
+		Math.max(
+			0,
+			...[...view.series, ...(prev ? [prev] : [])].flatMap((series) => series.values.filter((value): value is number => value != null))
+		)
 	);
 	const format = $derived<MetricFormat>(view.format);
 
@@ -45,8 +51,9 @@
 
 	function pointText(i: number): string {
 		const label = view.labels[i] || '—';
-		if (!multi) return `${label}: ${valueText(view.series[0]!.values[i] ?? null, i)}`;
-		return `${label}: ` + view.series.map((series) => `${series.label} ${valueText(series.values[i] ?? null, i)}`).join(', ');
+		const before = prev ? `, previous period ${valueText(prev.values[i] ?? null, i)}` : '';
+		if (!multi) return `${label}: ${valueText(view.series[0]!.values[i] ?? null, i)}${before}`;
+		return `${label}: ` + view.series.map((series) => `${series.label} ${valueText(series.values[i] ?? null, i)}`).join(', ') + before;
 	}
 
 	const summary = $derived(
@@ -183,6 +190,13 @@
 					{/each}
 				{/each}
 			{:else}
+				{#if prev}
+					{#each lineSegments(prev.values, view.slots) as run, r (r)}
+						{#if run.length > 1}
+							<polyline points={run.map((i) => `${pointX(i)},${yOf(prev.values[i]!)}`).join(' ')} class="line prev" />
+						{/if}
+					{/each}
+				{/if}
 				{#each view.series as series, s (series.key)}
 					{#each lineSegments(series.values, view.slots) as run, r (r)}
 						{#if run.length > 1}
@@ -217,7 +231,7 @@
 		</svg>
 	</div>
 	<p class="readout" aria-live="polite">{active != null ? pointText(active) : ''}</p>
-	{#if multi}
+	{#if legend}
 		<ul class="legend" aria-label="Legend">
 			{#each view.series as series, s (series.key)}
 				{@const shown = active != null ? { value: series.values[active] ?? null, i: active } : latest(series.values)}
@@ -233,6 +247,14 @@
 					<span class="value">{valueText(shown.value, shown.i)}</span>
 				</li>
 			{/each}
+			{#if prev}
+				{@const shown = active != null ? { value: prev.values[active] ?? null, i: active } : latest(prev.values)}
+				<li>
+					<svg class="swatch" viewBox="0 0 16 10" aria-hidden="true"><line x1="1" y1="5" x2="15" y2="5" class="line prev" /></svg>
+					<span>{prev.label}</span>
+					<span class="value">{valueText(shown.value, shown.i)}</span>
+				</li>
+			{/if}
 		</ul>
 	{/if}
 {/if}
@@ -297,6 +319,11 @@
 	.line.s2,
 	.line.s3 {
 		stroke-dasharray: 4 3;
+	}
+	.line.prev {
+		stroke: var(--muted);
+		stroke-width: 1.25;
+		stroke-dasharray: 2 3;
 	}
 	.tick {
 		fill: var(--muted);

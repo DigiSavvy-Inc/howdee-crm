@@ -14,7 +14,7 @@
 import { TIERS, TIER_LABELS, isTier } from '$lib/engagement-view';
 import { HEAT_DAYS, HEAT_SAMPLED_NOTE, hourLong } from '$lib/engagement-insights-view';
 import { stepNumbers } from '$lib/automation-action-labels';
-import { reportPct, type MetricFormat } from '$lib/report-metrics';
+import { reportPct, type Better, type MetricFormat } from '$lib/report-metrics';
 import {
 	adminOnlyMessage,
 	parseReportSpec,
@@ -28,8 +28,22 @@ import {
 import { specMentionsSensitive, type ReportFolder } from '$lib/report-view';
 import { engagementHeatmap, goingCold, tierTrend } from '$lib/server/engagement-insights';
 import { readZohoOrg, secretRow, ZOHO_PROVIDER } from '$lib/server/integrations/secrets';
-import { CAMPAIGN_FETCH_CAP, runReport, type HeatmapMeta, type ReportColumn, type ReportResult } from '$lib/server/reports/engine';
+import {
+	CAMPAIGN_FETCH_CAP,
+	comparePass,
+	comparisonNotes,
+	NO_EARLIER_PERIOD,
+	noWindowReason,
+	runCompared,
+	runReport,
+	runReportPass,
+	type HeatmapMeta,
+	type PassOptions,
+	type ReportColumn,
+	type ReportResult
+} from '$lib/server/reports/engine';
 import { rateTrend } from '$lib/server/reports/rate-trend';
+import { compareOverrides, comparisonWindows, widensContacts } from '$lib/report-compare';
 import { getTimezone } from '$lib/server/settings';
 import { resendPassBreakdown } from '$lib/server/resend-read';
 import { applyCounts, campaignCounts } from '$lib/server/reports/campaign-counts';
@@ -67,10 +81,23 @@ type RunContext = { db: D1Database; viewer: ReportViewer; params: ParamValues; n
 export type BuiltInDef = {
 	key: string;
 	name: string;
+	/** #827: the plain question the report answers, shown on Reports home and atop the report. */
+	question: string;
 	description: string;
 	folder: ReportFolder;
 	chart: ReportChart;
 	params?: BuiltInParam[];
+	/**
+	 * #827: Compare to the previous period is offered, on (`on`) or off (`off`) by default.
+	 * Unset = not offered (no time window, or a `run` that can't run per window).
+	 */
+	compare?: 'on' | 'off';
+	/** #827: the column rows are matched on when it isn't the spec's `groupBy` (pipeline movement's `stage`). */
+	compareKey?: string;
+	/** #827: a row's own good direction for a number (pipeline movement: into a lost stage, fewer is better). */
+	compareDirection?: (row: Record<string, unknown>, key: string) => Better | undefined;
+	/** #827: count every contact that still exists, unsubscribed and archived included (New contacts). */
+	allContacts?: boolean;
 	/** The report shows hours, billing or pipeline value through `run`, outside the spec. */
 	adminOnly?: boolean;
 	/** Hidden until that integration is connected. */
@@ -85,10 +112,13 @@ export type BuiltInDef = {
 export type BuiltInInfo = {
 	key: string;
 	name: string;
+	question: string;
 	description: string;
 	folder: ReportFolder;
 	chart: ReportChart;
 	params: (BuiltInParam & { value: string })[];
+	/** #827: null = not offered; else whether this run compares and the built-in's default. */
+	compare: { on: boolean; byDefault: boolean } | null;
 	/** Results come from `run`, so the spec panel doesn't describe them. */
 	custom: boolean;
 	duplicable: boolean;
@@ -210,6 +240,8 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	// Email & campaigns
 	{
 		key: 'campaign-performance',
+		question: 'How did each campaign do?',
+		compare: 'on',
 		name: 'Campaign performance',
 		description:
 			'Every campaign sent in the range: sent, delivered, open, click, CTOR, unsubscribe and bounce rates, complaints and replies. Counted per contact: a contact who got the original and the resend is one recipient, and an opener on either pass is one opener. Resent campaigns add the resend pass on its own.',
@@ -237,6 +269,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'campaign-comparison',
+		question: 'How do my last 10 campaigns compare on opens and clicks?',
 		name: 'Campaign comparison',
 		description:
 			"Open and click rate of the last 10 campaigns sent, newest first. Counted per contact, so a resend to non-openers doesn't lower the rate; resent campaigns add the resend pass on its own.",
@@ -266,6 +299,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'rate-trend',
+		question: 'Are open and click rates going up or down?',
 		name: 'Open & click rate trend',
 		description: 'Weekly open and click rate over 12 months, weeks starting Monday in Settings → Timezone. Campaigns and automation emails are separate series.',
 		folder: 'Email',
@@ -294,6 +328,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'automation-email-performance',
+		question: 'How is each automation email doing?',
 		name: 'Automation email performance',
 		description:
 			'Each automation email step in flow order (sorted by automation, then step position; a deleted step last) with sent, delivered, open, click, CTOR, unsubscribe and bounce rates, complaints and replies. The range counts the emails sent in it. A/B tested steps add a row per variant.',
@@ -390,6 +425,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'best-send-times',
+		question: 'When do people open and click?',
 		name: 'Best send times',
 		description:
 			"How many people open or click, by weekday and hour in Settings → Timezone: each person counts once per slot, auto-opens and review / 1:1 sends are left out. The same data as the dashboard heatmap. Best-time sending uses each contact's own best hour; this is the audience-wide picture.",
@@ -454,6 +490,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	// Contacts & engagement
 	{
 		key: 'most-active-contacts',
+		question: 'Who engages with us the most?',
 		name: 'Most active contacts',
 		description: 'Top 100 contacts by engagement score, with opens, clicks, replies, site visits (90 days) and last activity.',
 		folder: 'Contacts',
@@ -470,6 +507,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'least-active-contacts',
+		question: 'Who gets our emails but rarely opens them?',
 		name: 'Least active contacts',
 		description: 'Subscribed contacts sent at least 3 campaigns, lowest open rate first, then the oldest last engagement.',
 		folder: 'Contacts',
@@ -494,6 +532,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'below-open-rate',
+		question: 'Which contacts open less than they should?',
 		name: 'Below an open-rate threshold',
 		description: 'Contacts whose open rate is under X% after at least N sends.',
 		folder: 'Contacts',
@@ -518,6 +557,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'clients-not-opening',
+		question: 'Which clients have stopped opening our emails?',
 		name: 'Clients not opening',
 		description: 'Contacts linked to a company or tagged Client whose open rate is under X%, or who haven\'t opened in N days.',
 		folder: 'Contacts',
@@ -566,6 +606,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'never-opened',
+		question: 'Who has never opened an email from us?',
 		name: 'Never opened',
 		description: 'Contacts sent at least 3 emails with no real opens (proxy opens don\'t count).',
 		folder: 'Contacts',
@@ -588,6 +629,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'going-cold',
+		question: 'Who has gone cold this month?',
 		name: 'Going cold',
 		description: 'Subscribed contacts who moved down into cool or cold in the last 30 days, the same list as the dashboard card.',
 		folder: 'Contacts',
@@ -626,6 +668,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'tier-mix',
+		question: 'How is engagement across our audience changing?',
 		name: 'Engagement tier mix over time',
 		description: 'Contacts per engagement tier from the daily snapshots. The trend starts with the first snapshot.',
 		folder: 'Contacts',
@@ -675,6 +718,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	// Scoring (#468): the named scores of #466.
 	{
 		key: 'score-distribution',
+		question: 'How are contacts spread across a score?',
 		name: 'Score distribution',
 		description:
 			'How many contacts sit in each band of a score (10-point buckets when the score has no bands), with the top 25 contacts by value. Archived contacts are left out; a contact with no points counts as 0.',
@@ -718,6 +762,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'score-movers',
+		question: 'Whose score moved the most?',
 		name: 'Score movers',
 		description:
 			'Contacts whose score changed the most, up or down, in the range: points earned in it minus points that expired in it, from the score ledger. Shows the current value and the rule that contributed most.',
@@ -749,6 +794,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'score-rule-activity',
+		question: 'Which scoring rules award the most points?',
 		name: 'Score rule activity',
 		description:
 			'One row per rule of a score: points awarded in the range, how many awards and contacts, and the rule’s share of all points awarded — which rules actually do the work.',
@@ -780,10 +826,16 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'new-contacts-by-week',
+		question: 'How many new contacts do we get each week?',
+		compare: 'on',
 		name: 'New contacts by week',
-		description: 'Contacts created each week (UTC Monday) over the last 12 months.',
+		description:
+			'Contacts created each week (UTC Monday) over the last 12 months, counting every contact that still exists, including those who unsubscribed or were archived since. The Contacts page’s New in period tile counts active contacts only, so it can read lower.',
 		folder: 'Contacts',
 		chart: 'line',
+		// #827: the count includes unsubscribed and archived contacts, which a saved report can't say.
+		allContacts: true,
+		duplicable: false,
 		spec: () =>
 			parseReportSpec({
 				entity: 'contacts',
@@ -798,10 +850,15 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'new-contacts-by-source',
+		question: 'Where do new contacts come from?',
+		compare: 'on',
 		name: 'New contacts by source',
-		description: 'Contacts created in the range, counted by source.',
+		description:
+			'Contacts created in the range, counted by source, including those who unsubscribed or were archived since. The Contacts page’s New in period tile counts active contacts only, so it can read lower.',
 		folder: 'Contacts',
 		chart: 'bar',
+		allContacts: true,
+		duplicable: false,
 		params: rangeParams('90d'),
 		spec: (p) =>
 			parseReportSpec({
@@ -817,6 +874,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'custom-field-breakdown',
+		question: 'How do contacts split by a custom field?',
 		name: 'Breakdown by custom field',
 		description: 'Pick a custom field: contacts and open rate for each of its values.',
 		folder: 'Contacts',
@@ -850,6 +908,8 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	// Site activity
 	{
 		key: 'top-pages',
+		question: 'Which pages do known contacts visit most?',
+		compare: 'on',
 		name: 'Top pages',
 		description: 'Page views and unique known contacts per page.',
 		folder: 'Site',
@@ -869,6 +929,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'high-intent-visitors',
+		question: 'Who looked at our buying pages recently?',
 		name: 'High-intent visitors',
 		description: 'Contacts who viewed a page whose path contains one of the patterns in the last N days.',
 		folder: 'Site',
@@ -892,6 +953,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'visiting-not-opening',
+		question: 'Who visits the site but ignores our emails?',
 		name: 'Visiting but not opening',
 		description: 'Contacts with site visits in the last 30 days and no email open in 60 days.',
 		folder: 'Site',
@@ -918,6 +980,8 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'traffic-sources',
+		question: 'Where do site visits come from?',
+		compare: 'on',
 		name: 'Traffic sources',
 		description: 'Known-contact page views by referrer host, UTM source or UTM campaign.',
 		folder: 'Site',
@@ -952,6 +1016,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	// Segments & lists
 	{
 		key: 'segment-health',
+		question: 'Which lists and segments are healthy?',
 		name: 'Segment health',
 		description: 'Each list and segment: members, subscribed, average member open and click rate, campaigns sent to it in 90 days and their open rate.',
 		folder: 'Segments',
@@ -1021,6 +1086,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 
 	{
 		key: 'list-growth',
+		question: 'Are our lists and segments growing?',
 		name: 'List and segment growth',
 		description:
 			'Members (or subscribed members) of each list, segment and tag over time, from the daily snapshots (the size on the last snapshot of each period). Largest 10 plus the total.',
@@ -1061,6 +1127,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	// Pipeline
 	{
 		key: 'pipeline-by-stage',
+		question: 'How many deals sit in each stage?',
 		name: 'Pipeline by stage',
 		description: 'Cards per pipeline stage, and their value for admins.',
 		folder: 'Pipeline',
@@ -1078,6 +1145,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'stage-aging',
+		question: 'Which deals have been stuck the longest?',
 		name: 'Stage aging',
 		description: 'Open pipeline cards, longest in their current stage first.',
 		folder: 'Pipeline',
@@ -1113,6 +1181,11 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'pipeline-movement',
+		question: 'Where did deals move in this period?',
+		compare: 'on',
+		compareKey: 'stage',
+		// #827: a move into a lost stage is bad news, so fewer is better there.
+		compareDirection: (row, key) => (row.kind === 'lost' && (key === 'moves' || key === 'contacts') ? 'down' : undefined),
 		name: 'Pipeline movement',
 		description: 'Stage moves in the range from the pipeline history, per destination stage, including won and lost.',
 		folder: 'Pipeline',
@@ -1129,12 +1202,13 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				limit: 100,
 				chart: 'bar'
 			}),
-		run: async ({ db, viewer, params, now }) => {
-			const bounds = rangeBounds(params, now);
+		// #827: the bounds come from the spec's range, so a previous-period run reads its own window.
+		run: async ({ db, viewer, now }, spec) => {
+			const bounds = boundsOf(spec.timeRange, now);
 			const admin = viewer.role === 'admin';
 			const rows = await db
 				.prepare(
-					`SELECT ps.name AS stage, ps.kind AS kind, COUNT(*) AS moves, COUNT(DISTINCT h.contact_id) AS contacts,
+					`SELECT ps.id AS stage_id, ps.name AS stage, ps.kind AS kind, COUNT(*) AS moves, COUNT(DISTINCT h.contact_id) AS contacts,
 					        (SELECT SUM(pc.value) FROM pipeline_cards pc
 					          WHERE pc.contact_id IN (SELECT h2.contact_id FROM pipeline_history h2
 					                                  WHERE h2.to_stage_id = ps.id AND h2.created_at >= ? AND h2.created_at <= ?)) AS value
@@ -1145,25 +1219,36 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 					 ORDER BY ps.position, ps.id`
 				)
 				.bind(bounds.from, bounds.to, bounds.from, bounds.to)
-				.all<{ stage: string; kind: string; moves: number; contacts: number; value: number | null }>();
+				.all<{ stage_id: number; stage: string; kind: string; moves: number; contacts: number; value: number | null }>();
 			const columns = [
 				col('stage', 'Stage', 'text', 'The stage the card moved into.'),
 				col('kind', 'Kind', 'text', 'Open, won or lost.'),
-				col('moves', 'Moves', 'count', 'Moves into the stage in the range (pipeline_history). A card added to the board counts as a move.'),
-				col('contacts', 'Contacts', 'count', 'Distinct contacts moved into the stage.')
+				{ ...col('moves', 'Moves', 'count', 'Moves into the stage in the range (pipeline_history). A card added to the board counts as a move.'), windowed: true },
+				{ ...col('contacts', 'Contacts', 'count', 'Distinct contacts moved into the stage.'), windowed: true }
 			];
-			if (admin) columns.push(col('value', 'Value', 'currency', 'Current card value of those contacts, in whole currency units.'));
-			return makeResult(
+			if (admin) {
+				columns.push({
+					...col('value', 'Value', 'currency', 'Current card value of those contacts, in whole currency units.'),
+					windowed: false,
+					notComparable: 'The cards’ value today, not their value when they moved, so it is not compared.'
+				});
+			}
+			const list = rows.results ?? [];
+			const result = makeResult(
 				columns,
-				(rows.results ?? []).map((row) => (admin ? { ...row } : { stage: row.stage, kind: row.kind, moves: row.moves, contacts: row.contacts })),
+				list.map((row) => (admin ? { ...row } : { stage: row.stage, kind: row.kind, moves: row.moves, contacts: row.contacts })),
 				{ chart: 'bar', xKey: 'stage' }
 			);
+			// #827: rows are matched on the stage id, so a renamed stage still lines up.
+			result.rowKeys = list.map((row) => String(row.stage_id));
+			return result;
 		}
 	},
 
 	// Clients & integrations
 	{
 		key: 'clients-by-time',
+		question: 'Which clients take the most of our time?',
 		name: 'Clients by time spent',
 		description: 'Companies by Timing hours: 30 days, 90 days and all time. Admins only.',
 		folder: 'Clients & integrations',
@@ -1181,6 +1266,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'clients-by-github',
+		question: 'Which clients have the most GitHub activity?',
 		name: 'Clients by GitHub activity',
 		description: 'Companies by GitHub issues opened and closed in 30 days, open issues and last activity.',
 		folder: 'Clients & integrations',
@@ -1198,6 +1284,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'client-hours-trend',
+		question: 'How is time per client changing?',
 		name: 'Hours per client over time',
 		description:
 			'Timing hours per company per week or month, from the daily snapshots (the 7-day total on the last snapshot of each week, the 30-day total for a month). Top 10 companies plus the total. Admins only.',
@@ -1227,6 +1314,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'client-github-trend',
+		question: 'How is GitHub activity per client changing?',
 		name: 'GitHub activity per client over time',
 		description:
 			'Issues opened or closed in 30 days, or open issues, per company per week or month, from the daily snapshots (the value on the last snapshot of each period). Top 10 companies plus the total.',
@@ -1268,6 +1356,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'effort-vs-engagement',
+		question: 'Do the clients we spend time on read our emails?',
 		name: 'Effort vs engagement',
 		description: 'Companies with Timing hours in 90 days next to their contacts\' open rate and last reply. Admins only.',
 		folder: 'Clients & integrations',
@@ -1308,6 +1397,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 	},
 	{
 		key: 'revenue-per-hour',
+		question: 'Which clients earn the most per hour of work?',
 		name: 'Revenue per hour',
 		description: 'Invoiced in Zoho Books ÷ Timing hours, per company, over the last 90 days (Timing keeps no 12-month total). Admins only.',
 		folder: 'Clients & integrations',
@@ -1389,7 +1479,36 @@ export function resolveParams(def: BuiltInDef, source?: { get(name: string): unk
 	}
 	const kinds = new Map((def.params ?? []).map((param) => [param.key, param.kind]));
 	if (kinds.get('from') === 'date' && kinds.get('to') === 'date') Object.assign(out, customRange(out.from ?? '', out.to ?? '', now));
+	// #827: `p_compare` = previous | off (also true / false / on / none); else the built-in's default.
+	// A built-in that offers no comparison keeps an asked-for `previous`, so the run can say why not.
+	const choice = compareParam(source?.get('p_compare'));
+	if (def.compare) out.compare = choice ?? compareDefault(def);
+	else if (choice === COMPARE_ON) out.compare = COMPARE_ON;
 	return out;
+}
+
+/** #827: a compare value from a URL, a pin or a tool: previous / off, or null for "as the report is set". */
+function compareParam(raw: unknown): typeof COMPARE_ON | typeof COMPARE_OFF | null {
+	const value = typeof raw === 'string' ? raw.trim().toLowerCase() : raw;
+	if (value === true || value === COMPARE_ON || value === 'true' || value === 'on') return COMPARE_ON;
+	if (value === false || value === COMPARE_OFF || value === 'false' || value === 'none') return COMPARE_OFF;
+	return null;
+}
+
+/** #827: what a built-in with no comparison says when one is asked for. */
+export const COMPARE_NOT_OFFERED =
+	"This report can't be compared with a previous period: it has no time window, or its numbers are not figures for a period.";
+
+const COMPARE_ON = 'previous' as const;
+const COMPARE_OFF = 'off' as const;
+
+function compareDefault(def: BuiltInDef): string {
+	return def.compare === 'on' ? COMPARE_ON : COMPARE_OFF;
+}
+
+/** #827: whether this run of the built-in compares to the previous period. */
+export function compareOn(def: BuiltInDef, params: ParamValues): boolean {
+	return def.compare != null && (params.compare ?? compareDefault(def)) === COMPARE_ON;
 }
 
 /**
@@ -1424,6 +1543,8 @@ export function paramQuery(def: BuiltInDef, params: ParamValues): string {
 		if (param.when && params[param.when.key] !== param.when.value) continue;
 		query.set(`p_${param.key}`, params[param.key] ?? param.default);
 	}
+	// #827: only a choice that differs from the built-in's default is part of the link.
+	if (def.compare && params.compare && params.compare !== compareDefault(def)) query.set('p_compare', params.compare);
 	return query.toString();
 }
 
@@ -1463,8 +1584,11 @@ export function intentPaths(raw: string): string[] {
 	return paths.length ? paths : intentPaths(DEFAULT_INTENT_PATHS);
 }
 
+/** The spec behind the built-in (Duplicate, "Settings this report uses"), with #827's compare when this run compares. */
 export function builtInSpec(def: BuiltInDef, params: ParamValues, viewer: ReportViewer): ReportSpec {
-	return def.spec(params, viewer);
+	const spec = def.spec(params, viewer);
+	if (!compareOn(def, params) || spec.entity === 'segments' || !comparisonWindows(spec.timeRange, new Date(), { groupBy: spec.groupBy ?? null })) return spec;
+	return { ...spec, compare: 'previous' };
 }
 
 export function isDuplicable(def: BuiltInDef, params: ParamValues): boolean {
@@ -1476,11 +1600,14 @@ export function builtInInfo(def: BuiltInDef, params: ParamValues): BuiltInInfo {
 	return {
 		key: def.key,
 		name: def.name,
+		question: def.question,
 		description: def.description,
 		folder: def.folder,
 		chart: def.chart,
 		params: (def.params ?? []).map((param) => ({ ...param, value: params[param.key] ?? param.default })),
-		custom: !!def.run && !isDuplicable(def, params),
+		compare: def.compare ? { on: compareOn(def, params), byDefault: def.compare === 'on' } : null,
+		// #827: an all-contacts count is outside the spec too, so its settings panel can't describe it in full.
+		custom: (!!def.run || !!def.allContacts) && !isDuplicable(def, params),
 		duplicable: isDuplicable(def, params),
 		query: paramQuery(def, params),
 		pinned: false,
@@ -1523,9 +1650,29 @@ export async function runBuiltIn(
 	if (opts.limit != null && Number.isFinite(opts.limit) && opts.limit >= 1) {
 		spec = { ...spec, limit: Math.min(Math.floor(opts.limit), CAMPAIGN_FETCH_CAP) };
 	}
-	const custom = def.run ? await def.run({ db, viewer, params, now }, spec) : null;
-	return custom ?? (await runReport(db, spec, viewer));
+	const base: PassOptions = def.allContacts ? { allContacts: true } : {};
+	const once = async (s: ReportSpec, pass: PassOptions = base): Promise<ReportResult> =>
+		(def.run ? await def.run({ db, viewer, params, now }, s) : null) ?? (await runReportPass(db, s, viewer, pass));
+	if (!def.compare) {
+		const result = await once(spec);
+		return params.compare === 'previous' ? { ...result, compareUnavailable: COMPARE_NOT_OFFERED } : result;
+	}
+	if (!compareOn(def, params)) return await once(spec);
+	// #827: this window and the previous one, from one clock reading; the previous pass is the one extra.
+	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null });
+	if (!windows) return { ...(await once(spec)), compareUnavailable: noWindowReason(spec.timeRange) };
+	return await runCompared(once, spec, windows, {
+		key: def.compareKey ?? spec.groupBy ?? null,
+		chart: def.chart,
+		entity: spec.entity,
+		pass: { ...base, ...comparePass(spec, windows, now) },
+		override: compareOverrides(spec, windows, now),
+		direction: def.compareDirection,
+		notes: () => comparisonNotes(db, { ...spec, timeRange: windows.current }, now, !!def.allContacts || widensContacts(spec, windows, now))
+	});
 }
+
+export { NO_EARLIER_PERIOD };
 
 // --- result helpers ---------------------------------------------------------------------
 
@@ -1592,8 +1739,8 @@ async function perContactCampaigns(
 	const columns = passes.size
 		? [
 				...result.columns,
-				col('resend_sent', 'Resend sent', 'count', 'Accepted recipients of the resend to non-openers. Sent counts each contact once over both passes.'),
-				col('resend_open_rate', 'Resend open rate', 'pct', 'Resend openers ÷ resend sent, from the per-pass breakdown on the campaign page.')
+				{ ...col('resend_sent', 'Resend sent', 'count', 'Accepted recipients of the resend to non-openers. Sent counts each contact once over both passes.'), windowed: true },
+				{ ...col('resend_open_rate', 'Resend open rate', 'pct', 'Resend openers ÷ resend sent, from the per-pass breakdown on the campaign page.'), windowed: true }
 			]
 		: result.columns;
 	const total = opts.total ?? result.total;
@@ -1729,13 +1876,14 @@ function placeholderSpec(chart: ReportChart): ReportSpec {
 	return parseReportSpec({ entity: 'campaigns', filters: NO_FILTERS, columns: ['subject'], limit: 100, chart });
 }
 
-/** SQLite UTC bounds of a `rangeParams` range: a preset ends now, a custom range covers whole UTC days. */
-function rangeBounds(params: ParamValues, now: Date): { from: string; to: string } {
-	if (params.range === 'custom' && params.from && params.to) {
-		return { from: `${params.from} 00:00:00`, to: `${params.to} 23:59:59` };
-	}
+/**
+ * SQLite UTC bounds of a spec range: a preset ends now, a custom range (whole UTC days, or a
+ * comparison window, #827) is used as given.
+ */
+function boundsOf(range: ReportSpec['timeRange'], now: Date): { from: string; to: string } {
+	if (range && !('preset' in range)) return { from: range.from, to: range.to };
 	const start = new Date(now.getTime());
-	switch (params.range) {
+	switch (range?.preset) {
 		case '7d':
 			start.setUTCDate(start.getUTCDate() - 7);
 			break;

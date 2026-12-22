@@ -16,7 +16,7 @@ import { simulateContact } from '../src/lib/server/automation-simulate';
 import { triggersOf } from '../src/lib/server/automation-triggers';
 import { SEVERAL_TRIGGERS_ERROR, createAutomation, createFromSpec, duplicateAutomation, readSpec, replaceSpec, setTriggers } from '../src/lib/server/automation-write';
 import { cleanRow, listBackupTables } from '../src/lib/server/backups';
-import { mergeGroups } from '../src/lib/server/groups-bulk';
+import { deleteGroupsConfirmed, mergeGroups } from '../src/lib/server/groups-bulk';
 import { buildRestoreSql } from '../scripts/restore-backup-lib.mjs';
 import { generateApiKey, type ApiScope } from '../src/lib/server/api-keys';
 import { PATCH as autoPATCH } from '../src/routes/api/v1/automations/[id]/+server';
@@ -668,27 +668,47 @@ describe('editor', () => {
 });
 
 // ── 6. Segment delete from the Contacts page ─────────────────────────────────────────────
+// #825: the old unguarded `?/deleteSegment` is gone. The Contacts rail sends a group that starts
+// an automation to the Groups page, whose delete (`deleteGroupsConfirmed`, typed "delete") is the
+// live path; it must still release the triggers and mark the rules that used the segment.
 
 describe('contacts page segment delete', () => {
-	it('pauses and labels an active automation whose second start uses the segment', async () => {
+	const formEventFor = (name: string, fields: Record<string, string>) => {
+		const fd = new FormData();
+		for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+		return {
+			platform: { env },
+			locals: { user: { id: 1, role: 'admin' } },
+			url: new URL('https://app.test/contacts'),
+			request: new Request(`https://app.test/contacts?/${name}`, { method: 'POST', body: fd })
+		} as any;
+	};
+
+	it('the rail refuses a segment that starts an automation; the confirmed delete pauses and labels it', async () => {
 		const a = await list('A');
 		const seg = await list('Picked', 'segment');
+		const user = await list('Uses Picked', 'segment', { match: 'all', rules: [{ field: 'list', op: 'in', value: String(seg) }] });
 		const aid = await flow([
 			{ type: 'list_added', list_id: a },
 			{ type: 'list_added', list_id: seg }
 		]);
-		const fd = new FormData();
-		fd.append('segment_id', String(seg));
-		const r: any = await contactsActions.deleteSegment({
-			platform: { env },
-			locals: { user: { id: 1, role: 'admin' } },
-			url: new URL('https://app.test/contacts'),
-			request: new Request('https://app.test/contacts', { method: 'POST', body: fd })
-		} as any);
-		expect(r.automationsPaused).toEqual([{ id: aid, name: 'Flow' }]);
+		expect((contactsActions as any).deleteSegment).toBeUndefined();
+
+		const refused: any = await contactsActions.deleteGroup(formEventFor('deleteGroup', { id: String(seg) }));
+		expect(refused.status).toBe(400);
+		expect(refused.data.groupHref).toBe('/groups/segment?q=Picked');
+		expect((await one<{ status: string }>('SELECT status FROM automations WHERE id = ?', aid)).status).toBe('active');
+
+		expect(await deleteGroupsConfirmed(db, [seg], 'segment', '')).toEqual({ ok: false, error: 'Type “delete” to confirm.' });
+		const r = await deleteGroupsConfirmed(db, [seg], 'segment', 'delete');
+		if (!r.ok) throw new Error(r.error);
+		expect(r.result.automationsPaused).toEqual([{ id: aid, name: 'Flow' }]);
+		expect(r.result.rulesInvalidated.segmentRules).toBe(1);
 		expect((await one<{ status: string }>('SELECT status FROM automations WHERE id = ?', aid)).status).toBe('paused');
 		expect((await triggersOf(db, aid)).map((t) => t.trigger_list_id)).toEqual([a, null]);
-		expect((await one<{ n: number }>("SELECT COUNT(*) AS n FROM automation_labels WHERE automation_id = ?", aid)).n).toBe(1);
+		expect((await one<{ n: number }>('SELECT COUNT(*) AS n FROM automation_labels WHERE automation_id = ?', aid)).n).toBe(1);
+		const rules = JSON.parse((await one<{ rules: string }>('SELECT rules FROM lists WHERE id = ?', user)).rules);
+		expect(rules.rules[0].invalid).toBeTruthy();
 	});
 });
 

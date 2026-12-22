@@ -1,4 +1,4 @@
-import { fail, isActionFailure, type Actions, type RequestEvent } from '@sveltejs/kit';
+import { fail, isActionFailure, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
 import { anyWatching, fireTagRemovedTriggers, fireWatchedChanges, watchSnapshots, type WatchValues } from '$lib/server/contact-triggers';
 import { STANDARD_WATCH_FIELDS } from '$lib/contact-triggers';
 import type { PageServerLoad } from './$types';
@@ -29,9 +29,18 @@ import {
 	BULK_CAP,
 	type BulkFormAction
 } from '$lib/server/contact-bulk';
-import { activeMemberCount } from '$lib/server/segments';
-import { invalidateGroupRules, releaseTriggerGroups } from '$lib/server/groups-bulk';
-import { forPicker } from '$lib/server/group-archive';
+import {
+	ARCHIVABLE_KINDS,
+	archiveGroups,
+	DELETE_CONFIRM_MEMBERS,
+	deleteGroupsConfirmed,
+	groupRuleRefs,
+	planGroupDelete,
+	isManageableKind,
+	renameGroup
+} from '$lib/server/groups-bulk';
+import { loadContactGroups } from '$lib/server/contact-groups';
+import { refreshSegmentCount } from '$lib/server/segment-counts';
 import {
 	contactsFilterParams,
 	contactsOrder,
@@ -40,10 +49,11 @@ import {
 	isFiltered,
 	isNarrowed,
 	parseContactsFilter,
-	resolveContactsFilter
+	resolveContactsFilter,
+	guardContactsFilter
 } from '$lib/server/contacts-query';
 import { activeContactSql } from '$lib/server/active-audience';
-import { filterToRules, loadContactsOverview } from '$lib/server/contacts-overview';
+import { RULES_IN_GROUP, RULES_NOT_IN_GROUP, filterToRules, loadContactsOverview } from '$lib/server/contacts-overview';
 import { formPicker } from '$lib/server/form-reads';
 import {
 	ACTIVITY_TYPE_LABELS,
@@ -58,9 +68,10 @@ import {
 } from '$lib/server/activity';
 import { getTimezone } from '$lib/server/settings';
 import { parsePeriod, periodSince, type PeriodKey } from '$lib/contacts-overview';
+import { RAIL_COOKIE, railCollapsedFromCookie } from '$lib/groups-rail';
 import { defaultSpec, encodeSpec } from '$lib/report-view';
 import { parseReportSpec } from '$lib/report-spec';
-import { compileSegment, type SegmentRules } from '$lib/server/segment-query';
+import { checkSegmentRules, compileSegment, type SegmentRules } from '$lib/server/segment-query';
 import { stageOptions, stagesForContacts } from '$lib/server/pipeline-query';
 import { topicPicker } from '$lib/server/topics';
 import { scorePicker, scoresForContacts } from '$lib/server/scoring/query';
@@ -91,44 +102,15 @@ async function recordForEmails(db: D1Database, byEmail: Map<string, Hygiene>, em
 	await recordHygieneMany(db, rows);
 }
 
-type Group = { id: number; name: string; created_at: string; count: number; dynamic?: boolean; archived?: boolean };
-
-/** #472: archived lists / segments are left out of the sidebar, filters, bulk "add to" and the
- *  import target — except a group the current In / Not in filter names ("(archived)"). */
-async function groups(db: D1Database, kind: string, keep: number[] = []): Promise<Group[]> {
-	const res = await db
-		.prepare(
-			`SELECT l.id, l.name, l.kind, l.rules, l.created_at, l.archived_at, COUNT(c.id) AS count
-			 FROM lists l
-			 LEFT JOIN list_members lm ON lm.list_id = l.id
-			 LEFT JOIN contacts c ON c.id = lm.contact_id AND ${activeContactSql('c')}
-			 WHERE l.kind = ?
-			 GROUP BY l.id
-			 ORDER BY l.created_at DESC`
-		)
-		.bind(kind)
-		.all<Group & { kind: string; rules: string | null; archived_at: string | null }>();
-	// Dynamic segments (#66): the LEFT JOIN count is 0; compute from rules.
-	const out: Group[] = [];
-	for (const r of forPicker(res.results, keep)) {
-		if (kind === 'segment' && r.rules) {
-			out.push({ id: r.id, name: r.name, created_at: r.created_at, count: await activeMemberCount(db, r), dynamic: true, archived: r.archived });
-		} else {
-			out.push({ id: r.id, name: r.name, created_at: r.created_at, count: r.count, archived: r.archived });
-		}
-	}
-	return out;
-}
-
 export const load: PageServerLoad = async (event) => {
 	const db = getDB(event);
 
+	// #825: every group in a fixed number of queries (contact-groups.ts); rules segments show a
+	// cached count. #472: archived lists / segments are left out of the rail, the sidebar, filters,
+	// bulk "add to" and the import target, except a group the current In / Not in names.
 	const keepGroups = [Number(event.url.searchParams.get('in')), Number(event.url.searchParams.get('notin'))];
-	const [lists, segments, tags, companies, activeAutomations] = await Promise.all([
-		groups(db, 'list', keepGroups),
-		groups(db, 'segment', keepGroups),
-		groups(db, 'tag'),
-		groups(db, 'company'),
+	const [{ list: lists, segment: segments, tag: tags, company: companies }, activeAutomations] = await Promise.all([
+		loadContactGroups(db, { keep: keepGroups }),
 		listActiveAutomations(db)
 	]);
 
@@ -150,7 +132,9 @@ export const load: PageServerLoad = async (event) => {
 	let page = Math.floor(Number(event.url.searchParams.get('page')) || 1);
 	if (page < 1) page = 1;
 
-	const filter = await resolveContactsFilter(db, parseContactsFilter(event.url.searchParams));
+	// #825: a filter whose WHERE would bind more than D1 allows (two big rule segments) matches
+	// nobody and the page says why (`filterError`), instead of a 500.
+	const filter = guardContactsFilter(await resolveContactsFilter(db, parseContactsFilter(event.url.searchParams)));
 	const { where, params } = contactsWhere(filter);
 	const narrowed = isNarrowed(filter);
 
@@ -212,11 +196,11 @@ export const load: PageServerLoad = async (event) => {
 			score: number | null;
 		}>();
 
-	// Group pickers for the Filters popover's "In group" / "Not in group" selects. Dynamic
-	// segments (rules-based, #66) have no list_members rows to match against — exclude them.
+	// Group pickers for the Filters popover's "In group" / "Not in group" selects. #825: rule-based
+	// segments are filters too (contactsWhere matches their rules), marked "(rules)".
 	const groupOptions = {
 		lists: lists.map((l) => ({ id: l.id, name: l.name })),
-		segments: segments.filter((s) => !s.dynamic).map((s) => ({ id: s.id, name: s.name })),
+		segments: segments.map((s) => ({ id: s.id, name: s.dynamic ? `${s.name} (rules)` : s.name })),
 		tags: tags.map((t) => ({ id: t.id, name: t.name })),
 		companies: companies.map((c) => ({ id: c.id, name: c.name }))
 	};
@@ -313,8 +297,13 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	return {
+		// #825: a wider page so the right column keeps about the old width beside the groups rail.
+		wideLayout: true as const,
+		// #825: the rail's folded state, from its cookie, so the page renders in its final layout.
+		railCollapsed: railCollapsedFromCookie(event.cookies.get(RAIL_COOKIE)),
 		overview,
 		feed,
+		filterError: filter.blocked ?? null,
 		overviewActions: overviewActions(filter, period),
 		overviewParams,
 		scopeLabel: scopeLabel(filter, {
@@ -339,6 +328,8 @@ export const load: PageServerLoad = async (event) => {
 		formOptions,
 		scoresByContact,
 		adjustScores: event.locals?.user?.role === 'admin' ? scorePicks : [],
+		// #825: the groups rail's Archive item is admin-only (the action re-checks).
+		isAdmin: (event.locals?.user ?? null)?.role === 'admin',
 		filterChips,
 		campaignLabel,
 		stageByContact,
@@ -442,6 +433,16 @@ function scopeLabel(
 /** "Save this view as a segment" (live when the filter maps to rules) + "Create report from this". */
 function overviewActions(filter: ReturnType<typeof parseContactsFilter>, period: PeriodKey) {
 	const { rules, unmapped } = filterToRules(filter);
+	// #825: a report's filters are rules; a rule-based segment as In / Not in group can't be one
+	// (the report would count a different set than the table), so it is refused instead.
+	if (unmapped.includes(RULES_IN_GROUP) || unmapped.includes(RULES_NOT_IN_GROUP)) {
+		return {
+			live: false,
+			unmapped,
+			reportHref: null,
+			reportBlocked: "A report can't filter by a rule-based segment in In group or Not in group. Remove that filter to create a report."
+		};
+	}
 	let reportHref = '/reports/new';
 	try {
 		const spec = parseReportSpec({ ...defaultSpec('contacts'), filters: { match: 'all', rules }, timeRange: { preset: period } });
@@ -449,7 +450,9 @@ function overviewActions(filter: ReturnType<typeof parseContactsFilter>, period:
 	} catch {
 		/* a rule the report parser refuses — open the builder empty */
 	}
-	return { live: rules.length > 0 && unmapped.length === 0, unmapped, reportHref };
+	// Live only when the rules pass the editor's check (`saveView` runs it again).
+	const live = rules.length > 0 && unmapped.length === 0 && checkSegmentRules(JSON.stringify({ match: 'all', rules })).ok;
+	return { live, unmapped, reportHref, reportBlocked: null };
 }
 
 async function bulk(event: RequestEvent, action: BulkFormAction) {
@@ -495,6 +498,8 @@ export const actions: Actions = {
 			.prepare('INSERT INTO lists (name, kind, description, origin) VALUES (?, ?, ?, ?) RETURNING id')
 			.bind(name, kind, description, origin)
 			.first<{ id: number }>();
+		// #826: "Build with rules" lands on the new segment with the rule editor open.
+		if (kind === 'segment' && data.get('build') === 'rules') redirect(303, `/lists/${created!.id}?rules=open`);
 		// #822: the banner links the new group and offers an import into it.
 		return { groupOk: true, groupCreated: { id: created!.id, name, kind: kind as 'list' | 'segment' | 'tag' } };
 	},
@@ -926,17 +931,23 @@ export const actions: Actions = {
 		const name = String(data.get('new_segment') ?? '').trim();
 		if (!name) return fail(400, { bulkError: 'Name the segment.', viewSaved: true });
 		if (name.length > 60) return fail(400, { bulkError: 'Name is too long (60 chars max).', viewSaved: true });
-		const filter = parseContactsFilter(data);
+		// #825: resolved first, so a rule-based segment in `in` / `notin` is seen as one (unmapped:
+		// saved as a snapshot of the table's own query, never as a `list` rule that misses it).
+		const filter = await resolveContactsFilter(db, parseContactsFilter(data));
 		const { rules, unmapped } = filterToRules(filter);
 		if (data.get('live') === '1' && rules.length && !unmapped.length) {
 			const taken = await db.prepare(`SELECT id FROM lists WHERE name = ? AND kind = 'segment'`).bind(name).first();
 			if (taken) return fail(400, { bulkError: `A segment named “${name}” already exists.`, viewSaved: true });
-			const set: SegmentRules = { match: 'all', rules };
+			// #825: the same check as saving rules in the editor (never store rules it would refuse).
+			const checked = checkSegmentRules(JSON.stringify({ match: 'all', rules } satisfies SegmentRules));
+			if (!checked.ok) return fail(400, { bulkError: `${checked.error} Save this view as a snapshot instead.`, viewSaved: true });
+			const set = checked.rules;
 			const row = await db
 				.prepare(`INSERT INTO lists (name, kind, rules, description) VALUES (?, 'segment', ?, ?) RETURNING id`)
-				.bind(name, JSON.stringify(set), 'Saved from the contacts overview')
+				.bind(name, checked.json, 'Saved from the contacts overview')
 				.first<{ id: number }>();
 			if (!row) return fail(500, { bulkError: 'The segment was not saved.', viewSaved: true });
+			await refreshSegmentCount(db, row.id); // #825: the rail shows its count at once
 			const compiled = compileSegment(set);
 			const count = await db.prepare(`SELECT COUNT(*) AS n FROM (${compiled.sql})`).bind(...compiled.binds).first<{ n: number }>();
 			return {
@@ -952,20 +963,67 @@ export const actions: Actions = {
 		return isActionFailure(out) ? fail(out.status, { bulkError: (out.data as unknown as { bulkError: string }).bulkError, viewSaved: true }) : { ...out, viewSaved: true };
 	},
 
-	deleteSegment: async (event) => {
+	// #825: the groups rail's row menu. The same server logic as /groups/[kind] (groups-bulk.ts).
+	// Rename: members and admins alike, as on the Groups pages.
+	renameGroup: async (event) => {
 		const db = getDB(event);
 		const data = await event.request.formData();
-		const id = Number(data.get('segment_id'));
-		if (!id) return fail(400, { segError: 'Missing segment.' });
-		// Only delete segments, never an imported list. Memberships cascade.
-		const seg = await db.prepare("SELECT id FROM lists WHERE id = ? AND kind = 'segment'").bind(id).first();
-		if (!seg) return { segDeleted: true };
-		// #805: like the Groups page delete, every start trigger on it (first or not) loses it and
-		// an active automation using it is paused and labelled, before the row goes.
-		const paused = await releaseTriggerGroups(db, [id]);
-		const res = await db.prepare("DELETE FROM lists WHERE id = ? AND kind = 'segment'").bind(id).run();
-		// #228: rules that pointed at it are marked invalid, not left dangling.
-		if (res.meta.changes) await invalidateGroupRules(db, [id]);
-		return { segDeleted: true, automationsPaused: paused };
+		const id = Number(data.get('id'));
+		if (!Number.isInteger(id) || id <= 0) return fail(400, { groupError: 'Missing group.', groupId: 0 });
+		const r = await renameGroup(db, id, String(data.get('name') ?? ''));
+		if (!r.ok) return fail(400, { groupError: r.error, groupId: id });
+		return { groupMessage: `Renamed to “${r.name}”.`, groupId: id };
+	},
+
+	// Archive: admins only, lists and segments only, with the Groups pages' checks (archiveProblem).
+	archiveGroup: async (event) => {
+		if ((event.locals?.user ?? null)?.role !== 'admin') return fail(403, { groupError: 'Only admins can archive.', groupId: 0 });
+		const db = getDB(event);
+		const data = await event.request.formData();
+		const id = Number(data.get('id'));
+		if (!Number.isInteger(id) || id <= 0) return fail(400, { groupError: 'Missing group.', groupId: 0 });
+		const kind = (await db.prepare('SELECT kind FROM lists WHERE id = ?').bind(id).first<{ kind: string }>())?.kind;
+		if (!kind || !ARCHIVABLE_KINDS.includes(kind)) return fail(400, { groupError: 'Only lists and segments can be archived.', groupId: id });
+		const r = await archiveGroups(db, [id], kind);
+		if (!r.changed.length) {
+			const why = r.skipped[0];
+			return fail(400, { groupError: why ? `“${why.name}” can't be archived: ${why.reason}.` : 'Nothing was archived.', groupId: id });
+		}
+		return { groupMessage: `Archived “${r.changed[0].name}”. It is hidden from pickers; members and history are kept.`, groupId: id };
+	},
+
+	// Delete in place only for a small group nothing else uses (`quickDelete` in contact-groups.ts):
+	// the Groups pages would not ask for a typed confirmation (planGroupDelete), no segment rule or
+	// automation condition uses it and no campaign was sent to it. Otherwise the rail links to
+	// /groups/<kind>, where the full warning lives. The delete and its banner are #826's shared ones.
+	deleteGroup: async (event) => {
+		const db = getDB(event);
+		const data = await event.request.formData();
+		const id = Number(data.get('id'));
+		if (!Number.isInteger(id) || id <= 0) return fail(400, { groupError: 'Missing group.', groupId: 0 });
+		const g = await db.prepare('SELECT kind, name FROM lists WHERE id = ?').bind(id).first<{ kind: string; name: string }>();
+		if (!g) return { groupMessage: 'That group was already deleted.', groupId: id };
+		if (!isManageableKind(g.kind)) return fail(400, { groupError: 'Companies come from contacts and cannot be deleted here.', groupId: id });
+		const plan = await planGroupDelete(db, [id], g.kind);
+		const refs = await groupRuleRefs(db, [id]);
+		const campaigns = plan.groups[0]?.campaigns ?? 0;
+		const why = [
+			plan.members > DELETE_CONFIRM_MEMBERS ? `has more than ${DELETE_CONFIRM_MEMBERS} members` : '',
+			plan.automations.length ? 'starts an automation' : '',
+			refs.length ? 'is used by segment rules or automation conditions' : '',
+			campaigns ? 'was sent a campaign' : ''
+		].filter(Boolean);
+		if (why.length) {
+			const page = g.kind === 'list' ? 'Lists' : g.kind === 'segment' ? 'Segments' : 'Tags';
+			return fail(400, {
+				groupError: `“${g.name}” ${why.join(' and ')}. Delete it on the ${page} page, where the full warning is shown.`,
+				groupId: id,
+				groupHref: `/groups/${g.kind}?q=${encodeURIComponent(g.name)}`
+			});
+		}
+		const r = await deleteGroupsConfirmed(db, [id], g.kind, '');
+		if (!r.ok) return fail(400, { groupError: r.error, groupId: id });
+		if (!r.result.deleted) return fail(400, { groupError: r.message, groupId: id });
+		return { groupMessage: r.message, groupId: id };
 	}
 };

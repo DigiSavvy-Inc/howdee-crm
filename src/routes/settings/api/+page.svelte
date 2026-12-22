@@ -91,7 +91,10 @@
 		Reports (read keys): <code>GET {data.apiBase}/reports</code> ·
 		<code>GET {data.apiBase}/reports/&lbrace;id | builtin:key&rbrace;/run</code> ·
 		<code>POST {data.apiBase}/reports/run</code> with a spec. Keys run reports as a member, so hours,
-		billing and pipeline value are refused (403).
+		billing and pipeline value are refused (403). Compare to the previous period with
+		<code>"compare": "previous"</code> in a spec, <code>?compare=previous</code> on a saved report or
+		<code>?p_compare=previous</code> on a built-in: the response adds a <code>compare</code> block for the
+		numbers that belong to the period and lists the others in <code>not_comparable</code>.
 	</p>
 </section>
 

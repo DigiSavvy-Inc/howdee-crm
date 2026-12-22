@@ -24,6 +24,16 @@ import {
 	type TimePreset
 } from '$lib/report-spec';
 import type { SegmentRules } from '$lib/server/segment-query';
+import {
+	alignText,
+	compareLabel,
+	NOTHING_COMPARABLE,
+	notComparableText,
+	comparisonLine,
+	type ChangeValue,
+	type CompareCell,
+	type ReportComparison
+} from '$lib/report-compare';
 
 type CsvColumn = { key: string; label: string; format: MetricFormat };
 
@@ -437,11 +447,78 @@ export function csvValue(value: unknown, format: MetricFormat, tz?: string): str
 /** UTF-8 byte-order mark, so Excel opens the file as UTF-8. */
 export const CSV_BOM = '﻿';
 
-/** CSV of the results, in column order (#456: BOM, numeric cells, times in `tz`). */
-export function reportCsv(columns: CsvColumn[], rows: Record<string, unknown>[], opts: { tz?: string } = {}): string {
-	const header = columns.map((column) => csvCell(csvHeader(column))).join(',');
-	const body = rows.map((row) => columns.map((column) => csvCell(csvValue(row[column.key], column.format, opts.tz))).join(','));
+/** #827: the change cell of a number that isn't compared. */
+export const CSV_NOT_COMPARABLE = 'not comparable';
+
+/** #827: a change cell in a CSV: a plain number, or the word for new / no earlier data / partial. */
+export function csvChange(change: ChangeValue): string {
+	if (change === 'new') return 'new';
+	if (change === 'no_data') return 'no earlier data';
+	if (change === 'partial') return 'partial';
+	return change == null ? 'n/a' : String(change);
+}
+
+/**
+ * CSV of the results, in column order (#456: BOM, numeric cells, times in `tz`). With a #827
+ * comparison (grouped or by period), every compared number adds "<label>, previous period" and
+ * "<label>, change" after the report's own columns, and groups only in the previous period follow
+ * as extra rows. A list summary adds nothing (its rows are different records).
+ */
+export function reportCsv(
+	columns: CsvColumn[],
+	rows: Record<string, unknown>[],
+	opts: { tz?: string; compare?: ReportComparison | null } = {}
+): string {
+	const compare = opts.compare && opts.compare.mode !== 'summary' ? opts.compare : null;
+	const metrics = compare?.metrics ?? [];
+	// #827: a number that isn't a figure for the period gets one "change" column saying so.
+	const fixed = compare?.notComparable ?? [];
+	const extraHeader = [
+		...metrics.flatMap((metric) => [
+			csvHeader({ key: metric.key, label: compareLabel(metric, 'previous'), format: metric.format }),
+			`${compareLabel(metric, 'change')} (${metric.unit === 'points' ? 'pts' : '%'})`
+		]),
+		...fixed.map((item) => compareLabel(item, 'change'))
+	];
+	const header = [...columns.map((column) => csvHeader(column)), ...extraHeader].map(csvCell).join(',');
+	const extra = (cells: Record<string, CompareCell> | undefined) => [
+		...metrics.flatMap((metric) => {
+			const cell = cells?.[metric.key];
+			return [csvValue(cell?.previous ?? null, metric.format, opts.tz), csvChange(cell?.change ?? null)];
+		}),
+		...fixed.map(() => CSV_NOT_COMPARABLE)
+	];
+	const body = rows.map((row, index) =>
+		[...columns.map((column) => csvValue(row[column.key], column.format, opts.tz)), ...extra(compare?.rows[index])].map(csvCell).join(',')
+	);
+	for (const only of compare?.onlyPrevious ?? []) {
+		const cells = columns.map((column) =>
+			column.key === compare?.key
+				? only.label
+				: column.key in only.current
+					? csvValue(only.current[column.key], column.format, opts.tz)
+					: csvValue(only.fields[column.key] ?? null, column.format, opts.tz)
+		);
+		body.push([...cells, ...extra(only.cells)].map(csvCell).join(','));
+	}
+	// #827: what the comparison means (windows, notes such as who is counted, what isn't compared),
+	// as one-cell rows after a blank row, in every mode, so the table above stays a plain table.
+	if (opts.compare) {
+		body.push('');
+		for (const line of compareNotesForCsv(opts.compare)) body.push(csvCell(line));
+	}
 	return CSV_BOM + [header, ...body].join('\r\n') + '\r\n';
+}
+
+/** #827: the comparison's explanation, one line each, for the rows after a CSV's table. */
+export function compareNotesForCsv(compare: ReportComparison): string[] {
+	// Nothing to compare: say so first, with no "Compared with" line.
+	const lines = compare.nothing ? [NOTHING_COMPARABLE] : [comparisonLine(compare)];
+	const align = compare.nothing ? '' : alignText(compare);
+	if (align) lines.push(align);
+	for (const note of compare.notes) lines.push(`Note: ${note}.`);
+	for (const item of compare.notComparable) lines.push(`Not compared: ${notComparableText(item)}`);
+	return lines;
 }
 
 export function recordHref(entity: ReportEntity, id: number | null | undefined): string | null {
@@ -503,6 +580,7 @@ type ChartInput = {
 	columns: ChartColumn[];
 	rows: Record<string, unknown>[];
 	chartSeries?: { xKey: string; yKey: string; yKeys?: string[] };
+	compare?: ReportComparison;
 };
 
 export type ChartSeriesView = { key: string; label: string; values: (number | null)[] };
@@ -518,6 +596,8 @@ export type ChartView = {
 	series: ChartSeriesView[];
 	/** Per point: the row had nothing sent (its rates are gaps). */
 	noSends: boolean[];
+	/** #827: a line's first series in the previous period, aligned to these points (muted, dashed). */
+	previous?: ChartSeriesView;
 };
 
 /** The series columns: `yKeys` when given, else `yKey` and the numeric columns of its format (≤ 4). */
@@ -584,6 +664,12 @@ export function chartView(
 	const keys = chartSeriesKeys(result.columns, cs.yKey, cs.yKeys);
 	if (keys.length === 0) return null;
 	const first = result.columns.find((column) => column.key === keys[0])!;
+	// #827: each row keeps its index, so the previous period's values follow it through the reorder.
+	const prevOf = new Map<Record<string, unknown>, number | null>();
+	const cmp = opts.chart === 'line' && result.compare?.mode === 'position' ? result.compare : null;
+	if (cmp && cmp.metrics.some((metric) => metric.key === keys[0])) {
+		result.rows.forEach((row, i) => prevOf.set(row, cmp.rows[i]?.[keys[0]!]?.previous ?? null));
+	}
 	let rows = [...result.rows];
 	const sort = opts.sort ?? null;
 	const sortColumn = sort ? result.columns.find((column) => column.key === sort.key) : null;
@@ -616,7 +702,9 @@ export function chartView(
 			values: rows.map((row, i) => (noSends[i] && column.format === 'pct' ? null : chartNumber(row[key])))
 		};
 	});
-	return { format: first.format, labels: rows.map(labelOf), slots, slotCount, time, series, noSends };
+	const view: ChartView = { format: first.format, labels: rows.map(labelOf), slots, slotCount, time, series, noSends };
+	if (prevOf.size) view.previous = { key: `${keys[0]}:previous`, label: 'Previous period', values: rows.map((row) => prevOf.get(row) ?? null) };
+	return view;
 }
 
 /** Runs of consecutive drawable points (a null or an empty time bucket ends a run). */

@@ -36,6 +36,7 @@
 	import {
 		fieldColumnKey,
 		parseReportSpec,
+		QUESTION_MAX,
 		ReportError,
 		type EntityFilter,
 		type ReportChart,
@@ -44,6 +45,8 @@
 		type TimePreset
 	} from '$lib/report-spec';
 	import type { SegmentRules } from '$lib/server/segment-query';
+	import { alignText, compareModeFor, compareOverrides, comparisonWindows, NOT_POOLABLE, NOT_SUMMABLE, comparisonLine } from '$lib/report-compare';
+	import { findMetric, metricComparability } from '$lib/report-metrics';
 
 	let {
 		data,
@@ -213,6 +216,8 @@
 	function setEntity(entity: ReportEntity) {
 		const previous = folderForEntity(draft.entity);
 		const next = defaultSpec(entity);
+		// #827: the question belongs to the report, not the entity, so it stays.
+		if (draft.question) next.question = draft.question;
 		draft = next;
 		rules = filtersToBuilder(next.filters);
 		if (folder === previous) folder = folderForEntity(entity);
@@ -250,12 +255,29 @@
 
 	function setTime(mode: string) {
 		const next: ReportSpec = { ...draft };
+		// #827: All time and Default have no earlier period, so comparison goes off with them.
+		if (mode === 'default' || mode === 'all') delete next.compare;
 		if (mode === 'default') delete next.timeRange;
 		else if (mode === 'custom') {
 			const to = new Date();
 			const from = new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
 			next.timeRange = { from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) };
 		} else next.timeRange = { preset: mode as TimePreset };
+		patch(next);
+	}
+
+	function setCompare(on: boolean) {
+		const next: ReportSpec = { ...draft };
+		if (on) next.compare = 'previous';
+		else delete next.compare;
+		patch(next);
+	}
+
+	function setQuestion(value: string) {
+		const next: ReportSpec = { ...draft };
+		const text = value.replace(/\s+/g, ' ').trim();
+		if (text) next.question = text.slice(0, QUESTION_MAX);
+		else delete next.question;
 		patch(next);
 	}
 
@@ -307,6 +329,36 @@
 	}
 
 	const timeMode = $derived(!draft.timeRange ? 'default' : 'preset' in draft.timeRange ? draft.timeRange.preset : 'custom');
+	// #827: comparison needs a window with an earlier period (not Default / All time, not segments).
+	const canCompare = $derived(draft.entity !== 'segments' && timeMode !== 'default' && timeMode !== 'all');
+	const compareWindows = $derived.by(() => {
+		if (!canCompare || !draft.compare) return null;
+		try {
+			return comparisonWindows(parseReportSpec(draft).timeRange, new Date(), { groupBy: draft.groupBy ?? null });
+		} catch {
+			return null;
+		}
+	});
+	const previousWindow = $derived(compareWindows?.previous ?? null);
+	// #827: which chosen numbers get a previous value and a change, and why the others don't.
+	const comparedPlan = $derived.by(() => {
+		const compared: string[] = [];
+		const skipped: string[] = [];
+		const list = compareModeFor(draft.groupBy ?? null) === 'summary';
+		const override = compareWindows ? compareOverrides(draft, compareWindows, new Date()) : {};
+		const sayWhy = (text: string) => text.replace(/\.$/, '').toLowerCase();
+		for (const key of draft.columns) {
+			if (key === draft.groupBy) continue;
+			const metric = findMetric(draft.entity, key);
+			if (!metric || metric.format === 'text' || metric.format === 'date') continue;
+			const verdict = override[key] ? { comparable: false, reason: override[key] } : metricComparability(draft.entity, key);
+			const summable = !list || metric.format === 'pct' || !['days_since_engagement', 'engagement_score', 'avg_days_in_stage'].includes(key);
+			if (verdict.comparable && summable) compared.push(metric.label);
+			else skipped.push(`${metric.label} (${sayWhy(verdict.comparable ? (metric.format === 'pct' ? NOT_POOLABLE : NOT_SUMMABLE) : (verdict.reason ?? ''))})`);
+		}
+		return { compared, skipped };
+	});
+	const question = $derived(data.builtIn?.question ?? draft.question ?? null);
 	const customFrom = $derived(draft.timeRange && !('preset' in draft.timeRange) ? draft.timeRange.from.slice(0, 10) : '');
 	const customTo = $derived(draft.timeRange && !('preset' in draft.timeRange) ? draft.timeRange.to.slice(0, 10) : '');
 	const sortKeys = $derived([...(draft.groupBy ? [draft.groupBy] : []), ...draft.columns.filter((key) => key !== draft.groupBy)]);
@@ -324,7 +376,10 @@
 
 <div class="page">
 	<div class="head">
-		<h1>{title}</h1>
+		<div>
+			<h1>{title}</h1>
+			{#if question}<p class="question">{question}</p>{/if}
+		</div>
 		<div class="actions">
 			{#if !readOnly}
 				<form method="POST" action="?/save" use:enhance>
@@ -353,12 +408,14 @@
 				{#if data.builtIn.duplicable}
 					<form method="POST" action="?/duplicate" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
+						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
 						<button type="submit">Duplicate to customize</button>
 					</form>
 				{/if}
 				{#if !data.builtIn.pinned || !data.builtIn.pinnedHere}
 					<form method="POST" action="?/pin" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
+						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
 						<input type="hidden" name="pinned" value="1" />
 						<button type="submit" class="secondary">{data.builtIn.pinned ? 'Pin these settings' : 'Pin to Reports home'}</button>
 					</form>
@@ -366,6 +423,7 @@
 				{#if data.builtIn.pinned}
 					<form method="POST" action="?/pin" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
+						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
 						<input type="hidden" name="pinned" value="0" />
 						<button type="submit" class="secondary">Unpin</button>
 					</form>
@@ -380,7 +438,7 @@
 	{#if form?.error}<p class="err" role="alert">{form.error}</p>{/if}
 	{#if describe && !readOnly}<ReportDescribe status={describe} current={serialized} onspec={applyDescribed} />{/if}
 
-	{#if data.builtIn?.params.length}
+	{#if data.builtIn && (data.builtIn.params.length || data.builtIn.compare)}
 		<form class="params card" method="GET" aria-label="Report settings">
 			{#each data.builtIn.params as param (param.key)}
 				{#if !param.when || paramValues[param.when.key] === param.when.value}
@@ -413,6 +471,14 @@
 				</label>
 				{/if}
 			{/each}
+			{#if data.builtIn.compare}
+				<label class="field">Compare to
+					<select name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'}>
+						<option value="previous">Previous period</option>
+						<option value="off">No comparison</option>
+					</select>
+				</label>
+			{/if}
 			<button type="submit" class="secondary">Update</button>
 		</form>
 	{/if}
@@ -422,6 +488,9 @@
 				{#if !data.builtIn}
 				<label class="field">Name <input name="report-name" bind:value={name} maxlength="120" required /></label>
 				<label class="field">Description <textarea rows="2" bind:value={description} maxlength="2000"></textarea></label>
+				<label class="field">Question this report answers (optional)
+					<input value={draft.question ?? ''} maxlength={QUESTION_MAX} placeholder="Which campaigns earned the most clicks?" onchange={(event) => setQuestion((event.target as HTMLInputElement).value)} />
+				</label>
 				<label class="field">Folder
 					<select bind:value={folder}>
 						{#each REPORT_FOLDERS as item (item)}<option value={item}>{item}</option>{/each}
@@ -448,6 +517,21 @@
 						<label class="field">From <input type="date" value={customFrom} onchange={(event) => setCustomDay('from', (event.target as HTMLInputElement).value)} /></label>
 						<label class="field">To <input type="date" value={customTo} onchange={(event) => setCustomDay('to', (event.target as HTMLInputElement).value)} /></label>
 					</div>
+				{/if}
+				<label class="compare">
+					<input type="checkbox" checked={!!draft.compare} disabled={!canCompare} onchange={(event) => setCompare((event.target as HTMLInputElement).checked)} />
+					Compare to previous period
+				</label>
+				{#if draft.entity === 'segments'}
+					<p class="def">Segment reports have no time range to compare.</p>
+				{:else if !canCompare}
+					<p class="def">Pick a time range other than Default or All time to compare.</p>
+				{:else if previousWindow && compareWindows}
+					<p class="def">{comparisonLine(compareWindows)} {alignText(compareWindows)}</p>
+					<p class="def">
+						{#if comparedPlan.compared.length}Compared: {comparedPlan.compared.join(', ')}.{:else}None of the chosen numbers can be compared with the previous period.{/if}
+						{#if comparedPlan.skipped.length} Not compared: {comparedPlan.skipped.join('; ')}.{/if}
+					</p>
 				{/if}
 				{/if}
 
@@ -810,6 +894,19 @@
 	}
 	.add-field .field {
 		flex: 1;
+	}
+	.question {
+		margin: var(--space-xxs) 0 0;
+		font-weight: var(--weight-ui-medium);
+	}
+	.compare {
+		display: flex;
+		align-items: center;
+		gap: var(--space-xs);
+		margin: 0 0 var(--space-xxs);
+	}
+	.compare + .def {
+		margin: 0 0 var(--space-s);
 	}
 	.pin {
 		display: flex;

@@ -37,3 +37,8 @@ export function liveSegmentBlocker(spec: ReportSpec): string | null {
 export function reportMarker(reportId: number): string {
 	return `From report #${reportId}: `;
 }
+
+/** #827: what the audience panel says when the compared table counts more people than saving takes. */
+export function audienceWideNote(total: string): string {
+	return `The table counts everyone who joined, including people who have since unsubscribed or been archived, to compare periods. Saving takes today's active contacts only: ${total}.`;
+}

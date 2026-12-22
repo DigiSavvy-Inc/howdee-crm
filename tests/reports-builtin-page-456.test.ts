@@ -105,7 +105,10 @@ describe('built-in CSV', () => {
 		expect(res.headers.get('content-disposition')).toBe('attachment; filename="report-campaign-performance.csv"');
 		const text = await res.text();
 		expect(text.startsWith(CSV_BOM)).toBe(true);
-		const [header, ...rows] = csvLines(text);
+		// #827: campaign performance compares by default; its notes follow the table after a blank row.
+		const [header, ...after] = csvLines(text);
+		const rows = after.slice(0, after.indexOf(''));
+		expect(after.slice(after.indexOf('') + 1)[0]).toMatch(/^"?Compared with /);
 		expect(header).toContain('Open rate (%)');
 		expect(header).toContain('Click rate (%)');
 		expect(rows).toHaveLength(1); // March is outside the custom range
@@ -193,12 +196,13 @@ describe('pin a built-in', () => {
 describe('Duplicate and flags', () => {
 	it('a duplicable built-in opens /reports/new?spec= and saves nothing', async () => {
 		const location = await redirectLocation(
-			builtInActions.duplicate(postEvent('/reports/b/new-contacts-by-source?/duplicate', { key: 'new-contacts-by-source' }, { p_range: '30d' }))
+			// #827: new contacts by source counts unsubscribed and archived contacts, which a copy can't, so top pages is the example.
+			builtInActions.duplicate(postEvent('/reports/b/top-pages?/duplicate', { key: 'top-pages' }, { p_range: '30d' }))
 		);
 		const url = new URL(location, 'https://crm.test');
 		expect(url.pathname).toBe('/reports/new');
 		expect(decodeSpec(url.searchParams.get('spec') ?? '').timeRange).toEqual({ preset: '30d' });
-		expect(url.searchParams.get('name')).toBe('Copy of New contacts by source');
+		expect(url.searchParams.get('name')).toBe('Copy of Top pages');
 		expect((await db.prepare(`SELECT COUNT(*) AS n FROM reports`).first<{ n: number }>())?.n).toBe(0);
 	});
 
@@ -213,7 +217,7 @@ describe('Duplicate and flags', () => {
 		// Every report with a run step is either custom or a faithful copy, never both or neither.
 		for (const def of BUILT_IN_REPORTS) {
 			const info = builtInInfo(def, resolveParams(def));
-			if (def.run) expect(info.custom).toBe(!info.duplicable);
+			if (def.run || def.allContacts) expect(info.custom).toBe(!info.duplicable);
 			else expect(info).toMatchObject({ custom: false, duplicable: true });
 		}
 	});

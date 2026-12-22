@@ -8,7 +8,9 @@ import { feedExportCsv } from '$lib/server/contacts-overview';
  * `period`), newest first, capped at 5,000 rows. Session-authed (not in PUBLIC_PREFIXES).
  */
 export const GET: RequestHandler = async (event) => {
-	const { csv } = await feedExportCsv(getDB(event), event.url.searchParams);
+	const { csv, error } = await feedExportCsv(getDB(event), event.url.searchParams);
+	// #825: a filter too big for one query is refused in plain words, not a 500.
+	if (error) return new Response(error, { status: 400, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });
 	return new Response(csv, {
 		headers: {
 			'Content-Type': 'text/csv; charset=utf-8',

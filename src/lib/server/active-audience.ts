@@ -57,7 +57,8 @@ export type HiddenNote = { count: number; unsubscribed: HiddenPart; archived: Hi
  * The group page's "· 1 unsubscribed (view) · 1 archived (view)" note. Each link opens
  * /contacts with this group as the In group filter: `status=unsubscribed` (the default,
  * non-archived view) for the unsubscribed, the Archived view with every status for the
- * archived. `groupId` null = no links (a rules segment isn't an In group target).
+ * archived. `groupId` null = no links (a rules segment's page passes null: `in=` on a rules
+ * segment never matches archived contacts, so its archived link would show nobody).
  */
 export function hiddenNote(unsubscribed: number, archived: number, groupId: number | null): HiddenNote {
 	const link = (qs: string) => (groupId == null ? null : `/contacts?in=${groupId}&${qs}`);
