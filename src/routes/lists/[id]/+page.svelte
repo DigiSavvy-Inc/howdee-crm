@@ -273,6 +273,10 @@
 		{/if}
 	</span>
 	<button type="button" class="secondary meta-btn" onclick={() => (metaOpen = true)}>Edit details</button>
+	<!-- #822: import straight into this list / hand-picked segment (opens the Contacts import on it). -->
+	{#if !g.archived_at && (g.kind === 'list' || (g.kind === 'segment' && !data.dynamic))}
+		<a class="btnlink import-btn" href="/contacts?import={g.id}">Import CSV into this {g.kind}</a>
+	{/if}
 	{#if data.archive.isAdmin && data.archive.archivable}
 		{#if g.archived_at}
 			<form method="POST" action="?/restoreGroup" use:enhance class="archive-form">
@@ -788,6 +792,11 @@
 	.warn-text { color: var(--warn); }
 	.archive-form { margin: 0; }
 	.archive-form .meta-btn { margin-left: 0; }
+	.import-btn {
+		padding: var(--space-xs) var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s);
+		border-radius: var(--radius-s); box-shadow: 0 0 0 var(--border-s) var(--border); color: var(--text); white-space: nowrap;
+	}
+	.import-btn:hover { box-shadow: 0 0 0 var(--border-s) var(--muted); }
 	.archive-why { margin: 0 0 var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.meta-btn { margin-left: auto;padding: var(--space-xs) var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.meta-block { margin: var(--space-xs) 0 var(--space-m); }

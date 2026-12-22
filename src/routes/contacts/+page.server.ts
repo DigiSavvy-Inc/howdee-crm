@@ -17,6 +17,7 @@ import {
 	previewImportHygiene
 } from '$lib/server/import-hygiene';
 import { autoEnrollByEmails, listActiveAutomations } from '$lib/server/automations';
+import { planAlsoSegment, planMainTarget, presetImportTarget, resolveTargets, samePlan, type ImportGroup } from '$lib/server/import-targets';
 import { syncCompanyMembership } from '$lib/server/companies';
 import { conditionLabel, encodeCondition } from '$lib/company-metrics';
 import { canSeeBilling } from '$lib/server/integrations/zoho';
@@ -90,7 +91,7 @@ async function recordForEmails(db: D1Database, byEmail: Map<string, Hygiene>, em
 	await recordHygieneMany(db, rows);
 }
 
-type Group = { id: number; name: string; created_at: string; count: number; dynamic?: boolean };
+type Group = { id: number; name: string; created_at: string; count: number; dynamic?: boolean; archived?: boolean };
 
 /** #472: archived lists / segments are left out of the sidebar, filters, bulk "add to" and the
  *  import target — except a group the current In / Not in filter names ("(archived)"). */
@@ -111,9 +112,9 @@ async function groups(db: D1Database, kind: string, keep: number[] = []): Promis
 	const out: Group[] = [];
 	for (const r of forPicker(res.results, keep)) {
 		if (kind === 'segment' && r.rules) {
-			out.push({ id: r.id, name: r.name, created_at: r.created_at, count: await activeMemberCount(db, r), dynamic: true });
+			out.push({ id: r.id, name: r.name, created_at: r.created_at, count: await activeMemberCount(db, r), dynamic: true, archived: r.archived });
 		} else {
-			out.push({ id: r.id, name: r.name, created_at: r.created_at, count: r.count });
+			out.push({ id: r.id, name: r.name, created_at: r.created_at, count: r.count, archived: r.archived });
 		}
 	}
 	return out;
@@ -327,6 +328,8 @@ export const load: PageServerLoad = async (event) => {
 		segments,
 		tags,
 		companies,
+		// #822: /contacts?import=<id> opens the import modal on that list / hand-picked segment.
+		importPreset: await presetImportTarget(db, event.url.searchParams.get('import')),
 		companyPicker: companyPicker.results,
 		metricChips,
 		billing,
@@ -488,11 +491,12 @@ export const actions: Actions = {
 
 		const description = String(data.get('description') ?? '').trim().slice(0, 500) || null;
 		const origin = String(data.get('origin') ?? '').trim().slice(0, 500) || null;
-		await db
-			.prepare('INSERT INTO lists (name, kind, description, origin) VALUES (?, ?, ?, ?)')
+		const created = await db
+			.prepare('INSERT INTO lists (name, kind, description, origin) VALUES (?, ?, ?, ?) RETURNING id')
 			.bind(name, kind, description, origin)
-			.run();
-		return { groupOk: true };
+			.first<{ id: number }>();
+		// #822: the banner links the new group and offers an import into it.
+		return { groupOk: true, groupCreated: { id: created!.id, name, kind: kind as 'list' | 'segment' | 'tag' } };
 	},
 
 	// #306: the import modal's Hygiene preview — the file's email column only, nothing written.
@@ -519,7 +523,6 @@ export const actions: Actions = {
 		const lastCol = String(data.get('last_col') ?? '');
 		const companyCol = String(data.get('company_col') ?? '');
 		const splitName = !!data.get('split_name'); // derive first/last from the name column
-		let listName = String(data.get('list_name') ?? '').trim();
 
 		if (!(file instanceof File) || file.size === 0) {
 			return fail(400, { error: 'Please choose a CSV file.' });
@@ -527,7 +530,13 @@ export const actions: Actions = {
 		if (!emailCol) {
 			return fail(400, { error: 'Select which column holds the email address.' });
 		}
-		if (!listName) listName = 'Imported list';
+		// #822: the targets (a list or a hand-picked segment, plus an optional second segment),
+		// checked before anything is written. A refused target fails the whole import.
+		const mainPlan = await planMainTarget(db, data);
+		if (!mainPlan.ok) return fail(400, { error: mainPlan.error });
+		let alsoPlan = await planAlsoSegment(db, data);
+		if (alsoPlan && !alsoPlan.ok) return fail(400, { error: alsoPlan.error });
+		if (alsoPlan?.ok && samePlan(mainPlan.plan, alsoPlan.plan)) alsoPlan = null;
 		// #306: accepted typo fixes, and what to do with no-MX / disposable rows.
 		const fixes = parseFixes(data.get('fixes'));
 		const invalidMode = parseInvalidMode(data.get('invalid_mode'));
@@ -594,18 +603,12 @@ export const actions: Actions = {
 			return fail(400, { error: hygiene.skipped ? 'Every address failed the hygiene check — nothing imported.' : 'No valid email addresses found in that file.' });
 		}
 
-		// Resolve (or create) the target list.
-		let list = await db
-			.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'list'")
-			.bind(listName)
-			.first<{ id: number }>();
-		if (!list) {
-			list = (await db
-				.prepare("INSERT INTO lists (name, kind) VALUES (?, 'list') RETURNING id")
-				.bind(listName)
-				.first<{ id: number }>())!;
-		}
-		const listId = list.id;
+		// Resolve (or create) the targets (#822).
+		const resolved = await resolveTargets(db, mainPlan.plan, alsoPlan?.ok ? alsoPlan.plan : null);
+		if (!resolved.ok) return fail(400, { error: resolved.error });
+		const { target, also } = resolved;
+		const targets = also ? [target, also] : [target];
+		const listName = target.name;
 
 		// `subscribed` applies to new contacts only — an existing one keeps its status.
 		const upsert = db.prepare(
@@ -621,7 +624,8 @@ export const actions: Actions = {
 			`INSERT OR IGNORE INTO list_members (list_id, contact_id)
 			 SELECT ?, id FROM contacts WHERE email = ? RETURNING contact_id`
 		);
-		const joined: number[] = []; // #806: contacts whose membership row is new
+		// #806: per target, the contacts whose membership row is new (and their emails).
+		const joined = targets.map(() => ({ ids: [] as number[], emails: [] as string[] }));
 
 		// Count how many of these emails already exist (before the upsert) → updated vs new.
 		let updated = 0;
@@ -657,8 +661,15 @@ export const actions: Actions = {
 					upsert.bind(r.email, r.name, r.first, r.last, r.company, source, hygieneInvalid(byEmail.get(r.email)!) ? 0 : 1)
 				)
 			);
-			const res = await db.batch(part.map((r) => link.bind(listId, r.email)));
-			for (const r of res) joined.push(...((r.results ?? []) as { contact_id: number }[]).map((x) => x.contact_id));
+			for (let t = 0; t < targets.length; t++) {
+				const res = await db.batch(part.map((r) => link.bind(targets[t].id, r.email)));
+				res.forEach((r, i) => {
+					for (const x of (r.results ?? []) as { contact_id: number }[]) {
+						joined[t].ids.push(x.contact_id);
+						joined[t].emails.push(part[i].email);
+					}
+				});
+			}
 		}
 
 		// Best-effort inside (never throws); at most FIELD_CHANGE_INLINE_MAX starts per trigger here,
@@ -672,11 +683,20 @@ export const actions: Actions = {
 			console.error('hygiene (import) failed:', e);
 		}
 
-		// Auto-enroll into any active list_added automation on this list (best-effort).
-		try {
-			await autoEnrollByEmails(db, listId, rows.map((r) => r.email), { added: joined });
-		} catch (e) {
-			console.error('auto-enroll (import) failed:', e);
+		// Auto-enroll into any active list_added automation on each target (best-effort). A list
+		// passes every row, as before; a segment only the contacts who just joined it (#822), so a
+		// re-import never starts anything for people already in the segment.
+		for (let t = 0; t < targets.length; t++) {
+			const emails = targets[t].kind === 'list' ? rows.map((r) => r.email) : joined[t].emails;
+			try {
+				// A second call for the also-segment is safe: one automation triggered by both groups
+				// can't start a contact twice (one active pass per automation, one pending row per
+				// contact, a restart inside the restart window is ignored), and a contact this group
+				// really added can still restart a pass the first call left alone.
+				await autoEnrollByEmails(db, targets[t].id, emails, { added: joined[t].ids });
+			} catch (e) {
+				console.error('auto-enroll (import) failed:', e);
+			}
 		}
 
 		// Sync company-group membership (#47) for imported rows that carried a company.
@@ -701,7 +721,25 @@ export const actions: Actions = {
 			}
 		}
 
-		return { success: true, imported: rows.length, added, updated, invalid, duplicates, listName, hygiene };
+		const summary = (g: ImportGroup, t: number) => ({
+			id: g.id,
+			name: g.name,
+			kind: g.kind,
+			joined: joined[t].ids.length,
+			already: rows.length - joined[t].ids.length
+		});
+		return {
+			success: true,
+			imported: rows.length,
+			added,
+			updated,
+			invalid,
+			duplicates,
+			listName,
+			target: summary(target, 0),
+			also: also ? summary(also, 1) : null,
+			hygiene
+		};
 	},
 
 	addManual: async (event) => {

@@ -16,6 +16,10 @@
 	import ContactFilters from '$lib/components/ContactFilters.svelte';
 	import ContactsOverview from '$lib/components/ContactsOverview.svelte';
 	import GroupPicker from '$lib/components/GroupPicker.svelte';
+	import GroupsMenu from '$lib/components/GroupsMenu.svelte';
+	import SearchSelect from '$lib/components/SearchSelect.svelte';
+	import { bulkTargetOptions } from '$lib/bulk-targets';
+	import type { SearchOption } from '$lib/search-select';
 	import { chipOverrides } from '$lib/contact-filter-chips';
 	import { untrack } from 'svelte';
 	import { MODE_CONFIG, contactColumnsStorageKey, parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
@@ -265,10 +269,54 @@
 		createOpen = true;
 	}
 
+	// #822: the import's target. Existing lists / hand-picked segments by id (rules segments are
+	// listed, not pickable), or a new list / segment by name. An optional second target adds the
+	// same contacts to a hand-picked segment.
+	const NEW_LIST = 'new:list';
+	const NEW_SEGMENT = 'new:segment';
+	const NEW_ROWS: SearchOption[] = [
+		{ value: NEW_LIST, label: 'New list…', group: 'Create new' },
+		{ value: NEW_SEGMENT, label: 'New segment…', group: 'Create new' }
+	];
+	const listTargets = $derived(data.lists.map((l) => ({ id: l.id, name: l.name, kind: 'list', count: l.count, archived: !!l.archived })));
+	const segmentTargets = $derived(
+		data.segments.map((g) => ({ id: g.id, name: g.name, kind: 'segment', count: g.count, dynamic: !!g.dynamic, archived: !!g.archived }))
+	);
+	// Archived groups only appear when a filter names them; they are never a target.
+	const importOptions = $derived([...NEW_ROWS, ...bulkTargetOptions([...listTargets, ...segmentTargets].filter((g) => !g.archived))]);
+	const alsoOptions = $derived([
+		{ value: NEW_SEGMENT, label: 'New segment…', group: 'Create new' },
+		...bulkTargetOptions(segmentTargets.filter((g) => !g.archived))
+	]);
+	let importTarget = $state<string | number>(NEW_LIST);
+	let alsoTarget = $state<string | number>('');
+	let alsoName = $state('');
+	const targetIsNew = $derived(importTarget === NEW_LIST || importTarget === NEW_SEGMENT);
+	const targetKind = $derived<'list' | 'segment'>(
+		importTarget === NEW_SEGMENT ? 'segment' : importTarget === NEW_LIST ? 'list' : data.segments.some((g) => g.id === importTarget) ? 'segment' : 'list'
+	);
+
+	function openImport(target?: { id: number } | null) {
+		importTarget = target ? target.id : NEW_LIST;
+		alsoTarget = '';
+		alsoName = '';
+		importOpen = true;
+	}
+	// #822: /contacts?import=<id> (a list or segment page's "Import CSV into this …") opens the modal on it.
+	// Once per URL, so a form action's reload doesn't open it again.
+	let presetOpenedFor = '';
+	$effect(() => {
+		const preset = data.importPreset;
+		const key = page.url.searchParams.get('import') ?? '';
+		if (preset && key && key !== presetOpenedFor) {
+			presetOpenedFor = key;
+			untrack(() => openImport(preset));
+		}
+	});
+
 	// --- CSV import state ---
 	let headers = $state<string[]>([]);
 	let listName = $state('');
-	let importListChoice = $state('__new__'); // '__new__' = create a list, else an existing list's name
 	let map = $state({ email: '', name: '', first_name: '', last_name: '', company: '' });
 	let splitName = $state(false);
 	let fileName = $state('');
@@ -421,25 +469,36 @@
 	<h1>Contacts</h1>
 	<span class="head-actions">
 		<button type="button" onclick={() => (addOpen = true)}>+ Add contacts</button>
-		<button type="button" class="secondary" onclick={() => (importOpen = true)}>Import CSV</button>
+		<button type="button" class="secondary" onclick={() => openImport()}>Import CSV</button>
+		<GroupsMenu onCreate={openCreate} />
 		<a class="export-btn" href="/contacts/export" download title="Download every contact (with lists, tags, custom fields) as CSV">Export CSV</a>
 	</span>
 </div>
 
 {#if form?.success}
 	<p class="ok banner">
-		Imported <strong>{form.imported}</strong> into “{form.listName}” —
-		<strong>{form.added}</strong> new, <strong>{form.updated}</strong> updated.
-		{#if form.duplicates}<span class="muted"> {form.duplicates} in-file duplicate(s) skipped.</span>{/if}
-		{#if form.invalid}<span class="muted"> {form.invalid} invalid email(s) skipped.</span>{/if}
-		{#if form.hygiene}
-			<span class="muted">
-				{#if form.hygiene.fixed} {form.hygiene.fixed} typo fix(es) applied.{/if}
-				{#if form.hygiene.skipped} {form.hygiene.skipped} skipped by hygiene (no mail server / disposable).{:else if form.hygiene.invalid} {form.hygiene.invalid} tagged <code>hygiene:invalid</code> (new ones unsubscribed).{/if}
-				{#if form.hygiene.role} {form.hygiene.role} role address(es).{/if}
-			</span>
-			{#if form.hygiene.invalid && !form.hygiene.skipped}<a href="/contacts?hygiene=invalid">Review invalid →</a>{/if}
-		{/if}
+		<!-- #822: the import always returns its target (and the also-segment or null). Svelte drops
+		     whitespace at block edges, so every joint below carries an explicit {' '}. -->
+		Imported <strong>{form.imported}</strong> into {form.target.kind} <a href="/lists/{form.target.id}">“{form.target.name}”</a>{#if form.also}{' '}and
+			added {form.also.joined} to segment <a href="/lists/{form.also.id}">“{form.also.name}”</a>{#if form.also.already}{' '}({form.also.already}
+				already there){/if}{/if}.{' '}<strong>{form.added}</strong> new, <strong>{form.updated}</strong> updated.{#if form.target.already}{' '}{form.target.already}
+			already in “{form.target.name}”.{/if}{#if form.duplicates}{' '}<span class="muted">{form.duplicates} in-file duplicate(s) skipped.</span>{/if}{#if form.invalid}{' '}<span
+				class="muted">{form.invalid} invalid email(s) skipped.</span>{/if}{#if form.hygiene}{' '}<span class="muted"
+				>{#if form.hygiene.fixed}{form.hygiene.fixed} typo fix(es) applied.{' '}{/if}{#if form.hygiene.skipped}{form.hygiene.skipped}
+					skipped by hygiene (no mail server / disposable).{' '}{:else if form.hygiene.invalid}{form.hygiene.invalid} tagged
+					<code>hygiene:invalid</code> (new ones unsubscribed).{' '}{/if}{#if form.hygiene.role}{form.hygiene.role} role address(es).{' '}{/if}</span
+			>{#if form.hygiene.invalid && !form.hygiene.skipped}<a href="/contacts?hygiene=invalid">Review invalid</a>{/if}{/if}
+	</p>
+{/if}
+{#if form?.groupCreated}
+	{@const g = form.groupCreated}
+	<p class="ok banner" role="status">
+		{g.kind === 'segment' ? 'Segment' : g.kind === 'list' ? 'List' : 'Tag'} “{g.name}” created.
+		<a href="/lists/{g.id}">Open</a>{#if g.kind !== 'tag'}{' '}·{' '}<button type="button" class="linkish" onclick={() => openImport({ id: g.id })}
+				>Import a CSV into it</button
+			>{/if}{' '}<span class="muted">
+			To add people already in the CRM, tick their rows in the table, choose Action, then Add to {g.kind === 'tag' ? 'tag' : g.kind}.
+		</span>
 	</p>
 {/if}
 {#if form?.manualSuccess}
@@ -486,7 +545,9 @@
 					fileName = '';
 					importFile = null;
 					resetPreview();
-					importListChoice = '__new__';
+					importTarget = NEW_LIST;
+					alsoTarget = '';
+					alsoName = '';
 				}
 			};
 		}}
@@ -498,7 +559,7 @@
 		{#if parsing}<p class="muted">Reading {fileName}…</p>{/if}
 
 		{#if headers.length > 0}
-			<p class="muted detected">Detected columns in <strong>{fileName}</strong> — confirm the mapping:</p>
+			<p class="muted detected">Columns found in <strong>{fileName}</strong>. Confirm the mapping:</p>
 			<div class="grid">
 				<label>Email column <span class="req">*</span>
 					<select name="email_col" bind:value={map.email} onchange={resetPreview} required>
@@ -508,26 +569,26 @@
 				</label>
 				<label>Full name
 					<select name="name_col" bind:value={map.name}>
-						<option value="">— none —</option>
+						<option value="">None</option>
 						{#each headers as h (h)}<option value={h}>{h}</option>{/each}
 					</select>
 				</label>
 				<label>Company / Org
 					<select name="company_col" bind:value={map.company}>
-						<option value="">— none —</option>
+						<option value="">None</option>
 						{#each headers as h (h)}<option value={h}>{h}</option>{/each}
 					</select>
 				</label>
 				{#if !splitName}
 					<label>First name
 						<select name="first_col" bind:value={map.first_name}>
-							<option value="">— none —</option>
+							<option value="">None</option>
 							{#each headers as h (h)}<option value={h}>{h}</option>{/each}
 						</select>
 					</label>
 					<label>Last name
 						<select name="last_col" bind:value={map.last_name}>
-							<option value="">— none —</option>
+							<option value="">None</option>
 							{#each headers as h (h)}<option value={h}>{h}</option>{/each}
 						</select>
 					</label>
@@ -536,23 +597,49 @@
 			{#if map.name}
 				<label class="split-row">
 					<input type="checkbox" name="split_name" bind:checked={splitName} />
-					Split the full-name column into First &amp; Last <span class="muted">(e.g. “Jane Doe” → Jane / Doe)</span>
+					Split the full-name column into First &amp; Last <span class="muted">(for example “Jane Doe” becomes Jane / Doe)</span>
 				</label>
 			{/if}
-			<label class="listname">Import into
-				<select bind:value={importListChoice}>
-					<option value="__new__">＋ New list…</option>
-					{#each data.lists as l (l.id)}
-						<option value={l.name}>{l.name} ({l.count})</option>
-					{/each}
-				</select>
-			</label>
-			{#if importListChoice === '__new__'}
-				<label class="listname">List name
-					<input name="list_name" bind:value={listName} placeholder="e.g. Newsletter subscribers" />
+			<div class="listname">
+				<span>Import into</span>
+				<SearchSelect bind:value={importTarget} options={importOptions} ariaLabel="Import into" placeholder="Choose a list or segment…" />
+			</div>
+			{#if targetIsNew}
+				<input type="hidden" name="target_kind" value={targetKind} />
+				<label class="listname">{targetKind === 'segment' ? 'Segment name' : 'List name'}
+					<input
+						name="list_name"
+						bind:value={listName}
+						maxlength="60"
+						required
+						placeholder={targetKind === 'segment' ? 'e.g. VIP customers' : 'e.g. Newsletter subscribers'}
+					/>
 				</label>
+				{#if targetKind === 'segment'}
+					<p class="muted hint">A new hand-picked segment. You can add more people to it later by ticking rows in the table.</p>
+				{/if}
 			{:else}
-				<input type="hidden" name="list_name" value={importListChoice} />
+				<input type="hidden" name="target_id" value={importTarget} />
+			{/if}
+			{#if targetKind === 'list'}
+				<div class="listname">
+					<span>Also add to segment <span class="muted">(optional)</span></span>
+					<SearchSelect
+						bind:value={alsoTarget}
+						options={alsoOptions}
+						ariaLabel="Also add to segment"
+						allowEmpty={{ label: 'None', always: true }}
+						placeholder="None"
+					/>
+				</div>
+				{#if alsoTarget === NEW_SEGMENT}
+					<input type="hidden" name="also_segment_id" value="__new__" />
+					<label class="listname">New segment name
+						<input name="also_segment_name" bind:value={alsoName} maxlength="60" required placeholder="e.g. Conference 2026" />
+					</label>
+				{:else if alsoTarget !== ''}
+					<input type="hidden" name="also_segment_id" value={alsoTarget} />
+				{/if}
 			{/if}
 			<div class="hygiene">
 				<span class="hy-title">Hygiene</span>
@@ -583,7 +670,7 @@
 										<tr>
 											<td>{i.row}</td>
 											<td class="hy-email">{i.email}</td>
-											<td class:err={i.invalid}>{i.notes.filter((n) => !n.startsWith('Did you mean')).join(' · ') || '—'}</td>
+											<td class:err={i.invalid}>{i.notes.filter((n) => !n.startsWith('Did you mean')).join(' · ') || 'None'}</td>
 											<td>
 												{#if i.suggestion}
 													<label class="split-row">
@@ -700,15 +787,15 @@
 		</label>
 		<p class="muted hint">
 			{#if createKind === 'list'}Lists are audiences you import into and send campaigns to.{/if}
-			{#if createKind === 'segment'}Segments are hand-picked subsets — add contacts from the table below.{/if}
-			{#if createKind === 'tag'}Tags are lightweight labels — and an “added to tag” automation trigger.{/if}
+			{#if createKind === 'segment'}This makes a hand-picked segment: you fill it by importing a CSV into it or by ticking contacts in the table. For a rule-based segment, filter the table, then choose “Save as segment” in the Overview.{/if}
+			{#if createKind === 'tag'}Tags are lightweight labels. Adding one can also start an automation.{/if}
 		</p>
 		<label class="listname">
 			Description <span class="muted">(optional)</span>
 			<input name="description" maxlength="500" placeholder="What is this {createKind} for?" autocomplete="off" />
 		</label>
 		<label class="listname">
-			Origin / consent <span class="muted">(optional — how do contacts get here?)</span>
+			Origin / consent <span class="muted">(optional: how do contacts get here?)</span>
 			<input name="origin" maxlength="500" placeholder="e.g. Double opt-in via website footer form" autocomplete="off" />
 		</label>
 		<button type="submit">Create {createKind}</button>
@@ -965,9 +1052,10 @@
 	.head-actions { display: inline-flex; gap: var(--space-xs); align-items: center; flex-wrap: wrap; }
 	@media (max-width: 640px) {
 		.pagehead { flex-direction: column; align-items: flex-start; gap: var(--space-s); }
-		.head-actions button, .head-actions .export-btn { padding: var(--space-xxs) var(--space-s); }
+		.head-actions button, .head-actions .export-btn, .head-actions :global(.gm-btn) { padding: var(--space-xxs) var(--space-s); }
 	}
 	.banner { margin: var(--space-s) 0 0; }
+	.linkish { background: none; border: 0; padding: 0; min-height: 0; color: var(--text); font: inherit; text-decoration: underline; text-decoration-color: var(--link-underline); cursor: pointer; }
 	.create-group { display: flex; flex-direction: column; gap: var(--space-s); margin: 0; }
 	.create-group button { align-self: flex-start; }
 	.hint { font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); margin: 0; }
@@ -982,6 +1070,7 @@
 	.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--space-s); width: 100%; }
 	label { display: flex; flex-direction: column; gap: var(--space-xxs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); color: var(--muted); }
 	.listname { width: 100%; max-width: 360px; }
+	div.listname { display: flex; flex-direction: column; gap: var(--space-xxs); }
 	.split-row { flex-direction: row; align-items: center; gap: var(--space-xs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); color: var(--text); }
 	.split-row input { width: auto; }
 	.manual-meta { display: flex; flex-wrap: wrap; gap: var(--space-m); width: 100%; }

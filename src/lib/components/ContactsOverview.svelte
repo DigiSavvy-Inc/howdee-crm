@@ -249,8 +249,10 @@
 							<a class="row-label" href="/groups/{g.kind}">{g.label}</a>
 							<strong>{fmt(g.count)}</strong>
 							{#if g.kind !== 'company'}
+								<a class="manage" href="/groups/{g.kind}" aria-label="Manage {g.label.toLowerCase()}">Manage</a>
 								<button type="button" class="mini-add" title="New {g.kind}" aria-label="New {g.kind}" onclick={() => onCreate(g.kind as 'list' | 'segment' | 'tag')}>+</button>
 							{:else}
+								<span class="manage spacer" aria-hidden="true">Manage</span>
 								<span class="mini-add-spacer"></span>
 							{/if}
 						</li>
@@ -546,6 +548,13 @@
 	.mini-add:hover {
 		color: var(--text);
 		border-style: solid;
+	}
+	.manage {
+		font-size: var(--size-xs);
+		line-height: var(--line-xs);
+	}
+	.manage.spacer {
+		visibility: hidden;
 	}
 	.mini-add-spacer {
 		width: 1.6rem;
