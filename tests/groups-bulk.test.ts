@@ -170,7 +170,10 @@ describe('mergeGroups', () => {
 			)
 			.bind(auto, t3)
 			.run();
-		const seg = await group('Seg', 'segment', JSON.stringify({ match: 'all', rules: [{ field: 'tag', op: 'is', value: 'Hot-Lead' }] }));
+		const seg = await group('Seg', 'segment', JSON.stringify({ match: 'all', rules: [{ field: 'tag', op: 'is', value: 'hot-lead' }] }));
+		// #839: segment rules compare tag names exactly, so "Hot-Lead" names no tag (matches nobody)
+		// and must not start matching the merged tag's members.
+		const segCase = await group('Seg case', 'segment', JSON.stringify({ match: 'all', rules: [{ field: 'tag', op: 'is', value: 'Hot-Lead' }] }));
 		await db.prepare("INSERT INTO webhook_keys (label, token, default_tags) VALUES ('Form', 'tok', 'hot, Hot lead, x')").run();
 
 		const r = await mergeGroups(db, { intoId: keep }, [keep, t2, t3], 'tag');
@@ -188,6 +191,8 @@ describe('mergeGroups', () => {
 		expect(steps.results[1].gate_ref_id).toBe(keep);
 		const rules = JSON.parse((await db.prepare('SELECT rules FROM lists WHERE id = ?').bind(seg).first<{ rules: string }>())!.rules);
 		expect(rules.rules[0].value).toBe('hot');
+		const caseRules = JSON.parse((await db.prepare('SELECT rules FROM lists WHERE id = ?').bind(segCase).first<{ rules: string }>())!.rules);
+		expect(caseRules.rules[0].value).toBe('Hot-Lead');
 		expect((await db.prepare('SELECT default_tags FROM webhook_keys').first<{ default_tags: string }>())!.default_tags).toBe('hot, x');
 
 		// Idempotent: nothing left to merge the second time.

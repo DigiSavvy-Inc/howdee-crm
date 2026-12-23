@@ -1,6 +1,6 @@
 import { error, json, type RequestHandler } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
-import { checkSegmentRules, SEGMENT_RULES_MAX_RAW } from '$lib/server/segment-query';
+import { checkSegmentRulesIn, SEGMENT_RULES_MAX_RAW } from '$lib/server/segment-query';
 import { segmentRulesCount } from '$lib/server/groups-bulk';
 
 // #826: the rule editor's live "N people match" — the rules being edited, checked exactly like
@@ -14,7 +14,7 @@ export const POST: RequestHandler = async (event) => {
 	if (!(event.locals?.user ?? null)) throw error(401, 'Sign in first.');
 	const db = getDB(event);
 	const id = Number(event.params.id);
-	const g = Number.isInteger(id) && id > 0 ? await db.prepare('SELECT kind FROM lists WHERE id = ?').bind(id).first<{ kind: string }>() : null;
+	const g = Number.isInteger(id) && id > 0 ? await db.prepare('SELECT kind, name FROM lists WHERE id = ?').bind(id).first<{ kind: string; name: string }>() : null;
 	if (g?.kind !== 'segment') throw error(404, 'Segment not found.');
 	const length = Number(event.request.headers.get('content-length') ?? '');
 	if (Number.isFinite(length) && length > COUNT_BODY_MAX) throw error(413, 'These rules are too long to count.');
@@ -24,7 +24,8 @@ export const POST: RequestHandler = async (event) => {
 	} catch {
 		throw error(400, 'Expected form data.');
 	}
-	const checked = checkSegmentRules(String(data.get('rules') ?? ''));
+	// #839: the same check as saving, so a condition naming a rule-based segment says why here too.
+	const checked = await checkSegmentRulesIn(db, String(data.get('rules') ?? ''), { id, name: g.name });
 	const headers = { 'cache-control': 'no-store' };
 	if (!checked.ok) return json({ error: checked.error }, { status: 400, headers });
 	const count = await segmentRulesCount(db, checked.rules);

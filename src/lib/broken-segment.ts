@@ -9,6 +9,9 @@ export type BrokenCause = {
 	own: DeadKind[];
 	/** Segments this one names that have a broken rule (empty = none). */
 	via: { id: number; name: string }[];
+	/** #839: segments built from rules that this one's "is in / is not in" names (empty = none).
+	 *  Inside a segment that reads stored members, and such a segment has none. */
+	ruleBased?: { id: number; name: string }[];
 	/** The segment matches all its conditions (then an own dead rule empties it). */
 	matchAll: boolean;
 };
@@ -40,9 +43,23 @@ export function viaCauseParts(seg: { id: number; name: string }): { before: stri
 	};
 }
 
+/** #839: the sentence for a condition naming a segment built from rules, split around its name. */
+export function ruleBasedCauseParts(seg: { id: number; name: string }): { before: string; name: string; id: number; after: string } {
+	return {
+		before: 'A rule here names ',
+		name: `«${seg.name}»`,
+		id: seg.id,
+		after: `, a segment built from rules. Inside a segment "is in" and "is not in" read stored members, and a segment built from rules has none, so that rule matches nobody. ${HELD}, until you copy its conditions here or pick a list, a tag or a hand-picked segment.`
+	};
+}
+
 /** One plain line naming every cause (badge tooltip, Dashboard row). */
 export function brokenCauseSummary(c: BrokenCause): string {
 	const parts: string[] = [];
+	const ruleBased = c.ruleBased ?? [];
+	if (ruleBased.length) {
+		parts.push(`It names ${orList(ruleBased.map((s) => `«${s.name}»`))}, ${ruleBased.length === 1 ? 'a segment' : 'segments'} built from rules.`);
+	}
 	if (c.own.length) {
 		parts.push(`A rule here uses a deleted ${orList(c.own.map((k) => KIND_WORD[k]))}${c.matchAll ? ', so it matches nobody' : ''}.`);
 	}

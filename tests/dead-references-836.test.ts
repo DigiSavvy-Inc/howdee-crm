@@ -252,7 +252,7 @@ describe('rule 1: a rule on a deleted list or tag matches nobody, inside its gro
 });
 
 describe('rule 2: broken segments', () => {
-	it('a segment naming a broken segment is broken, two levels deep; a cycle terminates and is not broken', async () => {
+	it('a segment naming a broken segment is broken, two levels deep; a cycle terminates', async () => {
 		const vip = await list('VIP');
 		const s1 = await segment({ match: 'all', rules: [inList(vip)] });
 		const s2 = await segment({ match: 'any', rules: [inList(s1), { field: 'subscribed', op: 'yes' }] });
@@ -263,12 +263,13 @@ describe('rule 2: broken segments', () => {
 		const c2 = await segment({ match: 'all', rules: [inList(c1)] });
 		await db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(JSON.stringify({ match: 'all', rules: [inList(c2)] }), c1).run();
 
-		expect([...(await loadRuleHealth(db)).brokenSegments]).toEqual([]);
+		// #839: a segment whose rules name a segment built from rules is broken from the start (inside a
+		// segment "is in" reads stored members, and such a segment has none); a cycle of them terminates.
+		expect([...(await loadRuleHealth(db)).brokenSegments].sort((x, y) => x - y)).toEqual(sorted(s2, s3, c1, c2));
 		await deleteGroups(db, [vip], 'list');
 		const h = await loadRuleHealth(db);
-		expect([...h.brokenSegments].sort((x, y) => x - y)).toEqual(sorted(s1, s2, s3));
+		expect([...h.brokenSegments].sort((x, y) => x - y)).toEqual(sorted(s1, s2, s3, c1, c2));
 		expect(h.brokenGroup(okSeg)).toBe(false);
-		expect(h.brokenGroup(c1) || h.brokenGroup(c2)).toBe(false);
 		expect(h.brokenGroup(vip)).toBe(true); // missing
 	});
 

@@ -88,7 +88,7 @@ import { parsePeriod, periodSince, type PeriodKey } from '$lib/contacts-overview
 import { RAIL_COOKIE, railCollapsedFromCookie } from '$lib/groups-rail';
 import { defaultSpec, encodeSpec } from '$lib/report-view';
 import { parseReportSpec } from '$lib/report-spec';
-import { checkSegmentRules, compileSegment, type SegmentRules } from '$lib/server/segment-query';
+import { checkSegmentRules, checkSegmentRulesIn, compileSegment, type SegmentRules } from '$lib/server/segment-query';
 import { stageOptions, stagesForContacts } from '$lib/server/pipeline-query';
 import { topicPicker } from '$lib/server/topics';
 import { scorePicker, scoresForContacts } from '$lib/server/scoring/query';
@@ -1018,7 +1018,8 @@ export const actions: Actions = {
 			const taken = await db.prepare(`SELECT id FROM lists WHERE name = ? AND kind = 'segment'`).bind(name).first();
 			if (taken) return fail(400, { bulkError: `A segment named “${name}” already exists.`, viewSaved: true });
 			// #825: the same check as saving rules in the editor (never store rules it would refuse).
-			const checked = checkSegmentRules(JSON.stringify({ match: 'all', rules } satisfies SegmentRules));
+			// #839: with the database, so a rule-based segment named by a condition is refused too.
+			const checked = await checkSegmentRulesIn(db, JSON.stringify({ match: 'all', rules } satisfies SegmentRules));
 			if (!checked.ok) return fail(400, { bulkError: `${checked.error} Save this view as a snapshot instead.`, viewSaved: true });
 			const set = checked.rules;
 			const row = await db

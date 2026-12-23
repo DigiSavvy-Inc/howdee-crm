@@ -190,9 +190,9 @@ export async function loadPickers(db: D1Database): Promise<ReportPickers> {
 		db.prepare(`SELECT id, name FROM pipeline_stages ORDER BY position, id`).all<{ id: number; name: string }>(),
 		db
 			.prepare(
-				`SELECT id, name, kind FROM lists WHERE kind IN ('list', 'segment', 'tag', 'company') ORDER BY name COLLATE NOCASE LIMIT 300`
+				`SELECT id, name, kind, CASE WHEN rules IS NULL THEN 0 ELSE 1 END AS dynamic FROM lists WHERE kind IN ('list', 'segment', 'tag', 'company') ORDER BY name COLLATE NOCASE LIMIT 300`
 			)
-			.all<{ id: number; name: string; kind: string }>(),
+			.all<{ id: number; name: string; kind: string; dynamic: number }>(),
 		db.prepare(`SELECT id, name FROM tracking_sites ORDER BY name COLLATE NOCASE`).all<{ id: number; name: string }>(),
 		db.prepare(`SELECT meta FROM contacts WHERE meta IS NOT NULL AND TRIM(meta) NOT IN ('', '{}') LIMIT 200`).all<{ meta: string }>(),
 		db.prepare(`SELECT id, name FROM automations ORDER BY name COLLATE NOCASE, id LIMIT 300`).all<{ id: number; name: string }>(),
@@ -218,7 +218,9 @@ export async function loadPickers(db: D1Database): Promise<ReportPickers> {
 	return {
 		companies: companies.results ?? [],
 		stages: stages.results ?? [],
-		groups: groups.results ?? [],
+		// #839: the filter rules' "is in / is not in" picker feeds a stored segment rule (Save as live
+		// segment), which reads stored members: segments built from rules have none, so they are left out.
+		groups: (groups.results ?? []).filter((group) => !(group.kind === 'segment' && group.dynamic)).map(({ id, name, kind }) => ({ id, name, kind })),
 		lists: lists.map((group) => ({ id: group.id, name: group.name })),
 		sites: sites.results ?? [],
 		fieldKeys: [...fieldKeys].sort((a, b) => a.localeCompare(b)),

@@ -83,10 +83,16 @@ export function compileConditionRule(r: ConditionRule, lists: Map<number, ListIn
 			const real = r.field === 'step_opened' ? ` AND NOT ${proxyOpenSql('ev')}` : '';
 			const inner = `SELECT 1 FROM events ev JOIN campaigns cp ON cp.id = ev.campaign_id
 				WHERE cp.automation_step_id = ? AND ev.contact_id = c.id AND ev.type = ?${real}`;
-			return {
-				clause: r.op === 'no' ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`,
-				binds: [id, r.field === 'step_opened' ? 'open' : 'click']
-			};
+			const type = r.field === 'step_opened' ? 'open' : 'click';
+			// #839: "did not open / click step X" needs X to exist: a deleted step's mail is detached,
+			// so it would be true for everyone. It matches nobody (the engine pauses on it, rule-health).
+			if (r.op === 'no') {
+				return {
+					clause: `EXISTS (SELECT 1 FROM automation_steps ds WHERE ds.id = ? AND ds.type = 'email') AND NOT EXISTS (${inner})`,
+					binds: [id, id, type]
+				};
+			}
+			return { clause: `EXISTS (${inner})`, binds: [id, type] };
 		}
 
 		// #516: read in JS against one submission's answers (evaluateRules) — never SQL, so an

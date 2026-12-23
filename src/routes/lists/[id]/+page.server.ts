@@ -3,7 +3,7 @@ import { fireTagRemovedTriggers } from '$lib/server/contact-triggers';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { getMailProvider } from '$lib/server/mail';
-import { checkSegmentRules, parseRules, segmentMembershipSql, type SegmentRules } from '$lib/server/segment-query';
+import { checkSegmentRulesIn, parseRules, segmentMembershipSql, type SegmentRules } from '$lib/server/segment-query';
 import { brokenCause, loadRuleHealth, type RuleHealth } from '$lib/server/rule-health';
 import type { DeleteImpact } from '$lib/delete-impact';
 import { refreshSegmentCount, segmentRulesCount } from '$lib/server/segment-counts';
@@ -517,9 +517,10 @@ export const actions: Actions = {
 	saveRules: async (event) => {
 		const db = getDB(event);
 		const id = Number(event.params.id);
-		const g = await db.prepare('SELECT kind FROM lists WHERE id = ?').bind(id).first<{ kind: string }>();
+		const g = await db.prepare('SELECT kind, name FROM lists WHERE id = ?').bind(id).first<{ kind: string; name: string }>();
 		if (g?.kind !== 'segment') return fail(400, { rulesError: 'Only segments can have rules.' });
-		const checked = checkSegmentRules(String((await event.request.formData()).get('rules') ?? ''));
+		// #839: also refused when a condition names a segment built from rules (this one included).
+		const checked = await checkSegmentRulesIn(db, String((await event.request.formData()).get('rules') ?? ''), { id, name: g.name });
 		if (!checked.ok) return fail(400, { rulesError: checked.error });
 		await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(checked.json, id).run();
 		await refreshSegmentCount(db, id); // #825: the cached count follows the rules

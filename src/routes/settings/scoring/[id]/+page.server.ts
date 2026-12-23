@@ -1,6 +1,7 @@
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
 import { conditionFrozen, conditionReconcileCount } from '$lib/server/scoring/engine';
 import { loadRuleHealth } from '$lib/server/rule-health';
+import { ruleSegmentProblem } from '$lib/server/segment-query';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { parseFilter, validateRule, validateScore } from '$lib/scoring';
@@ -152,6 +153,12 @@ export const actions: Actions = {
 		const v = validateRule(ruleValues(form), score.decay_mode);
 		if (!v.ok) return fail(400, { ruleError: v.error, ruleId });
 		const db = getDB(event);
+		// #839: a scoring condition compiles like a segment: "is in / is not in" may not name a
+		// segment built from rules (it has no stored members).
+		if (v.value.kind === 'condition' && v.value.rules) {
+			const named = await ruleSegmentProblem(db, v.value.rules.rules);
+			if (named) return fail(400, { ruleError: named, ruleId });
+		}
 		const formId = v.value.filter?.form_id;
 		if (formId && !(await db.prepare('SELECT id FROM forms WHERE id = ?').bind(formId).first()))
 			return fail(400, { ruleError: 'That form no longer exists.', ruleId });

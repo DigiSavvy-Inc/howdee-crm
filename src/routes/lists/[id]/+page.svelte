@@ -13,7 +13,7 @@
 	import type { SegmentRules } from '$lib/server/segment-query';
 	import { createLiveCounter, postRulesCount } from '$lib/live-count';
 	import DeleteImpactList from '$lib/components/DeleteImpactList.svelte';
-	import { ownCauseText, viaCauseParts } from '$lib/broken-segment';
+	import { ownCauseText, ruleBasedCauseParts, viaCauseParts } from '$lib/broken-segment';
 	import { viewGroupNote } from '$lib/contact-views';
 	import { conditionLabel, encodeCondition, groupMetrics, opsFor, visibleMetrics, type MetricCondition } from '$lib/company-metrics';
 
@@ -511,6 +511,11 @@
 				{#if ownText}
 					<p class="sr-deleted" role="status"><Icon name="alert" size={16} /> {ownText}</p>
 				{/if}
+				{#each data.brokenWhy.ruleBased ?? [] as v (v.id)}
+					<!-- #839: names a segment built from rules (it has no stored members). -->
+					{@const p = ruleBasedCauseParts(v)}
+					<p class="sr-deleted" role="status"><Icon name="alert" size={16} /> {p.before}<a href="/lists/{p.id}">{p.name}</a>{p.after}</p>
+				{/each}
 				{#each data.brokenWhy.via as v (v.id)}
 					{@const p = viaCauseParts(v)}
 					<p class="sr-deleted" role="status"><Icon name="alert" size={16} /> {p.before}<a href="/lists/{p.id}">{p.name}</a>{p.after}</p>

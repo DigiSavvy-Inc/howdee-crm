@@ -69,11 +69,14 @@ export const load: PageServerLoad = async (event) => {
 	// #825: rules segments show their cached count; this load recounts a few stale ones first.
 	// The Archived view lets its own (archived) segments be recounted too.
 	let fresh = new Map<number, { count: number }>();
+	let segHealth: Awaited<ReturnType<typeof loadRuleHealth>> | null = null;
 	if (kind === 'segment') {
 		const keep = archived
 			? (await db.prepare(`SELECT id FROM lists WHERE kind = 'segment' AND archived_at IS NOT NULL`).all<{ id: number }>()).results.map((r) => r.id)
 			: [];
-		fresh = await refreshStaleSegmentCounts(db, { keep });
+		// #839: broken segments are counted afresh (a cached count may be from before they broke).
+		segHealth = await loadRuleHealth(db);
+		fresh = await refreshStaleSegmentCounts(db, { keep, broken: segHealth.brokenSegments });
 	}
 	const rows = await db
 		.prepare(
@@ -90,7 +93,7 @@ export const load: PageServerLoad = async (event) => {
 
 	// #836: rules segments with a deleted list, tag or score in their rules, or naming a segment
 	// that has one ("Broken rule"); `?broken=1` shows only those.
-	const health = kind === 'segment' ? await loadRuleHealth(db) : null;
+	const health = segHealth;
 	const brokenOnly = kind === 'segment' && event.url.searchParams.get('broken') === '1';
 	const groups = [];
 	for (const r of rows.results) {
@@ -110,7 +113,7 @@ export const load: PageServerLoad = async (event) => {
 			archived_at: r.archived_at,
 			dynamic,
 			// A rules segment never counted yet is null (the page shows a dash).
-			count: dynamic ? (fresh.get(r.id)?.count ?? r.member_count) : r.count
+			count: dynamic ? (fresh.get(r.id)?.count ?? (broken ? null : r.member_count)) : r.count
 		});
 	}
 	const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
@@ -312,7 +315,7 @@ export const actions: Actions = {
 		const target = newName ? { newName } : { intoId: into };
 		const r = await mergeGroups(db, target, ids, kind);
 		if (!r.ok) return fail(400, { mergeError: r.error });
-		const repointed = r.automations + r.branches + r.refs.segments + r.refs.steps + r.refs.campaigns + r.refs.webhookKeys + r.refs.settings;
+		const repointed = r.automations + r.branches + r.refs.segments + r.refs.steps + r.refs.campaigns + r.refs.webhookKeys + r.refs.settings + r.refs.forms + r.refs.reports + r.refs.views;
 		return {
 			bulkMessage:
 				`Merged ${r.merged.map((m) => m.name).join(', ')} into “${r.into.name}”${r.into.created ? ' (new)' : ''}: ` +

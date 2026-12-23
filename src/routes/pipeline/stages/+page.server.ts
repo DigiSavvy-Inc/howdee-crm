@@ -3,7 +3,7 @@ import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { createStage, deleteStage, listStages, nudgeStage, reorderStages, updateStage } from '$lib/server/pipeline';
 import { deleteImpact, deleteImpacts } from '$lib/server/delete-impact';
-import { pauseDependents, stageRuleMarks } from '$lib/server/groups-bulk';
+import { changedMeanwhile, pauseStatements, stageRuleMarks } from '$lib/server/groups-bulk';
 import { DEAD_REF_LABEL } from '$lib/server/rule-health';
 import { impactLines } from '$lib/delete-impact';
 import type { StageKind } from '$lib/pipeline';
@@ -100,19 +100,33 @@ export const actions: Actions = {
 		const sid = id(data.get('id'));
 		if (!sid) return fail(400, { error: 'Missing stage.', errorId: null });
 		const db = getDB(event);
-		// #836: what depends on the stage, read before it goes.
-		const impact = await deleteImpact(db, { stageIds: [sid] });
-		const r = await deleteStage(db, sid, id(data.get('move_to')));
+		// #836 / #839: what depends on the stage is paused and labelled, and the rules naming it are
+		// marked "Deleted stage", in the same batch as the delete: all of it or none. A rule edited
+		// after the read makes the batch fail; it is built again and tried once more.
+		let r: Awaited<ReturnType<typeof deleteStage>> | null = null;
+		for (let attempt = 1; ; attempt++) {
+			const impact = await deleteImpact(db, { stageIds: [sid] });
+			const pause = pauseStatements(db, impact.automations, DEAD_REF_LABEL);
+			const marks = await stageRuleMarks(db, [sid]);
+			const stale = impact.segments.map((sg) => sg.id).filter((x) => !marks.segmentIds.includes(x));
+			const also = [...pause.stmts, ...marks.stmts];
+			if (stale.length) also.push(db.prepare('UPDATE lists SET member_count_at = NULL WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(stale)));
+			try {
+				r = await deleteStage(db, sid, id(data.get('move_to')), also);
+				break;
+			} catch (e) {
+				const changed = await changedMeanwhile(db, marks.planned ?? []);
+				if (changed.length && attempt < 2) continue;
+				console.error('stage delete failed:', e instanceof Error ? e.message : String(e));
+				return fail(409, {
+					error: changed.length
+						? `The stage was not deleted: ${changed.slice(0, 5).join(', ')} ${changed.length === 1 ? 'was' : 'were'} changed by someone else at the same moment. Nothing was changed. Try again.`
+						: 'The stage was not deleted. Nothing was changed. Try again.',
+					errorId: sid
+				});
+			}
+		}
 		if (!r.ok) return fail(400, { error: r.error, errorId: sid });
-		// Then the automations that use it are paused and labelled, and the rules naming it are
-		// marked "Deleted stage" (a "stage is not" rule already matches nobody once it is gone, so
-		// nothing here can widen; a failure leaves things stricter, never looser).
-		await pauseDependents(db, impact.automations, DEAD_REF_LABEL);
-		const marks = await stageRuleMarks(db, [sid]);
-		const stale = impact.segments.map((sg) => sg.id).filter((x) => !marks.segmentIds.includes(x));
-		const stmts = [...marks.stmts];
-		if (stale.length) stmts.push(db.prepare('UPDATE lists SET member_count_at = NULL WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(stale)));
-		if (stmts.length) await db.batch(stmts);
 		return { ok: r.moved ? `Stage deleted — ${r.moved} card${r.moved === 1 ? '' : 's'} moved.` : 'Stage deleted.' };
 	}
 };

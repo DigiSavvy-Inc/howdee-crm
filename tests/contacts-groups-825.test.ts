@@ -713,7 +713,7 @@ describe('second review (#825)', () => {
 		const checked = checkSegmentRules(stored.rules);
 		expect(checked.ok).toBe(true);
 		if (checked.ok) expect(stored.rules).toBe(checked.json);
-		expect(pageServerSrc).toContain('const checked = checkSegmentRules(');
+		expect(pageServerSrc).toContain('const checked = await checkSegmentRulesIn(db, ');
 	});
 
 	it('the assistant segment tools mark the cached count stale before recounting', () => {

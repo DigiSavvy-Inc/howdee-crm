@@ -129,17 +129,21 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 			if (!v) return null;
 			return { clause: tagExists(r.op === 'not'), binds: [v] };
 
-		// #224: in / not in a hand-picked group (list, hand-picked segment, company) by id —
+		// #224: in / not in a hand-picked group (list, hand-picked segment, tag, company) by id —
 		// what "Exclude these / Require this" on /lists/[id] appends. Stored rows only: a
-		// dynamic segment id never matches. Condition steps compile their own `list` kind.
+		// dynamic segment id never matches (#839: saving one is refused, `ruleSegmentProblem`).
+		// Condition steps compile their own `list` kind.
 		case 'list': {
 			if (r.op !== 'in' && r.op !== 'not') return null;
 			const id = Number(v);
 			if (!Number.isInteger(id) || id <= 0) return null;
 			const inner = 'SELECT 1 FROM list_members lm WHERE lm.list_id = ? AND lm.contact_id = c.id';
 			// #836: "not in X" needs X to exist: a deleted group can't say who was outside it.
-			if (r.op === 'not') return { clause: `EXISTS (SELECT 1 FROM lists dl WHERE dl.id = ?) AND NOT EXISTS (${inner})`, binds: [id, id] };
-			return { clause: `EXISTS (${inner})`, binds: [id] };
+			// #839: and X must have stored members: a segment built from rules has none (any rows it
+			// kept from before it had rules are stale), so "in" or "not in" it matches nobody here.
+			const usable = 'EXISTS (SELECT 1 FROM lists dl WHERE dl.id = ? AND dl.rules IS NULL)';
+			if (r.op === 'not') return { clause: `${usable} AND NOT EXISTS (${inner})`, binds: [id, id] };
+			return { clause: `${usable} AND EXISTS (${inner})`, binds: [id, id] };
 		}
 
 		case 'subscribed':
@@ -394,7 +398,137 @@ function ruleText(v: unknown): string | undefined | null {
  * marked as using a deleted list, #228) must compile with `compileRule`. Returns the cleaned
  * rules and the JSON to store, or a message. Shared by `?/saveRules` and the live count.
  */
-export function checkSegmentRules(raw: string): SegmentRulesCheck {
+/** #839: why a segment's `is in / is not in` condition can't name a segment built from rules. */
+export function rulesSegmentInRule(n: number, name: string): string {
+	return `Condition ${n} names «${name}», a segment built from rules. Inside a segment, "is in" and "is not in" can use a list, a tag, a company or a hand-picked segment. Copy that segment's conditions here instead, or turn it into a hand-picked segment first.`;
+}
+
+/** #839: the ids of the `list` rules (not marked as deleted) in a rule list. */
+function namedListIds(rules: readonly unknown[]): number[] {
+	const out = new Set<number>();
+	for (const r of rules) {
+		if (!r || typeof r !== 'object') continue;
+		const o = r as { field?: unknown; value?: unknown; invalid?: unknown };
+		if (o.field !== 'list' || o.invalid) continue;
+		const id = Number(String(o.value ?? '').trim());
+		if (Number.isInteger(id) && id > 0) out.add(id);
+	}
+	return [...out];
+}
+
+/** #839: of these group ids, the segments built from rules, by id → name (one read). */
+export async function ruleSegmentNames(db: D1Database, ids: readonly number[]): Promise<Map<number, string>> {
+	const out = new Map<number, string>();
+	if (!ids.length) return out;
+	const rows = await db
+		.prepare("SELECT id, name FROM lists WHERE kind = 'segment' AND rules IS NOT NULL AND id IN (SELECT value FROM json_each(?))")
+		.bind(JSON.stringify(ids))
+		.all<{ id: number; name: string }>();
+	for (const r of rows.results) out.set(r.id, r.name);
+	return out;
+}
+
+/**
+ * #839: the first condition of a segment's (or a scoring condition's) rules that names a segment
+ * built from rules, worded, or null. Inside segment rules `is in / is not in` reads stored members,
+ * and such a segment has none, so "is not in X" would match everyone. Rules marked as using a
+ * deleted list are skipped (they already match nobody).
+ */
+export async function ruleSegmentProblem(db: D1Database, rules: readonly unknown[]): Promise<string | null> {
+	const named = await ruleSegmentNames(db, namedListIds(rules));
+	return named.size ? namedRuleSegmentProblem(rules, named) : null;
+}
+
+function namedRuleSegmentProblem(rules: readonly unknown[], named: ReadonlyMap<number, string>): string | null {
+	for (let i = 0; i < rules.length; i++) {
+		const r = rules[i];
+		if (!r || typeof r !== 'object') continue;
+		const o = r as { field?: unknown; value?: unknown; invalid?: unknown };
+		if (o.field !== 'list' || o.invalid) continue;
+		const name = named.get(Number(String(o.value ?? '').trim()));
+		if (name !== undefined) return rulesSegmentInRule(i + 1, name);
+	}
+	return null;
+}
+
+/**
+ * #839: a hand-picked segment that other segments' rules (or scoring conditions) name by "is in /
+ * is not in" can't be given rules: those conditions read its stored members, which it would no
+ * longer have, so they would stop matching anyone. Returns the refusal naming them, or null (also
+ * null when the segment already has rules: nothing changes for those conditions).
+ */
+export async function handPickedNamedProblem(db: D1Database, self: { id: number; name: string }): Promise<string | null> {
+	const row = await db.prepare('SELECT kind, rules FROM lists WHERE id = ?').bind(self.id).first<{ kind: string; rules: string | null }>();
+	if (!row || row.kind !== 'segment' || parseRules(row.rules)) return null;
+	const [segs, conds, reports, forms] = await db.batch([
+		db.prepare("SELECT id, name, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL AND id != ? ORDER BY name COLLATE NOCASE, id").bind(self.id),
+		db.prepare("SELECT r.rules, d.name FROM score_rules r JOIN score_defs d ON d.id = r.score_id WHERE r.kind = 'condition' AND r.rules IS NOT NULL ORDER BY d.name COLLATE NOCASE, r.id"),
+		// Saved reports' contact filters compile like a segment's rules.
+		db.prepare('SELECT name, spec FROM reports ORDER BY name COLLATE NOCASE, id'),
+		// A form's "is in list" condition reads the contact's stored memberships.
+		db.prepare('SELECT name, spec FROM forms ORDER BY name COLLATE NOCASE, id')
+	]);
+	const names = (rules: unknown) => Array.isArray(rules) && namedListIds(rules).includes(self.id);
+	const json = (raw: string): Record<string, unknown> | null => {
+		try {
+			const v = JSON.parse(raw) as unknown;
+			return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+		} catch {
+			return null;
+		}
+	};
+	const where: string[] = [];
+	const add = (label: string) => {
+		if (!where.includes(label)) where.push(label);
+	};
+	for (const s of segs.results as { id: number; name: string; rules: string }[]) if (names(parseRules(s.rules)?.rules)) add(`the segment «${s.name}»`);
+	for (const c of conds.results as { rules: string; name: string }[]) {
+		const set = json(c.rules);
+		if (set && names(set.rules)) add(`a scoring condition of «${c.name}»`);
+	}
+	for (const r of reports.results as { name: string; spec: string }[]) {
+		const filters = json(r.spec)?.filters;
+		if (filters && typeof filters === 'object' && names((filters as { rules?: unknown }).rules)) add(`the report «${r.name}»`);
+	}
+	for (const f of forms.results as { name: string; spec: string }[]) {
+		const spec = json(f.spec);
+		const sets: unknown[] = [];
+		for (const o of Array.isArray(spec?.outcomes) ? spec.outcomes : []) if (o && typeof o === 'object') sets.push((o as { when?: unknown }).when);
+		const hit = sets.some((set) => {
+			const rules = set && typeof set === 'object' ? (set as { rules?: unknown }).rules : null;
+			return (
+				Array.isArray(rules) &&
+				rules.some((r) => {
+					const o = r && typeof r === 'object' ? (r as { field?: unknown; value?: unknown }) : null;
+					if (!o || (o.field !== 'contact.in_list' && o.field !== 'contact:in_list')) return false;
+					const vals = Array.isArray(o.value) ? o.value : String(o.value ?? '').split(',');
+					return vals.some((v) => Number(String(v).trim()) === self.id);
+				})
+			);
+		});
+		if (hit) add(`the form «${f.name}»`);
+	}
+	if (!where.length) return null;
+	const shown = where.slice(0, 5).join(', ') + (where.length > 5 ? ` and ${where.length - 5} more` : '');
+	return `«${self.name}» can't be given rules while ${shown} ${where.length === 1 ? 'names' : 'name'} it in an "is in" or "is not in" condition: those read its hand-picked members, so they would stop matching anyone. Change those conditions first.`;
+}
+
+/** #839: `checkSegmentRules` with the database: also refuses a condition naming a segment built
+ *  from rules (`ruleSegmentProblem`). Every place that stores segment rules uses this. `self` = the
+ *  segment being saved: once saved it is built from rules, so it can't name itself either. */
+export async function checkSegmentRulesIn(db: D1Database, raw: string, self?: { id: number; name: string }): Promise<SegmentRulesCheck> {
+	const first = checkSegmentRules(raw);
+	if (!first.ok) return first;
+	if (self) {
+		const named = await handPickedNamedProblem(db, self);
+		if (named) return { ok: false, error: named };
+	}
+	const named = await ruleSegmentNames(db, namedListIds(first.rules.rules));
+	if (self) named.set(self.id, self.name);
+	return named.size ? checkSegmentRules(raw, { ruleSegments: named }) : first;
+}
+
+export function checkSegmentRules(raw: string, opts: { ruleSegments?: ReadonlyMap<number, string> } = {}): SegmentRulesCheck {
 	if (raw.length > SEGMENT_RULES_MAX_RAW) {
 		return { ok: false, error: `These rules are too long to save (at most ${SEGMENT_RULES_MAX_CHARS.toLocaleString('en-US')} characters). Remove some conditions.` };
 	}
@@ -438,6 +572,10 @@ export function checkSegmentRules(raw: string): SegmentRulesCheck {
 		rules.push(rule);
 	}
 	if (!working) return { ok: false, error: 'Every condition uses a deleted list or score. Pick another one or add a condition.' };
+	if (opts.ruleSegments?.size) {
+		const problem = namedRuleSegmentProblem(rules, opts.ruleSegments);
+		if (problem) return { ok: false, error: problem };
+	}
 	const out: SegmentRules = { match: obj.match === 'any' ? 'any' : 'all', rules };
 	const json = JSON.stringify(out);
 	if (json.length > SEGMENT_RULES_MAX_CHARS) {

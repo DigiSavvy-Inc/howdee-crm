@@ -82,7 +82,7 @@ Each row has a **More** menu (the three dots):
 | Item | Who | What |
 | --- | --- | --- |
 | Open | everyone | The group's own page, `/lists/<id>`. |
-| Rename | everyone | Renames in place. Same rules as the Groups pages: unique per kind (any case), 60 characters, name references (tag rules, steps, webhook keys) follow the rename. |
+| Rename | everyone | Renames in place. Same rules as the Groups pages: unique per kind (any case), 60 characters, name references (tag rules, steps, forms, reports, webhook keys) follow the rename, all in one step. |
 | Import CSV into it | everyone | Lists and hand-picked segments only. Opens Import CSV already pointed at the group (the same as `/contacts?import=<id>`). |
 | Archive | admins | Lists and segments only, after a confirm step. Same checks as the Groups pages: not a public topic, not the audience of a scheduled or sending campaign, not the trigger of an active automation. A refused archive says why. |
 | Delete | everyone | Deletes the group (never its contacts) after a confirm step, only for a small group nothing else uses: at most 100 member rows, no automation starts from it, no other segment's rules and no automation condition use it, and no campaign was sent to it. Otherwise the item reads **Delete on the Lists page** (or Segments, Tags) and opens `/groups/<kind>` filtered to it, where the full warning lives; if the group changed since the page loaded, the action refuses and links there. |
@@ -103,6 +103,14 @@ the same banner text as the Lists, Segments and Tags pages.
   that was never computed shows a dash, not 0. If recounting fails, the page still loads with the
   cached numbers. A segment whose count failed shows a dash and is tried again after 10 minutes,
   like any other, so it never holds up the others.
+- A **broken** segment (see "Rules that use a deleted list, tag, score or stage") never shows a number
+  cached before it broke. Its number is the contacts its rules match now (what you see when you open
+  it): a count taken while it was broken is shown for up to 10 minutes; after that, or when there is
+  none, `/contacts` and `/groups/segment` count it again, at most 10 broken segments per load (those
+  counted longest ago first, apart from the 3 above). One not counted on that load shows a dash.
+  Archived segments are counted only in the Archived view. When a segment's rules are saved or it
+  is turned into a hand-picked one, every segment that names it (at any depth) is counted again on
+  the next load, so a count taken while one of them was broken is not shown once it is fixed.
 - Saving a segment's rules (the segment page, "Save as segment" in the Overview, "Exclude these" /
   "Require this", "Exclude from this segment", a report saved as a live segment, the assistant's segment
   tools) recounts that
@@ -298,7 +306,9 @@ when:
 - there are no conditions (to stop using rules, see below);
 - there are more than 30 conditions;
 - the saved rules would be longer than 8,000 characters (nothing is ever cut short);
-- a condition is not finished or not valid (the message names it: "Condition 2 is not finished").
+- a condition is not finished or not valid (the message names it: "Condition 2 is not finished");
+- an **is in / is not in** condition names a segment built from rules (see "A segment inside
+  another segment's rules" below).
 
 A condition marked as using a deleted list, tag or score (shown as "Deleted list", "Deleted tag" or
 "Deleted score") is kept as it is and matches nobody (see below); at least one other condition must
@@ -326,7 +336,43 @@ renamed from the company page and can't be deleted). They do exactly what the Li
 Tags pages do, with the same code:
 
 - **Rename**: unique per kind (case does not matter), 60 characters at most; tag and list names
-  used elsewhere (segment rules, automation steps, webhook keys) follow the new name.
+  used elsewhere follow the new name. For a tag that is every condition that names it: segment
+  rules, Condition steps, an automation's contact conditions, "Until specific conditions are met"
+  waits, scoring conditions, saved reports' filters, forms' conditions and their Add tag / Remove
+  tag actions, and exit goals, and also tag steps, auto-tags on open and click, and webhook keys.
+  "Has tag" and "does not have tag" match the same people before and after. A condition is
+  rewritten only when it names the tag the way it is read: segment rules, scoring conditions and
+  report filters compare tag names exactly (a rule on "vip" while the tag is "VIP" matches nobody,
+  and still names "vip" afterwards); automation conditions, forms, steps and webhook keys ignore
+  capital letters. The rename and every rewrite happen in one step: if anything fails, nothing is
+  renamed. If someone saves one of those items at the same moment, the rename starts again from what
+  was saved; if that happens twice in a row, nothing is renamed and the message names the item.
+- A tag or list can't be renamed to a name that rules, steps, forms, webhook keys or the Luma setting
+  already use for a group that doesn't exist (matched the way each one reads names, as above):
+  "has tag Customer" with no Customer tag matches nobody, and would start matching once a tag is
+  renamed to Customer. The message lists where; change those first or pick another name. The same
+  goes for merging into a new name.
+- A tag can't be renamed or merged while another tag has the same name apart from capital letters
+  (automation conditions and forms can't tell the two apart). Merge those two first.
+- **Merge** (tags or lists, on the Tags and Lists pages) moves the members into the group you keep
+  and points everything at it, in one step that either all happens or not at all: start triggers,
+  older list conditions, campaigns and their audiences, the email topic of campaigns and automations
+  and who opted out of that topic, every condition that names a merged group by id or a merged tag
+  by name (the same places as a rename), forms' list conditions and Add to list actions, saved
+  reports' audience filters, saved contact views' In group, Not in group and topic filters,
+  "Opens an email" triggers limited to a group, topic triggers and exit goals. A contact already in
+  the kept group is kept once. An item saved at the same moment is handled as for a rename. A condition on a merged group now means the kept group: "has VIP"
+  merged into Gold matches everyone with Gold, including people who had Gold before.
+- A merge is refused while one set of conditions (a segment's rules, a scoring condition, an
+  automation's contact conditions, a Condition step, a wait, an automation's exit goals, a report
+  filter, a form's conditions or a saved view) names two of the groups being merged: "has VIP or does not have Gold" would match
+  everyone once they are one tag, and "has VIP and does not have Gold" nobody. The message names
+  where; change those conditions first.
+- A merge is also refused when a campaign, whatever its status, sends to one of the groups and
+  excludes another (a canceled campaign can be reopened as a draft and a sent one duplicated with its
+  audience, and either would then mail the people it excluded), directly or through the rules of a segment it
+  sends to or excludes; and when a list that is a topic on the preference page would be merged into
+  a list that is not a topic (its opt-outs and its place on that page would be lost).
 - **Delete**: removes the group and its memberships, never the contacts. A group a campaign was
   sent to can't be deleted. The dialog lists everything that depends on it (see "Deleting a list,
   segment, tag or score" below). You must type `delete` to confirm when it has more than 100
@@ -378,10 +424,8 @@ used as if it were whole:
   Exit goals and starts on it work as described above.
 - **In the Contacts and segment member filters**, "not in" a deleted group or a broken segment
   matches nobody, so a bulk action on "all matching" can't reach everyone.
-- **Inside another segment's rules**, an "is in / is not in" condition reads the named group's stored
-  members. A rule-based segment has none, so such a condition does not follow the named segment's
-  rules; the outer segment is marked broken when the named one is, so it gets every protection
-  above and below.
+- **Inside another segment's rules** a rule-based segment can't be named at all (see "A segment
+  inside another segment's rules" below).
 - **Campaigns**: a campaign whose audience includes or excludes a broken segment, or a group that no
   longer exists, is not sent. Sending or scheduling it (Compose or the Data API) is refused with
   "Not sent: the audience uses a deleted list or score. Fix the audience and send again." A
@@ -429,6 +473,57 @@ needs no step: a stored condition already marked as using a deleted list matches
 first load (so a segment like "tag is customer AND is in list VIP" whose VIP was deleted earlier now
 matches nobody rather than everyone tagged customer), and it is listed under Needs attention.
 
+### A segment inside another segment's rules
+
+Inside a segment's rules (and a scoring condition's), **is in / is not in** reads the named group's
+stored members: a list, a tag, a company or a hand-picked segment. A segment built from rules has no
+stored members, so "is not in VIPs" with VIPs built from rules would match everyone. That is why a
+rule-based segment can't be named there:
+
+- the segment rule editor and the scoring condition editor don't offer rule-based segments in the
+  **List / group** picker, and neither does the report builder's filter picker;
+- saving refuses it with "Condition 2 names «VIPs», a segment built from rules. ..." wherever rules
+  are stored: **Save rules** and the live count on a segment's page, **Save as live segment** on a
+  report, **Save as segment** on the Contacts page, a scoring condition, and the assistant's create
+  and edit segment tools.
+
+Copy the named segment's conditions into this one instead, or turn the named segment into a
+hand-picked one first.
+
+The other way round is refused too: a hand-picked segment that another segment's rules, a scoring
+condition, a saved report's filters or a form's "is in list" condition name can't be given rules
+(they read its stored members). Saving its first rules says which
+segments and scoring conditions name it ("«Picked» can't be given rules while the segment «Uses
+picked» names it ..."); change those first.
+
+A condition of this shape saved before is never read as "everyone": it matches nobody ("is in" and
+"is not in" alike), the rule shows **Broken rule** in the editor, the segment is **Broken** ("It
+names «VIPs», a segment built from rules"), and it is listed under the Dashboard's **Needs attention**
+until you change the condition. A broken segment gets every protection above: campaigns that send to
+it or exclude it are held, automations that use it are paused, scoring conditions that use it are
+frozen.
+
+**Automation conditions are different**: an automation's contact conditions, Condition steps and
+waits may name a rule-based segment, and there "is in segment X" follows X's own rules.
+
+### Conditions on an automation's email step
+
+A Condition step can ask whether the contact **opened** or **clicked** one of the automation's email
+steps ("opened step 2", "did not click step 2"), and so can the older single opened / clicked
+condition (one question with a YES and a NO lane). Deleting that email step would detach the mail it sent and change the answer for
+everyone, so the delete is refused while a condition outside what you are deleting names it: "Step 4
+uses this email in a condition. Change or remove that condition first, then delete this step."
+This holds for the builder, the Data API and the assistant. Deleting a branch together with the
+conditions inside it that name its own emails is allowed.
+
+A condition that already names an email step that no longer exists (deleted before this release)
+follows the rules for deleted things above: a rule "opened step X" or "clicked step X" is simply
+false; "did not open step X" or "did not click step X" can't be answered, so the automation is paused
+the first time a contact reaches it. The older single opened / clicked condition can't be answered
+either way (its NO lane means "did not open"), so it pauses the automation too. The activation check
+names each of these ("that email step no longer exists"), and the Dashboard's Needs attention lists
+the automation.
+
 ### Deleting a list, segment, tag, score or stage
 
 The delete dialog (the Lists, Segments and Tags pages, a group's own page, Settings → Scoring, the
@@ -443,23 +538,24 @@ it again when you confirm.
 Some deletes are refused: a group a campaign was sent to, and a list that is the email topic of a
 draft, scheduled or sending campaign or of any automation (deleting a topic would drop its opt-outs,
 so a later send on it would reach people who unticked it; pick another topic there first). A merge
-is refused when one campaign sends to one of the groups and excludes another.
+is refused when a campaign of any status sends to one of the groups and excludes another, and
+when one set of conditions names two of them (see "Rename and delete on the group's page").
 
 When you confirm:
 
-1. every active automation that depends on it is paused first, and each one that uses it gets a tag
-   (**uses deleted list** or **score deleted**);
-2. then, in one step that either all happens or not at all: the conditions that name it are marked
-   (segments, Condition steps, contact conditions, waits, scoring conditions), the cached counts of
-   the segments that depend on it are refreshed, and it is deleted. Deleting a score also clears its
-   queued score changes and the starts waiting for a paused "Score changes" automation;
-3. a pinned score report set to that score is unpinned.
+1. in one step that either all happens or not at all: every automation that depends on it and is
+   active at that moment is paused (one turned on just before is paused too), and each one that uses
+   it gets a tag (**uses deleted list** or **score deleted**); the
+   conditions that name it are marked (segments, Condition steps, contact conditions, waits, scoring
+   conditions); the cached counts of the segments that depend on it are refreshed; and it is
+   deleted. Deleting a score also clears its queued score changes and the starts waiting for a
+   paused "Score changes" automation. A pipeline stage's delete (its cards moved) is part of the
+   same step;
+2. a pinned score report set to that score is unpinned.
 
-If step 2 fails, nothing is deleted and the message says so; the automations stay paused (resume
-them once you have checked them). A failure can leave things stricter than before, never looser.
-A pipeline stage is deleted first and then its dependents are paused and its conditions marked; a
-"stage is not" condition already matches nobody once the stage is gone, so nothing in between can
-widen. Nothing is sent, scheduled or enrolled by a delete.
+If someone saves one of those conditions at the same moment, step 1 starts again from what was
+saved. If it fails, nothing is deleted, marked or paused, and the message says so (naming the item
+edited at the same moment, when that is why). Nothing is sent, scheduled or enrolled by a delete.
 
 **Score specifics.** An **Adjust score** step on a deleted score is skipped, so on its own it pauses
 nothing. The /contacts Score and Score band filters fail closed for a deleted score. Saved reports

@@ -19,7 +19,7 @@ import { getDB } from '$lib/server/db';
 import { groupNameProblem } from '$lib/server/groups-bulk';
 import { reportAudienceQuery, specToSegmentRules } from '$lib/server/reports/engine';
 import { reportViewer } from '$lib/server/reports/page';
-import { compileSegment } from '$lib/server/segment-query';
+import { checkSegmentRulesIn, compileSegment } from '$lib/server/segment-query';
 import { comparisonWindows, widensContacts } from '$lib/report-compare';
 import { refreshSegmentCount } from '$lib/server/segment-counts';
 
@@ -148,6 +148,10 @@ export function audienceAction(op: Op) {
 				const rules = specToSegmentRules(spec, viewer);
 				const blocker = liveSegmentBlocker(spec);
 				if (!rules || blocker) return fail(400, { audienceError: blocker ?? 'This report can’t be saved as a live segment.' });
+				// #839: the shared segment rule check, with the database: a filter "in / not in" a
+				// segment built from rules is refused (it would read that segment's stored members).
+				const checked = await checkSegmentRulesIn(db, JSON.stringify(rules));
+				if (!checked.ok) return fail(400, { audienceError: checked.error });
 				const name = field('name');
 				const problem = groupNameProblem(name);
 				if (problem) return fail(400, { audienceError: problem });

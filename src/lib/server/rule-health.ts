@@ -4,6 +4,9 @@
 // topic) by id that no longer exists, or the rule already carries a deleted marker
 // (`DELETED_LIST`, `DELETED_SCORE`, `DELETED_TAG`, `DELETED_STAGE`). Tag rules name a tag, and a
 // tag never created yet is not deleted: a tag rule is dead only once a tag delete has marked it.
+// #839: an "opened / clicked step X" rule is dead once no email step X exists ("did not" is the
+// negative use), and inside a segment's rules a `list` rule naming a segment built from rules is
+// dead too (it reads stored members, and such a segment has none; automation rules follow it).
 // A segment is BROKEN when one of its rules is dead, or one of its `list` rules names a broken
 // segment (followed through any number of segments; a cycle is not by itself broken and never
 // loops: brokenness spreads from the directly broken segments to the segments that name them).
@@ -38,7 +41,7 @@ export const AUDIENCE_HELD_MESSAGE = 'Held, not sent. Fix the audience, then ope
 
 /** `last_error` on a pass whose automation was paused at a Condition or rules wait step that
  *  can't be decided (a "not" rule on something deleted, or a broken segment). */
-export const CONDITION_DEAD_REF = 'Paused: a condition uses a deleted list, tag, score or stage, or a segment that does. Fix it, then resume the automation.';
+export const CONDITION_DEAD_REF = 'Paused: a condition uses a deleted list, tag, score, stage or email step, or a segment that does. Fix it, then resume the automation.';
 
 /** Same, for an exit goal on a broken segment. */
 export const GOAL_DEAD_REF = 'Paused: an exit goal uses a segment with a deleted list, tag or score. Fix it, then resume the automation.';
@@ -91,6 +94,11 @@ export function ruleStageId(r: RuleRef): number | null {
 	return r.field === 'pipeline_stage' && (r.op === 'is' || r.op === 'not') ? positiveId(r.value) : null;
 }
 
+/** #839: the email step id an "opened / clicked step" rule names, or null. */
+export function ruleStepId(r: RuleRef): number | null {
+	return r.field === 'step_opened' || r.field === 'step_clicked' ? positiveId(r.value) : null;
+}
+
 /** The score id a rule names, or null; never throws on a malformed stored rule. */
 function scoreIdOf(r: RuleRef): number | null {
 	return ruleScoreId({ field: String(r.field ?? ''), value2: r.value2 === undefined || r.value2 === null ? undefined : String(r.value2) });
@@ -98,7 +106,7 @@ function scoreIdOf(r: RuleRef): number | null {
 
 /** True when a rule names something by reference (so its health needs the database). */
 export function ruleHasRef(r: RuleRef): boolean {
-	return !!r.invalid || ruleGroupId(r) !== null || ruleStageId(r) !== null || scoreIdOf(r) !== null;
+	return !!r.invalid || ruleGroupId(r) !== null || ruleStageId(r) !== null || scoreIdOf(r) !== null || ruleStepId(r) !== null;
 }
 
 /** A NEGATIVE use: true for people OUTSIDE the thing it names ("not in", "does not have", "not in
@@ -111,6 +119,11 @@ export function ruleIsNegative(r: RuleRef): boolean {
 		case 'score_band':
 		case 'pipeline_stage':
 			return r.op === 'not';
+		// #839: "did not open / did not click step X": once X is gone its mail is detached, so it would
+		// read as true for everyone.
+		case 'step_opened':
+		case 'step_clicked':
+			return r.op === 'no';
 		// "Opted out of topic X": read as false once X is gone, it would send to people who unticked it.
 		case 'topic':
 			return r.op === 'out';
@@ -121,8 +134,13 @@ export function ruleIsNegative(r: RuleRef): boolean {
 
 /** A snapshot of what exists, built by `loadRuleHealth`. Synchronous to query. */
 export type RuleHealth = {
-	/** True when the rule's reference is dead (see the file comment), whatever its polarity. */
+	/** True when the rule's reference is dead (see the file comment), whatever its polarity.
+	 *  `ctx` (default 'segment', #839): in a segment's (or scoring condition's) rules a `list` rule
+	 *  naming a rule-based segment is dead too (it reads stored members, and such a segment has
+	 *  none); in automation rules ('condition') it follows that segment's rules, so it isn't. */
 	deadRule(r: RuleRef, ctx?: RuleCtx): boolean;
+	/** #839: in segment rules, the rule-based segment a `list` rule names, or null. */
+	namedRuleSegment(r: RuleRef): number | null;
 	/** An automation rule that can't be decided: a negative dead reference, or any reference to a
 	 *  broken segment. (A positive dead reference is false, not unknown.) */
 	ruleUnknown(r: RuleRef): boolean;
@@ -136,6 +154,8 @@ export type RuleHealth = {
 	scoreMissing(id: number): boolean;
 	/** True when the pipeline stage id does not exist. */
 	stageMissing(id: number): boolean;
+	/** #839: true when no email step has this id. */
+	stepMissing(id: number): boolean;
 	/** A rule set has a dead rule, or names (by a `list` rule) a broken segment. */
 	ruleSetDead(rules: readonly RuleRef[], ctx?: RuleCtx): boolean;
 	/** Every broken rule-based segment. */
@@ -154,11 +174,13 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 	const goneGroups = new Set(opts.gone?.groupIds ?? []);
 	const goneScores = new Set(opts.gone?.scoreIds ?? []);
 	const goneStages = new Set(opts.gone?.stageIds ?? []);
-	const [groupRows, segRows, scoreRows, stageRows] = await db.batch([
+	const [groupRows, segRows, scoreRows, stageRows, stepRows] = await db.batch([
 		db.prepare('SELECT id FROM lists'),
 		db.prepare("SELECT id, name, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL"),
 		db.prepare('SELECT id FROM score_defs'),
-		db.prepare('SELECT id FROM pipeline_stages')
+		db.prepare('SELECT id FROM pipeline_stages'),
+		// #839: email steps, for "opened / clicked step X" rules naming a step that is gone.
+		db.prepare("SELECT id FROM automation_steps WHERE type = 'email'")
 	]);
 	const groups = new Set<number>();
 	for (const r of groupRows.results as { id: number }[]) if (!goneGroups.has(r.id)) groups.add(r.id);
@@ -171,17 +193,26 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 	for (const r of scoreRows.results as { id: number }[]) if (!goneScores.has(r.id)) scores.add(r.id);
 	const stages = new Set<number>();
 	for (const r of stageRows.results as { id: number }[]) if (!goneStages.has(r.id)) stages.add(r.id);
+	const emailSteps = new Set<number>();
+	for (const r of stepRows.results as { id: number }[]) emailSteps.add(r.id);
 
 	const missingGroup = (id: number) => !groups.has(id);
-	const deadRule = (r: RuleRef): boolean => {
+	// #839: a segment rule "is in / is not in X" with X built from rules (it has no stored members).
+	const namedRuleSegment = (r: RuleRef): number | null => {
+		const g = r && typeof r === 'object' && r.field === 'list' ? positiveId(r.value) : null;
+		return g !== null && segments.has(g) ? g : null;
+	};
+	const deadRule = (r: RuleRef, ctx: RuleCtx = 'segment'): boolean => {
 		if (!r || typeof r !== 'object') return false;
 		if (typeof r.invalid === 'string' && r.invalid) return true; // DELETED_LIST / _SCORE / _TAG / _STAGE
 		const g = ruleGroupId(r);
-		if (g !== null) return missingGroup(g);
+		if (g !== null) return missingGroup(g) || (ctx === 'segment' && namedRuleSegment(r) !== null);
 		const st = ruleStageId(r);
 		if (st !== null) return !stages.has(st);
 		const sc = scoreIdOf(r);
 		if (sc !== null) return !scores.has(sc);
+		const step = ruleStepId(r);
+		if (step !== null) return !emailSteps.has(step);
 		return false;
 	};
 
@@ -189,7 +220,7 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 	const broken = new Set<number>();
 	const namedBy = new Map<number, number[]>();
 	for (const s of segments.values()) {
-		if (s.rules.some((r) => deadRule(r))) broken.add(s.id);
+		if (s.rules.some((r) => deadRule(r, 'segment'))) broken.add(s.id);
 		for (const r of s.rules) {
 			const g = r && r.field === 'list' ? positiveId(r.value) : null;
 			if (g === null) continue;
@@ -212,14 +243,17 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 		const g = r && r.field === 'list' ? positiveId(r.value) : null;
 		return g !== null && broken.has(g);
 	};
-	const ruleUnknown = (r: RuleRef) => !!r && typeof r === 'object' && ((deadRule(r) && ruleIsNegative(r)) || namesBroken(r));
+	// Automation rules: a rule-based segment named there follows its own rules ('condition').
+	const ruleUnknown = (r: RuleRef) => !!r && typeof r === 'object' && ((deadRule(r, 'condition') && ruleIsNegative(r)) || namesBroken(r));
 	return {
 		deadRule,
+		namedRuleSegment,
 		ruleUnknown,
 		ruleSetUnknown: (rules) => rules.some(ruleUnknown),
 		missingGroup,
 		scoreMissing: (id) => !scores.has(id),
 		stageMissing: (id) => !stages.has(id),
+		stepMissing: (id) => !emailSteps.has(id),
 		brokenGroup: (id) => missingGroup(id) || broken.has(id),
 		brokenSegments: broken,
 		segments,
@@ -256,8 +290,18 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 	if (!seg) return null;
 	const own = new Set<DeadKind>();
 	const via = new Map<number, { id: number; name: string }>();
+	const ruleBased = new Map<number, { id: number; name: string }>();
 	for (const r of seg.rules) {
 		if (!r || typeof r !== 'object') continue;
+		// #839: names a segment built from rules (wrong inside a segment). One that is itself broken is
+		// worded as before (`via`, below), so the owner fixes that one first.
+		const named = !r.invalid ? health.namedRuleSegment(r) : null;
+		if (named !== null) {
+			const entry = { id: named, name: health.segments.get(named)?.name ?? `segment #${named}` };
+			if (health.brokenSegments.has(named)) via.set(named, entry);
+			else ruleBased.set(named, entry);
+			continue;
+		}
 		if (health.deadRule(r)) {
 			own.add(r.field === 'tag' ? 'tag' : r.field === 'pipeline_stage' ? 'stage' : r.field === 'score_value' || r.field === 'score_band' ? 'score' : 'list');
 			continue;
@@ -266,5 +310,5 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 		if (g !== null && health.brokenSegments.has(g)) via.set(g, { id: g, name: health.segments.get(g)?.name ?? `segment #${g}` });
 	}
 	const order: DeadKind[] = ['list', 'tag', 'score', 'stage'];
-	return { own: order.filter((k) => own.has(k)), via: [...via.values()], matchAll: seg.match !== 'any' };
+	return { own: order.filter((k) => own.has(k)), via: [...via.values()], ruleBased: [...ruleBased.values()], matchAll: seg.match !== 'any' };
 }

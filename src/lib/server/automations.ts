@@ -2932,6 +2932,9 @@ async function branchLabel(
 	// campaign stats' filter); a click does, since a click implies a real open.
 	if (kind === 'opened' || kind === 'clicked') {
 		if (!step.gate_ref_id) return 'misconfigured';
+		// #839: its email step is gone (its mail detached): "opened" and its NO lane ("did not open")
+		// can't be answered, so the automation is paused, never routed.
+		if (health.stepMissing(step.gate_ref_id)) return 'unknown';
 		if (kind === 'opened') return (await contactOpenedStep(db, step.gate_ref_id, contact.id)) ? 'yes' : 'no';
 		const hit = await db
 			.prepare(

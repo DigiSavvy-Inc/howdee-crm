@@ -179,7 +179,9 @@ export async function nudgeStage(db: D1Database, id: number, delta: -1 | 1): Pro
 
 /** Delete a stage. Cards in it (and history that points at it) move to `moveTo`, which is
  *  required when the stage has cards. The last open stage can't be deleted. */
-export async function deleteStage(db: D1Database, id: number, moveTo: number | null): Promise<Result<{ moved: number }>> {
+/** `also` (#839): more writes sent in the same batch as the delete (the stage editor's pauses and
+ *  rule marks), so they all happen or none does. */
+export async function deleteStage(db: D1Database, id: number, moveTo: number | null, also: D1PreparedStatement[] = []): Promise<Result<{ moved: number }>> {
 	const stage = await getStage(db, id);
 	if (!stage) return { ok: false, error: 'Stage not found.' };
 	if (stage.kind === 'open' && (await openStageCount(db)) <= 1) {
@@ -225,7 +227,7 @@ export async function deleteStage(db: D1Database, id: number, moveTo: number | n
 		);
 	}
 	stmts.push(db.prepare('DELETE FROM pipeline_stages WHERE id = ?').bind(id));
-	await db.batch(stmts);
+	await db.batch([...stmts, ...also]);
 	return { ok: true, moved: n };
 }
 

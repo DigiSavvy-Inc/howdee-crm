@@ -13,6 +13,7 @@ import { forPicker } from './group-archive';
 import { DELETE_CONFIRM_MEMBERS, groupRuleRefs, isManageableKind } from './groups-bulk';
 import { parseRules } from './segment-query';
 import { refreshStaleSegmentCounts } from './segment-counts';
+import { loadRuleHealth } from './rule-health';
 
 export type ContactGroupKind = 'list' | 'segment' | 'tag' | 'company';
 
@@ -54,7 +55,9 @@ type Row = {
  */
 export async function loadContactGroups(db: D1Database, opts: { keep?: number[]; now?: Date } = {}): Promise<ContactGroups> {
 	const keep = (opts.keep ?? []).filter((n) => Number.isInteger(n) && n > 0);
-	const fresh = await refreshStaleSegmentCounts(db, { now: opts.now, keep });
+	// #839: broken segments are counted afresh (a cached count may be from before they broke).
+	const health = await loadRuleHealth(db);
+	const fresh = await refreshStaleSegmentCounts(db, { now: opts.now, keep, broken: health.brokenSegments });
 	const [rows, triggers, sentTo] = await db.batch([
 		db.prepare(
 			`SELECT l.id, l.name, l.kind, l.rules, l.created_at, l.archived_at, l.member_count,
@@ -86,7 +89,11 @@ export async function loadContactGroups(db: D1Database, opts: { keep?: number[];
 			id: r.id,
 			name: r.name,
 			created_at: r.created_at,
-			count: dynamic ? (fresh.get(r.id)?.count ?? r.member_count ?? null) : r.count,
+			count: dynamic
+				? health.brokenSegments.has(r.id)
+					? (fresh.get(r.id)?.count ?? null)
+					: (fresh.get(r.id)?.count ?? r.member_count ?? null)
+				: r.count,
 			archived: r.archived,
 			quickDelete:
 				isManageableKind(kind) &&

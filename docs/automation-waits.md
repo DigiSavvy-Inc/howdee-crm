@@ -119,6 +119,14 @@ everyone waiting at once, as before.
 finish the automation if it was the last step in its lane. The delete dialog says how many are
 waiting and where they go.
 
+**Deleting an email step that a condition names** is refused: a Condition step (or a rules wait)
+that asks "opened step 2" or "did not click step 2" would change its answer for everyone once the
+step and its sent mail are gone. The message names the step that uses it; change or remove that
+condition first. A condition naming an email step that is already gone is false for "opened" or
+"clicked" and pauses the automation for "did not open" or "did not click"; the older single opened /
+clicked condition on a step that is gone pauses it as well (see
+[contacts-groups.md](contacts-groups.md), "Conditions on an automation's email step").
+
 ## The go-to limit
 
 A **Go to a step** action jumps at most 25 times in one pass (and 3 times in one heartbeat run).

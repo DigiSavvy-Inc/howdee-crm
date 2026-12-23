@@ -24,13 +24,16 @@
 //  - tag NAMES (segment `tag` rules, tag / gate / tag-on-open|click steps, campaign
 //    tag-on-open|click, webhook key default tags, #812 exit goals' tag name and id) and list NAMES (webhook key default
 //    list, the Luma list setting) → merge and rename rewrite them to the new name.
+//  - #839: a rename or merge is ONE batch: the rename (or the merge's moves and deletes) and every
+//    rewrite (`groupRewriteStatements`: every rule store, forms, reports, saved views, steps, goals,
+//    webhook keys), each tag name matched the way its reader matches it.
 
-import { addLabel } from './automation-labels';
+import { MAX_LABELS_PER_AUTOMATION, normalizeLabel } from './automation-labels';
 import { legacyMirror } from './automation-triggers';
-import { DELETED_LIST, DELETED_SCORE, DELETED_STAGE, DELETED_TAG, parseGateRules, ruleScoreId, type ConditionRule } from '$lib/condition-rules';
+import { DELETED_LIST, DELETED_SCORE, DELETED_STAGE, DELETED_TAG, parseGateRules, ruleScoreId } from '$lib/condition-rules';
 import { compileSegment, parseRules, type SegmentRules } from './segment-query';
 import { segmentAudienceSql } from './active-audience';
-import { segmentRulesCount } from './segment-counts';
+import { markDependentCountsStale, segmentRulesCount } from './segment-counts';
 import { snapshot } from './snapshot';
 import { cleanTagNames, legacyTagColumns, stepTagChanges } from '$lib/automation-tags';
 import { parseExitRules } from '$lib/automation-flow';
@@ -142,7 +145,7 @@ export type DeleteResult = {
 	automationsPaused: { id: number; name: string }[];
 	skipped: Skipped[];
 	rulesInvalidated: { segmentRules: number; conditions: number };
-	/** #836: set when the delete itself failed after automations were paused (nothing deleted). */
+	/** #836: set when the delete did not go through (#839: nothing deleted, marked or paused). */
 	failed?: string;
 };
 
@@ -164,48 +167,94 @@ export function deleteProblem(g: Pick<GroupInfo, 'kind' | 'campaigns'> & { topic
  * Used by every group delete (deleteGroups: the Groups pages, a group's own page, the Contacts rail).
  */
 export async function releaseTriggerGroups(db: D1Database, ids: number[]): Promise<{ id: number; name: string }[]> {
-	const goalPaused = await releaseGoalTags(db, ids);
-	const autos = await triggeringAutomations(db, ids);
-	const autoIds = [...new Set(autos.map((a) => a.id))];
-	const paused = autoIds
-		.map((id) => autos.find((a) => a.id === id)!)
-		.filter((a) => a.status === 'active')
-		.map((a) => ({ id: a.id, name: a.name }));
-	for (const part of chunk(ids)) {
-		await db.prepare(`UPDATE automation_triggers SET trigger_list_id = NULL WHERE trigger_list_id IN (${ph(part.length)})`).bind(...part).run();
-	}
-	for (const part of chunk(autoIds)) {
-		await db
-			.prepare(
-				`UPDATE automations
-				 SET status = CASE WHEN status = 'active' THEN 'paused' ELSE status END
-				 WHERE id IN (${ph(part.length)})`
-			)
-			.bind(...part)
-			.run();
-	}
-	for (const id of autoIds) await legacyMirror(db, id).run();
-	for (const id of autoIds) {
-		// Best-effort note; an automation already at its label cap just doesn't get it.
-		await addLabel(db, id, TRIGGER_DELETED_LABEL);
-	}
-	return [...paused, ...goalPaused.filter((g) => !paused.some((p) => p.id === g.id))];
+	const r = await releaseTriggerStatements(db, ids);
+	return r.stmts.length ? r.paused(await db.batch(r.stmts), 0) : [];
 }
 
+/** Built, not run (#839): pausing automations and labelling them, so a delete can send it in the
+ *  same batch as everything else and nothing is paused when the delete does not go through. */
+export type PauseWrites = {
+	stmts: D1PreparedStatement[];
+	/** What the batch actually paused, read from its results (`offset` = where `stmts` start in it). */
+	paused: (results: D1Result[], offset: number) => { id: number; name: string }[];
+};
+
 /**
- * #812: tags about to be deleted that an exit goal names ("Tag is added" / "Tag is removed"): the
- * goal stays (inert: a deleted tag is never matched, so nobody is ended by it), each such
- * automation that was active is paused, and every one gets the "goal tag deleted" label; the
- * builder warns and the activation check names the tag. Returns the paused ones.
+ * #839: pause, inside the batch, every one of `ids` that is active when the batch runs (whatever its
+ * status was when read), RETURNING what it paused. Every one of `ids` that still exists then gets the
+ * label (best-effort, as `addLabel`: one already at its label cap doesn't get it; a vanished
+ * automation is simply not matched, so it can't fail the batch). `at` = the index of the update.
  */
-async function releaseGoalTags(db: D1Database, ids: number[]): Promise<{ id: number; name: string }[]> {
-	if (!ids.length) return [];
-	const tags = new Map<number, string>();
-	for (const part of chunk(ids)) {
-		const rows = await db.prepare(`SELECT id, name FROM lists WHERE kind = 'tag' AND id IN (${ph(part.length)})`).bind(...part).all<{ id: number; name: string }>();
-		for (const r of rows.results) tags.set(r.id, r.name.trim().toLowerCase());
+function pauseByStatus(db: D1Database, ids: number[], raw: string, labelIds: number[] = ids): { stmts: D1PreparedStatement[]; at: number } | null {
+	const unique = [...new Set(ids)];
+	const labelled = [...new Set(labelIds)];
+	if (!unique.length && !labelled.length) return null;
+	const stmts: D1PreparedStatement[] = [
+		db.prepare("UPDATE automations SET status = 'paused' WHERE status = 'active' AND id IN (SELECT value FROM json_each(?)) RETURNING id, name").bind(JSON.stringify(unique))
+	];
+	const label = normalizeLabel(raw);
+	if (label && labelled.length) {
+		stmts.push(
+			db
+				.prepare(
+					`INSERT OR IGNORE INTO automation_labels (automation_id, label)
+					 SELECT a.id, ? FROM automations a
+					 WHERE a.id IN (SELECT value FROM json_each(?))
+					   AND (SELECT COUNT(*) FROM automation_labels al WHERE al.automation_id = a.id) < ?`
+				)
+				.bind(label, JSON.stringify(labelled), MAX_LABELS_PER_AUTOMATION)
+		);
 	}
-	if (!tags.size) return [];
+	return { stmts, at: 0 };
+}
+
+/** Several `PauseWrites` as one (paused ones listed once). */
+function joinPauses(parts: PauseWrites[]): PauseWrites {
+	const stmts: D1PreparedStatement[] = [];
+	const readers: ((r: D1Result[], o: number) => { id: number; name: string }[])[] = [];
+	for (const p of parts) {
+		const base = stmts.length;
+		stmts.push(...p.stmts);
+		readers.push((r, o) => p.paused(r, o + base));
+	}
+	return {
+		stmts,
+		paused: (r, o) => {
+			const out: { id: number; name: string }[] = [];
+			for (const read of readers) for (const a of read(r, o)) if (!out.some((x) => x.id === a.id)) out.push(a);
+			return out;
+		}
+	};
+}
+
+function pauseWrites(db: D1Database, ids: number[], label: string, labelIds: number[] = ids): PauseWrites {
+	const p = pauseByStatus(db, ids, label, labelIds);
+	if (!p) return { stmts: [], paused: () => [] };
+	return { stmts: p.stmts, paused: (r, o) => ((r[o + p.at]?.results ?? []) as { id: number; name: string }[]).map((x) => ({ id: x.id, name: x.name })) };
+}
+
+/** The writes behind `releaseTriggerGroups`, not run. */
+export async function releaseTriggerStatements(db: D1Database, ids: number[]): Promise<PauseWrites> {
+	const goal = await releaseGoalTagStatements(db, ids);
+	const autos = await triggeringAutomations(db, ids);
+	const autoIds = [...new Set(autos.map((a) => a.id))];
+	const release: D1PreparedStatement[] = [];
+	if (ids.length) release.push(db.prepare('UPDATE automation_triggers SET trigger_list_id = NULL WHERE trigger_list_id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(ids)));
+	const pause = pauseWrites(db, autoIds, TRIGGER_DELETED_LABEL);
+	const mirror = autoIds.map((id) => legacyMirror(db, id));
+	return joinPauses([goal, { stmts: release, paused: () => [] }, pause, { stmts: mirror, paused: () => [] }]);
+}
+
+/** #812: automations whose exit goal is one of the tags being deleted: paused and labelled. Not run. */
+async function releaseGoalTagStatements(db: D1Database, ids: number[]): Promise<PauseWrites> {
+	const none: PauseWrites = { stmts: [], paused: () => [] };
+	if (!ids.length) return none;
+	const rows = await db
+		.prepare("SELECT id, name FROM lists WHERE kind = 'tag' AND id IN (SELECT value FROM json_each(?))")
+		.bind(JSON.stringify(ids))
+		.all<{ id: number; name: string }>();
+	const tags = new Map<number, string>(rows.results.map((r) => [r.id, r.name.trim().toLowerCase()]));
+	if (!tags.size) return none;
 	const names = new Set(tags.values());
 	const autos = await db
 		.prepare('SELECT id, name, status, exit_rules FROM automations WHERE exit_rules IS NOT NULL')
@@ -215,15 +264,9 @@ async function releaseGoalTags(db: D1Database, ids: number[]): Promise<{ id: num
 			(r) => (r.kind === 'tag' || r.kind === 'no_tag') && (r.tag_id ? tags.has(r.tag_id) : names.has(r.tag.trim().toLowerCase()))
 		)
 	);
-	const paused = hit.filter((a) => a.status === 'active').map((a) => ({ id: a.id, name: a.name }));
-	for (const a of hit) {
-		if (a.status === 'active') await db.prepare("UPDATE automations SET status = 'paused' WHERE id = ? AND status = 'active'").bind(a.id).run();
-		await addLabel(db, a.id, GOAL_TAG_DELETED_LABEL);
-	}
-	return paused;
+	return pauseWrites(db, hit.map((a) => a.id), GOAL_TAG_DELETED_LABEL);
 }
 
-/** #836: label put on an automation that used a deleted list, segment or tag (or a segment that does). */
 export const GROUP_DELETED_LABEL = DEAD_REF_LABEL;
 
 /** #836: what a delete of these groups removes, for the impact check. */
@@ -233,20 +276,15 @@ export function groupsGone(groups: Pick<GroupInfo, 'id' | 'kind' | 'name'>[]): G
 
 /** #836: pause the active automations among `autos` and label all of them. Returns the paused ones. */
 export async function pauseDependents(db: D1Database, autos: { id: number; name: string; status: string; parts: string[] }[], label: string): Promise<{ id: number; name: string }[]> {
-	const toPause = autos.filter((a) => a.status === 'active' && a.parts.some((p) => p !== 'adjust'));
-	let paused: { id: number; name: string }[] = [];
-	if (toPause.length) {
-		const res = await db
-			.prepare(`UPDATE automations SET status = 'paused' WHERE status = 'active' AND id IN (SELECT value FROM json_each(?)) RETURNING id, name`)
-			.bind(JSON.stringify(toPause.map((a) => a.id)))
-			.all<{ id: number; name: string }>();
-		paused = res.results;
-	}
-	for (const a of autos) {
-		// Best-effort note; an automation already at its label cap just doesn't get it.
-		await addLabel(db, a.id, label);
-	}
-	return paused;
+	const r = pauseStatements(db, autos, label);
+	return r.stmts.length ? r.paused(await db.batch(r.stmts), 0) : [];
+}
+
+/** #839: the writes behind `pauseDependents`, not run (a delete sends them in its own batch). */
+export function pauseStatements(db: D1Database, autos: { id: number; name: string; status: string; parts: string[] }[], label: string): PauseWrites {
+	// #839: every impacted automation, whatever its status when read; the batch pauses the active ones.
+	// Every one that uses it (an Adjust score step only included) gets the label, as before.
+	return pauseWrites(db, autos.filter((a) => a.parts.some((p) => p !== 'adjust')).map((a) => a.id), label, autos.map((a) => a.id));
 }
 
 /**
@@ -281,43 +319,46 @@ export async function deleteGroups(db: D1Database, rawIds: unknown[], kind?: str
 	};
 	if (ids.length === 0) return result;
 
-	// 1. Pause first: what depends on the groups stops before anything is removed.
-	const impact = await deleteImpact(db, groupsGone(ok));
-	// An automation whose only use is a start trigger on a deleted group is paused and labelled
-	// "trigger deleted" by releaseTriggerGroups below; every other dependent is handled here.
-	const direct = new Set((await triggeringAutomations(db, ids)).map((a) => a.id));
-	const depPaused = await pauseDependents(
-		db,
-		impact.automations.filter((a) => !(direct.has(a.id) && a.parts.every((p) => p === 'trigger'))),
-		GROUP_DELETED_LABEL
-	);
-	const trigPaused = await releaseTriggerGroups(db, ids);
-	result.automationsPaused = [...depPaused, ...trigPaused.filter((t) => !depPaused.some((d) => d.id === t.id))];
-
-	// 2. Marks + stale counts + delete, in one batch.
-	const marks = await groupRuleMarks(db, ids, ok.filter((g) => g.kind === 'tag').map((g) => g.name));
-	const stale = impact.segments.map((sg) => sg.id).filter((id) => !marks.segmentIds.includes(id));
-	const stmts: D1PreparedStatement[] = [...marks.stmts];
-	if (stale.length) stmts.push(db.prepare('UPDATE lists SET member_count_at = NULL WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(stale))); // #825
-	const counters: { members: number; lists: number }[] = [];
-	for (const part of chunk(ids)) {
-		const bind = ph(part.length);
-		counters.push({ members: stmts.length, lists: stmts.length + 1 });
-		stmts.push(db.prepare(`DELETE FROM list_members WHERE list_id IN (${bind})`).bind(...part));
-		stmts.push(db.prepare(`DELETE FROM lists WHERE id IN (${bind})`).bind(...part));
-	}
-	try {
-		const res = await db.batch(stmts);
-		for (const c of counters) {
-			result.membersRemoved += res[c.members].meta.changes ?? 0;
-			result.deleted += res[c.lists].meta.changes ?? 0;
+	// #839: pause, labels, trigger release, marks, stale counts and the delete: ONE batch, so nothing
+	// is paused or marked when the delete does not go through. An item edited after the read makes the
+	// batch fail (guardedWrites): built again from what is stored and tried once more.
+	for (let attempt = 1; ; attempt++) {
+		const impact = await deleteImpact(db, groupsGone(ok));
+		// An automation whose only use is a start trigger on a deleted group is paused and labelled
+		// "trigger deleted" by the trigger release; every other dependent is handled here.
+		const direct = new Set((await triggeringAutomations(db, ids)).map((a) => a.id));
+		const dep = pauseStatements(
+			db,
+			impact.automations.filter((a) => !(direct.has(a.id) && a.parts.every((p) => p === 'trigger'))),
+			GROUP_DELETED_LABEL
+		);
+		const trig = await releaseTriggerStatements(db, ids);
+		const marks = await groupRuleMarks(db, ids, ok.filter((g) => g.kind === 'tag').map((g) => g.name));
+		const stale = impact.segments.map((sg) => sg.id).filter((id) => !marks.segmentIds.includes(id));
+		const pauses = joinPauses([dep, trig]);
+		const stmts: D1PreparedStatement[] = [...pauses.stmts, ...marks.stmts];
+		if (stale.length) stmts.push(db.prepare('UPDATE lists SET member_count_at = NULL WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(stale))); // #825
+		const idsJson = JSON.stringify(ids);
+		const at = stmts.length;
+		stmts.push(db.prepare('DELETE FROM list_members WHERE list_id IN (SELECT value FROM json_each(?))').bind(idsJson));
+		stmts.push(db.prepare('DELETE FROM lists WHERE id IN (SELECT value FROM json_each(?))').bind(idsJson));
+		try {
+			const res = await db.batch(stmts);
+			result.membersRemoved = res[at].meta.changes ?? 0;
+			result.deleted = res[at + 1].meta.changes ?? 0;
+			result.automationsPaused = pauses.paused(res, 0);
+			result.rulesInvalidated = { segmentRules: marks.segmentRules, conditions: marks.conditions };
+			return result;
+		} catch (e) {
+			const changed = await changedMeanwhile(db, marks.planned ?? []);
+			if (changed.length && attempt < 2) continue;
+			console.error('group delete failed:', e instanceof Error ? e.message : String(e));
+			result.failed = changed.length
+				? `The delete did not go through: ${changed.slice(0, 5).join(', ')} ${changed.length === 1 ? 'was' : 'were'} changed by someone else at the same moment. Nothing was deleted or paused. Try again.`
+				: 'The delete did not go through: nothing was deleted, and no automation was paused.';
+			return result;
 		}
-		result.rulesInvalidated = { segmentRules: marks.segmentRules, conditions: marks.conditions };
-	} catch (e) {
-		console.error('group delete failed:', e instanceof Error ? e.message : String(e));
-		result.failed = 'The delete did not go through: nothing was deleted. Automations that use it were paused; resume them once you have checked them.';
 	}
-	return result;
 }
 
 /** Typed `delete` is required past this many members (or when an automation is affected).
@@ -545,92 +586,375 @@ export async function groupRuleRefs(db: D1Database, rawIds: number[]): Promise<G
 }
 
 /** Rule-marking writes, built but not run, so a delete can run them in its own batch (#836). */
-export type RuleMarks = { stmts: D1PreparedStatement[]; segmentRules: number; conditions: number; segmentIds: number[] };
+export type RuleMarks = { stmts: D1PreparedStatement[]; segmentRules: number; conditions: number; segmentIds: number[]; planned?: PlannedRow[] };
+
+/** Any stored rule shape (segment rule or Condition rule). */
+export type StoredRule = { field: string; op?: string; value?: string; value2?: string; invalid?: string };
+
+/** #839: what `ruleRewriteStatements` would change. `conditions` = scoring conditions + automation
+ *  rows (Condition steps, contact conditions, rules waits); `scoring` and `automation` split it. */
+export type RuleRewrites = RuleMarks & { scoring: number; automation: number; reports: number; forms: number; views: number; planned: PlannedRow[] };
+
+/** How a rule's reader compares tag names: `segment` exactly (segments, scoring conditions, report
+ *  filters: compileRule), `condition` ignoring case (automation rules: compileConditionRule),
+ *  `form` ignoring case (a form's outcome rules: evaluateRule). */
+export type StoreCtx = 'segment' | 'condition' | 'form';
+
+/** One stored rule set, as the walker saw it: `where` names it for a message. */
+export type RuleSetSeen = { where: string; rules: readonly StoredRule[]; ctx: StoreCtx };
+
+/** #839: the extra stores a tag / group rename or merge also walks (never a delete's marking). */
+export type WalkExtras = {
+	/** A form outcome action (`add_tag`, `add_to_list`, …): the new action, or null for unchanged. */
+	formAction?: (a: Record<string, unknown>) => Record<string, unknown> | null;
+	/** A saved report's entity filter (campaigns `audience` names a group by id). */
+	reportEntity?: (f: StoredRule) => StoredRule | null;
+	/** A saved contact view's group id (In group, Not in group, topic opted out): the new id or null. */
+	viewGroup?: (id: number) => number | null;
+};
+
+/** #839: one planned row write: the new text of each column, and the stored text it was computed
+ *  from (`old`, the columns the write is guarded on). */
+export type GuardedRow = { set: Record<string, string | null>; old: Record<string, string | null> };
+
+/** #839: a row a rename / merge / delete plans to rewrite, kept so a refused batch can say which
+ *  item was edited in the meantime. */
+export type PlannedRow = { table: string; id: number; old: Record<string, string | null>; where: string };
+
+/** At most this many characters of JSON in one bound value (D1 caps a value well above this). */
+export const GUARD_CHUNK_CHARS = 200_000;
 
 /**
- * The one rule invalidation (#228, shared by #836): every rule that `hits` in a dynamic segment's
- * rules or a Condition step's rule set gets `invalid: marker`. A changed segment's cached count is
- * marked stale (#825). Returns the writes (not run) and how many segment rules / condition steps
- * they change. Idempotent as long as `hits` skips rules already marked.
+ * #839: the writes for many rows of one table, never more than `GUARD_CHUNK_CHARS` of JSON in one
+ * bound value (one value per statement, so far under 100 bound variables). Per chunk: an UPDATE that
+ * only touches a row whose guarded columns still hold the text it was computed from, then a check
+ * that every row of the chunk now holds its new text, which otherwise makes the statement (and with
+ * it the whole batch) fail. So an item saved between the read and the batch is never overwritten,
+ * and the rename or merge it belongs to does not happen either.
  */
-export async function ruleMarkStatements(
+function guardedWrites(db: D1Database, table: string, rows: Map<number, GuardedRow>, extra = ''): D1PreparedStatement[] {
+	const out: D1PreparedStatement[] = [];
+	let part: [number, GuardedRow][] = [];
+	let size = 0;
+	const flush = () => {
+		if (!part.length) return;
+		const setCols = [...new Set(part.flatMap(([, r]) => Object.keys(r.set)))];
+		const oldCols = [...new Set(part.flatMap(([, r]) => Object.keys(r.old)))];
+		const json = JSON.stringify(Object.fromEntries(part.map(([id, r]) => [String(id), r])));
+		const at = (side: 'set' | 'old', c: string) => `json_extract(?1, '$."' || id || '".${side}."${c}"')`;
+		const ids = 'id IN (SELECT CAST(key AS INTEGER) FROM json_each(?1))';
+		const was = oldCols.map((c) => `${c} IS ${at('old', c)}`).join(' AND ') || '1 = 1';
+		const now = setCols.map((c) => `${c} IS ${at('set', c)}`).join(' AND ');
+		out.push(
+			db.prepare(`UPDATE ${table} SET ${setCols.map((c) => `${c} = ${at('set', c)}`).join(', ')}${extra} WHERE ${ids} AND ${was}`).bind(json),
+			// json() of text that isn't JSON is an error: the batch stops and nothing in it is kept.
+			db
+				.prepare(`SELECT CASE WHEN (SELECT COUNT(*) FROM ${table} WHERE ${ids} AND ${now}) = (SELECT COUNT(*) FROM json_each(?1)) THEN 1 ELSE json('changed meanwhile') END AS ok`)
+				.bind(json)
+		);
+		part = [];
+		size = 0;
+	};
+	for (const entry of rows) {
+		const n = JSON.stringify(entry[1]).length + 20;
+		if (size + n > GUARD_CHUNK_CHARS) flush();
+		part.push(entry);
+		size += n;
+	}
+	flush();
+	return out;
+}
+
+/** #839: of the planned rows, the ones whose guarded columns no longer hold the text they were
+ *  computed from (edited or deleted meanwhile), by their `where`. */
+export async function changedMeanwhile(db: D1Database, planned: readonly PlannedRow[]): Promise<string[]> {
+	const out: string[] = [];
+	const byTable = new Map<string, PlannedRow[]>();
+	for (const p of planned) byTable.set(p.table, [...(byTable.get(p.table) ?? []), p]);
+	for (const [table, rows] of byTable) {
+		const cols = [...new Set(rows.flatMap((r) => Object.keys(r.old)))];
+		if (!cols.length) continue;
+		const now = await db
+			.prepare(`SELECT id, ${cols.join(', ')} FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`)
+			.bind(JSON.stringify(rows.map((r) => r.id)))
+			.all<Record<string, string | null> & { id: number }>();
+		const found = new Map(now.results.map((r) => [r.id, r]));
+		for (const r of rows) {
+			const cur = found.get(r.id);
+			if (!cur || Object.entries(r.old).some(([c, v]) => (cur[c] ?? null) !== v)) if (!out.includes(r.where)) out.push(r.where);
+		}
+	}
+	return out;
+}
+
+function parseObject(raw: string | null | undefined): Record<string, unknown> | null {
+	if (!raw) return null;
+	try {
+		const v = JSON.parse(raw) as unknown;
+		return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * #839: the one walker over every stored rule set, shared by the marking of deleted things (#228,
+ * #836) and the tag / group rename and merge rewrite: dynamic segments' rules, scoring conditions,
+ * Condition step rule sets, automations' contact conditions and "until conditions are met" waits.
+ * With `opts.all` (rename and merge only) also saved reports' filters, forms' rules and actions and
+ * saved contact views. `rewriteIn` returns the new rule, or null to leave it unchanged; `inspect`
+ * sees every rule set as stored. Returns the writes (not run): one statement per store, so the count
+ * does not grow with the data. A changed segment's cached count is marked stale (#825). Each set is
+ * rewritten as stored (never normalised).
+ */
+export async function ruleRewriteStatements(
 	db: D1Database,
-	// `ctx`: 'segment' for segment and scoring rules (tag names compared exactly, as compileRule
-	// does), 'condition' for automation rules (compared ignoring case, as compileConditionRule does).
-	hitsIn: (r: { field: string; value?: string; value2?: string; invalid?: string }, ctx: 'segment' | 'condition') => boolean,
-	marker: string | ((r: { field: string }) => string)
-): Promise<RuleMarks> {
-	const markOf = typeof marker === 'string' ? () => marker : marker;
-	let hits = (r: { field: string; value?: string; value2?: string; invalid?: string }) => hitsIn(r, 'segment');
-	const out: RuleMarks = { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [] };
+	rewriteIn: (r: StoredRule, ctx: StoreCtx) => StoredRule | null,
+	opts: { all?: boolean; extras?: WalkExtras; inspect?: (seen: RuleSetSeen) => void } = {}
+): Promise<RuleRewrites> {
+	const out: RuleRewrites = { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [], scoring: 0, automation: 0, reports: 0, forms: 0, views: 0, planned: [] };
+	// One planned rewrite of one column (guarded on the text it was read as).
+	const put = (rows: Map<number, GuardedRow>, table: string, col: string, id: number, next: string, old: string, where: string) => {
+		rows.set(id, { set: { [col]: next }, old: { [col]: old } });
+		out.planned.push({ table, id, old: { [col]: old }, where });
+	};
+	const isRule = (r: unknown): r is StoredRule => !!r && typeof r === 'object' && typeof (r as StoredRule).field === 'string';
+	// One rule list: the new list and how many rules changed (non-objects are kept as they are).
+	const apply = (list: readonly unknown[], ctx: StoreCtx, where: string): { rules: unknown[]; n: number } => {
+		opts.inspect?.({ where, rules: list.filter(isRule), ctx });
+		let n = 0;
+		const rules = list.map((r) => {
+			if (!isRule(r)) return r;
+			const next = rewriteIn(r, ctx);
+			if (!next) return r;
+			n++;
+			return next;
+		});
+		return { rules, n };
+	};
+	const ruleList = (set: unknown): unknown[] | null => {
+		const rules = set && typeof set === 'object' ? (set as { rules?: unknown }).rules : null;
+		return Array.isArray(rules) ? rules : null;
+	};
+
+	const segRows = new Map<number, GuardedRow>();
 	const segs = await db
-		.prepare("SELECT id, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL")
-		.all<{ id: number; rules: string }>();
+		.prepare("SELECT id, name, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL")
+		.all<{ id: number; name: string; rules: string }>();
 	for (const s of segs.results) {
 		const rules = parseRules(s.rules);
 		if (!rules) continue;
-		const n = rules.rules.filter(hits).length;
-		if (!n) continue;
-		const next: SegmentRules = { match: rules.match, rules: rules.rules.map((r) => (hits(r) ? { ...r, invalid: markOf(r) } : r)) };
-		out.stmts.push(db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next), s.id)); // #825: cached count stale
-		out.segmentRules += n;
+		const where = `segment «${s.name}»`;
+		const r = apply(rules.rules, 'segment', where);
+		if (!r.n) continue;
+		put(segRows, 'lists', 'rules', s.id, JSON.stringify({ match: rules.match, rules: r.rules }), s.rules, where);
+		out.segmentRules += r.n;
 		out.segmentIds.push(s.id);
 	}
+	if (segRows.size) out.stmts.push(...guardedWrites(db, 'lists', segRows, ', member_count_at = NULL')); // #825: cached count stale
+
 	// Scoring conditions compile like segments.
-	const scoreConds = await db.prepare("SELECT id, rules FROM score_rules WHERE kind = 'condition' AND rules IS NOT NULL").all<{ id: number; rules: string }>();
+	const scoreRows = new Map<number, GuardedRow>();
+	const scoreConds = await db
+		.prepare("SELECT r.id, r.rules, d.name FROM score_rules r LEFT JOIN score_defs d ON d.id = r.score_id WHERE r.kind = 'condition' AND r.rules IS NOT NULL")
+		.all<{ id: number; rules: string; name: string | null }>();
 	for (const sr of scoreConds.results) {
-		// Rewritten as stored (never normalised: nothing else in the rule set changes).
-		let set: { rules?: unknown } | null = null;
-		try {
-			set = JSON.parse(sr.rules) as { rules?: unknown };
-		} catch {
-			continue;
-		}
-		if (!set || typeof set !== 'object' || !Array.isArray(set.rules)) continue;
-		const list = set.rules as { field: string; value?: string; value2?: string; invalid?: string }[];
-		if (!list.some((r) => r && typeof r === 'object' && hits(r))) continue;
-		const next = { ...set, rules: list.map((r) => (r && typeof r === 'object' && hits(r) ? { ...r, invalid: markOf(r) } : r)) };
-		out.stmts.push(db.prepare('UPDATE score_rules SET rules = ? WHERE id = ?').bind(JSON.stringify(next), sr.id));
-		out.conditions++;
+		const set = parseObject(sr.rules);
+		const list = ruleList(set);
+		if (!set || !list) continue;
+		const where = `a scoring condition of «${sr.name ?? 'a score'}»`;
+		const r = apply(list, 'segment', where);
+		if (!r.n) continue;
+		put(scoreRows, 'score_rules', 'rules', sr.id, JSON.stringify({ ...set, rules: r.rules }), sr.rules, where);
+		out.scoring++;
 	}
-	hits = (r) => hitsIn(r, 'condition');
+	if (scoreRows.size) out.stmts.push(...guardedWrites(db, 'score_rules', scoreRows));
+
+	const gateRows = new Map<number, GuardedRow>();
 	const steps = await db
-		.prepare('SELECT id, gate_rules FROM automation_steps WHERE gate_rules IS NOT NULL')
-		.all<{ id: number; gate_rules: string }>();
+		.prepare('SELECT s.id, s.gate_rules, a.name FROM automation_steps s JOIN automations a ON a.id = s.automation_id WHERE s.gate_rules IS NOT NULL')
+		.all<{ id: number; gate_rules: string; name: string }>();
 	for (const row of steps.results) {
 		const set = parseGateRules(row.gate_rules);
-		if (!set || !set.rules.some(hits)) continue;
-		const rules = set.rules.map((r) => (hits(r) ? { ...r, invalid: markOf(r) } : r));
-		out.stmts.push(db.prepare('UPDATE automation_steps SET gate_rules = ? WHERE id = ?').bind(JSON.stringify({ ...set, rules }), row.id));
-		out.conditions++;
+		if (!set) continue;
+		const where = `a Condition step of «${row.name}»`;
+		const r = apply(set.rules, 'condition', where);
+		if (!r.n) continue;
+		put(gateRows, 'automation_steps', 'gate_rules', row.id, JSON.stringify({ ...set, rules: r.rules }), row.gate_rules, where);
+		out.automation++;
 	}
-	// #836: an automation's contact conditions and "until conditions are met" waits get the same
-	// marking (each counts as one condition).
-	const entries = await db.prepare('SELECT id, entry_rules FROM automations WHERE entry_rules IS NOT NULL').all<{ id: number; entry_rules: string }>();
+	if (gateRows.size) out.stmts.push(...guardedWrites(db, 'automation_steps', gateRows));
+
+	// #836: an automation's contact conditions and "until conditions are met" waits (each counts as
+	// one condition).
+	const entryRows = new Map<number, GuardedRow>();
+	const entries = await db.prepare('SELECT id, name, entry_rules FROM automations WHERE entry_rules IS NOT NULL').all<{ id: number; name: string; entry_rules: string }>();
 	for (const a of entries.results) {
 		const set = parseGateRules(a.entry_rules);
-		if (!set || !set.rules.some(hits)) continue;
-		const rules = set.rules.map((r) => (hits(r) ? { ...r, invalid: markOf(r) } : r));
-		out.stmts.push(db.prepare('UPDATE automations SET entry_rules = ? WHERE id = ?').bind(JSON.stringify({ ...set, rules }), a.id));
-		out.conditions++;
+		if (!set) continue;
+		const where = `the contact conditions of «${a.name}»`;
+		const r = apply(set.rules, 'condition', where);
+		if (!r.n) continue;
+		put(entryRows, 'automations', 'entry_rules', a.id, JSON.stringify({ ...set, rules: r.rules }), a.entry_rules, where);
+		out.automation++;
 	}
-	const waits = await db.prepare('SELECT id, wait_config FROM automation_steps WHERE wait_config IS NOT NULL').all<{ id: number; wait_config: string }>();
+	if (entryRows.size) out.stmts.push(...guardedWrites(db, 'automations', entryRows));
+
+	const waitRows = new Map<number, GuardedRow>();
+	const waits = await db
+		.prepare('SELECT s.id, s.wait_config, a.name FROM automation_steps s JOIN automations a ON a.id = s.automation_id WHERE s.wait_config IS NOT NULL')
+		.all<{ id: number; wait_config: string; name: string }>();
 	for (const w of waits.results) {
-		let cfg: { rules?: unknown } | null = null;
-		try {
-			cfg = JSON.parse(w.wait_config) as { rules?: unknown };
-		} catch {
-			continue;
-		}
-		const set = cfg && typeof cfg === 'object' && cfg.rules && typeof cfg.rules === 'object' ? (cfg.rules as { match?: unknown; rules?: unknown }) : null;
-		if (!set || !Array.isArray(set.rules)) continue;
-		const list = set.rules as { field: string; value?: string; value2?: string; invalid?: string }[];
-		if (!list.some((r) => r && typeof r === 'object' && hits(r))) continue;
-		const next = { ...cfg, rules: { ...set, rules: list.map((r) => (r && typeof r === 'object' && hits(r) ? { ...r, invalid: markOf(r) } : r)) } };
-		out.stmts.push(db.prepare('UPDATE automation_steps SET wait_config = ? WHERE id = ?').bind(JSON.stringify(next), w.id));
-		out.conditions++;
+		const cfg = parseObject(w.wait_config);
+		const set = cfg && cfg.rules && typeof cfg.rules === 'object' ? (cfg.rules as Record<string, unknown>) : null;
+		const list = ruleList(set);
+		if (!cfg || !set || !list) continue;
+		const where = `a wait step of «${w.name}»`;
+		const r = apply(list, 'condition', where);
+		if (!r.n) continue;
+		put(waitRows, 'automation_steps', 'wait_config', w.id, JSON.stringify({ ...cfg, rules: { ...set, rules: r.rules } }), w.wait_config, where);
+		out.automation++;
 	}
+	if (waitRows.size) out.stmts.push(...guardedWrites(db, 'automation_steps', waitRows));
+
+	if (opts.all) {
+		// Saved reports: the contact filters (compiled like a segment) and the entity filters.
+		const reportRows = new Map<number, GuardedRow>();
+		const reports = await db.prepare('SELECT id, name, spec FROM reports').all<{ id: number; name: string; spec: string }>();
+		for (const rp of reports.results) {
+			const spec = parseObject(rp.spec);
+			if (!spec) continue;
+			let changed = false;
+			const filters = spec.filters && typeof spec.filters === 'object' ? (spec.filters as Record<string, unknown>) : null;
+			const list = ruleList(filters);
+			let next: Record<string, unknown> = spec;
+			if (filters && list) {
+				const r = apply(list, 'segment', `the report «${rp.name}»`);
+				if (r.n) {
+					next = { ...next, filters: { ...filters, rules: r.rules } };
+					changed = true;
+				}
+			}
+			const ef = opts.extras?.reportEntity;
+			if (ef && Array.isArray(spec.entityFilters)) {
+				let n = 0;
+				const entityFilters = spec.entityFilters.map((f) => {
+					const g = isRule(f) ? ef(f) : null;
+					if (!g) return f;
+					n++;
+					return g;
+				});
+				if (n) {
+					next = { ...next, entityFilters };
+					changed = true;
+				}
+			}
+			if (!changed) continue;
+			put(reportRows, 'reports', 'spec', rp.id, JSON.stringify(next), rp.spec, `the report «${rp.name}»`);
+			out.reports++;
+		}
+		if (reportRows.size) out.stmts.push(...guardedWrites(db, 'reports', reportRows));
+
+		// Forms: every rule set in the spec (outcome rules can read the contact's tags and lists;
+		// question and page rules are walked too) and the outcome actions.
+		const formRows = new Map<number, GuardedRow>();
+		const forms = await db.prepare('SELECT id, name, spec FROM forms').all<{ id: number; name: string; spec: string }>();
+		for (const f of forms.results) {
+			const spec = parseObject(f.spec);
+			if (!spec) continue;
+			let n = 0;
+			const where = `the form «${f.name}»`;
+			const set = (raw: unknown): unknown => {
+				const list = ruleList(raw);
+				if (!list) return raw;
+				const r = apply(list, 'form', where);
+				if (!r.n) return raw;
+				n += r.n;
+				return { ...(raw as Record<string, unknown>), rules: r.rules };
+			};
+			const next: Record<string, unknown> = { ...spec };
+			if (Array.isArray(spec.outcomes)) {
+				next.outcomes = spec.outcomes.map((o) => {
+					if (!o || typeof o !== 'object') return o;
+					const oc = o as Record<string, unknown>;
+					const fa = opts.extras?.formAction;
+					const actions = Array.isArray(oc.actions)
+						? oc.actions.map((a) => {
+								const g = fa && a && typeof a === 'object' ? fa(a as Record<string, unknown>) : null;
+								if (!g) return a;
+								n++;
+								return g;
+							})
+						: oc.actions;
+					return { ...oc, when: set(oc.when), actions };
+				});
+			}
+			if (Array.isArray(spec.fields)) {
+				next.fields = spec.fields.map((x) => (x && typeof x === 'object' && (x as Record<string, unknown>).show_when ? { ...(x as Record<string, unknown>), show_when: set((x as Record<string, unknown>).show_when) } : x));
+			}
+			if (Array.isArray(spec.pages)) {
+				next.pages = spec.pages.map((p) => {
+					if (!p || typeof p !== 'object' || !Array.isArray((p as Record<string, unknown>).next)) return p;
+					const pg = p as Record<string, unknown>;
+					return { ...pg, next: (pg.next as unknown[]).map((j) => (j && typeof j === 'object' ? { ...(j as Record<string, unknown>), when: set((j as Record<string, unknown>).when) } : j)) };
+				});
+			}
+			if (!n) continue;
+			put(formRows, 'forms', 'spec', f.id, JSON.stringify(next), f.spec, where);
+			out.forms++;
+		}
+		if (formRows.size) out.stmts.push(...guardedWrites(db, 'forms', formRows));
+
+		// Saved contact views name groups by id (In group, Not in group, topic opted out). Seen as rules
+		// so a merge can tell when one view names two of the groups.
+		const vg = opts.extras?.viewGroup;
+		const viewRows = new Map<number, GuardedRow>();
+		const views = await db.prepare('SELECT id, name, filter FROM contact_views').all<{ id: number; name: string; filter: string }>();
+		const VIEW_KEYS: [string, StoredRule['field'], string][] = [
+			['in', 'list', 'in'],
+			['notin', 'list', 'not'],
+			['topic_out', 'topic', 'out']
+		];
+		for (const v of views.results) {
+			const filter = parseObject(v.filter);
+			if (!filter) continue;
+			const named: StoredRule[] = [];
+			for (const [key, field, op] of VIEW_KEYS) if (typeof filter[key] === 'string' || typeof filter[key] === 'number') named.push({ field, op, value: String(filter[key]) });
+			opts.inspect?.({ where: `the saved view «${v.name}»`, rules: named, ctx: 'segment' });
+			if (!vg) continue;
+			let n = 0;
+			const next = { ...filter };
+			for (const [key] of VIEW_KEYS) {
+				const id = Number(String(filter[key] ?? '').trim());
+				if (!Number.isInteger(id) || id <= 0) continue;
+				const to = vg(id);
+				if (to === null) continue;
+				next[key] = String(to);
+				n++;
+			}
+			if (!n) continue;
+			put(viewRows, 'contact_views', 'filter', v.id, JSON.stringify(next), v.filter, `the saved view «${v.name}»`);
+			out.views++;
+		}
+		if (viewRows.size) out.stmts.push(...guardedWrites(db, 'contact_views', viewRows));
+	}
+	out.conditions = out.scoring + out.automation;
 	return out;
+}
+
+/**
+ * The one rule invalidation (#228, shared by #836): every rule that `hits` in a stored rule set
+ * (see `ruleRewriteStatements`) gets `invalid: marker`. Returns the writes (not run) and how many
+ * segment rules / condition sets they change. Idempotent as long as `hits` skips rules already marked.
+ */
+export async function ruleMarkStatements(
+	db: D1Database,
+	hitsIn: (r: StoredRule, ctx: StoreCtx) => boolean,
+	marker: string | ((r: { field: string }) => string)
+): Promise<RuleMarks> {
+	const markOf = typeof marker === 'string' ? () => marker : marker;
+	const r = await ruleRewriteStatements(db, (rule, ctx) => (hitsIn(rule, ctx) ? { ...rule, invalid: markOf(rule) } : null));
+	return { stmts: r.stmts, segmentRules: r.segmentRules, conditions: r.conditions, segmentIds: r.segmentIds, planned: r.planned };
 }
 
 /** Run rule marks in one batch (all or none). */
@@ -732,7 +1056,7 @@ export async function groupRuleMarks(db: D1Database, rawIds: number[], tagNames:
 			)
 		: new Set<string>();
 	const lower = new Set([...exact].map((t) => t.toLowerCase()).filter((t) => !surviving.has(t)));
-	const tagHit = (v: string, ctx: 'segment' | 'condition') => (ctx === 'segment' ? exact.has(v.trim()) : lower.has(v.trim().toLowerCase()));
+	const tagHit = (v: string, ctx: StoreCtx) => (ctx === 'segment' ? exact.has(v.trim()) : lower.has(v.trim().toLowerCase()));
 	const out = await ruleMarkStatements(
 		db,
 		(r, ctx) =>
@@ -857,171 +1181,491 @@ async function findByName(db: D1Database, kind: string, name: string, exceptId =
 		.first<{ id: number; name: string }>();
 }
 
-/** Rewrite rules inside Condition rule sets (#221); `fn` returns the new rule or null for
- *  "unchanged". Returns how many steps changed. */
-async function rewriteGateRules(db: D1Database, fn: (r: ConditionRule) => ConditionRule | null): Promise<number> {
-	const rows = await db
-		.prepare('SELECT id, gate_rules FROM automation_steps WHERE gate_rules IS NOT NULL')
-		.all<{ id: number; gate_rules: string }>();
-	let changed = 0;
-	for (const row of rows.results) {
-		const set = parseGateRules(row.gate_rules);
-		if (!set) continue;
-		let hit = false;
-		const rules = set.rules.map((r) => {
-			const next = fn(r);
-			if (next) hit = true;
-			return next ?? r;
-		});
-		if (!hit) continue;
-		await db.prepare('UPDATE automation_steps SET gate_rules = ? WHERE id = ?').bind(JSON.stringify({ ...set, rules }), row.id).run();
-		changed++;
-	}
-	return changed;
-}
-
-export type RefCounts = { segments: number; steps: number; campaigns: number; webhookKeys: number; settings: number };
+export type RefCounts = { segments: number; steps: number; campaigns: number; webhookKeys: number; settings: number; forms: number; reports: number; views: number };
 
 function emptyRefs(): RefCounts {
-	return { segments: 0, steps: 0, campaigns: 0, webhookKeys: 0, settings: 0 };
+	return { segments: 0, steps: 0, campaigns: 0, webhookKeys: 0, settings: 0, forms: 0, reports: 0, views: 0 };
 }
 
-/** Rewrite every by-name reference to the tags `fromNames` (case-insensitive) to `toName`. */
-export async function rewriteTagRefs(db: D1Database, fromNames: string[], toName: string): Promise<RefCounts> {
-	const refs = emptyRefs();
-	const from = new Set(fromNames.map((n) => n.trim().toLowerCase()));
-	if (from.size === 0) return refs;
+/** What a rename or merge rewrites (#839). */
+export type GroupRewrite = {
+	/** Tags renamed or merged away and the tag they become (`toId`: a rename keeps its id). */
+	tags?: { from: { id: number; name: string }[]; toName: string; toId: number };
+	/** Group ids merged away and the group they were merged into (merge only). */
+	ids?: { from: number[]; to: number };
+	/** List names renamed or merged away: the webhook key default list and the Luma list setting
+	 *  name a list. (Ingest's built-in fallback list name is code, not data.) */
+	listNames?: { from: string[]; toName: string };
+	/** Merge only: refuse when one rule set names two of these groups (`checkGroups`, by id; tags
+	 *  also by `checkTagNames`). */
+	check?: { groupIds: number[]; tagNames: string[] };
+};
 
-	// Dynamic segment `tag` rules.
-	const segs = await db
-		.prepare("SELECT id, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL")
-		.all<{ id: number; rules: string }>();
-	for (const s of segs.results) {
-		const rules = parseRules(s.rules);
-		if (!rules) continue;
-		let changed = false;
-		const next: SegmentRules = {
-			match: rules.match,
-			rules: rules.rules.map((r) => {
-				if (r.field === 'tag' && from.has((r.value ?? '').trim().toLowerCase())) {
+/** The built writes (not run), the counts they will report, and the rule sets a merge must refuse. */
+export type BuiltRewrite = { stmts: D1PreparedStatement[]; tally: (results: D1Result[], offset: number) => RefCounts; namesBoth: string[]; planned: PlannedRow[] };
+
+const FORM_TAG_FIELDS = new Set(['contact.has_tag', 'contact:has_tag', 'contact:tags']);
+const FORM_LIST_FIELDS = new Set(['contact.in_list', 'contact:in_list']);
+
+/** A form rule's value(s) mapped by `f` (null = unchanged); null when nothing changed. */
+function mapFormRule(r: StoredRule, f: (v: string) => string | null): StoredRule | null {
+	const raw = (r as { value?: unknown }).value;
+	if (Array.isArray(raw)) {
+		let n = 0;
+		const value = raw.map((v) => {
+			const g = f(String(v));
+			if (g === null) return v;
+			n++;
+			return g;
+		});
+		return n ? ({ ...r, value } as unknown as StoredRule) : null;
+	}
+	if (typeof raw !== 'string') return null;
+	if (r.op === 'in') {
+		let n = 0;
+		const parts = raw.split(',').map((v) => {
+			const g = f(v);
+			if (g === null) return v;
+			n++;
+			return g;
+		});
+		return n ? { ...r, value: parts.join(',') } : null;
+	}
+	const g = f(raw);
+	return g === null ? null : { ...r, value: g };
+}
+
+/** The values a form rule names (an `in` list split on commas). */
+function formRuleValues(r: StoredRule): string[] {
+	const raw = (r as { value?: unknown }).value;
+	if (Array.isArray(raw)) return raw.map(String);
+	if (typeof raw !== 'string') return [];
+	return r.op === 'in' ? raw.split(',') : [raw];
+}
+
+const positiveIdOf = (v: unknown): number | null => {
+	const n = Number(String(v ?? '').trim());
+	return Number.isInteger(n) && n > 0 ? n : null;
+};
+
+/**
+ * #839: every write a tag / list rename or merge needs, built but not run, so the caller sends them
+ * with the rename (or the merge's moves and deletes) in ONE batch: all or nothing. A rule's tag name
+ * is matched the way its reader matches it (exactly in segments, scoring conditions and report
+ * filters; ignoring case in automation rules, forms, steps and webhook keys), so a rule that matched
+ * nobody before still matches nobody after. One statement per store: the count does not grow with
+ * the data.
+ */
+export async function groupRewriteStatements(db: D1Database, spec: GroupRewrite): Promise<BuiltRewrite> {
+	const stmts: D1PreparedStatement[] = [];
+	const tags = spec.tags ?? null;
+	const ids = spec.ids ?? null;
+	const exact = new Set((tags?.from ?? []).map((t) => t.name.trim()));
+	const lower = new Set([...exact].map((n) => n.toLowerCase()));
+	const lowerList = [...lower];
+	const idFrom = new Set(ids?.from ?? []);
+	const tagHit = (v: string, ctx: StoreCtx) => (ctx === 'segment' ? exact.has(v.trim()) : lower.has(v.trim().toLowerCase()));
+	const toId = ids ? String(ids.to) : '';
+
+	// Merge: a rule set naming two of the groups would change meaning ("has A or does not have B"
+	// becomes everyone once A and B are one tag).
+	const checkIds = new Set(spec.check?.groupIds ?? []);
+	const checkExact = new Set((spec.check?.tagNames ?? []).map((n) => n.trim()));
+	const checkLower = new Set([...checkExact].map((n) => n.toLowerCase()));
+	const namesBoth: string[] = [];
+	const inspect = spec.check
+		? (seen: RuleSetSeen) => {
+				const keys = new Set<string>();
+				for (const r of seen.rules) {
+					if (r.invalid) continue;
+					if (seen.ctx === 'form') {
+						if (FORM_TAG_FIELDS.has(r.field)) for (const v of formRuleValues(r)) if (checkLower.has(v.trim().toLowerCase())) keys.add(`n:${v.trim().toLowerCase()}`);
+						if (FORM_LIST_FIELDS.has(r.field)) for (const v of formRuleValues(r)) if (checkIds.has(Number(v.trim()))) keys.add(`i:${v.trim()}`);
+						continue;
+					}
+					if (r.field === 'tag') {
+						const v = (r.value ?? '').trim();
+						if (seen.ctx === 'segment' ? checkExact.has(v) : checkLower.has(v.toLowerCase())) keys.add(`n:${seen.ctx === 'segment' ? v : v.toLowerCase()}`);
+					}
+					if (r.field === 'list' || r.field === 'topic') {
+						const id = positiveIdOf(r.value);
+						if (id !== null && checkIds.has(id)) keys.add(`i:${id}`);
+					}
+				}
+				if (keys.size >= 2 && !namesBoth.includes(seen.where)) namesBoth.push(seen.where);
+			}
+		: undefined;
+
+	const rw = await ruleRewriteStatements(
+		db,
+		(r, ctx) => {
+			if (r.invalid) return null;
+			if (ctx === 'form') {
+				if (tags && FORM_TAG_FIELDS.has(r.field)) return mapFormRule(r, (v) => (lower.has(v.trim().toLowerCase()) ? tags.toName : null));
+				if (ids && FORM_LIST_FIELDS.has(r.field)) return mapFormRule(r, (v) => (idFrom.has(Number(v.trim())) ? toId : null));
+				return null;
+			}
+			if (tags && r.field === 'tag' && tagHit(r.value ?? '', ctx)) return { ...r, value: tags.toName };
+			if (ids && (r.field === 'list' || r.field === 'topic') && idFrom.has(positiveIdOf(r.value) ?? 0)) return { ...r, value: toId };
+			return null;
+		},
+		{
+			all: true,
+			inspect,
+			extras: {
+				formAction: (a) => {
+					if (tags && (a.type === 'add_tag' || a.type === 'remove_tag') && typeof a.tag === 'string' && lower.has(a.tag.trim().toLowerCase())) return { ...a, tag: tags.toName };
+					if (ids && (a.type === 'add_to_list' || a.type === 'add_topic') && idFrom.has(positiveIdOf(a.list_id) ?? 0)) return { ...a, list_id: ids.to };
+					return null;
+				},
+				reportEntity: (f) => (ids && f.field === 'audience' && idFrom.has(positiveIdOf(f.value) ?? 0) ? { ...f, value: toId } : null),
+				viewGroup: (id) => (ids && idFrom.has(id) ? ids.to : null)
+			}
+		}
+	);
+	stmts.push(...rw.stmts);
+	const planned: PlannedRow[] = [...rw.planned];
+	const plan = (rows: Map<number, GuardedRow>, table: string, id: number, set: Record<string, string | null>, old: Record<string, string | null>, where: string) => {
+		rows.set(id, { set, old });
+		planned.push({ table, id, old, where });
+	};
+	const fixed: RefCounts = { ...emptyRefs(), segments: rw.segmentIds.length + rw.scoring, steps: rw.automation, forms: rw.forms, reports: rw.reports, views: rw.views };
+	// Indexes (into `stmts`) of bulk updates whose changed-row counts are added at the end.
+	const countSteps: number[] = [];
+	const countCampaigns: number[] = [];
+	const countKeys: number[] = [];
+	const countSettings: number[] = [];
+
+	if (tags && lowerList.length) {
+		const names = JSON.stringify(lowerList);
+		const IN = '(SELECT value FROM json_each(?))';
+		// Tag steps, tag/no-tag conditions, engagement auto-tags; campaign auto-tags (all by name,
+		// ignoring case, as their readers do).
+		countSteps.push(stmts.length, stmts.length + 1, stmts.length + 2, stmts.length + 3);
+		stmts.push(
+			db.prepare(`UPDATE automation_steps SET tag_name = ? WHERE LOWER(TRIM(tag_name)) IN ${IN}`).bind(tags.toName, names),
+			db.prepare(`UPDATE automation_steps SET gate_name = ? WHERE gate_kind IN ('tag', 'no-tag') AND LOWER(TRIM(gate_name)) IN ${IN}`).bind(tags.toName, names),
+			db.prepare(`UPDATE automation_steps SET tag_on_open = ? WHERE LOWER(TRIM(tag_on_open)) IN ${IN}`).bind(tags.toName, names),
+			db.prepare(`UPDATE automation_steps SET tag_on_click = ? WHERE LOWER(TRIM(tag_on_click)) IN ${IN}`).bind(tags.toName, names)
+		);
+		countCampaigns.push(stmts.length, stmts.length + 1);
+		stmts.push(
+			db.prepare(`UPDATE campaigns SET tag_on_open = ? WHERE LOWER(TRIM(tag_on_open)) IN ${IN}`).bind(tags.toName, names),
+			db.prepare(`UPDATE campaigns SET tag_on_click = ? WHERE LOWER(TRIM(tag_on_click)) IN ${IN}`).bind(tags.toName, names)
+		);
+
+		// #807: the names inside multi-tag steps' `tag_changes`. A tag that lands in both lists (add
+		// Engaged, remove Hot, then Engaged merged into Hot) stays in Add and leaves Remove: the step
+		// still gives the contact that tag, and never deletes and re-adds it. Sent after the tag_name
+		// update above, so these rows end with their own mirror.
+		const multiRows = new Map<number, GuardedRow>();
+		const multi = await db
+			.prepare("SELECT s.id, s.tag_changes, a.name FROM automation_steps s JOIN automations a ON a.id = s.automation_id WHERE s.type = 'tag' AND s.tag_changes IS NOT NULL")
+			.all<{ id: number; tag_changes: string; name: string }>();
+		for (const st of multi.results) {
+			const c = stepTagChanges(st);
+			const swap = (list: string[]) => cleanTagNames(list.map((n) => (lower.has(n.trim().toLowerCase()) ? tags.toName : n)));
+			const add = swap(c.add);
+			const adding = new Set(add.map((n) => n.toLowerCase()));
+			const next = { add, remove: swap(c.remove).filter((n) => !adding.has(n.toLowerCase())) };
+			if (JSON.stringify(next) === JSON.stringify(c)) continue;
+			const mirror = legacyTagColumns(next);
+			// Guarded on tag_changes only: the tag_name update above may already have changed the mirror.
+			plan(multiRows, 'automation_steps', st.id, { tag_changes: JSON.stringify(next), tag_action: mirror.tag_action, tag_name: mirror.tag_name }, { tag_changes: st.tag_changes }, `a tag step of «${st.name}»`);
+			// A step whose tag_name mirror (its first change) the update above rewrites is counted there.
+			if (!lower.has(legacyTagColumns(c).tag_name.trim().toLowerCase())) fixed.steps++;
+		}
+		if (multiRows.size) stmts.push(...guardedWrites(db, 'automation_steps', multiRows));
+
+		// Webhook keys' comma-separated default tags (same normalisation as /settings/webhooks).
+		const keyRows = new Map<number, GuardedRow>();
+		const keys = await db.prepare('SELECT id, label, default_tags FROM webhook_keys WHERE default_tags IS NOT NULL').all<{ id: number; label: string | null; default_tags: string }>();
+		for (const k of keys.results) {
+			const list = k.default_tags.split(',').map((t) => t.trim()).filter(Boolean);
+			if (!list.some((t) => lower.has(t.toLowerCase()))) continue;
+			const seen = new Set<string>();
+			const next: string[] = [];
+			for (const t of list.map((t) => (lower.has(t.toLowerCase()) ? tags.toName : t))) {
+				if (seen.has(t.toLowerCase())) continue;
+				seen.add(t.toLowerCase());
+				next.push(t);
+			}
+			plan(keyRows, 'webhook_keys', k.id, { default_tags: next.join(', ') || null }, { default_tags: k.default_tags }, `the webhook key «${k.label ?? k.id}»`);
+			fixed.webhookKeys++;
+		}
+		if (keyRows.size) stmts.push(...guardedWrites(db, 'webhook_keys', keyRows));
+	}
+
+	// #812: exit goals. A tag goal is evaluated by its tag id: a merged tag's id becomes the survivor's,
+	// and the shown name follows; a goal stored before #812 (name only) is matched by name. A segment
+	// goal naming a merged group follows it too.
+	if (tags || ids) {
+		const goalRows = new Map<number, GuardedRow>();
+		const fromTagIds = new Set((tags?.from ?? []).map((t) => t.id));
+		const goals = await db.prepare('SELECT id, name, exit_rules FROM automations WHERE exit_rules IS NOT NULL').all<{ id: number; name: string; exit_rules: string }>();
+		for (const a of goals.results) {
+			let changed = false;
+			const parsed = parseExitRules(a.exit_rules);
+			const where = `the exit goals of «${a.name}»`;
+			// Merge: the goals are one set (any goal met ends the pass), so "gets A" and "loses B" would be
+			// met by everyone once A and B are one group.
+			if (spec.check) {
+				const keys = new Set<string>();
+				for (const g of parsed) {
+					if (g.kind === 'tag' || g.kind === 'no_tag') {
+						if (g.tag_id !== undefined ? checkIds.has(g.tag_id) : checkLower.has(g.tag.trim().toLowerCase())) keys.add(g.tag_id !== undefined ? `i:${g.tag_id}` : `n:${g.tag.trim().toLowerCase()}`);
+					} else if (g.kind === 'segment' && checkIds.has(g.list_id)) keys.add(`i:${g.list_id}`);
+				}
+				if (keys.size >= 2 && !namesBoth.includes(where)) namesBoth.push(where);
+			}
+			const rules = parsed.map((r) => {
+				if (tags && (r.kind === 'tag' || r.kind === 'no_tag')) {
+					const hit = r.tag_id !== undefined ? fromTagIds.has(r.tag_id) : lower.has(r.tag.trim().toLowerCase());
+					if (hit) {
+						changed = true;
+						return { ...r, tag: tags.toName, ...(tags.toId > 0 ? { tag_id: tags.toId } : {}) };
+					}
+				}
+				if (ids && r.kind === 'segment' && idFrom.has(r.list_id)) {
 					changed = true;
-					return { ...r, value: toName };
+					return { ...r, list_id: ids.to };
 				}
 				return r;
-			})
-		};
-		if (changed) {
-			await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next), s.id).run(); // #825: cached count stale
-			refs.segments++;
+			});
+			if (!changed) continue;
+			plan(goalRows, 'automations', a.id, { exit_rules: JSON.stringify(rules) }, { exit_rules: a.exit_rules }, where);
+			fixed.steps++;
 		}
+		if (goalRows.size) stmts.push(...guardedWrites(db, 'automations', goalRows));
 	}
 
-	// Tag steps, tag/no-tag conditions, engagement auto-tags; campaign auto-tags.
-	for (const part of chunk([...from])) {
-		const inList = `(${ph(part.length)})`;
-		const res = await db.batch([
-			db.prepare(`UPDATE automation_steps SET tag_name = ? WHERE LOWER(TRIM(tag_name)) IN ${inList}`).bind(toName, ...part),
-			db
-				.prepare(
-					`UPDATE automation_steps SET gate_name = ?
-					 WHERE gate_kind IN ('tag', 'no-tag') AND LOWER(TRIM(gate_name)) IN ${inList}`
-				)
-				.bind(toName, ...part),
-			db.prepare(`UPDATE automation_steps SET tag_on_open = ? WHERE LOWER(TRIM(tag_on_open)) IN ${inList}`).bind(toName, ...part),
-			db.prepare(`UPDATE automation_steps SET tag_on_click = ? WHERE LOWER(TRIM(tag_on_click)) IN ${inList}`).bind(toName, ...part),
-			db.prepare(`UPDATE campaigns SET tag_on_open = ? WHERE LOWER(TRIM(tag_on_open)) IN ${inList}`).bind(toName, ...part),
-			db.prepare(`UPDATE campaigns SET tag_on_click = ? WHERE LOWER(TRIM(tag_on_click)) IN ${inList}`).bind(toName, ...part)
-		]);
-		refs.steps += res.slice(0, 4).reduce((n, r) => n + (r.meta.changes ?? 0), 0);
-		refs.campaigns += res.slice(4).reduce((n, r) => n + (r.meta.changes ?? 0), 0);
-	}
-
-	// #807: the names inside multi-tag steps' `tag_changes`. A tag that lands in both lists (add
-	// Engaged, remove Hot, then Engaged merged into Hot) stays in Add and leaves Remove: the step
-	// still gives the contact that tag, and never deletes and re-adds it.
-	const multi = await db
-		.prepare("SELECT id, tag_changes FROM automation_steps WHERE type = 'tag' AND tag_changes IS NOT NULL")
-		.all<{ id: number; tag_changes: string }>();
-	for (const st of multi.results) {
-		const c = stepTagChanges(st);
-		const swap = (names: string[]) => cleanTagNames(names.map((n) => (from.has(n.trim().toLowerCase()) ? toName : n)));
-		const add = swap(c.add);
-		const adding = new Set(add.map((n) => n.toLowerCase()));
-		const next = { add, remove: swap(c.remove).filter((n) => !adding.has(n.toLowerCase())) };
-		if (JSON.stringify(next) === JSON.stringify(c)) continue;
-		const mirror = legacyTagColumns(next);
-		await db
-			.prepare('UPDATE automation_steps SET tag_changes = ?, tag_action = ?, tag_name = ? WHERE id = ?')
-			.bind(JSON.stringify(next), mirror.tag_action, mirror.tag_name, st.id)
-			.run();
-		// A step whose tag_name mirror (its first change) was rewritten above is already counted.
-		if (!from.has(legacyTagColumns(c).tag_name.trim().toLowerCase())) refs.steps++;
-	}
-
-	// Condition rule sets' tag rules (#221).
-	refs.steps += await rewriteGateRules(db, (r) =>
-		r.field === 'tag' && from.has((r.value ?? '').trim().toLowerCase()) ? { ...r, value: toName } : null
-	);
-
-	// #812: exit goals naming the tag ("Tag is added" / "Tag is removed"): the new name, and the id
-	// of the tag it now is (a merge's target; a rename keeps its id).
-	const into = await db.prepare("SELECT id FROM lists WHERE kind = 'tag' AND name = ? COLLATE NOCASE ORDER BY id LIMIT 1").bind(toName).first<{ id: number }>();
-	const goals = await db.prepare('SELECT id, exit_rules FROM automations WHERE exit_rules IS NOT NULL').all<{ id: number; exit_rules: string }>();
-	for (const a of goals.results) {
-		let changed = false;
-		const rules = parseExitRules(a.exit_rules).map((r) => {
-			if ((r.kind === 'tag' || r.kind === 'no_tag') && from.has(r.tag.trim().toLowerCase())) {
-				changed = true;
-				return { ...r, tag: toName, ...(into ? { tag_id: into.id } : {}) };
+	// Merge: trigger settings naming a merged group by id ("Opens an email" limited to a group, a
+	// topic opt out / in), in both the trigger rows and the automations' copy of the first one.
+	if (ids) {
+		for (const table of ['automation_triggers', 'automations'] as const) {
+			const rows = new Map<number, GuardedRow>();
+			const res = await db.prepare(`SELECT id, trigger_config FROM ${table} WHERE trigger_config IS NOT NULL`).all<{ id: number; trigger_config: string }>();
+			for (const t of res.results) {
+				const cfg = parseObject(t.trigger_config);
+				if (!cfg) continue;
+				let n = 0;
+				const next = { ...cfg };
+				for (const key of ['list_id', 'topic_list_id']) {
+					const id = positiveIdOf(cfg[key]);
+					if (id !== null && idFrom.has(id)) {
+						next[key] = ids.to;
+						n++;
+					}
+				}
+				if (!n) continue;
+				plan(rows, table, t.id, { trigger_config: JSON.stringify(next) }, { trigger_config: t.trigger_config }, table === 'automations' ? `the start trigger of automation #${t.id}` : 'a start trigger');
+				if (table === 'automation_triggers') fixed.steps++;
 			}
-			return r;
-		});
-		if (!changed) continue;
-		await db.prepare('UPDATE automations SET exit_rules = ? WHERE id = ?').bind(JSON.stringify(rules), a.id).run();
-		refs.steps++;
+			if (rows.size) stmts.push(...guardedWrites(db, table, rows));
+		}
 	}
 
-	// Webhook keys' comma-separated default tags (same normalisation as /settings/webhooks).
-	const keys = await db
-		.prepare('SELECT id, default_tags FROM webhook_keys WHERE default_tags IS NOT NULL')
-		.all<{ id: number; default_tags: string }>();
-	for (const k of keys.results) {
-		const tags = k.default_tags.split(',').map((t) => t.trim()).filter(Boolean);
-		if (!tags.some((t) => from.has(t.toLowerCase()))) continue;
-		const seen = new Set<string>();
-		const next: string[] = [];
-		for (const t of tags.map((t) => (from.has(t.toLowerCase()) ? toName : t))) {
-			if (seen.has(t.toLowerCase())) continue;
-			seen.add(t.toLowerCase());
-			next.push(t);
-		}
-		await db.prepare('UPDATE webhook_keys SET default_tags = ? WHERE id = ?').bind(next.join(', ') || null, k.id).run();
-		refs.webhookKeys++;
+	if (spec.listNames?.from.length) {
+		const names = JSON.stringify([...new Set(spec.listNames.from.map((n) => n.trim().toLowerCase()))]);
+		countKeys.push(stmts.length);
+		countSettings.push(stmts.length + 1);
+		stmts.push(
+			db.prepare('UPDATE webhook_keys SET default_list = ? WHERE LOWER(TRIM(default_list)) IN (SELECT value FROM json_each(?))').bind(spec.listNames.toName, names),
+			db.prepare("UPDATE app_state SET value = ? WHERE key = 'luma_list' AND LOWER(TRIM(value)) IN (SELECT value FROM json_each(?))").bind(spec.listNames.toName, names)
+		);
 	}
-	return refs;
+
+	const tally = (results: D1Result[], offset: number): RefCounts => {
+		const sum = (idx: number[]) => idx.reduce((n, i) => n + (results[offset + i]?.meta.changes ?? 0), 0);
+		return {
+			...fixed,
+			steps: fixed.steps + sum(countSteps),
+			campaigns: fixed.campaigns + sum(countCampaigns),
+			webhookKeys: fixed.webhookKeys + sum(countKeys),
+			settings: fixed.settings + sum(countSettings)
+		};
+	};
+	return { stmts, tally, namesBoth, planned };
 }
 
-/** Rewrite by-name references to the lists `fromNames`: webhook key default list and the
- *  Luma list setting. (Ingest's built-in fallback list name is code, not data.) */
+/** Rewrite every by-name reference to the tags `fromNames` to `toName` now, in one batch (see
+ *  `groupRewriteStatements`). The tags keep their rows; for a rename or merge use those. */
+export async function rewriteTagRefs(db: D1Database, fromNames: string[], toName: string): Promise<RefCounts> {
+	const from = fromNames.map((n) => n.trim()).filter(Boolean);
+	if (!from.length) return emptyRefs();
+	const rows = await db
+		.prepare("SELECT id, name FROM lists WHERE kind = 'tag' AND name IN (SELECT value FROM json_each(?))")
+		.bind(JSON.stringify(from))
+		.all<{ id: number; name: string }>();
+	const into = await db.prepare("SELECT id FROM lists WHERE kind = 'tag' AND name = ? COLLATE NOCASE ORDER BY id LIMIT 1").bind(toName).first<{ id: number }>();
+	const named = from.map((name) => ({ id: rows.results.find((r) => r.name === name)?.id ?? 0, name }));
+	const built = await groupRewriteStatements(db, { tags: { from: named, toName, toId: into?.id ?? 0 } });
+	if (!built.stmts.length) return emptyRefs();
+	return built.tally(await db.batch(built.stmts), 0);
+}
+
+/** Rewrite by-name references to the lists `fromNames` now: webhook key default list and the Luma
+ *  list setting. */
 export async function rewriteListRefs(db: D1Database, fromNames: string[], toName: string): Promise<RefCounts> {
-	const refs = emptyRefs();
-	const from = [...new Set(fromNames.map((n) => n.trim().toLowerCase()))];
-	for (const part of chunk(from)) {
-		const inList = `(${ph(part.length)})`;
-		const [keys, setting] = await db.batch([
-			db.prepare(`UPDATE webhook_keys SET default_list = ? WHERE LOWER(TRIM(default_list)) IN ${inList}`).bind(toName, ...part),
-			db.prepare(`UPDATE app_state SET value = ? WHERE key = 'luma_list' AND LOWER(TRIM(value)) IN ${inList}`).bind(toName, ...part)
+	const built = await groupRewriteStatements(db, { listNames: { from: fromNames, toName } });
+	if (!built.stmts.length) return emptyRefs();
+	return built.tally(await db.batch(built.stmts), 0);
+}
+
+/**
+ * #839: another tag, not among `ids`, whose name differs from one of `names` only by capital letters.
+ * Automation conditions, forms, tag steps and webhook keys match tag names ignoring case and can't
+ * tell the two apart, so renaming or merging one of them would quietly change what those match.
+ */
+async function caseTwinProblem(db: D1Database, names: string[], ids: number[], verb: 'renamed' | 'merged'): Promise<string | null> {
+	const lowerNames = [...new Set(names.map((n) => n.trim().toLowerCase()))];
+	if (!lowerNames.length) return null;
+	const twin = await db
+		.prepare(
+			`SELECT name FROM lists WHERE kind = 'tag' AND id NOT IN (SELECT value FROM json_each(?))
+			 AND LOWER(TRIM(name)) IN (SELECT value FROM json_each(?)) ORDER BY id LIMIT 1`
+		)
+		.bind(JSON.stringify(ids), JSON.stringify(lowerNames))
+		.first<{ name: string }>();
+	if (!twin) return null;
+	return `Another tag, “${twin.name}”, has the same name apart from capital letters. Automation conditions, forms and tag steps can't tell the two apart, so this tag can't be ${verb} while both exist. Merge the two tags into one first.`;
+}
+
+/** #839: the refusal for a merge where one set of conditions names two of the merged groups. */
+function namesBothMessage(kind: string, where: string[]): string {
+	const shown = where.slice(0, 5).join(', ');
+	const more = where.length > 5 ? ` and ${where.length - 5} more` : '';
+	return `These can't be merged: ${shown}${more} ${where.length === 1 ? 'uses' : 'use'} two of these ${kind}s in the same set of conditions, so merging would change who ${where.length === 1 ? 'it matches' : 'they match'}. Change those conditions first.`;
+}
+
+/**
+ * #839: where rules, steps, forms or settings already name `target`, a tag or list name no group has
+ * yet, matched the way each reader matches it (exactly in segment, scoring and report rules,
+ * ignoring capital letters elsewhere). Renaming (or merging into a new group) under that name would
+ * make them start matching that group's members. A use that already names one of `sources` the same
+ * way is left out (it is rewritten anyway).
+ */
+export async function targetNameUses(db: D1Database, kind: 'tag' | 'list', target: string, sources: string[]): Promise<string[]> {
+	const t = target.trim();
+	const tl = t.toLowerCase();
+	const srcExact = new Set(sources.map((n) => n.trim()));
+	const srcLower = new Set([...srcExact].map((n) => n.toLowerCase()));
+	const names = (v: string, ctx: StoreCtx) => {
+		const x = v.trim();
+		return ctx === 'segment' ? x === t && !srcExact.has(x) : x.toLowerCase() === tl && !srcLower.has(x.toLowerCase());
+	};
+	const lowerHit = (v: unknown) => typeof v === 'string' && names(v, 'form');
+	const out: string[] = [];
+	const add = (where: string) => {
+		if (!out.includes(where)) out.push(where);
+	};
+	if (kind === 'list') {
+		const [keys, luma] = await db.batch([
+			db.prepare('SELECT id, label, default_list FROM webhook_keys WHERE default_list IS NOT NULL'),
+			db.prepare("SELECT value FROM app_state WHERE key = 'luma_list'")
 		]);
-		refs.webhookKeys += keys.meta.changes ?? 0;
-		refs.settings += setting.meta.changes ?? 0;
+		for (const k of keys.results as { id: number; label: string | null; default_list: string }[]) if (lowerHit(k.default_list)) add(`the webhook key «${k.label ?? k.id}»`);
+		for (const r of luma.results as { value: string | null }[]) if (lowerHit(r.value)) add('the Luma list setting');
+		return out;
 	}
-	return refs;
+	await ruleRewriteStatements(db, () => null, {
+		all: true,
+		inspect: (seen) => {
+			for (const r of seen.rules) {
+				if (r.invalid) continue;
+				if (seen.ctx === 'form' ? FORM_TAG_FIELDS.has(r.field) && formRuleValues(r).some((v) => names(v, 'form')) : r.field === 'tag' && names(r.value ?? '', seen.ctx)) add(seen.where);
+			}
+		},
+		extras: {
+			formAction: (a) => {
+				if ((a.type === 'add_tag' || a.type === 'remove_tag') && lowerHit(a.tag)) add('a form action');
+				return null;
+			}
+		}
+	});
+	const steps = await db
+		.prepare(
+			`SELECT s.tag_name, s.gate_kind, s.gate_name, s.tag_on_open, s.tag_on_click, s.tag_changes, a.name FROM automation_steps s
+			 JOIN automations a ON a.id = s.automation_id
+			 WHERE s.tag_name IS NOT NULL OR s.gate_kind IN ('tag', 'no-tag') OR s.tag_on_open IS NOT NULL OR s.tag_on_click IS NOT NULL OR s.tag_changes IS NOT NULL`
+		)
+		.all<{ tag_name: string | null; gate_kind: string | null; gate_name: string | null; tag_on_open: string | null; tag_on_click: string | null; tag_changes: string | null; name: string }>();
+	for (const st of steps.results) {
+		const c = st.tag_changes ? stepTagChanges({ tag_changes: st.tag_changes }) : { add: [] as string[], remove: [] as string[] };
+		if (
+			lowerHit(st.tag_name) ||
+			((st.gate_kind === 'tag' || st.gate_kind === 'no-tag') && lowerHit(st.gate_name)) ||
+			lowerHit(st.tag_on_open) ||
+			lowerHit(st.tag_on_click) ||
+			[...c.add, ...c.remove].some(lowerHit)
+		)
+			add(`a step of «${st.name}»`);
+	}
+	const camps = await db
+		.prepare('SELECT subject, tag_on_open, tag_on_click FROM campaigns WHERE tag_on_open IS NOT NULL OR tag_on_click IS NOT NULL')
+		.all<{ subject: string | null; tag_on_open: string | null; tag_on_click: string | null }>();
+	for (const c of camps.results) if (lowerHit(c.tag_on_open) || lowerHit(c.tag_on_click)) add(`the campaign “${c.subject || 'no subject'}”`);
+	const keys = await db.prepare('SELECT id, label, default_tags FROM webhook_keys WHERE default_tags IS NOT NULL').all<{ id: number; label: string | null; default_tags: string }>();
+	for (const k of keys.results) if (k.default_tags.split(',').some(lowerHit)) add(`the webhook key «${k.label ?? k.id}»`);
+	const goals = await db.prepare('SELECT name, exit_rules FROM automations WHERE exit_rules IS NOT NULL').all<{ name: string; exit_rules: string }>();
+	// A goal with a tag id names that tag, not a name; only goals stored before #812 go by name.
+	for (const a of goals.results) if (parseExitRules(a.exit_rules).some((g) => (g.kind === 'tag' || g.kind === 'no_tag') && g.tag_id === undefined && lowerHit(g.tag))) add(`the exit goals of «${a.name}»`);
+	return out;
+}
+
+/** #839: the refusal for a rename or merge onto a name that rules already use. */
+function targetNameMessage(kind: string, target: string, where: string[], verb: 'Renaming' | 'Merging'): string {
+	const shown = where.slice(0, 5).join(', ') + (where.length > 5 ? ` and ${where.length - 5} more` : '');
+	return `${shown} already ${where.length === 1 ? 'names' : 'name'} “${target}”, a ${kind} that doesn't exist yet. ${verb} under that name would make ${where.length === 1 ? 'it' : 'them'} match this ${kind}'s members. Change ${where.length === 1 ? 'that' : 'those'} first, or pick another name.`;
+}
+
+/**
+ * #839: a campaign (any status: a canceled one can be reopened as a draft, a sent one duplicated with
+ * its audience) whose included side reaches one of the merged groups and whose excluded side another (directly, or one level through a rule-based segment's rules), would
+ * have one group on both sides after the merge. The subjects of up to 5 such campaigns.
+ */
+async function mixedAudienceCampaigns(db: D1Database, involvedIds: number[], tagNames: { name: string; key: string }[]): Promise<string[]> {
+	const involved = new Set(involvedIds);
+	const auds = await db
+		.prepare(
+			`SELECT ca.campaign_id, ca.list_id, ca.mode, c.subject FROM campaign_audiences ca JOIN campaigns c ON c.id = ca.campaign_id
+			 ORDER BY ca.campaign_id`
+		)
+		.all<{ campaign_id: number; list_id: number; mode: string; subject: string | null }>();
+	if (!auds.results.length) return [];
+	const segs = await db.prepare("SELECT id, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL").all<{ id: number; rules: string }>();
+	const reach = new Map<number, Set<string>>();
+	for (const s of segs.results) {
+		const keys = new Set<string>();
+		for (const r of (parseRules(s.rules)?.rules ?? []) as StoredRule[]) {
+			if (r.invalid) continue;
+			const id = r.field === 'list' || r.field === 'topic' ? positiveIdOf(r.value) : null;
+			if (id !== null && involved.has(id)) keys.add(`i:${id}`);
+			if (r.field === 'tag') for (const t of tagNames) if ((r.value ?? '').trim() === t.name.trim()) keys.add(t.key);
+		}
+		if (keys.size) reach.set(s.id, keys);
+	}
+	const byCampaign = new Map<number, { subject: string | null; inc: Set<string>; exc: Set<string> }>();
+	for (const a of auds.results) {
+		const c = byCampaign.get(a.campaign_id) ?? { subject: a.subject, inc: new Set<string>(), exc: new Set<string>() };
+		const side = a.mode === 'exclude' ? c.exc : c.inc;
+		if (involved.has(a.list_id)) side.add(`i:${a.list_id}`);
+		for (const k of reach.get(a.list_id) ?? []) side.add(k);
+		byCampaign.set(a.campaign_id, c);
+	}
+	const out: string[] = [];
+	for (const c of byCampaign.values()) {
+		if ([...c.inc].some((x) => [...c.exc].some((y) => x !== y))) out.push(`“${c.subject || 'no subject'}”`);
+		if (out.length >= 5) break;
+	}
+	return out;
 }
 
 export type RenameResult = { ok: true; name: string; refs: RefCounts } | { ok: false; error: string };
 
 /** Rename a list / segment / tag. Unique per kind (case-insensitive); nothing may be renamed
- *  to `snapshot:approved` unless it already is (#110). Name references follow the rename. */
+ *  to `snapshot:approved` unless it already is (#110). Name references follow the rename, in the
+ *  same batch as the rename itself (#839: all or nothing). */
 export async function renameGroup(db: D1Database, id: number, rawName: string, kind?: string): Promise<RenameResult> {
 	const name = rawName.trim();
 	const problem = groupNameProblem(name);
@@ -1035,15 +1679,39 @@ export async function renameGroup(db: D1Database, id: number, rawName: string, k
 	const clash = await findByName(db, g.kind, name, g.id);
 	if (clash) return { ok: false, error: `A ${g.kind} named “${clash.name}” already exists.` };
 	if (name === g.name) return { ok: true, name, refs: emptyRefs() };
+	if (g.kind === 'tag') {
+		const twin = await caseTwinProblem(db, [g.name], [g.id], 'renamed');
+		if (twin) return { ok: false, error: twin };
+	}
+	if (g.kind === 'tag' || g.kind === 'list') {
+		const uses = await targetNameUses(db, g.kind, name, [g.name]);
+		if (uses.length) return { ok: false, error: targetNameMessage(g.kind, name, uses, 'Renaming') };
+	}
 
-	await db.prepare('UPDATE lists SET name = ? WHERE id = ?').bind(name, g.id).run();
-	const refs =
-		g.kind === 'tag'
-			? await rewriteTagRefs(db, [g.name], name)
-			: g.kind === 'list'
-				? await rewriteListRefs(db, [g.name], name)
-				: emptyRefs();
-	return { ok: true, name, refs };
+	// Built from one read, sent in one batch with the rename. An item saved in between makes the batch
+	// fail as a whole (guardedWrites); it is built and tried once more, then refused, never half done.
+	for (let attempt = 1; ; attempt++) {
+		const built =
+			g.kind === 'tag'
+				? await groupRewriteStatements(db, { tags: { from: [{ id: g.id, name: g.name }], toName: name, toId: g.id } })
+				: g.kind === 'list'
+					? await groupRewriteStatements(db, { listNames: { from: [g.name], toName: name } })
+					: null;
+		try {
+			const results = await db.batch([db.prepare('UPDATE lists SET name = ? WHERE id = ?').bind(name, g.id), ...(built?.stmts ?? [])]);
+			return { ok: true, name, refs: built ? built.tally(results, 1) : emptyRefs() };
+		} catch (e) {
+			const changed = built ? await changedMeanwhile(db, built.planned) : [];
+			if (!changed.length) throw e;
+			if (attempt >= 2) return { ok: false, error: changedMeanwhileMessage('renamed', changed) };
+		}
+	}
+}
+
+/** #839: the refusal when items were edited while a rename or merge ran (nothing was changed). */
+function changedMeanwhileMessage(verb: 'renamed' | 'merged', where: string[]): string {
+	const shown = where.slice(0, 5).join(', ') + (where.length > 5 ? ` and ${where.length - 5} more` : '');
+	return `Nothing was ${verb}: ${shown} ${where.length === 1 ? 'was' : 'were'} changed by someone else at the same moment. Try again.`;
 }
 
 export type MergeTarget = { intoId: number } | { newName: string };
@@ -1066,8 +1734,11 @@ export type MergeResult =
  * Merge groups of one kind (tags or lists) into a survivor: an existing group (`intoId`) or
  * a name (an existing group of that name, else a new one). Members of the others are added
  * to the survivor (INSERT OR IGNORE, keeping their original added_at), everything that
- * points at them — triggers, list-member branches, campaign rows, by-name references — is
- * repointed, then they're deleted. Idempotent: merging again finds nothing left to move.
+ * points at them (triggers, list-member branches, campaign rows and topics, topic opt-outs,
+ * rules by id or by name in every rule store, forms, reports, saved views) is repointed, then
+ * they're deleted, all in ONE batch (#839). Idempotent: merging again finds nothing left to move.
+ * Refused while one set of conditions names two of the groups (#839), or another tag differs from
+ * one of them only by capital letters.
  *
  * Members moved by a merge do NOT fire `list_added` automations: they already were in an
  * equivalent group, and the automations triggering from it are repointed rather than lost.
@@ -1105,104 +1776,122 @@ export async function mergeGroups(db: D1Database, target: MergeTarget, rawFromId
 	// #836: a campaign that sends to one of these groups and excludes another would lose its
 	// exclusion (the merged group can't be both): refused, with the campaigns named.
 	const involved = [...sources.map((g) => g.id), ...(into.created ? [] : [into.id])];
-	const mixed = await db
-		.prepare(
-			`SELECT c.id, c.subject FROM campaigns c WHERE c.id IN (
-			   SELECT ca.campaign_id FROM campaign_audiences ca WHERE ca.list_id IN (SELECT value FROM json_each(?))
-			   GROUP BY ca.campaign_id HAVING COUNT(DISTINCT ca.mode) > 1) ORDER BY c.id LIMIT 5`
-		)
-		.bind(JSON.stringify(involved))
-		.all<{ id: number; subject: string }>();
-	if (mixed.results.length) {
-		const list = mixed.results.map((c) => `“${c.subject || 'no subject'}”`).join(', ');
+	// #839: every campaign, whatever its status, and also one level through segment rules (a campaign
+	// that sends to A and excludes a segment "is not in B").
+	const tagKeys = kind === 'tag' ? [...sources.map((g) => ({ name: g.name, key: `i:${g.id}` })), { name: into.name, key: into.created ? 'i:new' : `i:${into.id}` }] : [];
+	const mixed = await mixedAudienceCampaigns(db, involved, tagKeys);
+	if (mixed.length) {
 		return {
 			ok: false,
-			error: `These can't be merged: ${list} sends to one of them and excludes another, and the merged ${kind} can't be both. Change that campaign's audience first.`
+			error: `These can't be merged: ${mixed.join(', ')} sends to one of them and excludes another (directly or through a segment's rules), and the merged ${kind} can't be both. Change that campaign's audience first.`
 		};
 	}
-
-	if (into.created) {
-		const row = await db
-			.prepare('INSERT INTO lists (name, kind) VALUES (?, ?) RETURNING id')
-			.bind(into.name, kind)
-			.first<{ id: number }>();
-		into.id = row!.id;
+	// #839: a public topic merged into a group that isn't one would lose its opt-outs on every send
+	// "about" it and its entry on the preference page.
+	if (kind === 'list') {
+		const topics = await db
+			.prepare("SELECT id, name FROM lists WHERE id IN (SELECT value FROM json_each(?)) AND kind = 'list' AND public_topic = 1")
+			.bind(JSON.stringify(involved))
+			.all<{ id: number; name: string }>();
+		const intoTopic = !into.created && topics.results.some((t) => t.id === into.id);
+		const lost = topics.results.filter((t) => t.id !== into.id);
+		if (lost.length && !intoTopic) {
+			return {
+				ok: false,
+				error: `“${lost[0].name}” is a topic on the preference page and “${into.name}” is not. Merging would drop its opt-outs and its place on that page. Make “${into.name}” a topic first, or merge into a topic.`
+			};
+		}
+	}
+	if (kind === 'tag') {
+		const twin = await caseTwinProblem(db, [...sources.map((g) => g.name), into.name], involved, 'merged');
+		if (twin) return { ok: false, error: twin };
 	}
 
 	const ids = sources.map((g) => g.id);
-	const totalMembers = sources.reduce((n, g) => n + g.members, 0);
-	let membersAdded = 0;
-	const automationIds = new Set<number>(); // #805: automations, not trigger rows
-	let branches = 0;
-	let campaigns = 0;
-	for (const part of chunk(ids)) {
-		const bind = ph(part.length);
-		const hit = await db
-			.prepare(`SELECT DISTINCT automation_id FROM automation_triggers WHERE trigger_list_id IN (${bind})`)
-			.bind(...part)
-			.all<{ automation_id: number }>();
-		for (const r of hit.results) automationIds.add(r.automation_id);
-		const res = await db.batch([
-			db
-				.prepare(
-					`INSERT OR IGNORE INTO list_members (list_id, contact_id, added_at)
-					 SELECT ?, contact_id, MIN(added_at) FROM list_members WHERE list_id IN (${bind}) GROUP BY contact_id`
-				)
-				.bind(into.id, ...part),
-			// #805: every start trigger on a merged group, then the copy in the old column.
-			db.prepare(`UPDATE automation_triggers SET trigger_list_id = ? WHERE trigger_list_id IN (${bind})`).bind(into.id, ...part),
-			db.prepare(`UPDATE automations SET trigger_list_id = ? WHERE trigger_list_id IN (${bind})`).bind(into.id, ...part),
-			db
-				.prepare(`UPDATE automation_steps SET gate_ref_id = ? WHERE gate_kind = 'list-member' AND gate_ref_id IN (${bind})`)
-				.bind(into.id, ...part),
-			db.prepare(`UPDATE campaigns SET list_id = ? WHERE list_id IN (${bind})`).bind(into.id, ...part),
-			db.prepare(`DELETE FROM list_members WHERE list_id IN (${bind})`).bind(...part),
-			// #332: multi-group audiences follow (a duplicate of the target is dropped).
-			db.prepare(`UPDATE OR IGNORE campaign_audiences SET list_id = ? WHERE list_id IN (${bind})`).bind(into.id, ...part),
-			db.prepare(`DELETE FROM campaign_audiences WHERE list_id IN (${bind})`).bind(...part),
-			db.prepare(`DELETE FROM lists WHERE id IN (${bind})`).bind(...part)
-		]);
-		membersAdded += res[0].meta.changes ?? 0;
-		branches += res[3].meta.changes ?? 0;
-		campaigns += res[4].meta.changes ?? 0;
-	}
-
-	// Condition rule sets' list rules (#221) follow the merge like gate_ref_id above.
-	const merged = new Set(ids.map(String));
-	const intoId = String(into.id);
-	branches += await rewriteGateRules(db, (r) =>
-		r.field === 'list' && merged.has((r.value ?? '').trim()) ? { ...r, value: intoId } : null
-	);
-
 	const names = sources.map((g) => g.name);
-	const refs = kind === 'tag' ? await rewriteTagRefs(db, names, into.name) : await rewriteListRefs(db, names, into.name);
-
-	// Dynamic segment `list` rules (#224) follow the merge too.
-	const segs = await db
-		.prepare("SELECT id, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL")
-		.all<{ id: number; rules: string }>();
-	for (const s of segs.results) {
-		const rules = parseRules(s.rules);
-		if (!rules?.rules.some((r) => r.field === 'list' && merged.has((r.value ?? '').trim()))) continue;
-		const next: SegmentRules = {
-			match: rules.match,
-			rules: rules.rules.map((r) => (r.field === 'list' && merged.has((r.value ?? '').trim()) ? { ...r, value: intoId } : r))
-		};
-		await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next), s.id).run(); // #825: cached count stale
-		refs.segments++;
+	// Built before anything is written. A new survivor's id is not known yet: rules are pointed at
+	// a placeholder id first and only built for real once the row exists (below).
+	const spec = (toId: number): GroupRewrite => ({
+		ids: { from: ids, to: toId },
+		check: { groupIds: involved, tagNames: kind === 'tag' ? [...names, into.name] : [] },
+		...(kind === 'tag' ? { tags: { from: sources.map((g) => ({ id: g.id, name: g.name })), toName: into.name, toId } } : { listNames: { from: names, toName: into.name } })
+	});
+	if (into.created) {
+		// #839: rules may already name the new name (a tag nobody has yet); they would start matching.
+		const uses = await targetNameUses(db, kind as 'tag' | 'list', into.name, names);
+		if (uses.length) return { ok: false, error: targetNameMessage(kind, into.name, uses, 'Merging') };
+		const dry = await groupRewriteStatements(db, spec(0));
+		if (dry.namesBoth.length) return { ok: false, error: namesBothMessage(kind, dry.namesBoth) };
+		const row = await db.prepare('INSERT INTO lists (name, kind) VALUES (?, ?) RETURNING id').bind(into.name, kind).first<{ id: number }>();
+		into.id = row!.id;
 	}
-
-	return {
-		ok: true,
-		into,
-		merged: sources.map((g) => ({ id: g.id, name: g.name })),
-		membersAdded,
-		duplicates: totalMembers - membersAdded,
-		automations: automationIds.size,
-		branches,
-		campaigns,
-		refs
+	const dropNew = async () => {
+		// The new survivor was made for this merge only; nothing points at it yet.
+		if (into.created) await db.prepare('DELETE FROM lists WHERE id = ? AND NOT EXISTS (SELECT 1 FROM list_members WHERE list_id = ?)').bind(into.id, into.id).run();
 	};
+	try {
+		const totalMembers = sources.reduce((n, g) => n + g.members, 0);
+		const idsJson = JSON.stringify(ids);
+		const IN = '(SELECT value FROM json_each(?))';
+		const hit = await db.prepare(`SELECT DISTINCT automation_id FROM automation_triggers WHERE trigger_list_id IN ${IN}`).bind(idsJson).all<{ automation_id: number }>();
+		const automationIds = new Set(hit.results.map((r) => r.automation_id)); // #805: automations, not trigger rows
+		const head: D1PreparedStatement[] = [
+			db.prepare(`INSERT OR IGNORE INTO list_members (list_id, contact_id, added_at) SELECT ?, contact_id, MIN(added_at) FROM list_members WHERE list_id IN ${IN} GROUP BY contact_id`).bind(into.id, idsJson),
+			// #805: every start trigger on a merged group, then the copy in the old column.
+			db.prepare(`UPDATE automation_triggers SET trigger_list_id = ? WHERE trigger_list_id IN ${IN}`).bind(into.id, idsJson),
+			db.prepare(`UPDATE automations SET trigger_list_id = ? WHERE trigger_list_id IN ${IN}`).bind(into.id, idsJson),
+			db.prepare(`UPDATE automation_steps SET gate_ref_id = ? WHERE gate_kind = 'list-member' AND gate_ref_id IN ${IN}`).bind(into.id, idsJson),
+			db.prepare(`UPDATE campaigns SET list_id = ? WHERE list_id IN ${IN}`).bind(into.id, idsJson),
+			// #332: multi-group audiences follow (a duplicate of the target is dropped).
+			db.prepare(`UPDATE OR IGNORE campaign_audiences SET list_id = ? WHERE list_id IN ${IN}`).bind(into.id, idsJson),
+			db.prepare(`DELETE FROM campaign_audiences WHERE list_id IN ${IN}`).bind(idsJson),
+			// #839: a merged topic (into a topic): sends and automations "about" it, and who opted out of it, follow.
+			db.prepare(`UPDATE campaigns SET topic_list_id = ? WHERE topic_list_id IN ${IN}`).bind(into.id, idsJson),
+			db.prepare(`UPDATE automations SET topic_list_id = ? WHERE topic_list_id IN ${IN}`).bind(into.id, idsJson),
+			db.prepare(`INSERT OR IGNORE INTO topic_optouts (contact_id, list_id, created_at) SELECT contact_id, ?, MIN(created_at) FROM topic_optouts WHERE list_id IN ${IN} GROUP BY contact_id`).bind(into.id, idsJson)
+		];
+		const tail: D1PreparedStatement[] = [
+			db.prepare(`DELETE FROM list_members WHERE list_id IN ${IN}`).bind(idsJson),
+			db.prepare(`DELETE FROM lists WHERE id IN ${IN}`).bind(idsJson)
+		];
+		// One batch; an item saved after the read makes it fail as a whole (guardedWrites): built and
+		// tried once more, then refused.
+		for (let attempt = 1; ; attempt++) {
+			const built = await groupRewriteStatements(db, spec(into.id));
+			if (built.namesBoth.length) {
+				await dropNew();
+				return { ok: false, error: namesBothMessage(kind, built.namesBoth) };
+			}
+			let results: D1Result[];
+			try {
+				results = await db.batch([...head, ...built.stmts, ...tail]);
+			} catch (e) {
+				const changed = await changedMeanwhile(db, built.planned);
+				if (!changed.length) throw e;
+				if (attempt >= 2) {
+					await dropNew();
+					return { ok: false, error: changedMeanwhileMessage('merged', changed) };
+				}
+				continue;
+			}
+			const membersAdded = results[0].meta.changes ?? 0;
+			return {
+				ok: true,
+				into,
+				merged: sources.map((g) => ({ id: g.id, name: g.name })),
+				membersAdded,
+				duplicates: totalMembers - membersAdded,
+				automations: automationIds.size,
+				branches: results[3].meta.changes ?? 0,
+				campaigns: results[4].meta.changes ?? 0,
+				refs: built.tally(results, head.length)
+			};
+		}
+	} catch (e) {
+		// Whatever failed after the new survivor was made (building the writes or the batch), it goes.
+		await dropNew();
+		throw e;
+	}
 }
 
 /** A rules segment's member count — the active audience (#705: unsubscribed members not counted).
@@ -1241,10 +1930,14 @@ export async function handPickedProblem(db: D1Database, id: number): Promise<str
 	const health = await loadRuleHealth(db);
 	if (!health.brokenSegments.has(id)) return null;
 	const n = parsed.rules.findIndex((r) => health.deadRule(r as RuleRef));
+	// #839: a condition naming a segment built from rules is broken too, for another reason.
+	const named = n >= 0 && !(parsed.rules[n] as RuleRef).invalid ? health.namedRuleSegment(parsed.rules[n] as RuleRef) : null;
 	const which =
-		n >= 0
-			? `condition ${n + 1} uses something that was deleted`
-			: 'one of its conditions names a segment that uses something that was deleted';
+		named !== null
+			? `condition ${n + 1} names a segment built from rules`
+			: n >= 0
+				? `condition ${n + 1} uses something that was deleted`
+				: 'one of its conditions names a segment that uses something that was deleted';
 	return `This segment can't be turned into a hand-picked one yet: ${which}. Remove or fix that condition first, then try again.`;
 }
 
@@ -1266,5 +1959,6 @@ export async function rulesToHandPicked(db: D1Database, id: number): Promise<num
 		// #825: no rules, no cached rules count (a hand-picked count comes from its member rows).
 		db.prepare('UPDATE lists SET rules = NULL, member_count = NULL, member_count_at = NULL WHERE id = ?').bind(id)
 	]);
+	await markDependentCountsStale(db, id); // #839: segments naming it may stop being broken
 	return inserted.meta.changes ?? 0;
 }

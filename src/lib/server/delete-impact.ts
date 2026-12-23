@@ -42,6 +42,8 @@ type Use =
 	| { part: ImpactPart; scoreId: number }
 	| { part: ImpactPart; stageId: number }
 	| { part: 'condition_step'; tagGate: string; negative: boolean }
+	/** #839: a legacy single "opened / clicked step X" Condition, by the email step's id. */
+	| { part: 'condition_step'; stepId: number }
 	| { part: 'goal'; tagId: number | null; tagName: string };
 
 type AutoUses = { id: number; name: string; status: string; uses: Use[] };
@@ -89,7 +91,7 @@ async function automationUses(db: D1Database, onlyId?: number): Promise<AutoUses
 	const steps = await db
 		.prepare(
 			`SELECT automation_id, gate_rules, gate_kind, gate_name, gate_ref_id, wait_config, action_kind, action_config FROM automation_steps
-			 WHERE (gate_rules IS NOT NULL OR gate_kind IN ('list-member', 'pipeline-stage', 'tag', 'no-tag') OR wait_config IS NOT NULL OR action_kind = 'adjust_score')${scope}`
+			 WHERE (gate_rules IS NOT NULL OR gate_kind IN ('list-member', 'pipeline-stage', 'tag', 'no-tag', 'opened', 'clicked') OR wait_config IS NOT NULL OR action_kind = 'adjust_score')${scope}`
 		)
 		.bind(...binds)
 		.all<{ automation_id: number; gate_rules: string | null; gate_kind: string | null; gate_name: string | null; gate_ref_id: number | null; wait_config: string | null; action_kind: string | null; action_config: string | null }>();
@@ -100,6 +102,7 @@ async function automationUses(db: D1Database, onlyId?: number): Promise<AutoUses
 		if (gate) a.uses.push({ part: 'condition_step', rules: gate.rules as RuleRef[] });
 		else if (st.gate_kind === 'list-member' && st.gate_ref_id) a.uses.push({ part: 'condition_step', groupId: st.gate_ref_id });
 		else if (st.gate_kind === 'pipeline-stage' && st.gate_ref_id) a.uses.push({ part: 'condition_step', stageId: st.gate_ref_id });
+		else if ((st.gate_kind === 'opened' || st.gate_kind === 'clicked') && st.gate_ref_id) a.uses.push({ part: 'condition_step', stepId: st.gate_ref_id });
 		// A legacy single tag gate ("has tag" / "has no tag"), the tag by name in gate_name.
 		else if ((st.gate_kind === 'tag' || st.gate_kind === 'no-tag') && st.gate_name?.trim()) {
 			a.uses.push({ part: 'condition_step', tagGate: st.gate_name.trim(), negative: st.gate_kind === 'no-tag' });
@@ -234,6 +237,8 @@ function impactIn(w: World, target: Gone): DeleteImpact {
 				if (gStages.has(u.stageId)) parts.add(u.part);
 			} else if ('tagGate' in u) {
 				if (gTags.has(u.tagGate.toLowerCase())) parts.add(u.part);
+			} else if ('stepId' in u) {
+				// An email step is not a group, score, stage or tag: no delete here touches it.
 			} else if ((u.tagId && gGroups.has(u.tagId)) || (!u.tagId && gTags.has(u.tagName.trim().toLowerCase()))) {
 				parts.add('goal');
 			}
@@ -317,7 +322,7 @@ function missingGoalText(h: RuleHealth, a: AutoUses): string | null {
 const DEAD_PART_TEXT: Record<ImpactPart, string> = {
 	trigger: 'Its start trigger is a segment that uses a deleted list, tag or score. Fix the segment or pick another one.',
 	conditions: 'Its contact conditions use a "not" rule on a deleted list, tag, score or stage, or a segment that does. Fix or remove that rule.',
-	condition_step: 'A Condition step uses a "not" rule on a deleted list, tag, score or stage, or a segment that does. Fix or remove that rule.',
+	condition_step: 'A Condition step uses a "not" rule on a deleted list, tag, score, stage or email step, or a segment that does. Fix or remove that rule.',
 	wait: 'A wait step uses a "not" rule on a deleted list, tag, score or stage, or a segment that does. Fix or remove that rule.',
 	goal: 'An exit goal is a segment that uses a deleted list, tag or score. Fix the segment or remove the goal.',
 	adjust: ''
@@ -334,6 +339,10 @@ function unknownParts(health: RuleHealth, a: AutoUses): ImpactPart[] {
 			// A deleted group is simply not matched (a trigger that never starts, a goal never met);
 			// a segment that still exists but is broken can't be decided.
 			if (!health.missingGroup(u.groupId) && health.brokenGroup(u.groupId)) parts.add(u.part);
+		} else if ('stepId' in u) {
+			// #839: a legacy opened / clicked Condition on an email step that is gone can't be decided
+			// either way (its NO lane is "did not open"): the engine pauses at it.
+			if (health.stepMissing(u.stepId)) parts.add(u.part);
 		}
 	}
 	return sortedParts(parts);

@@ -40,7 +40,7 @@ import { normalizeRuleSet, parseGateRules, type ConditionRuleSet } from '$lib/co
 import { conditionRulesProblem } from './condition-eval';
 import { bodyBlocksColumn, bodyIsEmpty, composeBodyFrom, renderBody, storedBlocks } from './compose-body';
 import { getSignature } from './email-signature';
-import { STEP_NOT_FINISHED } from '$lib/automation-action-labels';
+import { STEP_NOT_FINISHED, stepNumbers } from '$lib/automation-action-labels';
 import { normalizeTierOverride } from '$lib/tier-override';
 import { STEP_COLS, nextStep, weekdayDueUtc, type StepRow } from './automation-tree';
 import {
@@ -2003,9 +2003,74 @@ export async function duplicateStep(
 	return { ok: true, data: { step_id: row!.id, cleared_steps: cleared } };
 }
 
+/** #839: the email step ids an "opened / clicked step" condition of this step names: its rule set's
+ *  `step_opened` / `step_clicked` rules, a rules wait's, or the legacy opened / clicked gate. */
+function conditionEmailRefs(s: { gate_kind: string | null; gate_ref_id: number | null; gate_rules: string | null; wait_config: string | null }): number[] {
+	const out: number[] = [];
+	const fromRules = (rules: unknown) => {
+		if (!Array.isArray(rules)) return;
+		for (const r of rules as { field?: unknown; value?: unknown }[]) {
+			if (!r || typeof r !== 'object' || (r.field !== 'step_opened' && r.field !== 'step_clicked')) continue;
+			const id = Number(String(r.value ?? '').trim());
+			if (Number.isInteger(id) && id > 0) out.push(id);
+		}
+	};
+	const set = parseGateRules(s.gate_rules);
+	if (set) fromRules(set.rules);
+	else if ((s.gate_kind === 'opened' || s.gate_kind === 'clicked') && s.gate_ref_id) out.push(s.gate_ref_id);
+	if (s.wait_config) {
+		try {
+			const cfg = JSON.parse(s.wait_config) as { rules?: { rules?: unknown } } | null;
+			if (cfg && typeof cfg === 'object' && cfg.rules && typeof cfg.rules === 'object') fromRules(cfg.rules.rules);
+		} catch {
+			/* an unreadable wait names nothing */
+		}
+	}
+	return out;
+}
+
+/**
+ * #839: why the steps `doomedIds` (a step and its lanes) can't be deleted, or null: a step of the
+ * same automation outside them has a condition naming one of their email steps. Deleting it would
+ * detach that email's sent mail, so "did not open step X" would become true for everyone.
+ */
+export async function stepInUseProblem(db: D1Database, automationId: number, doomedIds: number[], rootId: number): Promise<string | null> {
+	const rows = (
+		await db
+			.prepare(
+				'SELECT id, type, parent_step_id, branch_label, position, gate_kind, gate_ref_id, gate_rules, wait_config FROM automation_steps WHERE automation_id = ?'
+			)
+			.bind(automationId)
+			.all<{
+				id: number;
+				type: string;
+				parent_step_id: number | null;
+				branch_label: string | null;
+				position: number;
+				gate_kind: string | null;
+				gate_ref_id: number | null;
+				gate_rules: string | null;
+				wait_config: string | null;
+			}>()
+	).results;
+	const doomed = new Set(doomedIds);
+	const emails = new Set(rows.filter((r) => doomed.has(r.id) && r.type === 'email').map((r) => r.id));
+	if (!emails.size) return null;
+	const numbers = stepNumbers(rows);
+	for (const r of rows) {
+		if (doomed.has(r.id)) continue;
+		const named = conditionEmailRefs(r).find((id) => emails.has(id));
+		if (named === undefined) continue;
+		const which = named === rootId ? 'this email' : 'an email in the lanes of this step';
+		return `Step ${numbers.get(r.id) ?? r.id} uses ${which} in a condition. Change or remove that condition first, then delete this step.`;
+	}
+	return null;
+}
+
 /** Delete a step — a branch takes its whole subtree (#75). Contacts waiting anywhere in it
  *  move to the step that follows (the engine's traversal) or complete at the end of the
- *  flow; sent steps' campaigns are detached, keeping their stats. */
+ *  flow; sent steps' campaigns are detached, keeping their stats. #839: refused while a
+ *  condition outside the subtree names one of its email steps (`stepInUseProblem`). */
 export async function deleteStep(
 	db: D1Database,
 	automationId: number,
@@ -2041,6 +2106,10 @@ export async function deleteStep(
 		.bind(step.id)
 		.all<{ id: number }>();
 	const doomedIds = subtree.results.map((r) => r.id);
+	// #839: an email step a condition outside the subtree names ("opened step 2") can't go: its sent
+	// mail would be detached and the condition's answer would change for everyone. Before any write.
+	const inUse = await stepInUseProblem(db, automationId, doomedIds, step.id);
+	if (inUse) return fail(inUse, 409);
 	const ph = doomedIds.map(() => '?').join(', ');
 
 	// Re-point in-flight enrollments waiting anywhere IN the subtree (#74) to the step that

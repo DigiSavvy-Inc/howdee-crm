@@ -100,10 +100,12 @@ describe('segment SQL', () => {
 	});
 
 	it('the `list` rule compiles in / not by id and skips junk', () => {
-		expect(compileRule({ field: 'list', op: 'in', value: '7' })).toMatchObject({ binds: [7] });
+		// #839: both also require the group to have stored members (not a segment built from rules).
+		expect(compileRule({ field: 'list', op: 'in', value: '7' })).toMatchObject({ binds: [7, 7] });
+		expect(compileRule({ field: 'list', op: 'in', value: '7' })?.clause).toMatch(/^EXISTS \(SELECT 1 FROM lists dl WHERE dl\.id = \? AND dl\.rules IS NULL\) AND EXISTS/);
 		// #836: "not in" now also requires the group to exist (a deleted group matches nobody).
 		expect(compileRule({ field: 'list', op: 'not', value: '7' })).toMatchObject({ binds: [7, 7] });
-		expect(compileRule({ field: 'list', op: 'not', value: '7' })?.clause).toMatch(/^EXISTS \(SELECT 1 FROM lists dl WHERE dl\.id = \?\) AND NOT EXISTS/);
+		expect(compileRule({ field: 'list', op: 'not', value: '7' })?.clause).toMatch(/^EXISTS \(SELECT 1 FROM lists dl WHERE dl\.id = \? AND dl\.rules IS NULL\) AND NOT EXISTS/);
 		expect(compileRule({ field: 'list', op: 'in', value: 'x' })).toBeNull();
 		expect(compileRule({ field: 'list', op: 'is', value: '7' })).toBeNull();
 	});

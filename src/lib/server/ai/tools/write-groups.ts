@@ -15,7 +15,7 @@ import {
 	loadArchiveChecks,
 	restoreGroups
 } from '../../groups-bulk';
-import { compileRule, parseRules, type SegmentRules } from '../../segment-query';
+import { checkSegmentRulesIn, compileRule, parseRules, type SegmentRules } from '../../segment-query';
 import { memberCount } from '../../segments';
 import { refreshSegmentCount } from '../../segment-counts';
 import { segmentRuleChange, segmentTriggerNotes } from './trigger-guard';
@@ -54,6 +54,15 @@ function rulesArg(input: Record<string, unknown>): SegmentRules {
 	if (bad.length) throw new ToolInputError(`Rule ${bad.join(', ')} is not valid. ${RULES_DOC}`);
 	const out: SegmentRules = { match: parsed.match, rules: rules as SegmentRules['rules'] };
 	if (JSON.stringify(out).length > RULES_JSON_MAX) throw new ToolInputError('Those rules are too long.');
+	return out;
+}
+
+/** #839: rules from the model, also checked against the database like every stored segment rule:
+ *  a `list` rule may not name a segment built from rules (`self` = the segment being edited). */
+async function storedRulesArg(db: D1Database, input: Record<string, unknown>, self?: { id: number; name: string }): Promise<SegmentRules> {
+	const out = rulesArg(input);
+	const checked = await checkSegmentRulesIn(db, JSON.stringify(out), self);
+	if (!checked.ok) throw new ToolInputError(checked.error);
 	return out;
 }
 
@@ -160,14 +169,14 @@ export const groupWriteTools: WriteTool[] = [
 		summarize: (input) => String(input.name ?? ''),
 		plan: async (ctx, input) => {
 			const name = nameArg(input);
-			rulesArg(input);
+			await storedRulesArg(ctx.db, input);
 			const dup = await byName(ctx.db, name, 'segment');
 			if (dup) throw new ToolInputError(`A segment named “${dup.name}” already exists (id ${dup.id}).`);
 			return { count: 0, sample: [], summary: `Create segment “${name}”` };
 		},
 		apply: async (ctx, input) => {
 			const name = nameArg(input);
-			const rules = JSON.stringify(rulesArg(input));
+			const rules = JSON.stringify(await storedRulesArg(ctx.db, input));
 			const dup = await byName(ctx.db, name, 'segment');
 			if (dup) throw new ToolInputError(`A segment named “${dup.name}” already exists (id ${dup.id}).`);
 			const g = await ensureGroup(ctx.db, name, 'segment');
@@ -201,7 +210,7 @@ export const groupWriteTools: WriteTool[] = [
 		summarize: (input) => `segment #${input.segment_id}`,
 		plan: async (ctx, input) => {
 			const g = await dynamicSegment(ctx, input);
-			const rules = rulesArg(input);
+			const rules = await storedRulesArg(ctx.db, input, { id: g.id, name: g.name });
 			// #535: the real membership change; a segment that triggers an automation always asks.
 			const change = await segmentRuleChange(ctx.db, parseRules(g.rules), rules);
 			const notes = await segmentTriggerNotes(ctx.db, g.id, change);
@@ -215,7 +224,7 @@ export const groupWriteTools: WriteTool[] = [
 		},
 		apply: async (ctx, input) => {
 			const g = await dynamicSegment(ctx, input);
-			const rules = JSON.stringify(rulesArg(input));
+			const rules = JSON.stringify(await storedRulesArg(ctx.db, input, { id: g.id, name: g.name }));
 			const before = await memberCount(ctx.db, { id: g.id, kind: 'segment', rules: g.rules });
 			await ctx.db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(rules, g.id).run();
 			await refreshSegmentCount(ctx.db, g.id); // #825
