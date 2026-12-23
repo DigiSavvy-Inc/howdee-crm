@@ -13,6 +13,7 @@ import {
 	reportCsv,
 	REPORT_FOLDERS,
 	sameSpec,
+	specMentionsSensitive,
 	type ColumnChoice,
 	type ReportFolder
 } from '$lib/report-view';
@@ -23,6 +24,7 @@ import {
 	builtInsFor,
 	builtInSpec,
 	builtInVisible,
+	pinAdminOnly,
 	isDuplicable,
 	paramQuery,
 	resolveParams,
@@ -31,6 +33,7 @@ import {
 	type BuiltInInfo,
 	type ParamValues
 } from '$lib/server/reports/builtins';
+import { LINK_CLICK_CAMPAIGNS_SQL } from '$lib/server/reports/activity';
 import { parseReportRef } from '$lib/server/reports/access';
 import { compileReportQuery, runReport, type ReportResult } from '$lib/server/reports/engine';
 import {
@@ -64,6 +67,10 @@ export type ReportPickers = {
 	fieldKeys: string[];
 	/** #468: active scores for the scoring built-ins' Score picker. */
 	scores: { slug: string; name: string }[];
+	/** #833: automations by name (Automation step drop-off's picker). */
+	automations: { id: number; name: string }[];
+	/** #833: the newest sent broadcasts (Link clicks' picker). */
+	campaigns: { id: number; subject: string }[];
 };
 
 export type BuilderLoad = {
@@ -178,7 +185,7 @@ function catchReport(err: unknown): ReturnType<typeof fail> {
 }
 
 export async function loadPickers(db: D1Database): Promise<ReportPickers> {
-	const [companies, stages, groups, sites, metas] = await Promise.all([
+	const [companies, stages, groups, sites, metas, automations, campaigns] = await Promise.all([
 		db.prepare(`SELECT id, name FROM companies ORDER BY name COLLATE NOCASE LIMIT 200`).all<{ id: number; name: string }>(),
 		db.prepare(`SELECT id, name FROM pipeline_stages ORDER BY position, id`).all<{ id: number; name: string }>(),
 		db
@@ -187,7 +194,15 @@ export async function loadPickers(db: D1Database): Promise<ReportPickers> {
 			)
 			.all<{ id: number; name: string; kind: string }>(),
 		db.prepare(`SELECT id, name FROM tracking_sites ORDER BY name COLLATE NOCASE`).all<{ id: number; name: string }>(),
-		db.prepare(`SELECT meta FROM contacts WHERE meta IS NOT NULL AND TRIM(meta) NOT IN ('', '{}') LIMIT 200`).all<{ meta: string }>()
+		db.prepare(`SELECT meta FROM contacts WHERE meta IS NOT NULL AND TRIM(meta) NOT IN ('', '{}') LIMIT 200`).all<{ meta: string }>(),
+		db.prepare(`SELECT id, name FROM automations ORDER BY name COLLATE NOCASE, id LIMIT 300`).all<{ id: number; name: string }>(),
+		db
+			.prepare(
+				`SELECT cp.id AS id, COALESCE(NULLIF(TRIM(cp.subject), ''), 'Campaign #' || cp.id) AS subject FROM campaigns cp
+				 WHERE ${LINK_CLICK_CAMPAIGNS_SQL}
+				 ORDER BY COALESCE(cp.sent_at, cp.created_at) DESC, cp.id DESC LIMIT 200`
+			)
+			.all<{ id: number; subject: string }>()
 	]);
 	const fieldKeys = new Set<string>();
 	for (const row of metas.results ?? []) {
@@ -207,8 +222,36 @@ export async function loadPickers(db: D1Database): Promise<ReportPickers> {
 		lists: lists.map((group) => ({ id: group.id, name: group.name })),
 		sites: sites.results ?? [],
 		fieldKeys: [...fieldKeys].sort((a, b) => a.localeCompare(b)),
-		scores: (await activeScores(db)).map((score) => ({ slug: score.slug, name: score.name }))
+		scores: (await activeScores(db)).map((score) => ({ slug: score.slug, name: score.name })),
+		automations: automations.results ?? [],
+		campaigns: campaigns.results ?? []
 	};
+}
+
+/**
+ * #833: the pickers list only the newest campaigns and the first automations. A built-in whose
+ * chosen campaign or automation is not among them gets it added, so the picker shows the choice
+ * instead of silently falling back to its first option. A record that no longer qualifies is
+ * listed as not found; the report itself says so too.
+ */
+async function keepChosenRecords(db: D1Database, def: BuiltInDef, params: ParamValues, pickers: ReportPickers): Promise<void> {
+	for (const param of def.params ?? []) {
+		const id = Number(params[param.key]);
+		if (!Number.isInteger(id) || id <= 0) continue;
+		if (param.kind === 'campaign' && !pickers.campaigns.some((item) => item.id === id)) {
+			const row = await db
+				.prepare(
+					`SELECT cp.id AS id, COALESCE(NULLIF(TRIM(cp.subject), ''), 'Campaign #' || cp.id) AS subject FROM campaigns cp WHERE cp.id = ? AND ${LINK_CLICK_CAMPAIGNS_SQL}`
+				)
+				.bind(id)
+				.first<{ id: number; subject: string }>();
+			pickers.campaigns = [...pickers.campaigns, row ?? { id, subject: `Campaign #${id} (not found)` }];
+		}
+		if (param.kind === 'automation' && !pickers.automations.some((item) => item.id === id)) {
+			const row = await db.prepare('SELECT id, name FROM automations WHERE id = ?').bind(id).first<{ id: number; name: string }>();
+			pickers.automations = [...pickers.automations, row ?? { id, name: `Automation #${id} (not found)` }];
+		}
+	}
 }
 
 export async function loadBuilder(event: ReportEvent, mode: BuilderLoad['mode']): Promise<BuilderLoad> {
@@ -237,7 +280,8 @@ export async function loadBuilder(event: ReportEvent, mode: BuilderLoad['mode'])
 		const def = builtInByKey(event.params.key ?? '');
 		if (!def || !(await builtInVisible(db, def, viewer))) throw error(404, 'Report not found.');
 		const params = resolveParams(def, event.url.searchParams);
-		builtIn = builtInInfo(def, params);
+		builtIn = { ...builtInInfo(def, params), canPin: viewer.role === 'admin' || !pinAdminOnly(def) };
+		await keepChosenRecords(db, def, params, pickers);
 		if (def.params?.some((param) => param.kind === 'score')) {
 			const score = pickers.scores.find((item) => item.slug === params.score) ?? pickers.scores[0] ?? null;
 			builtIn.readback = scoreReportReadback(def.key, params, score?.name ?? null);
@@ -325,6 +369,8 @@ export async function loadHome(
 	const pinned: PinnedCard[] = [];
 	for (const report of saved) {
 		if (!report.pinned) continue;
+		// #834: a pinned report naming admin-only columns is skipped for a member, never an "Admins only" card.
+		if (viewer.role !== 'admin' && specMentionsSensitive(report.spec)) continue;
 		let run: { result: ReportResult | null; error: string | null };
 		try {
 			// #827: a home card shows no comparison, so it never runs the previous-period pass.
@@ -334,6 +380,7 @@ export async function loadHome(
 		} catch (err) {
 			run = { result: null, error: runErrorMessage(err) };
 		}
+		if (viewer.role !== 'admin' && run.error?.startsWith('Admins only')) continue;
 		pinned.push({
 			id: report.id,
 			name: report.name,
@@ -348,10 +395,15 @@ export async function loadHome(
 	for (const pin of await listBuiltInPins(db)) {
 		const def = builtInByKey(pin.key);
 		if (!def || !(await builtInVisible(db, def, viewer))) continue;
-		const params = resolveParams(def, pinSource(pin.params));
+		// #834: pins are shared. A member's copy of a pin an admin made with an admin-only setting
+		// (Pipeline value over time by value) runs with the member's params, link included.
+		const pinParams = resolveParams(def, pinSource(pin.params));
+		const params = viewer.role !== 'admin' && def.memberParams ? def.memberParams(pinParams) : pinParams;
 		const spec = builtInSpec(def, params, viewer);
 		// #827: the card shows no comparison, so it runs this period only; the link keeps the pinned choice.
 		const run = await runSafe(db, spec, viewer, { def, params: def.compare ? { ...params, compare: 'off' } : params });
+		// #834: never an "Admins only" card on a member's home: a pin they may not run is skipped.
+		if (viewer.role !== 'admin' && run.error?.startsWith('Admins only')) continue;
 		const query = paramQuery(def, params);
 		pinned.push({
 			id: `b:${def.key}`,
@@ -469,6 +521,8 @@ export async function pinBuiltInAction(event: RequestEvent) {
 	const db = getDB(event);
 	const def = builtInByKey(String(event.params.key ?? ''));
 	if (!def || !(await builtInVisible(db, def, viewer))) throw error(404, 'Report not found.');
+	// #834: a shared pin of an admin report (or one a member runs with other params) is the admins' call.
+	if (viewer.role !== 'admin' && pinAdminOnly(def)) return fail(403, { error: 'Only an admin can pin, unpin or change the pin of this report.' });
 	const data = await event.request.formData();
 	const params = resolveParams(def, data);
 	const stored: Record<string, string> = {};
@@ -511,7 +565,9 @@ export async function deleteReportAction(event: RequestEvent) {
 }
 
 function csvResponse(result: ReportResult, filename: string, tz: string): Response {
-	return new Response(reportCsv(result.columns, result.rows, { tz, compare: result.compare ?? null }), {
+	// #834: the setup state and the report's notices travel with the CSV (trailing rows, guarded).
+	const notes = [...(result.setup ? [result.setup.text] : []), ...(result.notices ?? [])];
+	return new Response(reportCsv(result.columns, result.rows, { tz, compare: result.compare ?? null, notes, warnings: result.warnings }), {
 		headers: {
 			'content-type': 'text/csv; charset=utf-8',
 			'content-disposition': `attachment; filename="${filename}"`,

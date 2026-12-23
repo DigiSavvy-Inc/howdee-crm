@@ -75,6 +75,8 @@ import {
 import { compileSegment, parseRules } from './segment-query';
 import { parseGateRules } from '$lib/condition-rules';
 import { contactsMatchingRules, evaluateRules } from './condition-eval';
+import { CONDITION_DEAD_REF, DEAD_REF_LABEL, ENTRY_DEAD_REF, GOAL_DEAD_REF, loadRuleHealth, ruleHasRef, ruleSetUnknownRef, type RuleHealth } from './rule-health';
+import { addLabel } from './automation-labels';
 import { addToPipeline, moveCard, removeFromPipeline } from './pipeline';
 import { setTierOverride } from './tier-override';
 import { TIER_LABELS, isTier } from '$lib/engagement-view';
@@ -262,6 +264,23 @@ type DueRow = {
 	resend_guard_days?: number | null; // #806: restart only, "Do not send the same email again within"
 };
 
+/** The tick's due passes (#836: `extra` narrows it, e.g. to leave out passes already seen). */
+function dueSql(extra: string): string {
+	return `SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count, e.chain_hops, e.chain_started_at,
+			        e.enrolled_at, e.last_error, e.wait_started_at, e.wait_length_seconds, e.wait_skip_by, e.wait_skip_at, a.exit_rules, a.reentry, a.resend_guard_days,
+			        COALESCE(e.trigger_type, CASE WHEN e.trigger_id IS NULL AND EXISTS (
+			          SELECT 1 FROM automation_triggers t WHERE t.automation_id = a.id AND t.trigger_type = 'subscription_changed')
+			          THEN 'subscription_changed' END) AS trigger_type
+			 FROM automation_enrollments e
+			 JOIN automations a ON a.id = e.automation_id
+			 WHERE e.status = 'active'
+			   AND e.next_run_at IS NOT NULL
+			   AND e.next_run_at <= MAX(datetime('now'), ?)
+			   AND a.status = 'active'${extra}
+			 ORDER BY e.next_run_at
+			 LIMIT ?`;
+}
+
 /** #397: per-tick state shared by every enrollment processed in one tick. */
 type TickCtx = {
 	actionEnrollGuard: Map<number, number>;
@@ -280,7 +299,17 @@ type TickCtx = {
 	notifySends: number;
 	/** #810: the app's own hosts (read on the first webhook step). */
 	ownHosts?: string[];
+	/** #836: one rule-health snapshot per tick, read on first use. */
+	health?: Promise<RuleHealth>;
+	/** #836: automations this tick paused for an undecidable rule (their other due passes are skipped). */
+	paused: Set<number>;
 };
+
+/** #836: the tick's one rule-health snapshot (read once, on first use). */
+function tickHealth(db: D1Database, ctx: TickCtx): Promise<RuleHealth> {
+	if (!ctx.health) ctx.health = loadRuleHealth(db);
+	return ctx.health;
+}
 
 /** #806: "now" for work inside a step: the injected clock, else the real time at this moment. */
 function stepNow(ctx: TickCtx): Date {
@@ -405,7 +434,26 @@ export async function enroll(
 	let entryBlocked = 0;
 	const entry = opts.ignoreEntryRules ? null : parseGateRules(auto?.entry_rules);
 	if (entry) {
-		const keep = await contactsMatchingRules(db, entry, ids);
+		// #836: one snapshot for the check and the rules (read only when a rule names something).
+		const health = entry.rules.some((r) => ruleHasRef(r)) ? await loadRuleHealth(db) : undefined;
+		// Contact conditions that can't be decided (a "not" rule on something deleted, or a broken
+		// segment) let nobody in, and the automation is paused and labelled. An automatic start is
+		// kept as a pending start, like every start while paused, so the owner decides for everyone
+		// alike on resume; nobody is enrolled without that choice.
+		if (health && health.ruleSetUnknown(entry.rules)) {
+			if (await pauseAutomationForUnknownRef(db, automationId)) console.warn(`automation ${automationId}: ${ENTRY_DEAD_REF}`);
+			if (isAutomaticStart(opts) && ids.length) {
+				// The same source string and restart rules the live start path records, so Enroll
+				// pending treats these exactly as starts that came in while paused.
+				await recordPendingTriggers(db, automationId, ids, await pendingSourceFor(db, opts), opts.trigger?.id ?? null, {
+					restartable: opts.restartable,
+					actorAutomationId: opts.actorAutomationId ?? null,
+					ownChangeIds: opts.ownChangeIds
+				});
+			}
+			return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked: ids.length };
+		}
+		const keep = await contactsMatchingRules(db, entry, ids, health);
 		entryBlocked = ids.length - keep.length;
 		ids = keep;
 		if (ids.length === 0) return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked };
@@ -783,6 +831,23 @@ export async function countIgnoredStarts(
 /** #807: starts that are not by hand (a start trigger, another automation, a form). The Enroll
  *  dialog, bulk enroll, the contact page, the Data API, Enroll pending and a manual restart are. */
 const BY_HAND_SOURCES = new Set<StartSource['kind']>(['manual', 'bulk', 'api', 'job', 'restart', 'pending', 'activation']);
+/** #836: the pending-start source string the trigger modules use for this start (`score:<id>` for
+ *  a score trigger, so a score delete's cleanup finds it; else the trigger type, else the source). */
+async function pendingSourceFor(db: D1Database, opts: { trigger?: { id: number; type: string } | null; source?: StartSource | null }): Promise<string> {
+	if (opts.trigger?.type === 'score_changed') {
+		const row = await db.prepare('SELECT trigger_config FROM automation_triggers WHERE id = ?').bind(opts.trigger.id).first<{ trigger_config: string | null }>();
+		let scoreId: unknown = null;
+		try {
+			scoreId = row?.trigger_config ? (JSON.parse(row.trigger_config) as { score_id?: unknown }).score_id : null;
+		} catch {
+			scoreId = null;
+		}
+		const n = Number(scoreId);
+		if (Number.isInteger(n) && n > 0) return `score:${n}`;
+	}
+	return opts.trigger?.type ?? opts.source?.kind ?? 'trigger';
+}
+
 function isAutomaticStart(opts: { trigger?: { id: number; type: string } | null; source?: StartSource | null }): boolean {
 	if (opts.source && BY_HAND_SOURCES.has(opts.source.kind)) return false;
 	return !!opts.trigger || opts.source?.kind === 'automation' || opts.source?.kind === 'form';
@@ -1264,21 +1329,7 @@ export async function tick(
 	// #806: the tick's clock (default: the real one). A pass is due by it or by the real clock.
 	const tickNow = opts.now ?? new Date();
 	const due = await db
-		.prepare(
-			`SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count, e.chain_hops, e.chain_started_at,
-			        e.enrolled_at, e.last_error, e.wait_started_at, e.wait_length_seconds, e.wait_skip_by, e.wait_skip_at, a.exit_rules, a.reentry, a.resend_guard_days,
-			        COALESCE(e.trigger_type, CASE WHEN e.trigger_id IS NULL AND EXISTS (
-			          SELECT 1 FROM automation_triggers t WHERE t.automation_id = a.id AND t.trigger_type = 'subscription_changed')
-			          THEN 'subscription_changed' END) AS trigger_type
-			 FROM automation_enrollments e
-			 JOIN automations a ON a.id = e.automation_id
-			 WHERE e.status = 'active'
-			   AND e.next_run_at IS NOT NULL
-			   AND e.next_run_at <= MAX(datetime('now'), ?)
-			   AND a.status = 'active'
-			 ORDER BY e.next_run_at
-			 LIMIT ?`
-		)
+		.prepare(dueSql(''))
 		.bind(sqliteUtc(tickNow), batchSize)
 		.all<DueRow>();
 
@@ -1292,10 +1343,25 @@ export async function tick(
 		fixedNow: opts.now ?? null,
 		webhookCalls: 0,
 		webhookMs: 0,
-		notifySends: 0
+		notifySends: 0,
+		paused: new Set<number>()
 	};
 
-	for (const e of due.results) {
+	// #836: a pass whose automation this tick paused (an undecidable rule) is skipped; the slots
+	// it frees are refilled once from passes of automations still active, so a paused automation
+	// never holds up healthy ones.
+	const run = async (rows: DueRow[]): Promise<number> => {
+		let skipped = 0;
+		for (const e of rows) {
+			if (ctx.paused.has(e.automation_id)) {
+				skipped++;
+				continue;
+			}
+			await runOne(e);
+		}
+		return skipped;
+	};
+	const runOne = async (e: DueRow) => {
 		summary.processed++;
 		try {
 			const { outcome, sent, tagged, action, actionCount, goal } = await processEnrollment(db, cfg, e, ctx);
@@ -1311,6 +1377,15 @@ export async function tick(
 			// instead of retrying forever on the 1h lease.
 			summary[await failTransient(db, e, String(err).slice(0, 300))]++;
 		}
+	};
+	const freed = await run(due.results);
+	if (freed > 0) {
+		const seen = due.results.map((r) => r.id);
+		const more = await db
+			.prepare(dueSql(' AND e.id NOT IN (SELECT value FROM json_each(?))'))
+			.bind(sqliteUtc(tickNow), JSON.stringify(seen), freed)
+			.all<DueRow>();
+		await run(more.results);
 	}
 
 	// Persist a summary row for this tick when any work was done. Best-effort:
@@ -1379,8 +1454,11 @@ async function processEnrollment(
 		.prepare(
 			`UPDATE automation_enrollments
 			 SET next_run_at = datetime(MAX(datetime('now'), ?), ?), claimed_until = datetime(MAX(datetime('now'), ?), ?)
-			 WHERE id = ? AND current_step_id = ? AND status = 'active' AND next_run_at <= MAX(datetime('now'), ?)`
+			 WHERE id = ? AND current_step_id = ? AND status = 'active' AND next_run_at <= MAX(datetime('now'), ?)
+			   AND EXISTS (SELECT 1 FROM automations a WHERE a.id = automation_enrollments.automation_id AND a.status = 'active')`
 		)
+		// #836: only a pass of an automation that is still active is claimed (a delete or another
+		// tick may have paused it after this tick selected the row).
 		// #806: claimed_until = the lease (equal to next_run_at while this step runs), so a restart
 		// can tell a pass the engine is working on right now. The tick's clock when it is later.
 		.bind(sqliteUtc(ctx.now), `+${LEASE_SECONDS} seconds`, sqliteUtc(ctx.now), `+${LEASE_SECONDS} seconds`, e.id, e.current_step_id, sqliteUtc(ctx.now))
@@ -1431,6 +1509,15 @@ async function processEnrollment(
 	// 3'. #397: exit goals — checked before every step. The first rule met completes the pass
 	//     with completed_reason 'goal:<kind>' (unsubscribe / bounce are the cancel above).
 	const rules = parseExitRules(e.exit_rules);
+	// #836: an exit goal on a broken segment can't be decided: the automation is paused (the pass
+	// stays where it is, nothing runs or is sent) until the goal or the segment is fixed.
+	if (rules.some((g) => g.kind === 'segment')) {
+		const health = await tickHealth(db, ctx);
+		// A goal on a deleted list never fires (false, as before); on a broken segment it is unknown.
+		if (rules.some((g) => g.kind === 'segment' && !health.missingGroup(g.list_id) && health.brokenGroup(g.list_id))) {
+			return pauseForUnknownRef(db, e, step.id, GOAL_DEAD_REF, ctx);
+		}
+	}
 	if (rules.length && e.enrolled_at) {
 		const kind = await goalHit(db, rules, { contact_id: contact.id, enrolled_at: e.enrolled_at });
 		if (kind) {
@@ -1500,7 +1587,10 @@ async function processEnrollment(
 	// 3c. Branch (#75): evaluate the condition, record the decision, and route down the
 	// labeled child path — or straight past the branch when the chosen path is empty.
 	if (step.type === 'branch') {
-		const decided = await branchLabel(db, step, e, contact);
+		const decided = await branchLabel(db, step, e, contact, await tickHealth(db, ctx));
+		// #836: a "not" rule on something deleted, or a broken segment: neither lane can be trusted.
+		// The automation is paused (this pass stays at the step); it goes on once fixed and resumed.
+		if (decided === 'unknown') return pauseForUnknownRef(db, e, step.id, CONDITION_DEAD_REF, ctx);
 		// #395: a misconfigured legacy condition goes NO (like a rule that can't compile) and
 		// says so on the enrollment, so it shows in the inspector.
 		const label = decided === 'misconfigured' ? 'no' : decided;
@@ -1741,6 +1831,14 @@ async function processEnrollment(
 		meta: contact.meta
 	};
 
+	// #836: right before the provider call, the automation must still be active (a delete or an
+	// undecidable rule may have paused it during this tick). Paused → the pass is released, due
+	// again at once, and runs when the automation is resumed.
+	if (!(await db.prepare("SELECT 1 AS ok FROM automations WHERE id = ? AND status = 'active'").bind(e.automation_id).first())) {
+		await db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = datetime('now') WHERE id = ? AND status = 'active'`).bind(e.id).run();
+		ctx.paused.add(e.automation_id); // its other due passes this tick are skipped, their slots refilled
+		return { outcome: 'held', sent: false };
+	}
 	const res = await sendCampaignEmail(db, {
 		token: cfg.token,
 		provider: cfg.provider,
@@ -1965,8 +2063,10 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		const lanes = waitLaneLabels(w);
 		let decision: { lane: 'yes' | 'no'; why: string } | { lane: 'continue'; why: string } | { lane: 'exit'; why: string } | null = null;
 		if (w.mode === 'rules') {
+			// #836: undecidable rules (see rule-health.ts): the automation is paused, no lane taken.
+			if (w.rules && (await ruleSetUnknownRef(db, w.rules.rules, await tickHealth(db, ctx)))) return pauseForUnknownRef(db, e, step.id, CONDITION_DEAD_REF, ctx);
 			const since = w.since_start === true ? started : undefined;
-			const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id, since }) : { pass: false };
+			const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id, since, health: await tickHealth(db, ctx) }) : { pass: false };
 			decision = pass ? { lane: 'yes', why: 'conditions met' } : { lane: 'no', why: 'conditions not met' };
 		} else if (w.mode === 'event') {
 			const noEmail = (w.event === 'opened' || w.event === 'clicked') && (await latestPassEmail(db, e.id)) === null;
@@ -2044,8 +2144,11 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		// until they match, re-checked every WAIT_POLL_SECONDS.
 		// #809: with "Only count what happens after the wait starts", rules about what the contact
 		// did only see activity after `started`.
+		// #836: undecidable rules (a "not" rule on something deleted, or a broken segment): the
+		// automation is paused, so neither "conditions met" nor a time-out sends it down a lane.
+		if (w.rules && (await ruleSetUnknownRef(db, w.rules.rules, await tickHealth(db, ctx)))) return pauseForUnknownRef(db, e, step.id, CONDITION_DEAD_REF, ctx);
 		const since = w.since_start === true ? started : undefined;
-		const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id, since }) : { pass: false };
+		const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id, since, health: await tickHealth(db, ctx) }) : { pass: false };
 		if (pass) {
 			await hit('yes');
 			await logEvent(db, e, step.id, 'wait', 'conditions met');
@@ -2745,6 +2848,32 @@ async function runGotoStep(
 	return { label: `jumped to «${numberedStepTitle(n, stepShortTitle(target))}»`, target };
 }
 
+/**
+ * #836: pause an automation whose rule can't be decided (a "not" rule on a deleted list, tag,
+ * score or stage, or any use of a broken segment) and label it, the same label a delete sets. The
+ * pass that met it stays where it is (its claim released, the reason in `last_error`), and no
+ * pass of a paused automation is due, so nothing is re-checked pass by pass. Resuming needs the
+ * activation check, which names the rule.
+ */
+export async function pauseAutomationForUnknownRef(db: D1Database, automationId: number): Promise<boolean> {
+	const res = await db.prepare("UPDATE automations SET status = 'paused' WHERE id = ? AND status = 'active'").bind(automationId).run();
+	await addLabel(db, automationId, DEAD_REF_LABEL); // best effort (label cap)
+	return (res.meta?.changes ?? 0) > 0;
+}
+
+async function pauseForUnknownRef(db: D1Database, e: DueRow, stepId: number, reason: string, ctx: TickCtx): Promise<{ outcome: Outcome; sent: boolean }> {
+	await pauseAutomationForUnknownRef(db, e.automation_id);
+	ctx.paused.add(e.automation_id);
+	// next_run_at back to now (the claim had moved it by the lease), so it runs as soon as the
+	// owner fixes the rule and resumes.
+	const write = db
+		.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = datetime('now'), last_error = ? WHERE id = ? AND status = 'active'`)
+		.bind(reason, e.id);
+	if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
+	if (e.last_error !== reason) await logEvent(db, e, stepId, 'held', reason);
+	return { outcome: 'held', sent: false };
+}
+
 const CONTACT_SQL = `SELECT c.id, c.email, c.name, c.first_name, c.last_name, c.company, c.meta, c.subscribed, c.archived_at, (SELECT GROUP_CONCAT(l.name) FROM list_members lm2 JOIN lists l ON l.id = lm2.list_id WHERE lm2.contact_id = c.id AND l.kind = 'tag') AS tags FROM contacts c WHERE c.id = ?`;
 
 /**
@@ -2757,11 +2886,11 @@ export async function previewBranch(
 	step: StepRow,
 	contactId: number,
 	enrollmentId: number
-): Promise<'yes' | 'no' | 'misconfigured' | null> {
+): Promise<'yes' | 'no' | 'misconfigured' | 'unknown' | null> {
 	const contact = await db.prepare(CONTACT_SQL).bind(contactId).first<ContactRow>();
 	if (!contact) return null;
 	const e: DueRow = { id: enrollmentId, automation_id: 0, contact_id: contactId, current_step_id: step.id, attempts: 0, jump_count: 0 };
-	return branchLabel(db, step, e, contact);
+	return branchLabel(db, step, e, contact, await loadRuleHealth(db));
 }
 
 /**
@@ -2774,8 +2903,9 @@ async function branchLabel(
 	db: D1Database,
 	step: StepRow,
 	e: DueRow,
-	contact: ContactRow
-): Promise<'yes' | 'no' | 'misconfigured'> {
+	contact: ContactRow,
+	health: RuleHealth
+): Promise<'yes' | 'no' | 'misconfigured' | 'unknown'> {
 	const kind = step.gate_kind ?? '';
 
 	// A/B split: deterministic per (enrollment, step) so a retried tick can't flip sides.
@@ -2789,7 +2919,11 @@ async function branchLabel(
 	// #221: a rule set (match all/any) replaces the single gate. NULL = legacy columns below.
 	const ruleSet = parseGateRules(step.gate_rules);
 	if (ruleSet) {
-		const { pass } = await evaluateRules(db, contact.id, ruleSet, { stepId: step.id, enrollmentId: e.id });
+		// #836: a "not" rule on something deleted, or a broken segment: neither lane can be trusted
+		// (NO may email the people YES was meant to hold back). A positive rule on something
+		// deleted is simply false and decides as before.
+		if (health.ruleSetUnknown(ruleSet.rules)) return 'unknown';
+		const { pass } = await evaluateRules(db, contact.id, ruleSet, { stepId: step.id, enrollmentId: e.id, health });
 		return pass ? 'yes' : 'no';
 	}
 
@@ -2817,9 +2951,10 @@ async function branchLabel(
 			.prepare('SELECT id, kind, rules FROM lists WHERE id = ?')
 			.bind(step.gate_ref_id)
 			.first<{ id: number; kind: string; rules: string | null }>();
-		if (!list) return 'misconfigured'; // list deleted
+		if (!list) return 'misconfigured'; // list deleted: "is in" it is false (NO, #395)
 		const rules = list.kind === 'segment' ? parseRules(list.rules) : null;
 		if (rules) {
+			if (health.brokenGroup(list.id)) return 'unknown'; // #836: a broken segment
 			const compiled = compileSegment(rules);
 			const hit = await db
 				.prepare(`SELECT 1 FROM (${compiled.sql}) WHERE id = ? LIMIT 1`)

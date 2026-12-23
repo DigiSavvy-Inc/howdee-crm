@@ -25,6 +25,9 @@
 // latter carries a reason (and covers our own /unsubscribe page) — reading both would
 // show every Postmark unsubscribe twice.
 
+import { displayLinkText } from '$lib/link-display';
+import { linkOptions } from './link-display';
+
 export type ActivityType =
 	| 'open'
 	| 'click'
@@ -476,12 +479,13 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			params: [...sinceBinds]
 		});
 		// #479: a scheduled send held by its pre-send checks (check_key 'preflight'), while held.
+		// #836: or held because its audience uses a deleted list or score (check_key 'audience').
 		sources.push({
 			sql: `SELECT c.held_at AS at, 'deliverability' AS type, NULL AS contact_id, NULL AS email, NULL AS name,
 			             c.id AS campaign_id, c.subject AS subject, NULL AS automation_id, NULL AS automation_name,
-			             'held' AS detail, 'preflight' AS check_key, c.id AS sort_id
+			             'held' AS detail, c.held_reason AS check_key, c.id AS sort_id
 			      FROM campaigns c
-			      WHERE c.held_at IS NOT NULL AND c.held_reason = 'preflight'${sinceSql('c.held_at')}
+			      WHERE c.held_at IS NOT NULL AND c.held_reason IN ('preflight', 'audience')${sinceSql('c.held_at')}
 			      ORDER BY c.held_at DESC, c.id DESC LIMIT ${limit}`,
 			params: [...sinceBinds]
 		});
@@ -526,7 +530,11 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 		return (b.sort_id ?? 0) - (a.sort_id ?? 0);
 	});
 
-	return merged.slice(0, limit).map(({ sort_id, ...item }) => item);
+	const page = merged.slice(0, limit).map(({ sort_id, ...item }) => item);
+	// #833: a clicked link is shown by the shared cleaner (feeds, the company timeline, the CSV).
+	if (!page.some((item) => item.type === 'click' && item.detail)) return page;
+	const linkOpts = await linkOptions(db);
+	return page.map((item) => (item.type === 'click' && item.detail ? { ...item, detail: displayLinkText(item.detail, linkOpts) } : item));
 }
 
 // ---------------------------------------------------------------------------

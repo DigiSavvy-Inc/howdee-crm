@@ -27,7 +27,11 @@ import {
 } from '$lib/report-spec';
 import { specMentionsSensitive, type ReportFolder } from '$lib/report-view';
 import { engagementHeatmap, goingCold, tierTrend } from '$lib/server/engagement-insights';
-import { readZohoOrg, secretRow, ZOHO_PROVIDER } from '$lib/server/integrations/secrets';
+import { readZohoOrg } from '$lib/server/integrations/secrets';
+import { BACKFILL_MONTHS } from '$lib/server/integrations/zoho';
+import { LOST_REASONS, NO_LOST_REASON, WRITTEN_LOST_REASON, lostReasonGroup } from '$lib/pipeline';
+import { FORECAST_BUCKETS, loadDealDates, nextStepsDue, pipelineForecast, type ForecastBucketKey } from '$lib/server/pipeline-dashboard';
+import { closedDealsBetween, stageConversionBetween, winRateBetween } from '$lib/server/pipeline-insights';
 import {
 	CAMPAIGN_FETCH_CAP,
 	comparePass,
@@ -40,10 +44,29 @@ import {
 	type HeatmapMeta,
 	type PassOptions,
 	type ReportColumn,
-	type ReportResult
+	type ReportResult,
+	zohoConnected
 } from '$lib/server/reports/engine';
 import { rateTrend } from '$lib/server/reports/rate-trend';
-import { compareOverrides, comparisonWindows, widensContacts } from '$lib/report-compare';
+import {
+	automationDropoff,
+	automationResults,
+	beforeRestartHorizon,
+	dropoffAutomation,
+	FORM_SOURCE_BY,
+	formResults,
+	formCutText,
+	formRetentions,
+	formsCutBefore,
+	formSources,
+	linkClicks,
+	unsubscribeCounts,
+	type ActivityWindow,
+	type FormSourceBy,
+	type UnsubscribeBy
+} from '$lib/server/reports/activity';
+import { RESTART_PRUNE_DAYS } from '$lib/server/restart-prune';
+import { compareOverrides, comparisonWindows, widensContacts, type CompareCell, type CompareWindows } from '$lib/report-compare';
 import { getTimezone } from '$lib/server/settings';
 import { resendPassBreakdown } from '$lib/server/resend-read';
 import { applyCounts, campaignCounts } from '$lib/server/reports/campaign-counts';
@@ -51,14 +74,20 @@ import { MANUAL_LABEL, pickScore, scoreDistribution, scoreMovers, scoreRuleActiv
 import {
 	companyHistory,
 	listHistory,
+	pipelineValueHistory,
 	pivotHistory,
+	bucketOf,
 	type CompanyHistoryMetric,
 	type HistoryBucket,
 	type Pivot
 } from '$lib/server/reports/history';
 
-/** `score` (#468) = a score slug, picked from the active scores; blank = the first active one. */
-export type BuiltInParamKind = 'number' | 'text' | 'select' | 'field' | 'date' | 'score';
+/**
+ * `score` (#468) = a score slug, picked from the active scores; blank = the first active one.
+ * #833: `automation` / `campaign` = a record id picked from a list (blank = the first automation /
+ * every campaign).
+ */
+export type BuiltInParamKind = 'number' | 'text' | 'select' | 'field' | 'date' | 'score' | 'automation' | 'campaign';
 
 export type BuiltInParam = {
 	key: string;
@@ -76,7 +105,20 @@ export type BuiltInParam = {
 
 export type ParamValues = Record<string, string>;
 
-type RunContext = { db: D1Database; viewer: ReportViewer; params: ParamValues; now: Date };
+/** #833: see `BuiltInDef.compareLimits`. Notes have no full stop (the reader adds one). */
+export type CompareLimits = {
+	override?: Record<string, string>;
+	notes?: string[];
+	/** Rows (and previous-only rows) matched by their `rowKeys` key whose `columns` read n/a. */
+	rows?: { keys: string[]; columns: string[] };
+};
+
+/**
+ * `memo` (#834) lives for one `runBuiltIn` call: a compared run's two passes share it, so a value
+ * resolved on the current window's pass (the first) is reused by the previous window's pass.
+ * `pass` (#833) = how this pass runs (a compared run's previous pass may be restricted to groups).
+ */
+type RunContext = { db: D1Database; viewer: ReportViewer; params: ParamValues; now: Date; memo: Map<string, unknown>; pass?: PassOptions };
 
 export type BuiltInDef = {
 	key: string;
@@ -98,10 +140,26 @@ export type BuiltInDef = {
 	compareDirection?: (row: Record<string, unknown>, key: string) => Better | undefined;
 	/** #827: count every contact that still exists, unsubscribed and archived included (New contacts). */
 	allContacts?: boolean;
+	/**
+	 * #833: what a compared run of this report can't compare, read before the run: numbers that
+	 * can't be rebuilt for the earlier period (data deleted since), notes, and rows whose given
+	 * numbers read n/a (their previous value can't be known).
+	 */
+	compareLimits?: (ctx: { db: D1Database; params: ParamValues; now: Date; windows: CompareWindows }) => Promise<CompareLimits>;
 	/** The report shows hours, billing or pipeline value through `run`, outside the spec. */
 	adminOnly?: boolean;
-	/** Hidden until that integration is connected. */
+	/**
+	 * #834: needs that integration. While it isn't connected the report doesn't run: an allowed
+	 * viewer gets a plain "Connect Zoho Books to see this" state (`ReportResult.setup`), never an
+	 * error. Checked after `adminOnly`, so a member learns nothing about the connection.
+	 */
 	requires?: 'zoho';
+	/** #834: the params a member's run uses (a pin an admin made with an admin-only measure). */
+	memberParams?: (params: ParamValues) => ParamValues;
+	/** #834: the rows are not the spec's records (a filtered list from `run`): no Save as contacts panel. */
+	audience?: false;
+	/** #834: why this run can't be compared with the previous period (null = it can). */
+	compareBlocked?: (ctx: RunContext, windows: CompareWindows) => Promise<string | null>;
 	spec: (params: ParamValues, viewer: ReportViewer) => ReportSpec;
 	run?: (ctx: RunContext, spec: ReportSpec) => Promise<ReportResult | null>;
 	/** Whether Duplicate copies a spec that is the same report. Default: true without `run`. */
@@ -127,6 +185,8 @@ export type BuiltInInfo = {
 	/** Pinned to Reports home (#456), and whether the pin uses these params. */
 	pinned: boolean;
 	pinnedHere: boolean;
+	/** #834: this viewer may pin, unpin or change the pin (see `pinAdminOnly`). */
+	canPin: boolean;
 	/** #468: a plain-English line for built-ins the spec readback can't describe. */
 	readback: string | null;
 };
@@ -1013,6 +1073,356 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			})
 	},
 
+	// #833: forms, automations, unsubscribes and link clicks (reads in activity.ts).
+	{
+		key: 'form-results',
+		question: 'Which forms bring in people?',
+		compare: 'on',
+		compareKey: 'form',
+		name: 'Form results',
+		description:
+			'Each form with submissions in the range: how many, and what happened to them (created a contact, updated a contact, no contact, held now by the daily send limit, spam or rejected). The parts add up to Submissions.',
+		folder: 'Forms',
+		chart: 'bar',
+		duplicable: false,
+		params: rangeParams('30d'),
+		spec: (p) => activitySpec(p, 'bar'),
+		compareLimits: formCompareLimits('Created a contact and Updated a contact include held submissions released since, in both periods'),
+		run: async ({ db, now, pass }, spec) => {
+			const w = windowOf(spec.timeRange, now);
+			const rows = await formResults(db, w);
+			const result = keyedResult(
+				[
+					col('form', 'Form', 'text', 'The form. Opens its Submissions tab.'),
+					periodCol('submissions', 'Submissions', 'Every submission received in the range, whatever happened to it.'),
+					periodCol(
+						'new_contacts',
+						'Created a contact',
+						'Submissions that created a contact. Includes held submissions released since, which count here once released.'
+					),
+					periodCol(
+						'updated',
+						'Updated a contact',
+						'Submissions that updated a contact who already existed (a count of submissions: one contact can be updated twice). Includes held submissions released since.'
+					),
+					periodCol('no_contact', 'No contact', 'Accepted without a contact (the form allows that).'),
+					{
+						...col('held', 'Held now', 'count', 'Submissions from the range still held by the form’s daily send limit today. A released one moves to Created a contact or Updated a contact.'),
+						windowed: false,
+						notComparable: 'Held is how things stand today: releasing a held submission moves it to Created a contact or Updated a contact, so the earlier period can’t be rebuilt.'
+					},
+					periodCol('spam', 'Spam or rejected', 'Caught by the spam trap, or refused (an origin the form doesn’t allow).')
+				],
+				rows.map((row) => ({ key: String(row.form_id), row, links: { form: `/forms/${row.form_id}?tab=submissions` } })),
+				spec,
+				pass,
+				{ chart: 'bar', xKey: 'form', yKey: 'submissions', rowLabel: { one: 'form', many: 'forms' } }
+			);
+			return withWarnings(result, await formWarnings(db, w, now));
+		}
+	},
+	{
+		key: 'form-sources',
+		question: 'Where do form sign-ups come from?',
+		compare: 'on',
+		compareKey: 'source',
+		name: 'Form submissions by source',
+		description:
+			'Accepted form submissions in the range (created a contact, updated a contact or no contact; held, spam and rejected left out), grouped by the UTM source, UTM campaign or referrer the form recorded.',
+		folder: 'Forms',
+		chart: 'bar',
+		duplicable: false,
+		params: [
+			{
+				key: 'by',
+				label: 'Group by',
+				kind: 'select',
+				default: 'utm_source',
+				options: [
+					{ value: 'utm_source', label: 'UTM source' },
+					{ value: 'utm_campaign', label: 'UTM campaign' },
+					{ value: 'referrer_host', label: 'Referrer' }
+				]
+			},
+			...rangeParams('30d')
+		],
+		spec: (p) => activitySpec(p, 'bar'),
+		compareLimits: formCompareLimits('Both periods include held submissions released since, counted as accepted once released'),
+		run: async ({ db, now, params, pass }, spec) => {
+			const by: FormSourceBy = (FORM_SOURCE_BY as readonly string[]).includes(params.by ?? '') ? (params.by as FormSourceBy) : 'utm_source';
+			const w = windowOf(spec.timeRange, now);
+			const rows = await formSources(db, w, by);
+			const label = by === 'referrer_host' ? 'Referrer' : by === 'utm_campaign' ? 'UTM campaign' : 'UTM source';
+			const result = keyedResult(
+				[
+					col(
+						'source',
+						label,
+						'text',
+						by === 'referrer_host'
+							? 'The host of the page the visitor came from, as the form recorded it.'
+							: `The ${label} the form recorded with the submission (from the link the visitor followed), in lower case: News and news are one row.`
+					),
+					periodCol('submissions', 'Submissions', 'Accepted submissions in the range.'),
+					periodCol('new_contacts', 'Created a contact', 'Those that created a contact.')
+				],
+				rows.map((row) => ({ key: row.key, row: { source: row.label, submissions: row.submissions, new_contacts: row.new_contacts } })),
+				spec,
+				pass,
+				{ chart: 'bar', xKey: 'source', yKey: 'submissions' }
+			);
+			return withWarnings(result, await formWarnings(db, w, now));
+		}
+	},
+	{
+		key: 'automation-results',
+		question: 'Are my automations finishing the job?',
+		compare: 'on',
+		compareKey: 'automation',
+		name: 'Automation results',
+		description:
+			'Each automation: the starts in the range (a person who restarts or comes back starts again), and the passes that ended in the range by how they ended (finished, reached a goal, or left early: cancelled, restarted, failed, a date already passed). In it now is today’s figure and is never compared.',
+		folder: 'Automations',
+		chart: 'table',
+		duplicable: false,
+		params: rangeParams('30d'),
+		spec: (p) => activitySpec(p, 'table'),
+		compareLimits: async ({ db, now, windows }) => {
+			if (!beforeRestartHorizon(windows.previous.from, now)) return {};
+			const restart = await restartAutomations(db, windows.previous.from, windows.current.to);
+			if (!restart.length) return {};
+			return {
+				notes: [
+					`Starts, Restarted and Left early read n/a for automations that restart passes (${restart.map((a) => a.name).join(', ')}): the passes a restart ended are deleted after ${RESTART_PRUNE_DAYS} days, so the earlier period is incomplete`
+				],
+				rows: { keys: restart.map((a) => String(a.id)), columns: ['started', 'restarted', 'left_early'] }
+			};
+		},
+		run: async ({ db, now, pass }, spec) => {
+			const w = windowOf(spec.timeRange, now);
+			const rows = await automationResults(db, w);
+			const anyDate = rows.some((row) => row.date_passed > 0);
+			const short = beforeRestartHorizon(w.from, now);
+			const result = keyedResult(
+				[
+					col('automation', 'Automation', 'text', 'The automation. Opens it.'),
+					periodCol('started', 'Starts', 'Passes that began in the range. A person who restarts or comes back counts again, so this counts starts, not people.'),
+					periodCol('finished', 'Finished', 'Passes that reached the end in the range.'),
+					periodCol('goal', 'Reached a goal', 'Passes that ended in the range because the person met an exit goal.'),
+					periodCol('left_early', 'Left early', 'Passes that ended in the range any other way: the next columns, added up.'),
+					periodCol('cancelled', 'Cancelled', 'Ended because the person unsubscribed or was archived, or by hand, another automation or the API.'),
+					periodCol(
+						'restarted',
+						'Restarted',
+						`Ended by a restart start trigger. Restarted passes deleted after ${RESTART_PRUNE_DAYS} days count from the daily tally kept for them, for the days wholly inside the range.`
+					),
+					periodCol('failed', 'Failed', 'Ended because a send kept failing.'),
+					...(anyDate ? [periodCol('date_passed', 'Date passed', 'Ended at a date field wait whose date had already passed.')] : []),
+					{
+						...col('in_now', 'In it now', 'count', 'People in the automation right now. Opens them in the enrollment inspector.'),
+						windowed: false,
+						notComparable: 'People in the automation today, not a figure for the period, so it is never compared.'
+					}
+				],
+				rows.map((row) => ({
+					key: String(row.automation_id),
+					// #833: a restart automation's starts and restarts from before the prune's cut-off are
+					// partly deleted: those numbers read n/a (blank) rather than a short count.
+					row: short && row.restart_mode ? { ...row, started: null, restarted: null, left_early: null } : row,
+					links: {
+						automation: `/automations/${row.automation_id}`,
+						in_now: row.in_now > 0 ? `/automations/${row.automation_id}?insp_status=active#inspector` : null
+					}
+				})),
+				spec,
+				pass,
+				{ chart: 'table', rowLabel: { one: 'automation', many: 'automations' } }
+			);
+			const cut = short ? rows.filter((row) => row.restart_mode).map((row) => row.automation) : [];
+			return withWarnings(
+				result,
+				cut.length
+					? [
+							`${cut.join(', ')} ${cut.length === 1 ? 'restarts' : 'restart'} passes, and the passes a restart ended are deleted after ${RESTART_PRUNE_DAYS} days, so Starts, Restarted and Left early are left blank for ${cut.length === 1 ? 'it' : 'them'} in this period.`
+						]
+					: []
+			);
+		}
+	},
+	{
+		key: 'automation-dropoff',
+		question: 'Where do people drop out of this automation?',
+		compare: 'on',
+		compareKey: 'step',
+		name: 'Automation step drop-off',
+		description:
+			'One automation, step by step in the order the canvas draws them: how many reached each step in the range and, for a condition or a wait with two paths, how many went each way.',
+		folder: 'Automations',
+		chart: 'bar',
+		duplicable: false,
+		params: [{ key: 'automation', label: 'Automation', kind: 'automation', default: '' }, ...rangeParams('30d')],
+		spec: (p) => activitySpec(p, 'bar'),
+		compareLimits: async ({ db, params, now, windows }) => {
+			const automation = await dropoffAutomation(db, Number(params.automation) || null);
+			const override: Record<string, string> = {};
+			if (automation?.has_goto) {
+				override.went_yes = DROPOFF_GOTO_REASON;
+				override.went_no = DROPOFF_GOTO_REASON;
+			}
+			if (automation?.restart_mode && beforeRestartHorizon(windows.previous.from, now)) {
+				for (const key of ['reached', 'went_yes', 'went_no']) override[key] = DROPOFF_RESTART_REASON;
+			}
+			return { override };
+		},
+		run: async ({ db, now, params, pass }, spec) => {
+			const w = windowOf(spec.timeRange, now);
+			const drop = await automationDropoff(db, Number(params.automation) || null, w);
+			const id = drop.automation?.id ?? 0;
+			const pathCaveat =
+				'Each pass keeps only its latest decision at a step, dated when it was made: a pass that comes back through a Go to counts once, and a wait decides after the arrival, sometimes in a later range, so First path plus Second path can be more than Reached.';
+			const result = keyedResult(
+				[
+					col('step', 'Step', 'text', 'The step, numbered like the canvas. Opens it on the canvas.'),
+					col('paths', 'Paths', 'text', 'The names of the two paths of a condition or a wait with two paths.'),
+					periodCol('reached', 'Reached', 'Passes that arrived at the step in the range (the automation timeline, as on its Performance tab).'),
+					periodCol('went_yes', 'First path', `Went down the first path in the range (Yes, or a wait’s Did it / On time). Blank: the step has one path. ${pathCaveat}`),
+					periodCol('went_no', 'Second path', `Went down the second path in the range (No, or a wait’s Timed out / Too late). ${pathCaveat}`)
+				],
+				drop.rows.map((row) => ({
+					key: String(row.step_id),
+					row: { step: row.title, paths: row.paths, reached: row.reached, went_yes: row.went_yes, went_no: row.went_no },
+					links: { step: `/automations/${id}#step-node-${row.step_id}` }
+				})),
+				spec,
+				pass,
+				{ chart: 'bar', xKey: 'step', yKey: 'reached', rowLabel: { one: 'step', many: 'steps' } }
+			);
+			result.note = drop.automation
+				? `${drop.automation.name} · ${drop.started} ${drop.started === 1 ? 'start' : 'starts'} in the range`
+				: 'No automations yet';
+			return withWarnings(
+				result,
+				drop.automation?.restart_mode && beforeRestartHorizon(w.from, now)
+					? [
+							`This automation restarts passes, and the passes a restart ended are deleted after ${RESTART_PRUNE_DAYS} days with their steps and paths, so Reached and the path counts are incomplete for this period.`
+						]
+					: []
+			);
+		}
+	},
+	{
+		key: 'unsubscribe-reasons',
+		question: 'Why are people unsubscribing?',
+		compare: 'on',
+		compareKey: 'group',
+		name: 'Unsubscribe reasons',
+		description:
+			'People who unsubscribed in the range, once per email address, by the reason recorded or by the campaign they unsubscribed from. Hard bounces, spam complaints and other Postmark suppressions also take people off the list but are not unsubscribes: they have their own column and rows, outside the unsubscribe count. More of either is worse.',
+		folder: 'Email',
+		chart: 'bar',
+		duplicable: false,
+		params: [
+			{
+				key: 'by',
+				label: 'Group by',
+				kind: 'select',
+				default: 'reason',
+				options: [
+					{ value: 'reason', label: 'Reason' },
+					{ value: 'campaign', label: 'Campaign' }
+				]
+			},
+			...rangeParams('30d')
+		],
+		spec: (p) => activitySpec(p, 'bar'),
+		run: async ({ db, now, params, pass }, spec) => {
+			const by: UnsubscribeBy = params.by === 'campaign' ? 'campaign' : 'reason';
+			const counts = await unsubscribeCounts(db, windowOf(spec.timeRange, now), by);
+			const result = keyedResult(
+				[
+					by === 'campaign'
+						? col(
+								'group',
+								'Campaign',
+								'text',
+								'The campaign the unsubscribe came from. Opens its page. System mail (a confirmation, a notification) is never named and counts under No campaign. The campaign page’s Unsubscribes tile counts the unsubscribe events Postmark reported for the campaign, over all time and once per event, so it can differ from this count of people in the range.'
+							)
+						: col(
+								'group',
+								'Reason',
+								'text',
+								'The reason recorded: the unsubscribe page’s choices, one-click, preferences, Postmark’s own unsubscribe, an operator or bulk action. Hard bounce, Spam complaint and Other Postmark suppression rows are removals, not unsubscribes.'
+							),
+					periodCol('unsubs', 'People who unsubscribed', 'Distinct email addresses that unsubscribed in the range. A person with two reasons counts under each. Hard bounces, spam complaints and other Postmark suppressions are never counted here.'),
+					periodCol(
+						'bounced_spam',
+						'Bounced, spam or other removal',
+						'Distinct email addresses taken off the list in the range by a hard bounce, a spam complaint or another Postmark suppression (reported by Postmark or found by the suppression sync). Not unsubscribes, and not part of that count.'
+					)
+				],
+				counts.rows.map((row) => ({
+					key: row.key,
+					row: { group: row.label, unsubs: row.unsubs, bounced_spam: row.bounced_spam },
+					links: row.linkable ? { group: `/campaign/${row.campaign_id}` } : undefined
+				})),
+				spec,
+				pass,
+				{ chart: 'bar', xKey: 'group', yKey: 'unsubs' }
+			);
+			result.note = `${counts.total.unsubs} ${counts.total.unsubs === 1 ? 'person' : 'people'} unsubscribed · ${counts.total.bounced_spam} removed by a bounce, spam complaint or other suppression, not counted as unsubscribes`;
+			return result;
+		}
+	},
+	{
+		key: 'link-clicks',
+		question: 'Which links do people click?',
+		name: 'Link clicks',
+		description:
+			'Each link of the broadcasts sent in the range, or of one campaign: the people who clicked it and the clicks. Security-scanner fetches have their own column and are not counted as clicks. Personal tokens the app adds to links are taken out, so each link is one row.',
+		folder: 'Email',
+		chart: 'table',
+		duplicable: false,
+		params: [
+			{ key: 'campaign', label: 'Campaign', kind: 'campaign', default: '', help: 'Pick one to ignore the time range.' },
+			...rangeParams('30d')
+		],
+		spec: (p) => activitySpec(p, 'table'),
+		run: async ({ db, now, params }, spec) => {
+			const clicks = await linkClicks(db, Number(params.campaign) || null, windowOf(spec.timeRange, now));
+			const asked = Number(params.campaign) || null;
+			const all = asked == null;
+			const page = clicks.rows.slice(0, spec.limit);
+			const result = makeResult(
+				[
+					col(
+						'link',
+						'Link',
+						'text',
+						'The address clicked, without the personal tokens the app adds (the site-tracking dsv parameter, a prefilled form’s c parameter). Unsubscribe page = every unsubscribe link, clicked or fetched by a scanner.'
+					),
+					col(
+						'people',
+						'People',
+						'count',
+						'Distinct people who clicked the link: the contact on the click, or on the recipient row it came from; a click with neither counts once per recipient row (one per campaign).'
+					),
+					col('clicks', 'Clicks', 'count', 'Every click on the link (scanner fetches left out).'),
+					col('scanner_clicks', 'Scanner fetches', 'count', 'Fetches by mail security scanners. Not counted as clicks; shown so you can see what was left out.'),
+					...(all ? [col('campaigns', 'Campaigns', 'count', 'How many of the campaigns had a click on the link.')] : [])
+				],
+				page.map((row) => ({ link: row.url, people: row.people, clicks: row.clicks, scanner_clicks: row.scanner, campaigns: row.campaigns })),
+				{ chart: 'table', total: clicks.rows.length }
+			);
+			result.rowLabel = { one: 'link', many: 'links' };
+			result.note = all
+				? `${clicks.campaigns} campaign${clicks.campaigns === 1 ? '' : 's'} sent in the range`
+				: clicks.campaign
+					? `Campaign: ${clicks.campaign.subject || `#${clicks.campaign.id}`}`
+					: `Campaign #${asked} not found`;
+			return result;
+		}
+	},
+
 	// Segments & lists
 	{
 		key: 'segment-health',
@@ -1245,6 +1655,339 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		}
 	},
 
+	// #834: pipeline reports. Each reads the Dashboard's own functions (pipeline-dashboard.ts,
+	// pipeline-insights.ts); a window is read as it stood at its end.
+	{
+		key: 'pipeline-forecast',
+		question: 'What is likely to close, and when?',
+		name: 'Pipeline forecast',
+		description:
+			'Open deals by expected close date: this month (an overdue date included), next month, later, no date. Admins also see value and weighted value (value × the stage probability). As of today, in Settings → Timezone.',
+		folder: 'Pipeline',
+		chart: 'bar',
+		duplicable: false,
+		spec: () => pipelineSpec('bar'),
+		run: async ({ db, viewer, now }) => {
+			const admin = viewer.role === 'admin';
+			const dates = await loadDealDates(db, now);
+			const forecast = await pipelineForecast(db, dates);
+			const open = FORECAST_BUCKETS.reduce((n, b) => n + forecast[b.key].count, 0);
+			const labels: Record<ForecastBucketKey, string> = {
+				this_month: `This month (to ${dates.month_end}, overdue included)`,
+				next_month: `Next month (to ${dates.next_month_end})`,
+				later: 'Later',
+				no_date: 'No expected close date'
+			};
+			const columns: ReportColumn[] = [
+				col('bucket', 'Expected close', 'text', 'When the deal is expected to close (its expected close date, Settings → Timezone). A date already past is in This month: the deal is still open.'),
+				col('deals', 'Open deals', 'count', 'Open deals of active contacts in the bucket, today.')
+			];
+			if (admin) {
+				columns.push(
+					col('value', 'Value', 'currency', 'Sum of the deals’ values today, in whole currency units.'),
+					col('weighted', 'Weighted value', 'currency', 'Sum of value × the stage’s probability ÷ 100, each card rounded; deals without a value or a stage probability are left out.'),
+					col('weighted_excluded', 'Not in weighted value', 'count', 'Deals left out of the weighted value: no value, or a stage with no probability.')
+				);
+			}
+			const rows = open
+				? FORECAST_BUCKETS.map((b) => ({
+						bucket: labels[b.key],
+						deals: forecast[b.key].count,
+						value: forecast[b.key].value,
+						weighted: forecast[b.key].weighted,
+						weighted_excluded: forecast[b.key].weighted_excluded
+					}))
+				: [];
+			const result = makeResult(columns, rows, { chart: 'bar', xKey: 'bucket', yKey: admin ? 'weighted' : 'deals' });
+			result.rowLabel = { one: 'bucket', many: 'buckets' };
+			return result;
+		}
+	},
+	{
+		key: 'win-rate',
+		question: 'How many deals do we win, and how long does it take?',
+		compare: 'on',
+		compareKey: 'scope',
+		name: 'Win rate',
+		description:
+			'Deals closed in the range, each counted once by its outcome at the end of the range: won, lost, the win rate and the average days from the deal’s latest add to the board to the win. The Dashboard’s Win rate card, for any range.',
+		folder: 'Pipeline',
+		chart: 'table',
+		duplicable: false,
+		params: rangeParams('90d', ['30d', '90d', '12m']),
+		spec: (p) => pipelineSpec('table', { range: timeRangeFor(p) }),
+		run: async ({ db, now }, spec) => {
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const w = await winRateBetween(db, from, to);
+			const result = makeResult(
+				[
+					col('scope', 'Deals', 'text', 'Every deal whose final outcome in the range is a close.'),
+					windowed(col('won', 'Won', 'count', 'Deals whose final outcome in the range is a win (a deal reopened and won again is one win).')),
+					windowed(col('lost', 'Lost', 'count', 'Deals whose final outcome in the range is a loss (a deal won then lost is one loss).')),
+					windowed(col('win_rate', 'Win rate', 'pct', 'Won ÷ (won + lost), as a whole percentage. Blank when nothing closed.')),
+					windowed(
+						col(
+							'avg_days_to_close',
+							'Avg days to close',
+							'count',
+							'Average days from the deal’s latest add to the board to its win. A card added straight into a won stage is left out.'
+						)
+					)
+				],
+				[{ scope: 'Closed in the range', won: w.won, lost: w.lost, win_rate: w.rate, avg_days_to_close: w.avg_days_to_close }],
+				{ chart: 'table' }
+			);
+			result.rowKeys = ['all'];
+			result.rowLabel = { one: 'row', many: 'rows' };
+			return result;
+		}
+	},
+	{
+		key: 'stage-conversion',
+		question: 'Where do deals stall?',
+		compare: 'on',
+		compareKey: 'stage',
+		name: 'Stage conversion',
+		description:
+			'For each open stage: contacts whose card entered it in the range, how many of them moved forward (to a later open stage or a won stage) and how many were lost without moving forward first, both counted up to the end of the range, and how many are still in that stage today. Still there is today, not the end of the range: for a past range, a card that entered in it and moved forward only after the range ended is in none of the three.',
+		folder: 'Pipeline',
+		chart: 'bar',
+		duplicable: false,
+		params: rangeParams('90d', ['30d', '90d', '12m']),
+		spec: (p) => pipelineSpec('bar', { range: timeRangeFor(p) }),
+		run: async ({ db, now }, spec) => {
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const stages = await stageConversionBetween(db, from, to);
+			const result = makeResult(
+				[
+					col('stage', 'Stage', 'text', 'An open stage, in board order.'),
+					windowed(col('entered', 'Entered', 'count', 'Contacts whose card moved into the stage in the range (an add to the board counts).')),
+					windowed(col('moved_on', 'Moved forward', 'count', 'Of those, how many moved to a later open stage or a won stage by the end of the range, skipped stages included.')),
+					windowed(col('lost', 'Lost', 'count', 'Of those not moved forward, how many were moved into a lost stage by the end of the range.')),
+					{
+						...col(
+							'still_there',
+							'Still there today',
+							'count',
+							'Of the rest, how many have their card in this stage today (not at the end of the range). For a past range, a card that moved forward or was lost after the range ended is in none of Moved forward, Lost and this column.'
+						),
+						windowed: false,
+						notComparable: 'Where the cards are today, not a figure for the period.'
+					},
+					windowed(col('conversion_rate', 'Conversion rate', 'pct', 'Moved forward ÷ entered, as a whole percentage. Blank when nothing entered.'))
+				],
+				stages.map((s) => ({
+					stage: s.name,
+					entered: s.entered,
+					moved_on: s.moved_on,
+					lost: s.lost,
+					still_there: s.still_there,
+					conversion_rate: s.rate
+				})),
+				{ chart: 'bar', xKey: 'stage', yKey: 'conversion_rate' }
+			);
+			// Rows are matched on the stage id, so a renamed stage still lines up.
+			result.rowKeys = stages.map((s) => String(s.id));
+			result.rowLabel = { one: 'stage', many: 'stages' };
+			return result;
+		}
+	},
+	{
+		key: 'lost-reasons',
+		question: 'Why do we lose deals?',
+		compare: 'on',
+		compareKey: 'reason',
+		name: 'Lost reasons',
+		description:
+			'Deals lost in the range (each deal once, by its outcome at the end of the range) by the reason picked when it was lost. Admins also see the value of the deals that are still the contact’s current deal: a past deal’s value was never recorded.',
+		folder: 'Pipeline',
+		chart: 'bar',
+		duplicable: false,
+		params: rangeParams('90d', ['30d', '90d', '12m']),
+		spec: (p) => pipelineSpec('bar', { range: timeRangeFor(p) }),
+		run: async ({ db, viewer, now }, spec) => {
+			const admin = viewer.role === 'admin';
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const lost = (await closedDealsBetween(db, from, to)).filter((c) => c.kind === 'lost');
+			const groups = new Map<string, { deals: number; value: number; known: number }>();
+			for (const c of lost) {
+				const key = lostReasonGroup(c.deal.lost_reason);
+				const g = groups.get(key) ?? { deals: 0, value: 0, known: 0 };
+				g.deals++;
+				if (c.deal.value_known) {
+					g.known++;
+					g.value += c.deal.value ?? 0;
+				}
+				groups.set(key, g);
+			}
+			const order = [...LOST_REASONS, WRITTEN_LOST_REASON, NO_LOST_REASON] as string[];
+			const list = [...groups.entries()].sort((a, b) => b[1].deals - a[1].deals || order.indexOf(a[0]) - order.indexOf(b[0]));
+			const columns: ReportColumn[] = [
+				col('reason', 'Reason', 'text', `The reason picked when the deal was lost. Written detail counts under its reason; a reason typed without one is "${WRITTEN_LOST_REASON}".`),
+				windowed(col('lost', 'Deals lost', 'count', 'Deals whose final outcome in the range is a loss with this reason.'))
+			];
+			if (admin) {
+				columns.push(
+					{
+						...col('value', 'Value (current deals)', 'currency', 'Sum of the card values of the deals that are still the contact’s current deal. A past deal’s value was never recorded, so it isn’t in this sum.'),
+						windowed: false,
+						notComparable: 'The cards’ value today, not their value when they were lost.'
+					},
+					{
+						...col('value_known', 'Deals with a value', 'count', 'How many of the deals are still the contact’s current deal, so their value is in Value.'),
+						windowed: false,
+						notComparable: 'Depends on which deals are still current today.'
+					}
+				);
+			}
+			const result = makeResult(
+				columns,
+				list.map(([reason, g]) => ({ reason, lost: g.deals, value: g.value, value_known: g.known })),
+				{ chart: 'bar', xKey: 'reason', yKey: 'lost' }
+			);
+			result.rowKeys = list.map(([reason]) => reason);
+			result.rowLabel = { one: 'reason', many: 'reasons' };
+			return result;
+		}
+	},
+	{
+		key: 'deals-by-owner',
+		question: 'Who is carrying what?',
+		name: 'Deals by owner',
+		description:
+			'Per owner: open deals today, and deals won and lost in the range. Closes count under the owner on the contact’s card today (a close whose contact has no card today is under "No card today"). Admins also see open value.',
+		folder: 'Pipeline',
+		chart: 'bar',
+		duplicable: false,
+		params: rangeParams('90d', ['30d', '90d', '12m']),
+		spec: (p) => pipelineSpec('bar', { range: timeRangeFor(p) }),
+		run: async ({ db, viewer, now }, spec) => {
+			const admin = viewer.role === 'admin';
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const [open, closed] = await Promise.all([openDealsByOwner(db), closedDealsBetween(db, from, to)]);
+			type Row = { owner: number; open_deals: number; open_value: number; won: number; lost: number };
+			const rows = new Map<number, Row>();
+			const row = (owner: number): Row => {
+				let r = rows.get(owner);
+				if (!r) rows.set(owner, (r = { owner, open_deals: 0, open_value: 0, won: 0, lost: 0 }));
+				return r;
+			};
+			for (const o of open) Object.assign(row(o.owner ?? NO_OWNER), { open_deals: o.open_deals, open_value: o.open_value });
+			for (const c of closed) row(c.has_card ? (c.owner_user_id ?? NO_OWNER) : NO_CARD)[c.kind]++;
+			const names = await ownerNames(db, [...rows.keys()].filter((id) => id > 0));
+			const label = (owner: number) => (owner === NO_OWNER ? 'No owner' : owner === NO_CARD ? 'No card today' : (names.get(owner) ?? `User #${owner}`));
+			const list = [...rows.values()].sort((a, b) => b.open_deals - a.open_deals || b.won - a.won || label(a.owner).localeCompare(label(b.owner)));
+			const columns: ReportColumn[] = [
+				col('owner', 'Owner', 'text', 'The owner on the contact’s card today.'),
+				col('open_deals', 'Open deals today', 'count', 'Cards in an open stage today, active contacts only.')
+			];
+			if (admin) columns.push(col('open_value', 'Open value today', 'currency', 'Sum of those cards’ values today, in whole currency units.'));
+			columns.push(
+				col('won', 'Won in range', 'count', 'Deals whose final outcome in the range is a win, under the owner on the card today.'),
+				col('lost', 'Lost in range', 'count', 'Deals whose final outcome in the range is a loss, under the owner on the card today.')
+			);
+			const result = makeResult(
+				columns,
+				list.map((r) => ({ ...r, owner: label(r.owner) })),
+				{ chart: 'bar', xKey: 'owner', yKey: 'open_deals' }
+			);
+			result.rowLabel = { one: 'owner', many: 'owners' };
+			return result;
+		}
+	},
+	{
+		key: 'next-steps-due',
+		question: 'What needs a follow-up?',
+		name: 'Next steps due',
+		description:
+			'Open deals whose next step is due before today or in the next 7 days, earliest first, with the owner and stage. Dates in Settings → Timezone. The Dashboard card stops at the end of this week; this report looks 7 days ahead.',
+		folder: 'Pipeline',
+		chart: 'table',
+		duplicable: false,
+		spec: () => pipelineSpec('table'),
+		run: async ({ db, now }) => {
+			const dates = await loadDealDates(db, now);
+			const due = await nextStepsDue(db, dates, { until: addCalendarDays(dates.today, NEXT_STEP_DAYS), limit: FETCH_ALL });
+			const status: Record<string, string> = { overdue: 'Overdue', today: 'Today', week: 'Upcoming' };
+			const items = due.groups.flatMap((g) => g.rows.map((r) => ({ ...r, status: status[g.key] })));
+			const result = makeResult(
+				[
+					col('contact', 'Contact', 'text', 'The contact on the card.'),
+					col('email', 'Email', 'text', 'The contact email address.'),
+					col('next_step', 'Next step', 'text', 'The card’s next step.'),
+					col('next_step_due_on', 'Due', 'date', 'The next step’s due date (a calendar date in Settings → Timezone).'),
+					col('status', 'Status', 'text', `Overdue (before today), Today, or Upcoming (the next ${NEXT_STEP_DAYS} days).`),
+					col('stage', 'Stage', 'text', 'The card’s stage.'),
+					col('owner', 'Owner', 'text', 'The card’s owner.')
+				],
+				items.map((r) => ({
+					contact: r.name ?? r.email,
+					email: r.email,
+					next_step: r.next_step,
+					next_step_due_on: r.next_step_due_on,
+					status: r.status,
+					stage: r.stage_name,
+					owner: r.owner_name ?? (r.owner_login ? `@${r.owner_login}` : null)
+				})),
+				{ chart: 'table', total: due.total, links: { contact: items.map((r) => `/contacts/${r.contact_id}#pipeline`) } }
+			);
+			result.rowLabel = { one: 'deal', many: 'deals' };
+			return result;
+		}
+	},
+	{
+		key: 'pipeline-value-history',
+		question: 'Is the pipeline growing?',
+		name: 'Pipeline value over time',
+		description:
+			'Open deals, value or weighted value in each open stage and in total, from the daily snapshot. Each day, week or month shows its newest snapshot day: every stage and the total from that one day. A period with no snapshot is a gap (blank, and the line breaks), never 0. History starts on the day the snapshot first ran; what the pipeline was worth before that was never recorded. Members see deal counts only.',
+		folder: 'Pipeline',
+		chart: 'line',
+		duplicable: false,
+		params: [
+			{
+				key: 'measure',
+				label: 'Measure',
+				kind: 'select',
+				default: 'deals',
+				options: [
+					{ value: 'deals', label: 'Open deals' },
+					{ value: 'value', label: 'Value (admins)' },
+					{ value: 'weighted', label: 'Weighted value (admins)' }
+				]
+			},
+			historyBucketParam(true),
+			HISTORY_DAYS_PARAM
+		],
+		spec: () => placeholderSpec('line'),
+		// #834: a pin an admin made with a value measure runs as Open deals for a member (no error card, no value).
+		memberParams: (params) => ({ ...params, measure: 'deals' }),
+		run: async ({ db, viewer, params, now }) => {
+			const measure = params.measure === 'value' || params.measure === 'weighted' ? params.measure : 'deals';
+			if (measure !== 'deals' && viewer.role !== 'admin') throw new ReportError(adminOnlyMessage(['Pipeline value']));
+			const bucket: HistoryBucket = params.by === 'day' || params.by === 'month' ? params.by : 'week';
+			const column = measure === 'value' ? 'total_value' : measure === 'weighted' ? 'weighted_value' : 'open_deals';
+			const history = await pipelineValueHistory(db, column, { days: Number(params.days) || 365, now });
+			// Each period is read from its newest snapshot day only, so a total never mixes days.
+			const pivot = pivotHistory(history.points, bucket, { sameDay: true });
+			const what = measure === 'value' ? 'Value of the open deals' : measure === 'weighted' ? 'Weighted value of the open deals' : 'Open deals';
+			const result = withHistoryGaps(
+				historyResult(pivot, history.names, {
+					bucket,
+					format: measure === 'deals' ? 'count' : 'currency',
+					totalLabel: 'All open stages',
+					definition: `${what} on the newest snapshot day of the period (pipeline_value_daily), active contacts only. Blank: no snapshot in the period.`
+				}),
+				bucket,
+				now
+			);
+			result.note = history.firstDay
+				? `History starts on ${history.firstDay}, the first day the daily snapshot ran.`
+				: 'No history yet: the daily snapshot writes its first day with the next heartbeat.';
+			return result;
+		}
+	},
+
 	// Clients & integrations
 	{
 		key: 'clients-by-time',
@@ -1399,7 +2142,8 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		key: 'revenue-per-hour',
 		question: 'Which clients earn the most per hour of work?',
 		name: 'Revenue per hour',
-		description: 'Invoiced in Zoho Books ÷ Timing hours, per company, over the last 90 days (Timing keeps no 12-month total). Admins only.',
+		description:
+			'Invoiced in Zoho Books ÷ Timing hours, per company, over the last 90 days (Timing keeps no 12-month total), in the organization’s base currency only: other currencies and invoices without a currency are left out, and with no base currency nothing is summed. Admins only.',
 		folder: 'Clients & integrations',
 		chart: 'bar',
 		adminOnly: true,
@@ -1413,9 +2157,12 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				limit: 100,
 				chart: 'bar'
 			}),
-		run: async ({ db }, spec) => {
+		run: async ({ db, now }, spec) => {
 			const org = await readZohoOrg(db);
-			const currency = org?.currency_code ?? null;
+			// #834: only the base currency is summed, and an invoice without a currency code is never
+			// counted as it; with no base currency nothing is summed (currencies are never added together).
+			const currency = org?.currency_code?.toUpperCase() || null;
+			const since = sqliteTime(new Date(now.getTime() - 90 * 86_400_000)).slice(0, 10);
 			const rows = await db
 				.prepare(
 					`SELECT co.id AS id, co.name AS name, cm.hours_90d AS hours_90d, cm.invoiced_12m AS invoiced_12m,
@@ -1423,16 +2170,16 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 					          JOIN company_zoho_contacts z ON z.zoho_contact_id = zi.zoho_contact_id
 					          WHERE z.company_id = co.id
 					            AND LOWER(COALESCE(zi.status, '')) NOT IN ('draft', 'void')
-					            AND zi.date >= date('now', '-90 days')
-					            AND (? IS NULL OR zi.currency_code IS NULL OR zi.currency_code = ?)) AS invoiced_90d
+					            AND zi.date >= ?1
+					            AND ?2 IS NOT NULL AND UPPER(zi.currency_code) = ?2) AS invoiced_90d
 					 FROM companies co LEFT JOIN company_metrics cm ON cm.company_id = co.id
 					 WHERE EXISTS (SELECT 1 FROM company_zoho_contacts z WHERE z.company_id = co.id)`
 				)
-				.bind(currency, currency)
+				.bind(since, currency)
 				.all<{ id: number; name: string; hours_90d: number | null; invoiced_12m: number | null; invoiced_90d: number | null }>();
 			const computed = (rows.results ?? []).map((row) => {
 				const hours = num(row.hours_90d);
-				const invoiced = row.invoiced_90d == null ? null : Number(row.invoiced_90d);
+				const invoiced = currency == null || row.invoiced_90d == null ? null : Number(row.invoiced_90d);
 				return {
 					id: row.id,
 					row: {
@@ -1447,7 +2194,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			computed.sort((a, b) => nullsLast(a.row.revenue_per_hour, b.row.revenue_per_hour, -1));
 			const page = computed.slice(0, spec.limit);
 			const suffix = currency ? ` (${currency})` : '';
-			return makeResult(
+			const result = makeResult(
 				[
 					col('name', 'Company', 'text', 'Companies linked to a Zoho Books customer.'),
 					col('revenue_per_hour', `Revenue per hour${suffix}`, 'currency', 'Invoiced in the last 90 days ÷ Timing hours in the last 90 days. Blank without hours.'),
@@ -1458,6 +2205,170 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				page.map((item) => item.row),
 				{ chart: 'bar', xKey: 'name', total: computed.length, recordIds: page.map((item) => item.id) }
 			);
+			if (!currency) result.note = 'Zoho Books has no base currency, so no invoices are summed';
+			return result;
+		}
+	},
+	// #834: money reports from the Zoho Books mirror. Admins only; without Zoho they show a plain Connect state.
+	{
+		key: 'invoiced-paid-by-month',
+		question: 'Is money coming in?',
+		compare: 'on',
+		name: 'Invoiced and paid by month',
+		description:
+			'Zoho Books invoices (by invoice date, the invoice total) and customer payments (by payment date) per month, in one currency at a time: blank = the organization’s base currency. Every invoice status except draft and void counts as invoiced (sent, viewed, partially paid, paid, overdue, pending approval and so on), the same rule as the company Billing panel. Different currencies are never added together; Totals by currency lists each one. Only customers linked to a company are mirrored, each from 24 months before its first full sync: the history starts where the most recently added customer’s mirror does, a month before that holds no data (blank, not 0), a customer not synced yet is left out, and the report is not compared when the previous period reaches before the start. Admins only.',
+		folder: 'Clients & integrations',
+		chart: 'line',
+		adminOnly: true,
+		requires: 'zoho',
+		duplicable: false,
+		params: [
+			...rangeParams('12m', ['90d', '12m']),
+			{ key: 'currency', label: 'Currency', kind: 'text', default: '', help: 'A currency code such as USD. Blank = the organization’s base currency.' }
+		],
+		spec: (p) => pipelineSpec('line', { range: timeRangeFor(p), groupBy: 'month' }),
+		compareBlocked: async ({ db }, windows) => {
+			const mirror = await zohoMirror(db);
+			if (!mirror.linked) return 'Not compared: no company is linked to a Zoho Books customer, so there is no invoice history.';
+			if (!mirror.start) return 'Not compared: no linked Zoho Books customer is synced yet, so there is no invoice history.';
+			if (windows.previous.from.slice(0, 10) < mirror.start) {
+				return `Not compared: ${historyStartText(mirror)} The previous period begins before that, so its earlier months hold no data.`;
+			}
+			return null;
+		},
+		run: async ({ db, params, now, memo }, spec) => {
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const [mirror, org] = await Promise.all([zohoMirror(db), readZohoOrg(db)]);
+			const start = mirror.start;
+			// Only customers whose first full sync finished, and nothing dated before the history
+			// starts: such rows are stray, never a month's data.
+			const startAt = start ? `${start} 00:00:00` : null;
+			const sums = startAt ? await zohoMonthlySums(db, startAt > from ? startAt : from, to, mirror.included) : [];
+			// One currency for the whole run: a compared run's previous pass reuses the current pass's.
+			let currency = memo.get('currency') as string | null | undefined;
+			if (currency === undefined) {
+				const asked = /^[A-Za-z]{3,8}$/.test(params.currency ?? '') ? params.currency!.toUpperCase() : null;
+				const base = org?.currency_code?.toUpperCase() || null;
+				// No base currency: the current window's first currency, a stored code before a missing one.
+				currency = asked ?? base ?? sums.find((r) => r.currency)?.currency ?? sums[0]?.currency ?? null;
+				memo.set('currency', currency);
+			}
+			const byMonth = new Map<string, { invoiced: number; paid: number; invoices: number; payments: number }>();
+			const totals = new Map<string, { invoiced: number; paid: number; invoices: number; payments: number }>();
+			for (const r of sums) {
+				const t = totals.get(r.currency) ?? { invoiced: 0, paid: 0, invoices: 0, payments: 0 };
+				addSum(t, r);
+				totals.set(r.currency, t);
+				if (r.currency !== currency) continue;
+				const m = byMonth.get(r.month) ?? { invoiced: 0, paid: 0, invoices: 0, payments: 0 };
+				addSum(m, r);
+				byMonth.set(r.month, m);
+			}
+			const unit = currency != null ? ` (${currencyLabel(currency)})` : '';
+			// The data is only as of the oldest included customer's last sync: no day after it is covered.
+			const days = includedDays(from, to, mirror.oldest);
+			const rows =
+				currency != null && start
+					? monthsBetween(from, to).map((month) => {
+							const covers = monthCoverage(month, days, start);
+							if (covers.none) return { month, covers: covers.text, invoiced: null, paid: null, invoices: null, payments: null };
+							const m = byMonth.get(month);
+							return { month, covers: covers.text, invoiced: money2(m?.invoiced ?? 0), paid: money2(m?.paid ?? 0), invoices: m?.invoices ?? 0, payments: m?.payments ?? 0 };
+						})
+					: [];
+			const result = makeResult(
+				[
+					col('month', 'Month', 'text', 'The UTC month the invoice or payment is dated in.'),
+					col(
+						'covers',
+						'Days covered',
+						'text',
+						'Whole month, or the days of the month in the range, in the history and up to the last Zoho sync (a partial month is not a whole month’s figure). Before the history starts or after the last sync: no data.'
+					),
+					windowed(col('invoiced', `Invoiced${unit}`, 'currency', 'Sum of the totals of invoices dated in the month, every status except draft and void, in this currency only.')),
+					windowed(col('paid', `Paid${unit}`, 'currency', 'Sum of the customer payments dated in the month, in this currency only.')),
+					windowed(col('invoices', 'Invoices', 'count', 'Invoices dated in the month (not draft or void), in this currency.')),
+					windowed(col('payments', 'Payments', 'count', 'Payments dated in the month, in this currency.'))
+				],
+				rows,
+				{ chart: 'line', xKey: 'month', yKeys: ['invoiced', 'paid'] }
+			);
+			result.rowLabel = { one: 'month', many: 'months' };
+			const others = [...totals.keys()].filter((code) => code !== currency);
+			if (others.length) result.note = `Also in ${others.map(currencyLabel).join(', ')}: pick the currency to see them`;
+			result.notices = [historyNotice(mirror), ...unsyncedNotice(mirror), zohoSyncText(mirror)];
+			if (totals.size) {
+				const list = [...totals.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+				result.secondary = {
+					title: 'Totals by currency',
+					columns: [
+						col('currency', 'Currency', 'text', 'The invoice or payment currency.'),
+						col('invoiced', 'Invoiced', 'currency', 'Invoices dated in the range and in the history, every status except draft and void, in that currency.'),
+						col('paid', 'Paid', 'currency', 'Payments dated in the range and in the history, in that currency.'),
+						col('invoices', 'Invoices', 'count', 'How many invoices.'),
+						col('payments', 'Payments', 'count', 'How many payments.')
+					],
+					rows: list.map(([code, t]) => ({ currency: currencyLabel(code), invoiced: money2(t.invoiced), paid: money2(t.paid), invoices: t.invoices, payments: t.payments }))
+				};
+			}
+			return result;
+		}
+	},
+	{
+		key: 'money-owed',
+		question: 'Who owes us, and how late?',
+		name: 'Money owed',
+		description:
+			'Per company linked to Zoho Books with something unpaid: outstanding and overdue in the base currency as of each company’s last Zoho sync (overdue = past its due date on that sync’s day), the oldest unpaid invoice and its age today, the date of the last payment in any currency, and unpaid balances in other currencies (listed, never added). Admins only.',
+		folder: 'Clients & integrations',
+		chart: 'table',
+		adminOnly: true,
+		requires: 'zoho',
+		duplicable: false,
+		// Rows are companies: record ids (API, assistant) are company ids. Only those owing, so no Save as contacts.
+		audience: false,
+		spec: () => parseReportSpec({ entity: 'companies', filters: NO_FILTERS, columns: ['name'], limit: 100, chart: 'table' }),
+		run: async ({ db, now }, spec) => {
+			const [org, owed, mirror] = await Promise.all([readZohoOrg(db), moneyOwed(db), zohoMirror(db)]);
+			const base = org?.currency_code?.toUpperCase() || null;
+			const today = sqliteTime(now).slice(0, 10);
+			const items = owed
+				.map((o) => {
+					const home = (o.currency ?? base ?? '').toUpperCase();
+					const other = o.balances.filter((b) => b.currency !== home && b.balance > 0);
+					return { o, other };
+				})
+				.filter(({ o, other }) => (o.outstanding ?? 0) > 0 || other.length > 0)
+				.sort((a, b) => nullsLast(a.o.outstanding, b.o.outstanding, -1) || a.o.name.localeCompare(b.o.name));
+			const page = items.slice(0, spec.limit);
+			const unit = base ? ` (${base})` : '';
+			const result = makeResult(
+				[
+					col('name', 'Company', 'text', 'A company linked to a Zoho Books customer.'),
+					col('outstanding', `Outstanding${unit}`, 'currency', 'Unpaid balance of its invoices (not draft or void) in the base currency, as of its last Zoho sync.'),
+					col('overdue', `Overdue${unit}`, 'currency', 'The part of that balance whose due date was before the day of its last Zoho sync.'),
+					col('oldest_unpaid', 'Oldest unpaid invoice', 'date', 'The date of its oldest invoice with a balance, any currency, draft and void left out.'),
+					col('oldest_unpaid_days', 'Days since', 'count', 'Days from that invoice’s date to today (UTC).'),
+					col('last_payment', 'Last payment (any currency)', 'date', 'The date of its newest payment in any currency, as of its last Zoho sync.'),
+					col('other_currencies', 'Unpaid in other currencies', 'text', 'Unpaid balances in other currencies, each in its own currency, never added to Outstanding.')
+				],
+				page.map(({ o, other }) => ({
+					name: o.name,
+					outstanding: o.outstanding,
+					overdue: o.overdue,
+					oldest_unpaid: o.oldest_unpaid,
+					oldest_unpaid_days: o.oldest_unpaid ? daysBetweenDates(o.oldest_unpaid, today) : null,
+					last_payment: o.last_payment,
+					other_currencies: other.length ? other.map((b) => `${currencyLabel(b.currency)} ${money2(b.balance).toFixed(2)}`).join(', ') : null
+				})),
+				{ chart: 'table', total: items.length, recordIds: page.map(({ o }) => o.id), links: { name: page.map(({ o }) => `/companies/${o.id}`) } }
+			);
+			result.rowLabel = { one: 'company', many: 'companies' };
+			result.notices = [
+				`${zohoSyncText(mirror)} Outstanding, Overdue and Last payment are as of each company’s latest sync: Overdue counts invoices past their due date on that sync’s day, not today.`,
+				...unsyncedNotice(mirror)
+			];
+			return result;
 		}
 	}
 ];
@@ -1568,6 +2479,10 @@ function cleanParam(param: BuiltInParam, raw: string | null): string {
 			return dayMs(value) != null ? value : param.default;
 		case 'score':
 			return /^[a-z0-9-]{1,80}$/.test(value) ? value : param.default;
+		case 'automation':
+		case 'campaign':
+			// #833: a record id; anything else is the default (blank = first automation / every campaign).
+			return /^[1-9]\d{0,14}$/.test(value) ? value : param.default;
 		default: {
 			const never: never = param.kind;
 			return never;
@@ -1612,20 +2527,25 @@ export function builtInInfo(def: BuiltInDef, params: ParamValues): BuiltInInfo {
 		query: paramQuery(def, params),
 		pinned: false,
 		pinnedHere: false,
+		canPin: true,
 		readback: null
 	};
 }
 
-async function zohoConnected(db: D1Database): Promise<boolean> {
-	const [secret, org] = await Promise.all([secretRow(db, ZOHO_PROVIDER), readZohoOrg(db)]);
-	return secret != null && org != null;
+/**
+ * #834: pins are shared by everyone. Only an admin may pin, unpin or change the pin of a built-in
+ * that is admin-only or runs a member with other params (`memberParams`): otherwise a member
+ * could replace an admin's pin with their own settings for everyone.
+ */
+export function pinAdminOnly(def: BuiltInDef): boolean {
+	return !!def.adminOnly || !!def.memberParams;
 }
 
 /** Whether this viewer may see the report at all (library row and route). */
 export async function builtInVisible(db: D1Database, def: BuiltInDef, viewer: ReportViewer): Promise<boolean> {
 	if (def.adminOnly && viewer.role !== 'admin') return false;
 	if (viewer.role !== 'admin' && specMentionsSensitive(def.spec(resolveParams(def), viewer))) return false;
-	if (def.requires === 'zoho' && !(await zohoConnected(db))) return false;
+	// #834: a report that `requires` an integration is listed and shows a Connect state until it is connected.
 	return true;
 }
 
@@ -1645,14 +2565,17 @@ export async function runBuiltIn(
 	opts: { limit?: number | null } = {}
 ): Promise<ReportResult> {
 	if (def.adminOnly && viewer.role !== 'admin') throw new ReportError(adminOnlyMessage([def.name]));
+	// #834: after the admin check, so only a viewer allowed to see the report learns whether Zoho is connected.
+	if (def.requires === 'zoho' && !(await zohoConnected(db))) return zohoSetupResult();
 	let spec = def.spec(params, viewer);
 	// #456: API and CSV runs may raise (or lower) the built-in's row limit, up to the engine cap.
 	if (opts.limit != null && Number.isFinite(opts.limit) && opts.limit >= 1) {
 		spec = { ...spec, limit: Math.min(Math.floor(opts.limit), CAMPAIGN_FETCH_CAP) };
 	}
 	const base: PassOptions = def.allContacts ? { allContacts: true } : {};
+	const ctx: RunContext = { db, viewer, params, now, memo: new Map() };
 	const once = async (s: ReportSpec, pass: PassOptions = base): Promise<ReportResult> =>
-		(def.run ? await def.run({ db, viewer, params, now }, s) : null) ?? (await runReportPass(db, s, viewer, pass));
+		(def.run ? await def.run({ ...ctx, pass }, s) : null) ?? (await runReportPass(db, s, viewer, pass));
 	if (!def.compare) {
 		const result = await once(spec);
 		return params.compare === 'previous' ? { ...result, compareUnavailable: COMPARE_NOT_OFFERED } : result;
@@ -1661,15 +2584,42 @@ export async function runBuiltIn(
 	// #827: this window and the previous one, from one clock reading; the previous pass is the one extra.
 	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null });
 	if (!windows) return { ...(await once(spec)), compareUnavailable: noWindowReason(spec.timeRange) };
-	return await runCompared(once, spec, windows, {
+	const blocked = def.compareBlocked ? await def.compareBlocked(ctx, windows) : null;
+	if (blocked) return { ...(await once(spec)), compareUnavailable: blocked };
+	const limits: CompareLimits = def.compareLimits ? await def.compareLimits({ db, params, now, windows }) : {};
+	const result = await runCompared(once, spec, windows, {
 		key: def.compareKey ?? spec.groupBy ?? null,
 		chart: def.chart,
 		entity: spec.entity,
 		pass: { ...base, ...comparePass(spec, windows, now) },
-		override: compareOverrides(spec, windows, now),
+		override: { ...compareOverrides(spec, windows, now), ...(limits.override ?? {}) },
 		direction: def.compareDirection,
-		notes: () => comparisonNotes(db, { ...spec, timeRange: windows.current }, now, !!def.allContacts || widensContacts(spec, windows, now))
+		notes: async () => [
+			...(await comparisonNotes(db, { ...spec, timeRange: windows.current }, now, !!def.allContacts || widensContacts(spec, windows, now))),
+			...(limits.notes ?? [])
+		]
 	});
+	return limits.rows ? unknownPrevious(result, limits.rows) : result;
+}
+
+/** #833: the given rows' given numbers have no known previous value (n/a), whatever the run read. */
+function unknownPrevious(result: ReportResult, rows: NonNullable<CompareLimits['rows']>): ReportResult {
+	const compare = result.compare;
+	if (!compare) return result;
+	const keys = new Set(rows.keys);
+	const blank = (cells: Record<string, CompareCell>): Record<string, CompareCell> => {
+		const out = { ...cells };
+		for (const column of rows.columns) if (out[column]) out[column] = { previous: null, change: null };
+		return out;
+	};
+	return {
+		...result,
+		compare: {
+			...compare,
+			rows: compare.rows.map((cells, i) => (keys.has(result.rowKeys?.[i] ?? '') ? blank(cells) : cells)),
+			onlyPrevious: compare.onlyPrevious.map((item) => (item.rowKey != null && keys.has(item.rowKey) ? { ...item, cells: blank(item.cells) } : item))
+		}
+	};
 }
 
 export { NO_EARLIER_PERIOD };
@@ -1678,6 +2628,338 @@ export { NO_EARLIER_PERIOD };
 
 function col(key: string, label: string, format: MetricFormat, definition: string): ReportColumn {
 	return { key, label, format, definition };
+}
+
+/** #827: a built-in's own column that is a figure for the report's window (compared). */
+function windowed(column: ReportColumn): ReportColumn {
+	return { ...column, windowed: true };
+}
+
+/** #834: the stand-in spec of a pipeline / money built-in: a `pipeline` spec, so the comparison
+ *  windows follow its range and grouping and no contact or campaign rule applies. */
+function pipelineSpec(chart: ReportChart, opts: { range?: ReportSpec['timeRange']; groupBy?: 'month' } = {}): ReportSpec {
+	return parseReportSpec({
+		entity: 'pipeline',
+		filters: NO_FILTERS,
+		columns: ['cards'],
+		...(opts.groupBy ? { groupBy: opts.groupBy } : {}),
+		...(opts.range ? { timeRange: opts.range } : {}),
+		limit: 100,
+		chart
+	});
+}
+
+/** #834: Next steps due looks this many days past today. */
+const NEXT_STEP_DAYS = 7;
+
+/** #834: Deals by owner's rows without a user (ids are positive). */
+const NO_OWNER = 0;
+const NO_CARD = -1;
+
+/** A calendar date 'YYYY-MM-DD' plus `days`. */
+function addCalendarDays(day: string, days: number): string {
+	const [y, m, d] = day.split('-').map(Number) as [number, number, number];
+	return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
+/** Whole days from one calendar date to another (never negative). */
+function daysBetweenDates(from: string, to: string): number {
+	const ms = (day: string) => {
+		const [y, m, d] = day.slice(0, 10).split('-').map(Number) as [number, number, number];
+		return Date.UTC(y, m - 1, d);
+	};
+	return Math.max(0, Math.round((ms(to) - ms(from)) / 86_400_000));
+}
+
+/** #834: open deals per owner today (cards in an open stage, active contacts). */
+async function openDealsByOwner(db: D1Database): Promise<{ owner: number | null; open_deals: number; open_value: number }[]> {
+	const rows = await db
+		.prepare(
+			`SELECT pc.owner_user_id AS owner, COUNT(*) AS open_deals, COALESCE(SUM(pc.value), 0) AS open_value
+			 FROM pipeline_cards pc
+			 JOIN pipeline_stages s ON s.id = pc.stage_id AND s.kind = 'open'
+			 JOIN contacts c ON c.id = pc.contact_id AND c.archived_at IS NULL
+			 GROUP BY pc.owner_user_id`
+		)
+		.all<{ owner: number | null; open_deals: number; open_value: number }>();
+	return rows.results ?? [];
+}
+
+/** User id → display name (name, else @login). One JSON-array bind. */
+async function ownerNames(db: D1Database, ids: number[]): Promise<Map<number, string>> {
+	const out = new Map<number, string>();
+	if (!ids.length) return out;
+	const rows = await db
+		.prepare(`SELECT id, name, github_login FROM users WHERE id IN (SELECT value FROM json_each(?))`)
+		.bind(JSON.stringify(ids))
+		.all<{ id: number; name: string | null; github_login: string | null }>();
+	for (const row of rows.results ?? []) out.set(row.id, row.name?.trim() || (row.github_login ? `@${row.github_login}` : `User #${row.id}`));
+	return out;
+}
+
+type MoneySum = { kind: 'invoice' | 'payment'; month: string; currency: string; n: number; amount: number };
+
+/**
+ * #834: invoices (draft and void left out, the invoice total) and payments of the Zoho mirror per
+ * UTC month and currency, dated in the window. A row dated on a day counts from the start of that
+ * day, so each day falls in exactly one of two back-to-back windows.
+ */
+async function zohoMonthlySums(db: D1Database, from: string, to: string, linkIds: number[]): Promise<MoneySum[]> {
+	if (!linkIds.length) return [];
+	// #834: only the given links' customers (their first full sync finished), as one JSON-array bind.
+	const linked = `IN (SELECT zoho_contact_id FROM company_zoho_contacts WHERE id IN (SELECT value FROM json_each(?3)))`;
+	const rows = await db
+		.prepare(
+			`SELECT 'invoice' AS kind, substr(zi.date, 1, 7) AS month, UPPER(COALESCE(zi.currency_code, '')) AS currency,
+			        COUNT(*) AS n, COALESCE(SUM(zi.total), 0) AS amount
+			 FROM zoho_invoices zi
+			 WHERE zi.date IS NOT NULL AND (substr(zi.date, 1, 10) || ' 00:00:00') >= ?1 AND (substr(zi.date, 1, 10) || ' 00:00:00') <= ?2
+			   AND zi.zoho_contact_id ${linked}
+			   AND LOWER(COALESCE(zi.status, '')) NOT IN ('draft', 'void')
+			 GROUP BY month, currency
+			 UNION ALL
+			 SELECT 'payment' AS kind, substr(zp.date, 1, 7) AS month, UPPER(COALESCE(zp.currency_code, '')) AS currency,
+			        COUNT(*) AS n, COALESCE(SUM(zp.amount), 0) AS amount
+			 FROM zoho_payments zp
+			 WHERE zp.date IS NOT NULL AND (substr(zp.date, 1, 10) || ' 00:00:00') >= ?1 AND (substr(zp.date, 1, 10) || ' 00:00:00') <= ?2
+			   AND zp.zoho_contact_id ${linked}
+			 GROUP BY month, currency
+			 ORDER BY currency, month`
+		)
+		.bind(from, to, JSON.stringify(linkIds))
+		.all<MoneySum>();
+	return rows.results ?? [];
+}
+
+function addSum(target: { invoiced: number; paid: number; invoices: number; payments: number }, row: MoneySum): void {
+	if (row.kind === 'invoice') {
+		target.invoiced += Number(row.amount) || 0;
+		target.invoices += Number(row.n) || 0;
+	} else {
+		target.paid += Number(row.amount) || 0;
+		target.payments += Number(row.n) || 0;
+	}
+}
+
+/** Money to the cent. */
+function money2(value: number): number {
+	return Math.round(value * 100) / 100;
+}
+
+/** Every UTC month 'YYYY-MM' from the month of `from` to the month of `to`. */
+function monthsBetween(from: string, to: string): string[] {
+	const out: string[] = [];
+	let [y, m] = from.slice(0, 7).split('-').map(Number) as [number, number];
+	const end = to.slice(0, 7);
+	for (let guard = 0; guard < 400; guard++) {
+		const key = `${y}-${String(m).padStart(2, '0')}`;
+		if (key > end) break;
+		out.push(key);
+		m++;
+		if (m > 12) {
+			m = 1;
+			y++;
+		}
+	}
+	return out;
+}
+
+type OwedRow = {
+	id: number;
+	name: string;
+	outstanding: number | null;
+	overdue: number | null;
+	currency: string | null;
+	last_payment: string | null;
+	oldest_unpaid: string | null;
+	balances: { currency: string; balance: number }[];
+};
+
+/** #834: each company linked to Zoho: its billing roll-up, oldest unpaid invoice and unpaid balance per currency. */
+async function moneyOwed(db: D1Database): Promise<OwedRow[]> {
+	const [companies, balances] = await db.batch([
+		db.prepare(
+			`SELECT co.id AS id, co.name AS name, cm.ar_outstanding AS outstanding, cm.ar_overdue AS overdue,
+			        cm.billing_currency AS currency, cm.last_payment_at AS last_payment,
+			        (SELECT MIN(zi.date) FROM zoho_invoices zi JOIN company_zoho_contacts z ON z.zoho_contact_id = zi.zoho_contact_id
+			          WHERE z.company_id = co.id AND COALESCE(zi.balance, 0) > 0
+			            AND LOWER(COALESCE(zi.status, '')) NOT IN ('draft', 'void')) AS oldest_unpaid
+			 FROM companies co LEFT JOIN company_metrics cm ON cm.company_id = co.id
+			 WHERE EXISTS (SELECT 1 FROM company_zoho_contacts z WHERE z.company_id = co.id)`
+		),
+		db.prepare(
+			`SELECT z.company_id AS company_id, UPPER(COALESCE(zi.currency_code, '')) AS currency, SUM(zi.balance) AS balance
+			 FROM zoho_invoices zi JOIN company_zoho_contacts z ON z.zoho_contact_id = zi.zoho_contact_id
+			 WHERE COALESCE(zi.balance, 0) > 0 AND LOWER(COALESCE(zi.status, '')) NOT IN ('draft', 'void')
+			 GROUP BY z.company_id, currency`
+		)
+	]);
+	const byCompany = new Map<number, { currency: string; balance: number }[]>();
+	for (const row of (balances.results ?? []) as { company_id: number; currency: string; balance: number }[]) {
+		const list = byCompany.get(row.company_id) ?? [];
+		list.push({ currency: row.currency, balance: Number(row.balance) || 0 });
+		byCompany.set(row.company_id, list);
+	}
+	return ((companies.results ?? []) as Omit<OwedRow, 'balances'>[]).map((row) => ({ ...row, balances: byCompany.get(row.id) ?? [] }));
+}
+
+/** #834: a currency code as shown; a row stored without one is "Unknown currency", never a blank code. */
+function currencyLabel(code: string | null | undefined): string {
+	return code ? code : 'Unknown currency';
+}
+
+/** #834: what a Zoho Books report shows while Zoho isn't connected: no rows and a plain Connect state. */
+function zohoSetupResult(): ReportResult {
+	const result = makeResult([], [], { chart: 'table' });
+	result.total = 0;
+	result.setup = { text: 'Connect Zoho Books to see this report.', href: '/settings/integrations', link: 'Settings → Integrations' };
+	return result;
+}
+
+/** #834: what the Zoho mirror holds, per linked customer, read once per run. */
+type ZohoMirror = {
+	/** Linked customers. */
+	linked: number;
+	/** Link ids whose first full sync finished: only their invoices and payments are read. */
+	included: number[];
+	/** Linked customers whose first full sync hasn't finished: left out. */
+	unsynced: number;
+	/** The first day every included customer is in the mirror (the latest of their starts), and whose start it is. */
+	start: string | null;
+	startCompany: string | null;
+	/** The newest and oldest last successful sync of the included customers (UTC 'YYYY-MM-DD HH:MM:SS'). */
+	newest: string | null;
+	oldest: string | null;
+	oldestCompany: string | null;
+};
+
+/**
+ * #834: each linked customer's mirror start is `mirror_from`, which the sync writes when it
+ * backfills (24 months before that run, `BACKFILL_MONTHS`) and an organization switch resets. A
+ * customer whose first full sync hasn't finished (a cursor or the sync stamp missing) has no
+ * start and is left out. A link synced before `mirror_from` existed counts from its last
+ * successful sync minus 24 months (later than its real start, never earlier).
+ */
+async function zohoMirror(db: D1Database): Promise<ZohoMirror> {
+	const rows = await db
+		.prepare(
+			`SELECT z.id AS id, co.name AS company, z.last_synced_at AS synced,
+			        CASE WHEN z.invoices_cursor IS NULL OR z.payments_cursor IS NULL OR z.last_synced_at IS NULL THEN NULL
+			             ELSE COALESCE(z.mirror_from, date(z.last_synced_at, ?)) END AS start
+			 FROM company_zoho_contacts z JOIN companies co ON co.id = z.company_id
+			 ORDER BY z.id`
+		)
+		.bind(`-${BACKFILL_MONTHS} months`)
+		.all<{ id: number; company: string; synced: string | null; start: string | null }>();
+	const all = rows.results ?? [];
+	const ready = all.filter((row) => row.start != null);
+	const out: ZohoMirror = {
+		linked: all.length,
+		included: ready.map((row) => row.id),
+		unsynced: all.length - ready.length,
+		start: null,
+		startCompany: null,
+		newest: null,
+		oldest: null,
+		oldestCompany: null
+	};
+	for (const row of ready) {
+		if (out.start == null || row.start! >= out.start) [out.start, out.startCompany] = [row.start, row.company];
+		if (out.newest == null || row.synced! > out.newest) out.newest = row.synced;
+		if (out.oldest == null || row.synced! < out.oldest) [out.oldest, out.oldestCompany] = [row.synced, row.company];
+	}
+	return out;
+}
+
+/** #834: "History starts on <date>: <Company>, the most recently added customer, is mirrored from then." */
+function historyStartText(m: ZohoMirror): string {
+	return `History starts on ${m.start}: ${m.startCompany}, the most recently added customer, is mirrored from then.`;
+}
+
+/** #834: what Invoiced and paid by month holds, said on the report. */
+function historyNotice(m: ZohoMirror): string {
+	if (!m.linked) return 'Customers linked to a company only, and no company is linked to a Zoho Books customer yet.';
+	if (!m.start) return 'Customers linked to a company only, and none of them is synced yet.';
+	return `Customers linked to a company only. ${historyStartText(m)} Unlinking a company removes its invoices from past months.`;
+}
+
+/** #834: "N linked customers are not synced yet and are not included." (none: nothing). */
+function unsyncedNotice(m: ZohoMirror): string[] {
+	if (!m.unsynced) return [];
+	return [
+		m.unsynced === 1
+			? '1 linked customer is not synced yet and is not included.'
+			: `${m.unsynced} linked customers are not synced yet and are not included.`
+	];
+}
+
+function stampMs(at: string): number {
+	return Date.parse(`${at.slice(0, 19).replace(' ', 'T')}Z`);
+}
+
+/**
+ * #834: how fresh the mirror is, from the customers' last successful syncs (an unlink is not a
+ * sync). When the newest and oldest are more than a day apart both are named, the oldest with its
+ * company, so a company whose sync is failing isn't hidden.
+ */
+function zohoSyncText(m: ZohoMirror): string {
+	if (!m.newest || !m.oldest) return 'Zoho has not synced yet.';
+	const show = (at: string) => `${at.slice(0, 16).replace('T', ' ')} UTC`;
+	if (stampMs(m.newest) - stampMs(m.oldest) > 86_400_000) return `Newest Zoho sync ${show(m.newest)}. Oldest: ${show(m.oldest)} (${m.oldestCompany}).`;
+	return `Zoho last synced ${show(m.newest)}.`;
+}
+
+/**
+ * #834: the first and last UTC day a window reads (a row dated on a day counts from the start of
+ * that day), the last never after the day of `syncedTo` (the data is only as of that sync).
+ */
+function includedDays(from: string, to: string, syncedTo: string | null = null): { first: string; last: string } {
+	const day = from.slice(0, 10);
+	const first = from.length > 10 && from.slice(11) !== '00:00:00' ? addCalendarDays(day, 1) : day;
+	const toDay = to.slice(0, 10);
+	const syncDay = syncedTo ? syncedTo.slice(0, 10) : null;
+	return { first, last: syncDay && syncDay < toDay ? syncDay : toDay };
+}
+
+/** #834: how much of `month` the window, the history and the last sync cover. `none`: no data at all. */
+function monthCoverage(month: string, days: { first: string; last: string }, start: string): { text: string; none: boolean } {
+	const monthFirst = `${month}-01`;
+	const monthLast = addCalendarDays(nextMonthFirst(month), -1);
+	if (monthLast < start) return { text: `No data: history starts on ${start}`, none: true };
+	const begin = [monthFirst, days.first, start].sort()[2]!;
+	const end = [monthLast, days.last].sort()[0]!;
+	if (begin > end) return { text: `No data: synced up to ${days.last}`, none: true };
+	return { text: begin === monthFirst && end === monthLast ? 'Whole month' : `${begin} to ${end}`, none: false };
+}
+
+function nextMonthFirst(month: string): string {
+	const [y, m] = month.split('-').map(Number) as [number, number];
+	return m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`;
+}
+
+/**
+ * #834: a blank row for every period with no snapshot from the first one to the current period
+ * (`now`), so a missing day, week or month reads as a gap (blank cells, the line breaks), never as
+ * 0 or a line drawn straight through it, and snapshots that stopped don't look current.
+ */
+function withHistoryGaps(result: ReportResult, bucket: HistoryBucket, now: Date): ReportResult {
+	const byPeriod = new Map(result.rows.map((row) => [String(row.period), row]));
+	const periods = [...byPeriod.keys()];
+	if (!periods.length) return result;
+	const current = bucketOf(sqliteTime(now).slice(0, 10), bucket);
+	const newest = periods[periods.length - 1]!;
+	const last = current > newest ? current : newest;
+	const rows: Record<string, unknown>[] = [];
+	for (let period = periods[0]!, guard = 0; period <= last && guard < 4000; period = nextPeriod(period, bucket), guard++) {
+		rows.push(byPeriod.get(period) ?? { period });
+	}
+	const out = makeResult(result.columns, rows, { chart: 'line', xKey: 'period', yKey: 'total' });
+	return { ...result, rows: out.rows, total: out.total, truncated: out.truncated, chartSeries: out.chartSeries };
+}
+
+function nextPeriod(period: string, bucket: HistoryBucket): string {
+	if (bucket === 'month') return nextMonthFirst(period).slice(0, 7);
+	return addCalendarDays(period, bucket === 'week' ? 7 : 1);
 }
 
 function makeResult(
@@ -1708,6 +2990,117 @@ function makeResult(
 	if (opts.heatmap) result.heatmap = opts.heatmap;
 	if (opts.recordIds?.some((id) => id != null)) result.recordIds = opts.recordIds;
 	if (opts.links) result.links = opts.links;
+	return result;
+}
+
+/** #833: why a drop-off's path counts aren't compared when the automation has a "Go to" step. */
+const DROPOFF_GOTO_REASON =
+	'This automation has a Go to step: a pass can decide at a step again and only its latest decision is kept, so the paths of an earlier period can’t be rebuilt.';
+
+/** #833: why a restart automation's drop-off isn't compared past the prune's cut-off. */
+const DROPOFF_RESTART_REASON = `This automation restarts passes, and the passes a restart ended are deleted after ${RESTART_PRUNE_DAYS} days with their steps and paths, so the earlier period is incomplete.`;
+
+/** #833: a result with this period's own caveats (none = unchanged). */
+function withWarnings(result: ReportResult, warnings: string[]): ReportResult {
+	return warnings.length ? { ...result, warnings: [...(result.warnings ?? []), ...warnings] } : result;
+}
+
+/**
+ * #833: the automations in restart mode that can be rows of a compared Automation results: with a
+ * pass active now, or started or ended between `from` and `to`. By name.
+ */
+async function restartAutomations(db: D1Database, from: string, to: string): Promise<{ id: number; name: string }[]> {
+	const res = await db
+		.prepare(
+			`SELECT a.id AS id, a.name AS name FROM automations a
+			 WHERE a.reentry = 'restart' AND EXISTS (
+			   SELECT 1 FROM automation_enrollments e WHERE e.automation_id = a.id
+			     AND (e.status = 'active' OR (e.enrolled_at >= ?1 AND e.enrolled_at <= ?2) OR (e.ended_at >= ?1 AND e.ended_at <= ?2)))
+			 ORDER BY a.name COLLATE NOCASE, a.id`
+		)
+		.bind(from, to)
+		.all<{ id: number; name: string }>();
+	return res.results ?? [];
+}
+
+/**
+ * #833: a form report's window starts before what some of its forms still keep (`pruneSubmissions`
+ * deletes each form's older submissions): one warning per such form.
+ */
+async function formWarnings(db: D1Database, w: ActivityWindow, now: Date): Promise<string[]> {
+	const cut = formsCutBefore(await formRetentions(db, w, now), w.from);
+	return cut.sort((a, b) => (a.horizon > b.horizon ? -1 : a.horizon < b.horizon ? 1 : a.name.localeCompare(b.name))).map(formCutText);
+}
+
+/**
+ * #833: when the previous window starts before what the forms in either period still keep, no
+ * number of a form report is compared: the earlier period is missing deleted submissions.
+ * `released` notes that a held submission released since counts as what its release made it.
+ */
+function formCompareLimits(released: string): NonNullable<BuiltInDef['compareLimits']> {
+	return async ({ db, now, windows }) => {
+		const forms = await formRetentions(db, { from: windows.previous.from, to: windows.current.to }, now);
+		const cut = formsCutBefore(forms, windows.previous.from);
+		const notes = [released];
+		if (!cut.length) return { notes };
+		// The form whose deleted submissions reach latest decides the wording.
+		const latest = cut.reduce((a, b) => (b.horizon > a.horizon ? b : a));
+		const reason =
+			latest.by === 'days'
+				? `Form submissions are kept for ${Math.min(...cut.filter((f) => f.by === 'days').map((f) => f.days))} days, so the earlier period is incomplete.`
+				: `Form submissions from before ${latest.horizon.slice(0, 10)} have been deleted, so the earlier period is incomplete.`;
+		const override: Record<string, string> = {};
+		for (const key of ['submissions', 'new_contacts', 'updated', 'no_contact', 'held', 'spam']) override[key] = reason;
+		return { override, notes };
+	};
+}
+
+/** #833: a count that is a figure for the period (compared with the previous one). */
+function periodCol(key: string, label: string, definition: string): ReportColumn {
+	return { ...col(key, label, 'count', definition), windowed: true };
+}
+
+/**
+ * #833: the stand-in spec of an activity built-in: only its time range and chart matter (the run
+ * reads activity.ts). The pipeline entity carries no comparison notes or present-day overrides.
+ */
+function activitySpec(p: ParamValues, chart: ReportChart): ReportSpec {
+	return parseReportSpec({ entity: 'pipeline', filters: NO_FILTERS, columns: ['cards'], timeRange: timeRangeFor(p), limit: 100, chart });
+}
+
+/** #833: a spec range as activity.ts window bounds (All time = open on both sides). */
+function windowOf(range: ReportSpec['timeRange'], now: Date): ActivityWindow {
+	if (!range || ('preset' in range && range.preset === 'all')) return { from: null, to: null };
+	return boundsOf(range, now);
+}
+
+type KeyedItem = { key: string; row: Record<string, unknown>; links?: Record<string, string | null> };
+
+/**
+ * #833: a grouped result whose rows are matched across periods by `key` (`rowKeys`). A pass
+ * restricted to some groups (`onlyGroups`, the previous period of a cut report) keeps exactly
+ * those, uncut, and says so (`restricted`); otherwise the rows are cut to the spec's limit.
+ */
+function keyedResult(
+	columns: ReportColumn[],
+	items: KeyedItem[],
+	spec: ReportSpec,
+	pass: PassOptions | undefined,
+	opts: { chart: ReportChart; xKey?: string; yKey?: string; rowLabel?: { one: string; many: string } }
+): ReportResult {
+	const only = pass?.onlyGroups ? new Set(pass.onlyGroups.map((key) => String(key))) : null;
+	const page = only ? items.filter((item) => only.has(item.key)) : items.slice(0, spec.limit);
+	const linkKeys = [...new Set(page.flatMap((item) => Object.keys(item.links ?? {})))];
+	const links: Record<string, (string | null)[]> = {};
+	for (const key of linkKeys) links[key] = page.map((item) => item.links?.[key] ?? null);
+	const result = makeResult(
+		columns,
+		page.map((item) => item.row),
+		{ chart: opts.chart, xKey: opts.xKey, yKey: opts.yKey, total: only ? page.length : items.length, ...(linkKeys.length ? { links } : {}) }
+	);
+	result.rowKeys = page.map((item) => item.key);
+	if (only) result.restricted = true;
+	if (opts.rowLabel) result.rowLabel = opts.rowLabel;
 	return result;
 }
 

@@ -6,7 +6,8 @@
 // Rates are not recomputed with new math. Contact open/click rates are
 // `contact_engagement` unique-campaigns ÷ campaigns sent, shown with `reportPct`
 // (one decimal, #453). Campaign rates use the accepted-recipient denominator.
-// Zoho billing columns stay behind `zohoReportsEnabled()`, which is off until #353.
+// Zoho billing columns (#834) read the company's billing roll-up, are admin-only, and a run using
+// one while Zoho Books isn't connected is refused (`assertZohoReady` in the engine).
 
 export type ReportEntity = 'contacts' | 'companies' | 'campaigns' | 'segments' | 'pipeline' | 'site_pages';
 
@@ -30,7 +31,7 @@ export type MetricDef = {
 	definition: string;
 	/** Hours, billing and pipeline value. Admins only. */
 	sensitive?: boolean;
-	/** Off until that integration is merged. */
+	/** #834: reads data from that integration: a run using it while it isn't connected is refused. */
 	feature?: 'zoho';
 	/** Per-row SELECT expression. Omitted for rates, which use `rate`. */
 	select?: (ctx: MetricContext) => MetricExpr;
@@ -512,9 +513,26 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 			'(SELECT SUM(pc.value) FROM pipeline_cards pc JOIN contacts c ON c.id = pc.contact_id WHERE c.company_id = co.id AND c.archived_at IS NULL)'
 		)
 	},
-	zoho('zoho_ar', 'Accounts receivable', 'Open accounts receivable from Zoho Books.'),
-	zoho('zoho_invoiced', 'Invoiced', 'Amount invoiced in Zoho Books.'),
-	zoho('zoho_paid', 'Paid', 'Amount paid in Zoho Books.')
+	// #834: the company's billing roll-up (company_metrics, written by each Zoho sync), in the
+	// organization's base currency only; invoices and payments in other currencies are never added.
+	zoho(
+		'zoho_ar',
+		'Outstanding (Zoho)',
+		"Unpaid balance of the company's open Zoho Books invoices, in the organization's base currency, as of the last Zoho sync.",
+		'cm.ar_outstanding'
+	),
+	zoho(
+		'zoho_invoiced',
+		'Invoiced, 12 months',
+		"Zoho Books invoices dated in the last 365 days (draft and void left out), in the organization's base currency, as of the last Zoho sync.",
+		'cm.invoiced_12m'
+	),
+	zoho(
+		'zoho_paid',
+		'Paid, 12 months',
+		"Zoho Books payments dated in the last 365 days, in the organization's base currency, as of the last Zoho sync.",
+		'cm.paid_12m'
+	)
 ];
 
 const CAMPAIGN_METRICS: MetricDef[] = [
@@ -927,7 +945,7 @@ function hour(key: string, label: string, definition: string): MetricDef {
 	};
 }
 
-function zoho(key: string, label: string, definition: string): MetricDef {
+function zoho(key: string, label: string, definition: string, column: string): MetricDef {
 	return {
 		key,
 		label,
@@ -938,9 +956,7 @@ function zoho(key: string, label: string, definition: string): MetricDef {
 		sensitive: true,
 		feature: 'zoho',
 		definition,
-		select: () => {
-			throw new Error(`Zoho Books metrics aren't available yet (${key}).`);
-		}
+		select: lit(column)
 	};
 }
 
@@ -956,7 +972,14 @@ const LOWER_IS_BETTER: ReadonlySet<string> = new Set([
 	'unsub_rate',
 	'lost',
 	'days_since_engagement',
-	'avg_days_in_stage'
+	'avg_days_in_stage',
+	// #833: automation passes that ended early; people a hard bounce or spam complaint removed.
+	'left_early',
+	'cancelled',
+	'failed',
+	'bounced_spam',
+	// #834: Win rate's average days from a deal's add to its win.
+	'avg_days_to_close'
 ]);
 
 /** #827: neither direction is good or bad (effort, open work, a snapshot of size). */
@@ -968,7 +991,12 @@ const NO_DIRECTION: ReadonlySet<string> = new Set([
 	'issues_open',
 	'issues_opened_30d',
 	'issues_closed',
-	'issues_closed_30d'
+	'issues_closed_30d',
+	// #833: form submissions held or without a contact, restarts, a date that had passed.
+	'held',
+	'no_contact',
+	'restarted',
+	'date_passed'
 ]);
 
 /** #827: which direction is good for a metric key (catalog or a built-in's own column). */
@@ -1007,14 +1035,6 @@ export function findMetric(entity: ReportEntity, key: string): MetricDef | undef
 
 export function isFieldColumn(key: string): boolean {
 	return key.startsWith('field:');
-}
-
-/**
- * Zoho Books report metrics (#353). Stays off until that integration is merged —
- * the columns exist in the catalog so the check has somewhere to live.
- */
-export function zohoReportsEnabled(): boolean {
-	return false;
 }
 
 /**

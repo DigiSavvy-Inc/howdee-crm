@@ -1,6 +1,8 @@
 // Forms (#508, phase 1 = #509): storage. CRUD for `forms`, the submissions log, the CSV
 // export and the nightly prune. No SvelteKit imports, so the submit path, the routes and
 // later phases (API, assistant) share it.
+import { displayAddress, linkOptions } from './link-display';
+import type { DisplayLinkOptions } from '$lib/link-display';
 import {
 	answerText,
 	emptyForm,
@@ -494,10 +496,20 @@ export async function listSubmissions(
 		if (!isPreMigrationHeldError(e)) throw e;
 		[rows, total] = await run(false);
 	}
+	const linkOpts = await linkOptions(db);
 	return {
-		rows: (rows.results as Parameters<typeof parseSub>[0][]).map(parseSub),
+		rows: (rows.results as Parameters<typeof parseSub>[0][]).map((r) => shownAddresses(parseSub(r), linkOpts)),
 		total: (total.results[0] as { n: number } | undefined)?.n ?? 0
 	};
+}
+
+/**
+ * #833: every read of a submission for output shows its referrer and page through `displayLink`
+ * (the page, the API, the CSV, the assistant), also for rows stored before addresses were stripped
+ * of the app's values on the way in.
+ */
+function shownAddresses<T extends { referrer: string | null; page_url: string | null }>(r: T, opts: DisplayLinkOptions): T {
+	return { ...r, referrer: displayAddress(r.referrer, opts), page_url: displayAddress(r.page_url, opts) };
 }
 
 export async function getSubmission(db: D1Database, id: number): Promise<SubmissionRow | null> {
@@ -509,7 +521,7 @@ export async function getSubmission(db: D1Database, id: number): Promise<Submiss
 		)
 		.bind(id)
 		.first<Parameters<typeof parseSub>[0]>();
-	return r ? parseSub(r) : null;
+	return r ? shownAddresses(parseSub(r), await linkOptions(db)) : null;
 }
 
 export const CSV_MAX_ROWS = 5000;
@@ -576,15 +588,30 @@ export async function pruneSubmissions(
 	now: Date = new Date()
 ): Promise<{ deleted: number; rateLimits: number }> {
 	const nowTs = now.toISOString().slice(0, 19).replace('T', ' ');
-	const res = await db
-		.prepare(
-			`DELETE FROM form_submissions WHERE id IN (
-			   SELECT s.id FROM form_submissions s JOIN forms f ON f.id = s.form_id
-			   WHERE s.created_at < datetime(?, '-' || (CASE WHEN f.retention_days > 0 THEN f.retention_days ELSE ? END) || ' days')
-			   LIMIT 5000)`
-		)
-		.bind(nowTs, Math.max(1, Math.floor(retentionDays)))
-		.run();
+	const days = Math.max(1, Math.floor(retentionDays));
+	const cutoffOf = (f: string) => `datetime(?, '-' || (CASE WHEN ${f}.retention_days > 0 THEN ${f}.retention_days ELSE ? END) || ' days')`;
+	const cutoff = cutoffOf('f');
+	// #833: in the same batch, before the delete, a form that has submissions to delete records
+	// its cut-off in `pruned_before` (moved forward only, never back), so reports know how far
+	// its submissions were actually deleted, even after retention_days is raised. A batch cut by
+	// the LIMIT still records it: the rest goes on the next tick.
+	const [, res] = await db.batch([
+		db
+			.prepare(
+				`UPDATE forms SET pruned_before = ${cutoffOf('forms')}
+				 WHERE (forms.pruned_before IS NULL OR forms.pruned_before < ${cutoffOf('forms')})
+				   AND EXISTS (SELECT 1 FROM form_submissions s WHERE s.form_id = forms.id AND s.created_at < ${cutoffOf('forms')})`
+			)
+			.bind(nowTs, days, nowTs, days, nowTs, days),
+		db
+			.prepare(
+				`DELETE FROM form_submissions WHERE id IN (
+				   SELECT s.id FROM form_submissions s JOIN forms f ON f.id = s.form_id
+				   WHERE s.created_at < ${cutoff}
+				   LIMIT 5000)`
+			)
+			.bind(nowTs, days)
+	]);
 	const rateLimits = await pruneRateLimits(db, now);
 	return { deleted: res.meta.changes ?? 0, rateLimits };
 }

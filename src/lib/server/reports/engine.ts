@@ -40,6 +40,7 @@ import { compileSegment, parseRules, type SegmentRules } from '$lib/server/segme
 import { visibleCampaignSql } from '$lib/server/system-mail';
 import { activeContactSql, segmentAudienceSql } from '$lib/server/active-audience';
 import { containsSql } from '$lib/server/sql-match';
+import { readZohoOrg, secretRow, ZOHO_PROVIDER } from '$lib/server/integrations/secrets';
 import {
 	attachComparison,
 	compareModeFor,
@@ -115,6 +116,18 @@ export type ReportResult = {
 	rowKeys?: string[];
 	/** #827: this run was restricted to given groups (`PassOptions.onlyGroups`). */
 	restricted?: boolean;
+	/**
+	 * #833: plain warnings about this period's own numbers (data the app has since deleted, so the
+	 * period is incomplete). Shown above the table, in the CSV and in the API, compared or not.
+	 */
+	warnings?: string[];
+	/** #834: what the numbers hold and how fresh they are, stated on the report itself (one sentence each). */
+	notices?: string[];
+	/**
+	 * #834: the report needs an integration that isn't connected: no rows, and the page shows this
+	 * plain state instead of an error. Only ever set for a viewer allowed to see the report.
+	 */
+	setup?: { text: string; href: string; link: string };
 };
 
 /**
@@ -148,6 +161,7 @@ export function compileReportQuery(input: ReportSpec, viewer: ReportViewer): Bui
 export async function runReport(db: D1Database, input: ReportSpec, viewer: ReportViewer, opts: { now?: Date } = {}): Promise<ReportResult> {
 	const spec = parseReportSpec(input);
 	assertViewer(spec, viewer);
+	await assertZohoReady(db, spec);
 	if (!spec.compare) return await runSpec(db, spec);
 	const now = opts.now ?? new Date();
 	const base: ReportSpec = { ...spec };
@@ -182,8 +196,30 @@ export function noWindowReason(range: TimeRange | undefined): string {
 export async function runReportPass(db: D1Database, input: ReportSpec, viewer: ReportViewer, pass: PassOptions = {}): Promise<ReportResult> {
 	const spec = parseReportSpec(input);
 	assertViewer(spec, viewer);
+	await assertZohoReady(db, spec);
 	delete spec.compare;
 	return await runSpec(db, spec, pass);
+}
+
+/** #834: what a report that needs Zoho Books says while it isn't connected. */
+export const ZOHO_CONNECT_MESSAGE = 'Connect Zoho Books in Settings → Integrations to see this report.';
+
+/** #834: Zoho Books is connected: its sealed config is stored and an organization is picked. */
+export async function zohoConnected(db: D1Database): Promise<boolean> {
+	const [secret, org] = await Promise.all([secretRow(db, ZOHO_PROVIDER), readZohoOrg(db)]);
+	return secret != null && org != null;
+}
+
+/**
+ * #834: a companies spec that shows or sorts by a Zoho billing column runs only while Zoho Books
+ * is connected; otherwise it is refused with {@link ZOHO_CONNECT_MESSAGE} (never a blank column
+ * that looks like nobody owes anything).
+ */
+async function assertZohoReady(db: D1Database, spec: ReportSpec): Promise<void> {
+	if (spec.entity !== 'companies') return;
+	const keys = [...spec.columns, ...(spec.sort ? [spec.sort.key] : [])];
+	if (!keys.some((key) => findMetric('companies', key)?.feature === 'zoho')) return;
+	if (!(await zohoConnected(db))) throw new ReportError(ZOHO_CONNECT_MESSAGE);
 }
 
 /**

@@ -45,6 +45,8 @@
 					{#if card.question}<span class="question">{card.question}</span>{/if}
 					{#if card.error}
 						<p class="err">{card.error}</p>
+					{:else if card.result?.setup}
+						<p class="setup">{card.result.setup.text}</p>
 					{:else if card.chart === 'stat' && card.result}
 						<ReportStat columns={card.result.columns} row={card.result.rows[0] ?? null} />
 					{:else if (card.chart === 'bar' || card.chart === 'line' || card.chart === 'heatmap') && card.result?.chartSeries}
@@ -177,6 +179,10 @@
 	}
 	.err {
 		color: var(--error);
+		margin: 0;
+	}
+	.setup {
+		color: var(--muted);
 		margin: 0;
 	}
 	.table-wrap {

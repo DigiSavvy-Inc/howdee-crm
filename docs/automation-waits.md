@@ -58,6 +58,13 @@ opens in the last 90 days "at most" / "fewer than" (or exactly 0), and "no open 
 Limited to after the wait started they would be true the instant it starts, so the wait would end
 at once. They are checked exactly as with the switch off.
 
+A rule about being in something that was deleted ("is in list X") is simply false. A rule about
+being outside it ("is not in list X") or any rule on a segment with a Broken rule can't be answered:
+the first contact to reach the wait pauses the automation, the contact stays where they were and
+no lane is taken (not even "Timed out") until it is fixed and resumed. A Condition step does the
+same. See [Contacts and groups](contacts-groups.md) → Rules that use a deleted list, tag, score or
+stage.
+
 The switch is **on for new waits** and **off for waits made before this change**, so they keep
 working as they did. In the spec and the API it is `since_start` (true / false); a new rules wait
 that leaves it out has it on, and an edit that leaves it out keeps the stored value.

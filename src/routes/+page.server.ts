@@ -1,4 +1,5 @@
 import type { Actions, PageServerLoad } from './$types';
+import { brokenAttention } from '$lib/server/delete-impact';
 import { fail } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
 import { recentActivity, parseFeedFilter, feedTypes, getFeedSize, setFeedSize, FEED_FILTERS, FEED_SIZES } from '$lib/server/activity';
@@ -143,6 +144,12 @@ export const load: PageServerLoad = async (event) => {
 		authBounces: authBounceRows.length,
 		// #479: scheduled sends held by their pre-send checks (banner).
 		preflightHolds: await preflightHolds(db),
+		// #836: broken segments, campaigns held for their audience, automations using a deleted
+		// list, tag or score (Needs attention). Derived at read time; a failed read shows nothing.
+		brokenAttention: await brokenAttention(db).catch((e) => {
+			console.error('needs attention read failed:', e instanceof Error ? e.message : String(e));
+			return null;
+		}),
 		// #744: forms whose daily send limit held submissions (admins only).
 		formSendHolds: event.locals.user?.role === 'admin' ? await heldSubmissionSummary(db).catch(() => []) : [],
 		// #170: companies with hours in 90d but none in 30d → their contacts on /contacts.

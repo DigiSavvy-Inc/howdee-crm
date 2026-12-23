@@ -15,24 +15,36 @@ export const SCORE_VALUE_OPS = ['gt', 'gte', 'lt', 'lte', 'eq', 'between'] as co
 const valueExpr = (idExpr: string) =>
 	`COALESCE((SELECT cs.value FROM contact_scores cs WHERE cs.contact_id = ${idExpr} AND cs.score_id = ?), 0)`;
 
-/** The contact's cached value of `scoreId` compared with `n` (between = lo..hi inclusive). */
+/**
+ * #836: true only while the score exists (active or paused). Every score clause starts with it,
+ * so a rule naming a deleted score matches nobody — whatever the comparison, `not` band and
+ * `between` included — even when the rule was never marked. The id is a validated positive
+ * integer written into the SQL, so the clause needs no extra bound value (D1 allows 100).
+ */
+function scoreExists(scoreId: number): string {
+	return `EXISTS (SELECT 1 FROM score_defs sd WHERE sd.id = ${Math.floor(scoreId)})`;
+}
+
+/** The contact's cached value of `scoreId` compared with `n` (between = lo..hi inclusive).
+ *  A deleted score matches nobody (#836). */
 export function scoreValueClause(scoreId: number, op: string, n: number, idExpr = 'c.id', n2?: number): Clause | null {
 	if (!Number.isInteger(scoreId) || scoreId <= 0 || !Number.isFinite(n)) return null;
 	if (op === 'between') {
 		if (n2 === undefined || !Number.isFinite(n2)) return null;
-		return { clause: `${valueExpr(idExpr)} BETWEEN ? AND ?`, binds: [scoreId, Math.min(n, n2), Math.max(n, n2)] };
+		return { clause: `${scoreExists(scoreId)} AND ${valueExpr(idExpr)} BETWEEN ? AND ?`, binds: [scoreId, Math.min(n, n2), Math.max(n, n2)] };
 	}
 	const sql = OPS[op];
 	if (!sql) return null;
-	return { clause: `${valueExpr(idExpr)} ${sql} ?`, binds: [scoreId, n] };
+	return { clause: `${scoreExists(scoreId)} AND ${valueExpr(idExpr)} ${sql} ?`, binds: [scoreId, n] };
 }
 
-/** The contact's band of `scoreId` is (or, negated, isn't) `label` — case-insensitive. */
+/** The contact's band of `scoreId` is (or, negated, isn't) `label` — case-insensitive.
+ *  A deleted score matches nobody, negated too (#836). */
 export function scoreBandClause(scoreId: number, label: string, idExpr = 'c.id', negate = false): Clause | null {
 	const l = label.trim();
 	if (!Number.isInteger(scoreId) || scoreId <= 0 || !l) return null;
 	const inner = `SELECT 1 FROM contact_scores cs WHERE cs.contact_id = ${idExpr} AND cs.score_id = ? AND LOWER(COALESCE(cs.band, '')) = LOWER(?)`;
-	return { clause: negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`, binds: [scoreId, l] };
+	return { clause: `${scoreExists(scoreId)} AND ${negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`}`, binds: [scoreId, l] };
 }
 
 // ── Reads ─────────────────────────────────────────────────────────────────────────────────

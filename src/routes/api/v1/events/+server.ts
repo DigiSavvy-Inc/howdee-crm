@@ -1,11 +1,14 @@
 import type { RequestHandler } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
-import { requireKey, apiData, apiError, parsePaging, buildPagination, parseJson } from '$lib/server/api-v1';
+import { requireKey, apiData, apiError, parsePaging, buildPagination } from '$lib/server/api-v1';
+import { linkOptions, publicEventDetail } from '$lib/server/link-display';
 
 // GET /api/v1/events — tracking events (read scope). Read-only: events are ingested from
 // Postmark webhooks, never written via the API.
 // Filters: contact_id, campaign_id, type (delivery|open|click|bounce|spam|unsubscribe),
 //          since, until (recorded_at). Paging: limit (default 50, max 200), offset.
+// #833: `detail` holds only the payload fields listed for the event's type, and a clicked link
+// is shown without per-recipient values (`publicEventDetail`).
 type EventRow = {
 	id: number;
 	type: string;
@@ -77,6 +80,7 @@ export const GET: RequestHandler = async (event) => {
 		.bind(...binds, limit, offset)
 		.all<EventRow>();
 
+	const linkOpts = await linkOptions(db, event.platform?.env);
 	const data = rows.results.map((e) => ({
 		id: e.id,
 		type: e.type,
@@ -85,7 +89,7 @@ export const GET: RequestHandler = async (event) => {
 		campaign_id: e.campaign_id,
 		recipient_id: e.recipient_id,
 		message_id: e.message_id,
-		detail: parseJson(e.detail),
+		detail: publicEventDetail(e.type, e.detail, linkOpts),
 		recorded_at: e.recorded_at
 	}));
 

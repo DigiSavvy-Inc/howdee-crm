@@ -63,7 +63,8 @@ export const GET: RequestHandler = async (event) => {
 			// #472: GET /api/v1/lists — lists + segments with archived_at; archived left out unless
 			// ?include_archived=1.
 			lists: { read: true, write: false, include_archived: ['1'] },
-			events: { read: true, write: false },
+			// #833: detail is a per-type field allowlist; clicked links are shown without per-recipient values.
+			events: { read: true, write: false, note: 'Clicked links are shown without per-recipient values: detail.OriginalLink may be a label (Unsubscribe page, Link); link_kind says url, unsubscribe or hidden. detail holds only the fields listed per event type; Recipient, Email, Metadata, bounce Details and Content, and Geo IP and coordinates are not returned.' },
 			// #154: GET /api/v1/site-events, /contacts/:id/site-activity; writes via POST /api/track/server
 			site_events: { read: true, write: gate.key.scope === 'read_write' },
 			engagement: { read: true, write: false },

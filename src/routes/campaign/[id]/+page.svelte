@@ -423,6 +423,12 @@
 					</ul>
 					{#if data.preflight.checkedAt}<p class="sched-note muted">Last checked {data.preflight.checkedAt} UTC.</p>{/if}
 				{/if}
+			{:else if c.held_at && c.held_reason === 'audience'}
+				<!-- #836: the audience uses a deleted list or score; nothing was sent. -->
+				<p class="sched-note">
+					<strong><Icon name="pause" size={16} /> Held, not sent.</strong> The audience uses a deleted list, tag or score, or a segment
+					that does (since {c.held_at} UTC). Fix the audience, then open the campaign and schedule it again: choose Edit below.
+				</p>
 			{:else if c.held_at}
 				<!-- #305: held by a critical deliverability alert; never cancelled. -->
 				<p class="sched-note">
@@ -453,7 +459,7 @@
 						<button type="submit" class="secondary small" onclick={(e) => { if (!confirm('Send it with the failing checks? This is logged with your name.')) e.preventDefault(); }}>Send anyway</button>
 					</form>
 				{/if}
-			{:else if c.held_at}
+			{:else if c.held_at && c.held_reason !== 'audience'}
 				{#if page.data.user?.role === 'admin'}
 					<form method="POST" action="?/releaseHold" use:enhance class="inline">
 						<button type="submit" class="secondary small">Release</button>

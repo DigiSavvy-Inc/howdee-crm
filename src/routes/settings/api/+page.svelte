@@ -88,6 +88,14 @@
 	</div>
 	<p class="muted hint">e.g. <code>GET {data.apiBase}/contacts</code> · <code>GET {data.apiBase}/events</code></p>
 	<p class="muted hint">
+		<code>GET {data.apiBase}/events</code> returns in <code>detail</code> only the fields listed for each event type
+		(not the recipient address, metadata, bounce dumps or IP address). A clicked link is shown without the values
+		added for one recipient, so <code>detail.OriginalLink</code> may be a label (Unsubscribe page, Link);
+		<code>detail.link_kind</code> says <code>url</code>, <code>unsubscribe</code> or <code>hidden</code>. Form
+		submissions' <code>referrer</code> and <code>page_url</code>, and links quoted in conversation text, are shown
+		the same way.
+	</p>
+	<p class="muted hint">
 		Reports (read keys): <code>GET {data.apiBase}/reports</code> ·
 		<code>GET {data.apiBase}/reports/&lbrace;id | builtin:key&rbrace;/run</code> ·
 		<code>POST {data.apiBase}/reports/run</code> with a spec. Keys run reports as a member, so hours,

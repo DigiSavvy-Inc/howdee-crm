@@ -9,6 +9,7 @@ import {
 	DELETE_CONFIRM_MEMBERS,
 	cleanGroupIds,
 	deleteGroupsConfirmed,
+	groupsGone,
 	emptyGroup,
 	groupRuleRefs,
 	isManageableKind,
@@ -22,6 +23,11 @@ import { refreshStaleSegmentCounts } from '$lib/server/segment-counts';
 import { deletedParam } from '$lib/deleted-note';
 import { activeContactSql } from '$lib/server/active-audience';
 import { containsSql } from '$lib/server/sql-match';
+import { brokenCause, loadRuleHealth } from '$lib/server/rule-health';
+import { brokenCauseSummary } from '$lib/broken-segment';
+import { deleteImpacts } from '$lib/server/delete-impact';
+import { impactIsEmpty, type DeleteImpact } from '$lib/delete-impact';
+import { loadContactViews, viewGroupIds } from '$lib/server/contact-views';
 
 const KINDS: Record<string, { label: string; plural: string }> = {
 	list: { label: 'List', plural: 'Lists' },
@@ -82,10 +88,19 @@ export const load: PageServerLoad = async (event) => {
 		.bind(kind, archived ? 0 : 1, q, q) // #485: instr, no LIKE pattern cap
 		.all<GroupRow>();
 
+	// #836: rules segments with a deleted list, tag or score in their rules, or naming a segment
+	// that has one ("Broken rule"); `?broken=1` shows only those.
+	const health = kind === 'segment' ? await loadRuleHealth(db) : null;
+	const brokenOnly = kind === 'segment' && event.url.searchParams.get('broken') === '1';
 	const groups = [];
 	for (const r of rows.results) {
 		const dynamic = kind === 'segment' && parseRules(r.rules) !== null;
+		const broken = !!health?.brokenSegments.has(r.id);
+		const why = health && broken ? brokenCause(health, r.id) : null;
+		if (brokenOnly && !broken) continue;
 		groups.push({
+			broken,
+			brokenWhy: why ? brokenCauseSummary(why) : null,
 			id: r.id,
 			name: r.name,
 			description: r.description,
@@ -119,8 +134,24 @@ export const load: PageServerLoad = async (event) => {
 		.bind(kind)
 		.all<{ id: number; name: string; status: string; trigger_list_id: number }>();
 
+	// #836: what depends on each group (traced through segments), for the delete modal. Only
+	// groups something depends on are sent.
+	const impacts: Record<number, DeleteImpact> = {};
+	if (isManageableKind(kind) && groups.length) {
+		const list = await deleteImpacts(
+			db,
+			groups.map((g) => groupsGone([{ id: g.id, kind, name: g.name }]))
+		);
+		groups.forEach((g, i) => {
+			if (!impactIsEmpty(list[i])) impacts[g.id] = list[i];
+		});
+	}
+
 	// #228: segment rules / Condition steps that use these groups by id (delete modal).
 	const ruleRefs = isManageableKind(kind) ? await groupRuleRefs(db, groups.map((g) => g.id)) : [];
+
+	// #835: per saved view the user can see, the group ids it filters by (archive / delete modals).
+	const viewGroups = viewGroupIds(await loadContactViews(db, event.locals?.user ?? null));
 
 	// #472: why a group can't be archived (shown per row in the archive modal).
 	const archiveBlocks: Record<number, string> = {};
@@ -138,6 +169,10 @@ export const load: PageServerLoad = async (event) => {
 		groups,
 		automations: autos.results,
 		ruleRefs,
+		impacts,
+		brokenOnly,
+		brokenCount: health?.brokenSegments.size ?? 0,
+		viewGroups,
 		q,
 		sort,
 		archived,

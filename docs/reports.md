@@ -5,8 +5,9 @@ a bar or line chart, or a row of summary numbers. Build your own at **Reports �
 open one of the built-in reports in the library.
 
 This page covers two things added in #827: the **question** each report answers, and
-**comparing to the previous period**. The rest of Reports is described in the in-app Help
-(Help → Reports) and, for developers, in `CLAUDE.md` → Reports.
+**comparing to the previous period**; the built-in reports added in #833 for forms,
+automations, unsubscribes and links; and the pipeline and money reports added in #834. The rest of Reports is described in the in-app
+Help (Help → Reports) and, for developers, in `CLAUDE.md` → Reports.
 
 ## The question a report answers
 
@@ -185,6 +186,13 @@ Comparison is **on by default** for these, whose numbers belong to the period:
 - Top pages
 - Traffic sources
 - Pipeline movement (Value is not compared: it is the cards' value today)
+- Win rate, Stage conversion and Lost reasons (see "Pipeline and money reports" below)
+- Invoiced and paid by month (by calendar month, one currency at a time)
+- Form results and Form submissions by source (#833; Held now is not compared, and nothing is
+  when the earlier period reaches past what a form keeps)
+- Automation results and Automation step drop-off (#833; In it now is not compared, and a restart
+  automation's starts, restarts and path counts are not compared past the 30-day prune)
+- Unsubscribe reasons (#833; more unsubscribes, bounces and spam complaints is worse)
 
 New contacts by week and by source count every contact created in the range that still exists,
 including those who unsubscribed or were archived since; otherwise the older period would lose
@@ -197,14 +205,19 @@ better.
 
 It is **not offered** where it has no meaning or the report isn't a time window: Campaign
 comparison (the last 10 campaigns), Open & click rate trend (already 12 months of weeks),
-Automation email performance, Best send times (heatmap), every contact list (most and least
+Automation email performance, Link clicks (#833, below), Best send times (heatmap), every contact list (most and least
 active, below an open-rate threshold, clients not opening, never opened, going cold), Engagement
 tier mix, the scoring reports, Breakdown by custom field, High-intent visitors, Visiting but not
-opening, Segment health, List and segment growth, Pipeline by stage, Stage aging and the client
-reports. With **All time** picked, a built-in that offers it says there is no earlier period.
+opening, Segment health, List and segment growth, Pipeline by stage, Stage aging, the client
+reports, and the "as of today" pipeline and money reports: Pipeline forecast, Deals by owner, Next
+steps due, Pipeline value over time and Money owed. With **All time** picked, a built-in that offers it says there is no earlier period.
 
 Pinned cards on the Reports home page show this period only; open the report to see the
-comparison.
+comparison. Pins are shared: only an admin can pin, unpin or change the pin of an admin-only
+built-in or of Pipeline value over time (a member's copy of that pin shows deal counts), and the
+server refuses a member's request to. A pinned report a member may not run (a saved report naming
+admin-only columns, or a built-in they can't open) is left off their Reports home, never shown as
+an "Admins only" card.
 
 ### Who sees what
 
@@ -250,3 +263,438 @@ comparison either.
   are told never to describe a not-comparable number as a change.
 - **Describe it** understands "compared to last month", "vs the previous quarter" and similar,
   and turns comparison on.
+
+## Forms, automations, unsubscribes and links (#833)
+
+Six built-in reports read data that no other report did. Each states its question, can be
+exported as CSV, pinned, and run through the API (`builtin:<key>`) and the assistant like every
+built-in. None of them shows hours, billing or pipeline value, so members and API keys see them
+in full. They only read: nothing here sends, schedules, activates or enrolls.
+
+All times are UTC. A preset range ends now; a custom range covers whole UTC days.
+
+**Warnings.** When data a report reads has already been deleted for part of the range, the
+report says so in plain words above the table ("Signup keeps submissions for 30 days, so this
+period is incomplete."), whether or not it compares. The CSV repeats each warning after the
+table ("Warning: …") and the API returns them as `warnings`.
+
+**Test tools.** Events recorded with the automation test tools (#811, "Simulate an event") go
+through the same code as real ones and are stored the same way, so these reports count them like
+real events; "Move time forward" moves their dates too. Nothing in the stored rows tells them
+apart.
+
+### Form results (`form-results`, Forms folder)
+
+**Which forms bring in people?** One row per form with a submission in the range (by when it was
+submitted, `form_submissions.created_at`). Every column counts submissions:
+
+- **Submissions**: every submission received, whatever happened to it.
+- **Created a contact**: the submission created a contact (`added`).
+- **Updated a contact**: it updated a contact that already existed (`updated`). One contact
+  updated twice counts twice.
+- **No contact**: accepted without a contact (`anonymous`, not held).
+- **Held now**: held by the form's daily send limit and not yet released, **today**. Releasing a
+  held submission moves it into Created a contact or Updated a contact, so Held now is never
+  compared ("Held is how things stand today…"), and with comparison on the report notes that
+  Created a contact and Updated a contact include held submissions released since, in both periods.
+- **Spam or rejected**: caught by the spam trap, or refused (an origin the form doesn't allow).
+
+The five parts add up to Submissions. The form's name links to its Submissions tab.
+
+**Retention.** Each form keeps its submissions for its own number of days (Settings tab,
+default 365, 1 to 3650); the heartbeat deletes older ones and records, per form, how far it has
+deleted (`forms.pruned_before`, migration 0155; it only ever moves forward). A form's
+submissions are complete from its **horizon** on: the later of that recorded point and now minus
+its retention. So a retention raised recently (30 days for a year, 365 since yesterday) is still
+seen: everything before the old cut-off is already gone. Until the first prune after this was
+deployed, the recorded point is empty and now minus the retention is used. Every form that
+existed during the period counts, including one with no submission left in it, but only if it
+was created before its horizon (nothing of a younger form can have been deleted). So:
+
+- When the **previous** window starts before a form's horizon, nothing in the report is
+  compared, with the reason "Form submissions are kept for N days, so the earlier period is
+  incomplete." (N = the shortest retention among those forms), or, when the recorded point is
+  more than a day later than the retention explains, "Form submissions from before <date> have
+  been deleted, so the earlier period is incomplete." Last 12 months against the 12 months before
+  is therefore not compared for a form older than a year that keeps the default 365 days.
+- When the **current** window starts before it (All time included), the report warns: "Signup
+  keeps submissions for 30 days, so this period is incomplete." or "Signup has deleted its
+  submissions from before <date>, so this period is incomplete." A window that starts exactly at
+  the horizon is complete.
+
+### Form submissions by source (`form-sources`, Forms folder)
+
+**Where do form sign-ups come from?** Accepted submissions in the range (created a contact,
+updated a contact and no contact; held, spam and rejected left out), grouped by **UTM source**,
+**UTM campaign** or **Referrer** (the setting). UTM values are the ones the form recorded with
+the submission, grouped without regard to case and shown in lower case ("News" and "news" are one
+row); the referrer is shown as its host name. Submissions without one are one row ("No UTM
+source", "No referrer"). Columns: **Submissions** and **Created a contact**. The retention rule
+and warnings above apply here too, over every form with a submission in either period.
+
+### Automation results (`automation-results`, Automations folder)
+
+**Are my automations finishing the job?** One row per automation with something in the range or
+people in it now, from `automation_enrollments` (one row per pass: a person going through once).
+Only the enrollment rows that can count are read: active ones, and those started or ended in the
+range.
+
+- **Starts**: passes that began in the range (`enrolled_at`). A person who restarts or comes back
+  starts again, so this counts starts, not people.
+- **Finished**: passes that reached the end in the range (`ended_at`, status completed).
+- **Reached a goal**: passes that ended in the range because the person met an exit goal.
+- **Left early**: passes that ended in the range any other way, split into **Cancelled**
+  (unsubscribed, archived, ended by hand, by another automation or the API), **Restarted**
+  (ended by a restart start trigger), **Failed** (a send that kept failing) and **Date passed**
+  (a date field wait whose date had passed; shown only when there is one).
+- **In it now**: people in the automation today. This is a value as of today, not a figure for
+  the period, so it is never compared. It links to those people in the automation's enrollment
+  inspector.
+
+Starts, Finished and the ways of leaving count different passes: a pass that started before the
+range can finish inside it.
+
+**Restart automations.** In an automation set to restart passes ("Every time, and restart if
+they are already in it"), the heartbeat deletes the passes a restart ended once they are more than
+30 days old (keeping each person's 5 latest), with their timeline and path decisions (#812). It
+keeps a daily tally of how many it deleted, by the UTC day each pass ended. So:
+
+- **Restarted** adds the tally only for the UTC days wholly inside the range: a day the range cuts
+  is left out, so no day is counted in two periods, and no hours outside the range are counted.
+- When the previous window starts more than 30 days ago (every comparison of Last 30 days and
+  longer), **Starts**, **Restarted** and **Left early** read **n/a** for restart automations, with a
+  note naming them; the other automations and columns are compared as usual. Rows are matched by
+  automation, never by name, so two automations with the same name stay apart.
+- When the current window starts more than 30 days ago, those three numbers are left blank for
+  restart automations (they would be short), and the report says so.
+
+Pinned cards on Reports home run this period only (no comparison pass).
+
+### Automation step drop-off (`automation-dropoff`, Automations folder)
+
+**Where do people drop out of this automation?** Pick one automation. Each step, in the order the
+canvas draws it (numbered like the canvas), with:
+
+- **Reached**: passes that arrived at the step in the range, from the automation timeline
+  (`automation_enrollment_events`, the same count as the automation's Performance tab). The
+  timeline exists since #397; earlier passes are not in it.
+- **First path** and **Second path**: for a condition, or a wait with two paths, how many went
+  each way in the range (`automation_branch_hits`). **Paths** names them ("Yes · No", "Did it ·
+  Timed out"); a step with one path leaves them blank. Each pass keeps only its **latest**
+  decision at a step, dated when it was made: a pass that comes back through a "Go to" counts once,
+  in the range of its latest decision. A wait decides after the arrival, sometimes in a later
+  range, so First path plus Second path can be more than Reached. The column help says both.
+
+Each step links to it on the automation's canvas. Steps that have been deleted are not listed. The
+line above the table names the automation and how many starts it had in the range.
+
+Compared: Reached, First path and Second path, except:
+
+- an automation with a **Go to** step: the two path columns are not compared ("This automation
+  has a Go to step…"), because an earlier decision was overwritten;
+- a **restart automation** whose previous window starts more than 30 days ago: none of the three
+  is compared, because deleted passes took their arrivals and decisions with them. When the
+  current window starts that far back, the report warns that Reached and the path counts are
+  incomplete.
+
+### Unsubscribe reasons (`unsubscribe-reasons`, Email folder)
+
+**Why are people unsubscribing?** From the `unsubscribes` records in the range (by when),
+counted once per email address:
+
+- **People who unsubscribed**: real unsubscribes only: the unsubscribe page's choices,
+  one-click, preferences, Postmark's own unsubscribe (including `postmark:ManualSuppression`), an
+  operator, bulk or assistant action.
+- **Bounced, spam or other removal**: people a hard bounce, a spam complaint or another Postmark
+  suppression took off the list (the webhook's `HardBounce` and `Marked as spam` records, the
+  suppression sync's `postmark:HardBounce` and `postmark:SpamComplaint`, and any other
+  `postmark:` reason such as `postmark:Unknown`). These are not unsubscribes: they are never in
+  the first column or its total.
+
+By **Reason** (blank reads "No reason given"), these are three rows of their own, "Hard bounce
+(not an unsubscribe)", "Spam complaint (not an unsubscribe)" and "Other Postmark suppression (not
+an unsubscribe)", with 0 people who unsubscribed. By **Campaign**, each campaign has both columns; unsubscribes not tied to a
+campaign, and those from system mail (a confirmation or notification email, whose subject is never
+shown), are one row, "No campaign, or system mail". Someone who unsubscribed twice with two reasons
+counts under each. The line above the table gives the totals over the range, once per address.
+A campaign links to its page. More of either is worse.
+
+**How this differs from the campaign page.** The campaign page's **Unsubscribes** tile counts the
+`unsubscribe` events Postmark reported for that campaign, over all time and once per event, and
+its reasons list counts every `unsubscribes` record of the campaign, bounces included. This report
+counts people in the range, from the app's own records, with bounces and spam complaints apart.
+The numbers can therefore differ.
+
+### Link clicks (`link-clicks`, Email folder)
+
+**Which links do people click?** For the broadcasts sent in the range, or one campaign you pick
+(the range is then ignored): each link with **People**, **Clicks** (every click) and **Scanner
+fetches** (fetches by mail security scanners, stored as `scanner_click`, which are **not**
+counted as clicks; the column is there so you can see what was left out). With every campaign in
+the range, **Campaigns** says how many of them the link was clicked in.
+
+The report reads the same campaigns its picker offers: sent broadcasts to a list or segment. A
+draft, a 1:1 send, an automation email step, system mail (a confirmation or notification) or a
+review send is never read: picked by id it reads "Campaign #N not found", never every campaign.
+The picker lists the newest 200; one picked from a link that isn't among them is added to the
+list, so the choice always shows.
+
+Links are shown as described in **How links are shown** below and grouped on what is shown, so
+a link that 40 people clicked, each with their own value added to it, is one row with People 40.
+This app's unsubscribe page, clicked or fetched by a scanner, is one row, **Unsubscribe page**, as
+on the campaign page; a link to another site that merely contains `/unsubscribe` stays a link.
+
+**People** counts the contact on the click, or the contact on the recipient row it came from;
+a click with neither counts once per recipient row (that is, once per campaign).
+
+A campaign's clicks are its lifetime clicks, so the report is not compared with a previous period
+(the links differ from one set of campaigns to the next).
+
+### How links are shown
+
+Two rules, used everywhere a clicked link (or a stored page address) is matched, stored or
+shown.
+
+**1. Without the app's own values** (`stripAppValues`, `src/lib/link-strip.ts`). Takes out exactly
+what this app adds to links or signs, and nothing else:
+
+- `dsv` (the site-tracking parameter the send path appends), on every host: from any position when
+  its value has the exact shape of the app's link token (with its own separator, so
+  `?x=1&dsv=…&utm_source=news` becomes `?x=1&utm_source=news`), otherwise only as the first or
+  the last query part (where the app writes it);
+- `c` on a form link (`/f/<slug>`), the same way, on the app's own hosts, and on any host when the
+  value has the shape of the app's link token;
+- the unsubscribe page (`/unsubscribe`, `/unsubscribe/one-click`): the whole link becomes the
+  label **Unsubscribe page**, on the app's own hosts, and on any host when its `t` has the shape of
+  the app's unsubscribe token; another site's unsubscribe link is left as it is;
+- the value segment of the app's token routes (shown as `[hidden]`): `/confirm/`, `/invite/`,
+  `/reset/`, `/verify/`, `/snapshot/approve/`, `/t/c/`, `/t/o/`, on the app's own hosts, and on any
+  other host only when the segment has the exact shape of the token that route takes (32 random
+  bytes in base64url for confirm, invite, reset and verify; a signed value of the app's own shape
+  for snapshot approve and tracked opens and clicks). A word, slug or number there is never
+  touched, so `https://x.example/reset/a` and `/reset/b` stay two links. Another product's
+  43-character random token after `/reset/`, `/verify/`, `/confirm/` or `/invite/` has the same
+  shape and is treated like the app's own.
+
+A link with none of these comes back exactly as stored. This rule is used for **matching and
+storing**: the "Clicks a link" trigger's pattern (on save and when read) and every click compared
+with it, the scoring rule "link contains", the key reports and the campaign page group links on,
+the trigger's timeline line, and form submission addresses on the way in. The app's own hosts are
+Settings → Domain, `PUBLIC_BASE_URL` and the address seen at setup. Report and campaign-page
+grouping use that host list; the trigger and the scoring rule do not (they count no host as the
+app's own and go by the token shapes alone), so they read every link the same way whatever the
+host settings.
+
+**2. As shown** (`displayLink`, `src/lib/link-display.ts`): rule 1 first, then, for output only:
+
+1. A link longer than 4,000 characters, not an http(s) link, or unreadable is shown as **Link**,
+   with none of its text. A user name or password is dropped.
+2. A path segment's matrix part (`;jsessionid=…`) is dropped; a segment that looks like a value
+   (below) is shown as `[hidden]`.
+3. Query parts are dropped when the name looks like a value or names a person or a secret
+   (`email`, `e`, `uid`, `contact_id`, `subscriber_id`, `user_id`, `member_id`, `customer_id`,
+   `recipient_id`, `lead_id`, `mc_eid`, and any name containing token, sig, auth, key, secret,
+   session, pass or hash). `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`
+   and `ref` are kept when the value is at most 100 characters and doesn't look like a value. Any
+   other part, a bare one without `=` included, is kept when its value is at most 32 characters of
+   letters, digits, space and `. _ ~ + -` and doesn't look like a value. So `id=42`, `page_id=45`
+   and `product_id=7` are kept.
+4. The fragment (`#…`) is dropped when it holds `=` or `&`, or looks like a value.
+
+A value **looks like a value** when it contains `@`; is a UUID (8-4-4-4-12 hex); has 16 or more hex
+characters, or 16 or more digits, in a row; has a run of 16 or more letters, digits, `-` and `_`
+with an upper-case letter, a lower-case letter and a digit, or a run of 20 or more with both cases,
+or an unbroken part of 16 or more letters and digits with a digit; or has two or more
+dot-separated parts, 16 or more characters in all, with a part of 8 or more characters mixing
+letters and digits or both cases, unless the last part is a file extension (1 to 5 letters). File
+names (`annual-report-2025.pdf`) and version strings (`v2.10.4`) are not values. Links people build
+themselves (with merge tags, for example) go through the same rule.
+
+Rule 2 is used for **output**: this report, the campaign page's link table, the contact page's
+activity (a link something was taken out of is shown as text, not linked), the dashboard and
+contacts feeds and their CSV export, the company timeline, the assistant's campaign links,
+replies and conversations, the Data API's `GET /api/v1/events`, form submissions (`referrer`,
+`page_url`) on the Submissions tab, in the CSV, the API, the assistant and the form webhook, links
+quoted in reply and conversation text returned by the API and the assistant, the trigger's
+timeline line, and the test tools' simulated click. Report rows whose links differ under rule 1
+but show the same under rule 2 are one row, with each person counted once.
+
+**Data API events.** `GET /api/v1/events` returns, in `detail`, only these payload fields:
+`RecordType`, `MessageStream`, `Tag` for every event, plus per type: delivery `DeliveredAt`; open
+`FirstOpen`, `ReadSeconds`, `ReceivedAt`, `Platform`, `UserAgent`; click, scanner click and
+unsubscribe click `OriginalLink` (shown by rule 2) and `link_kind` (`url`, `unsubscribe` or
+`hidden`), `ClickLocation`, `ReceivedAt`, `Platform`, `UserAgent`; open and clicks also `Client` and
+`OS` (name, family, company) and `Geo` (country, region, city); bounce `Type`, `TypeCode`, `Name`,
+`Description`, `Inactive`, `CanActivate`, `BouncedAt`; spam `Type`, `TypeCode`, `BouncedAt`;
+unsubscribe `SuppressSending`, `SuppressionReason`, `ChangedAt`, `Origin`. No longer returned: the
+recipient address, `Metadata`, bounce `Details` and `Content`, the IP address and coordinates.
+
+**Form submissions.** A submission's referrer and page are stored without the app's values
+(rule 1); a referrer on the app's own host is stored without its query and fragment (reports
+read only its host). Rows stored before are shown through rule 2 on every output.
+
+**The "Clicks a link" trigger.** A link pattern loses only the app's values (rule 1, by token
+shape), on save and when read. A pattern and a click with no app-minted value in them are compared
+exactly as before (a test checks this against the old logic for more than 40 cases); the one
+change is that a pattern stored with one person's value now matches **everyone who clicked that
+same link** and no other link. Its link list offers links that way, and leaves out a clicked link
+that would show differently under rule 2.
+
+- A pattern that, without the app's values, is only a site's address is refused on save
+  ("…would match every click on it"), unless it was typed exactly that way. One stored before is
+  marked **needs review**: the trigger enrolls nobody and activation reports it.
+- While a trigger's main link is held for review, that trigger can't be rewritten in place with a
+  link that matches every click to that site. "In place" means a save of the same trigger: the
+  drawer, or a spec or trigger list that sends it under its own id (a number, or the same number
+  written as text). The server refuses any link other than `equals` that matches the site's own
+  address (http or https, with or without the trailing slash), whatever its text
+  (`starts_with https://site.example`, `contains site.example`, `contains example` are all
+  refused; `equals https://site.example/` and narrower links such as `/pricing` are accepted).
+  Other triggers of the automation are not affected, and a held exclusion never refuses anything.
+  The editor shows the field empty with "This link needs to be set again. It was saved with a
+  value that belongs to one recipient, and without it the link is just the site's home address."
+  To keep a site-wide link on the held trigger itself, tick the drawer's **Match every click to
+  <site>** box; the API and the assistant have no such box.
+- What is not refused: replacing the held trigger with a new one. Removing it and adding a new
+  trigger in the editor, adding a trigger (add trigger call), or a spec or trigger list that sends
+  a trigger without an id is a deliberate new trigger and is saved as any other, site-wide link included. This holds for
+  the API and the assistant too.
+- A pattern typed without its scheme (`site.example/a?dsv=…`) is stripped the same way.
+- A trigger on text such as `contains "dsv="` no longer matches tracked clicks: the click is
+  compared without the app's value. (The scoring rule below still matches it.)
+- A pattern on this app's unsubscribe page is refused (unsubscribe clicks never start this
+  trigger); one stored before needs review.
+- The editor says so when a typed link carried such a value. Its timeline line stores the link by
+  rule 1 and is shown by rule 2, lines stored before included.
+
+**The scoring rule "link contains".** It matches when the stored link contains the rule's text, as
+before, and also when the link without the app's values contains the text without them. So the
+only intended change is that a click carrying one recipient's value matches a rule on the link
+without it; a rule on text such as `dsv=` keeps matching as before.
+
+**Text.** In reply, message and note text, every link is replaced by its rule 2 form, however long
+(over 4,000 characters it is the label "Link"), and any loose run with the shape of a value the app
+signs is shown as `[hidden]`. Nothing else changes: every other character of the text, line breaks
+included, comes back as it was. Lines are never joined; a link wrapped onto the next line keeps its
+value part on that line, where the loose-run rule masks it (`&dsv=[hidden]`). Stored text is
+already MIME-decoded (Postmark Inbound's text, Gmail's decoded snippet). At most 50,000 characters are read; past that the rest is replaced by `[text cut]`.
+Previews and excerpts (the Conversations list, the assistant's message text) read a bounded window
+(the excerpt length plus the longest link, cut back to a space), clean it whole, then cut; a
+conversation's preview is made once, from its last message.
+
+### Something to act on
+
+Where a row stands for a set of people and an existing filter picks **exactly** that set, the row
+links to it: Automation results' **In it now** opens the automation's enrollment inspector on its
+active passes. No Contacts page filter can pick the others exactly (a form's new contacts in a
+range, the people who clicked one link, or who left an automation early in a range), so those rows
+link to the form, automation, step or campaign instead, never to a list of different people.
+
+### Where the data comes from, and what differs from the issue
+
+- Step drop-off counts arrivals from the automation timeline, not `automation_step_runs`: that
+  table only records notify, update-a-field and webhook steps, and the heartbeat deletes its rows
+  after 2 days.
+- **Score band changes was left out.** `contact_scores` keeps one previous value per contact,
+  updated on every change of value, not of band: a move from Cold to Warm followed a day later by
+  +5 inside Warm no longer shows, and decaying scores hide almost every move. A report built on it
+  would undercount, so it is not shipped; a proper band history comes first (`score_change_events`
+  is a queue the heartbeat empties, so it can't serve either).
+## Pipeline and money reports (#834)
+
+Built-in reports in the **Pipeline** folder, and the money reports in **Clients &
+integrations**. Each one reads the same functions as the Dashboard and the Pipeline page
+(`pipeline-dashboard.ts`, `pipeline-insights.ts`), so the numbers agree.
+
+**Known limit.** A contact has one deal (one card) at a time, and a card's value is only kept as
+it is today: what a past deal was worth was never recorded. Wherever a report shows the value of
+closed deals, it counts only deals that are still the contact's current deal and says so. The
+history of pipeline value starts on the day the daily snapshot first runs; there is nothing
+before it.
+
+### Pipeline
+
+| Report | Question | What it shows | Compared |
+| --- | --- | --- | --- |
+| Pipeline forecast | What is likely to close, and when? | Open deals by expected close date: This month (an overdue date included), Next month, Later, No date. Deals per bucket; admins also see value, weighted value (value × stage probability) and how many deals have no weighted value. Dates in Settings → Timezone. | No: as of today. |
+| Win rate | How many deals do we win, and how long does it take? | Deals closed in the range, each counted once by its outcome at the end of the range (the Dashboard's Win rate rule): won, lost, win rate (won ÷ won and lost, whole percent), average days from the deal's latest add to the board to the win (a card added straight into a won stage is left out). | Yes, on by default. Fewer lost deals and fewer days to close are better. |
+| Stage conversion | Where do deals stall? | Per open stage: contacts whose card entered it in the range; of those, how many moved forward (to a later open stage or a won stage) and how many were lost without moving forward first, both counted up to the end of the range, and how many are **still there today**; conversion rate = moved forward ÷ entered. "Still there today" is today, not the end of the range: for a past range, a card that entered in March and moved forward in May is in none of the three for a March range. | Entered, moved forward, lost and the rate. "Still there today" is today's state and is not compared. |
+| Lost reasons | Why do we lose deals? | Deals lost in the range (final outcome, as in Win rate) by reason: the picker's reason (Price, Timing, Chose a competitor, No response, Not a fit, Other), a reason typed without one as "Written in", none as "No reason given". Admins also see the value of the deals that are still the contact's current deal, and how many deals that is. | Deals. Value and that count are not compared (they depend on the cards today). |
+| Deals by owner | Who is carrying what? | Per owner on the contact's card today: open deals today, and deals won and lost in the range. A close whose contact has no card today is under "No card today". Admins also see open value today. | No: owners are read as they are today. |
+| Next steps due | What needs a follow-up? | Open deals whose next step is due before today or within the next 7 days (Settings → Timezone): contact, step, due date, Overdue / Today / Upcoming, owner, stage. | No: as of today. |
+| Pipeline value over time | Is the pipeline growing? | From the daily snapshot: open deals, value or weighted value per open stage and in total. Each day, week or month is read from its newest snapshot day only: every stage and the total come from that one day, so a stage deleted midweek whose cards moved to another stage is not counted twice. A day, week or month with no snapshot, from the first one up to the current period, is a blank row and a break in the line, never 0 (so snapshots that stopped don't look current). The report says the date its history starts. Members see deal counts only; a pin an admin made with a value measure shows members the deal counts. | No: each point is a value as it stood that day. |
+
+**Daily pipeline value.** Once per UTC day the heartbeat writes one row per open stage: open deals,
+total value and weighted value, counting only active contacts (the same rule as Open deals, Open
+value and Weighted pipeline on the Dashboard). A second run on the same day changes nothing. Rows
+are kept 3 years, like the other daily report history. A stage deleted later keeps its rows under
+the name it had.
+
+### Money (Zoho Books)
+
+Admins only. When Zoho Books isn't connected (Settings → Integrations), these reports (and
+Revenue per hour) stay listed for admins and show a plain "Connect Zoho Books to see this report."
+with a link to Settings → Integrations, never an error. A member is never shown them and gets the
+same answer whether Zoho is connected or not: not found for the page and the CSV, and 403 "Admins
+only" for an API key.
+
+| Report | Question | What it shows | Compared |
+| --- | --- | --- | --- |
+| Invoiced and paid by month | Is money coming in? | Invoices (by invoice date, the invoice total) and customer payments (by payment date) per month, in one currency: pick the currency, blank = the organization's base currency (with no base currency, the current range's first currency, used for both compared periods). Every invoice status except draft and void counts as invoiced (sent, viewed, partially paid, paid, overdue, pending approval and so on), the same rule as the company Billing panel. Different currencies are never added together; a second table, Totals by currency, lists each currency's totals for the range. A row stored without a currency shows as "Unknown currency". An invoice or payment dated on a day counts from the start of that day (UTC). **Days covered** says whether each month is whole or which days of it are in the range and in the history. | Yes, on by default, month by month, unless the previous period reaches before the history starts (then it says why). |
+| Money owed | Who owes us, and how late? | Per company with something unpaid: outstanding and overdue in the base currency as of that company's last Zoho sync (overdue = past its due date on that sync's day, not today), the oldest unpaid invoice and its age in days today, the last payment date in any currency, and unpaid balances in other currencies, listed by currency and never added. Rows are companies (their ids are the record ids in the API and the assistant). | No: as of the last sync. |
+
+**What the mirror holds, stated on the report.** Only customers linked to a company are mirrored.
+The sync reads each customer from 24 months before the run that first read it (its backfill) and
+records that day on the link (`company_zoho_contacts.mirror_from`, migration `0153`); switching the
+Zoho organization empties the mirror and clears it, and a new or re-made link starts without one.
+Unlinking or deleting a company deletes its invoices and payments. Invoiced and paid by month says
+so on the report: "Customers linked to a company only. History starts on <date>: <Company>, the
+most recently added customer, is mirrored from then. Unlinking a company removes its invoices from
+past months." The history start is the latest of the included customers' starts (the first day
+every one of them is in the mirror), and the report names the customer it comes from, so it is
+clear why older months went blank after linking someone. A customer whose first full sync
+(invoices and payments read to the end) hasn't finished is left out, its invoices and payments
+included, and the report says "N linked customers are not synced yet and are not included." A link
+synced before `mirror_from` existed counts from its last successful sync minus 24 months (later
+than its real start, never earlier); its next sync freezes that day. A month before the start is
+**no data**: blank, never 0, and nothing dated before it is counted (an older invoice the sync
+picked up later included). Days covered also stops at the oldest included customer's last sync
+day: the current month reads up to that day, not today. Comparison is refused when the previous
+period starts before the history start, and the reason names the start and its customer. With no
+company linked, or none synced yet, there are no rows.
+
+**Freshness.** Both reports say "Zoho last synced <date and time> UTC", from the customers' last
+successful syncs (an unlink is not a sync). When the newest and the oldest are more than a day
+apart they say "Newest Zoho sync <time>. Oldest: <time> (<Company>)." so a company whose sync is
+failing isn't hidden. Money owed adds that Outstanding, Overdue and Last payment are as of each
+company's latest sync, with Overdue worked out against that sync's day, and also says how many
+linked customers are not synced yet.
+
+**CSV.** The money CSVs end, after a blank row, with these sentences (one cell each, formula
+guarded), the same way comparison notes do. A report waiting for Zoho to be connected exports just
+its Connect sentence. Admin only, like the reports.
+
+**Revenue per hour** follows the same currency rules: only the organization's base currency is
+summed (other currencies and invoices with no currency code are left out), with no base currency
+nothing is summed and the report says so, and the 90 days count back from the run's own clock.
+
+The API run (`GET /api/v1/reports/builtin:<key>/run`) and the assistant's report results carry
+these sentences as `notices`, and a report waiting for a connection as `setup` (the sentence).
+
+**Days to pay is not built.** A payment's invoice numbers are stored as one text list (cut at 500
+characters) with no amount per invoice; an invoice can also be settled by a credit note or a
+write-off with no payment, and the mirror reaches only 24 months back. So the day an invoice was
+paid in full can't be read exactly, and a report would guess.
+
+**Zoho columns in the builder.** Companies reports can show **Outstanding (Zoho)**, **Invoiced, 12
+months** and **Paid, 12 months**: admins only, from the company's billing roll-up in the
+organization's base currency, as of the last sync. Running a report with one of them while Zoho
+Books isn't connected says to connect it. They are never compared (billing figures from the last
+sync).
+
+### Who sees what
+
+Members and API keys never see value, billing or hours: not in rows, summaries, CSV, comparison
+values or the Not compared list. The money reports are admin only (a member gets "Admins only";
+an API key gets 403). Pipeline forecast, Lost reasons and Deals by owner leave their value columns
+out for them, and Pipeline value over time refuses its value measures.

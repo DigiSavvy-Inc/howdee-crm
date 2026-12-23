@@ -39,6 +39,7 @@ import { TAG_CHAIN_MAX_HOPS } from '$lib/automation-tags';
 import { recordPendingTriggers } from './automation-flow';
 import { parseRules, segmentMembershipSql, type SegmentRules } from './segment-query';
 import { sqliteUtc } from './businessdays';
+import { loadRuleHealth } from './rule-health';
 
 export const SEGMENT_TRIGGER_CAP = 2000;
 /** #806: own-change markers older than this are removed by the poll's housekeeping. */
@@ -58,6 +59,8 @@ export type SegmentTriggerSummary = {
 	left: number;
 	/** Automations with entrants held back by the cap (taken next tick). */
 	deferred: number;
+	/** #836: triggers not polled because their segment is broken (snapshot kept); only when any. */
+	broken?: number;
 };
 
 export type SegmentTrigger = { trigger_id: number; list_id: number; name: string; rules: SegmentRules };
@@ -162,11 +165,21 @@ export async function processSegmentTriggers(db: D1Database, now: Date = new Dat
 	// #806: per automation, whether entrants were held back, and who was taken.
 	const polled = new Map<number, { deferred: boolean; taken: number[] }>();
 
+	// #836: a broken segment (a deleted list, tag or score in its rules, or a segment it names that
+	// has one) is not polled: its snapshot is kept as it was (nobody leaves it), no baseline is
+	// taken from it, and nobody enters. Once it is repaired, the people already in the snapshot
+	// are not new.
+	const health = tracked.length ? await loadRuleHealth(db) : null;
+
 	let budget = SEGMENT_TRIGGER_CAP;
 	for (const t of tracked) {
 		summary.automations++;
 		const mark = polled.get(t.id) ?? { deferred: false, taken: [] };
 		polled.set(t.id, mark);
+		if (health?.brokenSegments.has(t.list_id)) {
+			summary.broken = (summary.broken ?? 0) + 1;
+			continue;
+		}
 		if (await ensureSegmentBaseline(db, t.trigger_id, t.list_id, t.rules)) {
 			summary.baselined++;
 			continue;

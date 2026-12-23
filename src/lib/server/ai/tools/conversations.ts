@@ -3,6 +3,8 @@
 
 import { parseConvFilter, recentConversations } from '../../conversations';
 import { LIMIT_PROP, intArg, limitArg, strArg, type Tool } from './types';
+import { excerptLinksShown } from '$lib/link-display';
+import { linkOptions } from '../../link-display';
 
 export const conversationTools: Tool[] = [
 	{
@@ -28,6 +30,7 @@ export const conversationTools: Tool[] = [
 				limit: limitArg(input, 20),
 				offset: intArg(input, 'offset', { min: 0 }) ?? 0
 			});
+			const linkOpts = await linkOptions(ctx.db);
 			return {
 				filter,
 				total: res.total,
@@ -45,7 +48,8 @@ export const conversationTools: Tool[] = [
 						last_at: t.last_at,
 						last_from: t.last_dir === 'in' ? 'contact' : 'us',
 						awaiting_reply: t.awaiting,
-						last_text: last ? (last.text ?? last.snippet ?? '').slice(0, 400) : '',
+						// #833: links inside the text go through displayLink.
+						last_text: last ? (excerptLinksShown(last.text ?? last.snippet ?? '', 400, linkOpts) ?? '') : '',
 						url: `${ctx.baseUrl}/conversations/${encodeURIComponent(t.key)}`
 					};
 				})

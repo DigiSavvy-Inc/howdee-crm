@@ -60,6 +60,21 @@ export function lostReasonText(preset: unknown, detail: unknown): string | null 
 	return s || null;
 }
 
+/** #834: the group a stored lost reason counts under in the Lost reasons report. */
+export const NO_LOST_REASON = 'No reason given';
+export const WRITTEN_LOST_REASON = 'Written in';
+
+/** #834: a stored lost reason's group: its picker reason ("Price: went cheaper" → Price), a reason
+ *  typed without one → Written in, none → No reason given. */
+export function lostReasonGroup(reason: string | null | undefined): string {
+	const s = String(reason ?? '').trim();
+	if (!s) return NO_LOST_REASON;
+	for (const preset of LOST_REASONS) {
+		if (s === preset || s.startsWith(`${preset}: `)) return preset;
+	}
+	return WRITTEN_LOST_REASON;
+}
+
 /** The probability a stage counts with: won 100, lost 0, open = its own (null = none). */
 export function effectiveProbability(kind: StageKind | string, probability: number | null | undefined): number | null {
 	if (kind === 'won') return 100;

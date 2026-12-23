@@ -102,6 +102,15 @@ function finalClosesSql(windowed: boolean): string {
  * row (added straight into a won stage) is left out of the average, not counted as 0 days.
  */
 export async function winRate(db: D1Database, now: Date, days = INSIGHT_DAYS): Promise<WinRate> {
+	return { days, ...(await winRateBetween(db, windowStart(now, days), sqlTime(now))) };
+}
+
+/**
+ * #834: Win rate over any window: closes from `from` to `to` (UTC 'YYYY-MM-DD HH:MM:SS', both
+ * included), each deal by its final outcome as it stood at `to` (a later reopening or loss after
+ * `to` doesn't change an earlier window). `winRate` is this with the last `days` days up to now.
+ */
+export async function winRateBetween(db: D1Database, from: string, to: string): Promise<Omit<WinRate, 'days'>> {
 	const rows = await db
 		.prepare(
 			`${finalClosesSql(true)}
@@ -112,7 +121,7 @@ export async function winRate(db: D1Database, now: Date, days = INSIGHT_DAYS): P
 			            ORDER BY a.id DESC LIMIT 1) END AS added_at
 			 FROM final f WHERE f.rn = 1`
 		)
-		.bind(windowStart(now, days), sqlTime(now))
+		.bind(from, to)
 		.all<{ kind: 'won' | 'lost'; closed_at: string; added_at: string | null }>();
 	let won = 0;
 	let lost = 0;
@@ -125,7 +134,6 @@ export async function winRate(db: D1Database, now: Date, days = INSIGHT_DAYS): P
 	}
 	const closed = won + lost;
 	return {
-		days,
 		won,
 		lost,
 		rate: closed ? Math.round((won / closed) * 100) : null,
@@ -144,6 +152,12 @@ export type StageConversion = {
 	/** Of those, how many later moved to a stage further along (an open stage with a higher
 	 *  position, or a won stage), skipped stages included. */
 	moved_on: number;
+	/** #834: of those not moved on, how many were later moved into a lost stage in the same deal.
+	 *  Null when not asked for (the Dashboard card, `outcomes: false`). */
+	lost: number | null;
+	/** #834: of those neither moved on nor lost, how many have their card in this stage today
+	 *  (same deal). Today's state, whatever the window. Null when not asked for. */
+	still_there: number | null;
 	/** moved_on ÷ entered as a whole percentage; null when nothing entered. */
 	rate: number | null;
 };
@@ -153,32 +167,87 @@ export type StageConversion = {
  *  "Moved on" is a later real move in the same deal: not an add, and no add row for the contact
  *  between the entry and that move (re-adding the contact starts a new deal). */
 export async function stageConversion(db: D1Database, now: Date, days = INSIGHT_DAYS): Promise<StageConversion[]> {
-	const rows = await db
-		.prepare(
-			`SELECT s.id, s.name, s.color,
-			        COUNT(DISTINCT h.contact_id) AS entered,
-			        COUNT(DISTINCT CASE WHEN EXISTS (
-			          SELECT 1 FROM pipeline_history h2 JOIN pipeline_stages s2 ON s2.id = h2.to_stage_id
-			          WHERE h2.contact_id = h.contact_id AND h2.id > h.id AND h2.created_at <= ?2
-			            AND h2.from_stage_id IS NOT NULL AND h2.from_stage_id IS NOT h2.to_stage_id
+	// The Dashboard card shows entered, moved on and the rate only: lost and still there are not read.
+	return await stageConversionBetween(db, windowStart(now, days), sqlTime(now), { outcomes: false });
+}
+
+/** A later real move of the same deal (no add row in between) into a stage matching `target`. */
+function laterMoveSql(alias: string, stageAlias: string, target: string): string {
+	return `EXISTS (
+	  SELECT 1 FROM pipeline_history ${alias} JOIN pipeline_stages ${stageAlias} ON ${stageAlias}.id = ${alias}.to_stage_id
+	  WHERE ${alias}.contact_id = h.contact_id AND ${alias}.id > h.id AND ${alias}.created_at <= ?2
+	    AND ${alias}.from_stage_id IS NOT NULL AND ${alias}.from_stage_id IS NOT ${alias}.to_stage_id
+	    AND NOT EXISTS (
+	      SELECT 1 FROM pipeline_history a
+	      WHERE a.contact_id = h.contact_id AND a.from_stage_id IS NULL AND a.to_stage_id IS NOT NULL
+	        AND a.id > h.id AND a.id < ${alias}.id)
+	    AND ${target})`;
+}
+
+/**
+ * #834: Stage conversion over any window (`from` to `to`, UTC, both included). Entries are the
+ * moves into each open stage in the window; "moved on" and "lost" count later moves of the same
+ * deal up to `to`, so an earlier window is read as it stood at its end. Per contact and stage,
+ * each entrant is in at most one of moved on, lost (without moving on first) and still there; the
+ * rest moved back or left the board. "Still there" is today's card, not the end of the window: for
+ * a past window, a card that entered in it and moved forward only after the window ended is in
+ * none of the three. `stageConversion` is this with the last `days` days up to now, without the
+ * outcomes (`outcomes: false`: lost and still there are null and not queried).
+ */
+export async function stageConversionBetween(
+	db: D1Database,
+	from: string,
+	to: string,
+	opts: { outcomes?: boolean } = {}
+): Promise<StageConversion[]> {
+	// Without outcomes (the Dashboard) the two extra subqueries are left out: same one query, as before #834.
+	const outcomes = opts.outcomes !== false;
+	const lostSql = outcomes ? `CASE WHEN h.id IS NULL THEN 0 ELSE ${laterMoveSql('h3', 's3', "s3.kind = 'lost'")} END` : '0';
+	const stillSql = outcomes
+		? `CASE WHEN h.id IS NULL THEN 0 ELSE EXISTS (
+			          SELECT 1 FROM pipeline_cards pc
+			          WHERE pc.contact_id = h.contact_id AND pc.stage_id = s.id
 			            AND NOT EXISTS (
 			              SELECT 1 FROM pipeline_history a
-			              WHERE a.contact_id = h.contact_id AND a.from_stage_id IS NULL AND a.to_stage_id IS NOT NULL
-			                AND a.id > h.id AND a.id < h2.id)
-			            AND ((s2.kind = 'open' AND s2.position > s.position) OR s2.kind = 'won')
-			        ) THEN h.contact_id END) AS moved_on
+			              WHERE a.contact_id = h.contact_id AND a.from_stage_id IS NULL AND a.to_stage_id IS NOT NULL AND a.id > h.id)
+			        ) END`
+		: '0';
+	const rows = await db
+		.prepare(
+			`SELECT s.id, s.name, s.color, h.contact_id AS contact_id,
+			        CASE WHEN h.id IS NULL THEN 0 ELSE ${laterMoveSql('h2', 's2', "((s2.kind = 'open' AND s2.position > s.position) OR s2.kind = 'won')")} END AS moved_on,
+			        ${lostSql} AS lost,
+			        ${stillSql} AS still_there
 			 FROM pipeline_stages s
 			 LEFT JOIN pipeline_history h
 			   ON h.to_stage_id = s.id AND h.created_at >= ?1 AND h.created_at <= ?2
 			  AND h.from_stage_id IS NOT h.to_stage_id
 			  AND h.contact_id IN (SELECT id FROM contacts WHERE archived_at IS NULL)
 			 WHERE s.kind = 'open'
-			 GROUP BY s.id
-			 ORDER BY s.position, s.id`
+			 ORDER BY s.position, s.id, h.id`
 		)
-		.bind(windowStart(now, days), sqlTime(now))
-		.all<Omit<StageConversion, 'rate'>>();
-	return rows.results.map((r) => ({ ...r, rate: r.entered ? Math.round((r.moved_on / r.entered) * 100) : null }));
+		.bind(from, to)
+		.all<{ id: number; name: string; color: string | null; contact_id: number | null; moved_on: number; lost: number; still_there: number }>();
+	type Flags = { moved: boolean; lost: boolean; still: boolean };
+	const stages = new Map<number, { id: number; name: string; color: string | null; people: Map<number, Flags> }>();
+	for (const r of rows.results) {
+		let stage = stages.get(r.id);
+		if (!stage) stages.set(r.id, (stage = { id: r.id, name: r.name, color: r.color, people: new Map() }));
+		if (r.contact_id == null) continue;
+		const f = stage.people.get(r.contact_id) ?? { moved: false, lost: false, still: false };
+		f.moved ||= r.moved_on === 1;
+		f.lost ||= r.lost === 1;
+		f.still ||= r.still_there === 1;
+		stage.people.set(r.contact_id, f);
+	}
+	return [...stages.values()].map(({ people, ...stage }) => {
+		const all = [...people.values()];
+		const entered = all.length;
+		const moved_on = all.filter((f) => f.moved).length;
+		const lost = outcomes ? all.filter((f) => !f.moved && f.lost).length : null;
+		const still_there = outcomes ? all.filter((f) => !f.moved && !f.lost && f.still).length : null;
+		return { ...stage, entered, moved_on, lost, still_there, rate: entered ? Math.round((moved_on / entered) * 100) : null };
+	});
 }
 
 // ── Hot, not on the board ───────────────────────────────────────────────────────────────────
@@ -363,13 +432,7 @@ export async function recentlyClosed(db: D1Database, now: Date, limit = INSIGHT_
 			   SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.kind ORDER BY f.closed_at DESC, f.id DESC) AS rk
 			   FROM final f WHERE f.rn = 1
 			 )
-			 SELECT r.kind, c.id AS contact_id, c.name, c.email, r.stage_name, r.closed_at AS at, pc.value, pc.lost_reason AS card_reason,
-			        (SELECT ps.kind FROM pipeline_stages ps WHERE ps.id = pc.stage_id) AS card_kind,
-			        (SELECT hn.note FROM pipeline_history hn WHERE hn.id = r.id) AS close_note,
-			        CASE WHEN pc.contact_id IS NOT NULL AND r.deal IS NOT NULL AND r.deal =
-			          (SELECT MAX(d.id) FROM pipeline_history d
-			            WHERE d.contact_id = r.contact_id AND d.from_stage_id IS NULL AND d.to_stage_id IS NOT NULL)
-			        THEN 1 ELSE 0 END AS current_deal
+			 SELECT ${closedDealColumns('r')}
 			 FROM ranked r
 			 JOIN contacts c ON c.id = r.contact_id
 			 LEFT JOIN pipeline_cards pc ON pc.contact_id = r.contact_id
@@ -377,23 +440,95 @@ export async function recentlyClosed(db: D1Database, now: Date, limit = INSIGHT_
 			 ORDER BY r.kind, r.rk`
 		)
 		.bind(null, sqlTime(now), limit)
-		.all<
-			Omit<ClosedDeal, 'value_known' | 'lost_reason'> & {
-				kind: 'won' | 'lost';
-				current_deal: number;
-				card_reason: string | null;
-				card_kind: string | null;
-				close_note: string | null;
-			}
-		>();
+		.all<ClosedDealRow>();
 	const out: RecentlyClosed = { won: [], lost: [] };
-	for (const { kind, current_deal, value, card_reason, card_kind, close_note, ...r } of rows.results) {
-		const known = current_deal === 1;
-		// The card still lost = the card decides, even with its reason cleared; else the note.
-		const lost_reason = kind !== 'lost' ? null : known && card_kind === 'lost' ? card_reason || null : noteLostReason(close_note);
-		out[kind].push({ ...r, value: known ? value : null, value_known: known, lost_reason });
-	}
+	for (const row of rows.results) out[row.kind].push(toClosedDeal(row));
 	return out;
+}
+
+/** The columns of a final close row `alias` (from `finalClosesSql`) joined to its contact `c` and
+ *  the contact's card today `pc`, read by `toClosedDeal`. */
+function closedDealColumns(alias: string): string {
+	return `${alias}.kind AS kind, c.id AS contact_id, c.name AS name, c.email AS email, ${alias}.stage_name AS stage_name,
+	        ${alias}.closed_at AS at, pc.value AS value, pc.lost_reason AS card_reason, pc.owner_user_id AS card_owner,
+	        pc.contact_id AS card_contact,
+	        (SELECT ps.kind FROM pipeline_stages ps WHERE ps.id = pc.stage_id) AS card_kind,
+	        (SELECT hn.note FROM pipeline_history hn WHERE hn.id = ${alias}.id) AS close_note,
+	        CASE WHEN pc.contact_id IS NOT NULL AND ${alias}.deal IS NOT NULL AND ${alias}.deal =
+	          (SELECT MAX(d.id) FROM pipeline_history d
+	            WHERE d.contact_id = ${alias}.contact_id AND d.from_stage_id IS NULL AND d.to_stage_id IS NOT NULL)
+	        THEN 1 ELSE 0 END AS current_deal`;
+}
+
+type ClosedDealRow = {
+	kind: 'won' | 'lost';
+	contact_id: number;
+	name: string | null;
+	email: string;
+	stage_name: string;
+	at: string;
+	value: number | null;
+	current_deal: number;
+	card_reason: string | null;
+	card_kind: string | null;
+	card_owner: number | null;
+	card_contact: number | null;
+	close_note: string | null;
+};
+
+/** A close row as a ClosedDeal: the card's value only for the contact's current deal; a lost
+ *  deal's reason from the card while it is the current deal and still lost (even when cleared),
+ *  else the "Lost reason: …" line of the close's history note. */
+function toClosedDeal(row: ClosedDealRow): ClosedDeal {
+	const known = row.current_deal === 1;
+	const lost_reason =
+		row.kind !== 'lost' ? null : known && row.card_kind === 'lost' ? row.card_reason || null : noteLostReason(row.close_note);
+	return {
+		contact_id: row.contact_id,
+		name: row.name,
+		email: row.email,
+		value: known ? row.value : null,
+		value_known: known,
+		stage_name: row.stage_name,
+		at: row.at,
+		lost_reason
+	};
+}
+
+/** #834: a deal closed in a window, with the card today (Deals by owner, Lost reasons). */
+export type ClosedInWindow = {
+	kind: 'won' | 'lost';
+	deal: ClosedDeal;
+	/** The owner on the contact's card today; null with no owner or no card. */
+	owner_user_id: number | null;
+	/** Whether the contact has a card today. */
+	has_card: boolean;
+};
+
+/**
+ * #834: every deal whose final outcome (the Win rate rule, as it stood at `to`) is a close from
+ * `from` to `to` (UTC, both included), oldest first. Value and lost reason follow
+ * `recentlyClosed` (the value only for the contact's current deal).
+ */
+export async function closedDealsBetween(db: D1Database, from: string, to: string): Promise<ClosedInWindow[]> {
+	const rows = await db
+		.prepare(
+			`${finalClosesSql(true)}
+			 SELECT ${closedDealColumns('f')}
+			 FROM final f
+			 JOIN contacts c ON c.id = f.contact_id
+			 LEFT JOIN pipeline_cards pc ON pc.contact_id = f.contact_id
+			 WHERE f.rn = 1
+			 ORDER BY f.closed_at, f.id`
+		)
+		.bind(from, to)
+		.all<ClosedDealRow>();
+	return rows.results.map((row) => ({
+		kind: row.kind,
+		deal: toClosedDeal(row),
+		owner_user_id: row.card_owner ?? null,
+		has_card: row.card_contact != null
+	}));
 }
 
 // ── The Sales Dashboard's insight cards ─────────────────────────────────────────────────────

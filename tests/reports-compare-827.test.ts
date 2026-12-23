@@ -894,7 +894,25 @@ describe('built-ins', () => {
 	it('comparison is on by default where it adds meaning, and not offered elsewhere', () => {
 		const on = BUILT_IN_REPORTS.filter((def) => def.compare === 'on').map((def) => def.key);
 		expect(on.sort()).toEqual(
-			['campaign-performance', 'new-contacts-by-source', 'new-contacts-by-week', 'pipeline-movement', 'top-pages', 'traffic-sources'].sort()
+			[
+				'campaign-performance',
+				'new-contacts-by-source',
+				'new-contacts-by-week',
+				'pipeline-movement',
+				'top-pages',
+				'traffic-sources',
+				// #833
+				'form-results',
+				'form-sources',
+				'automation-results',
+				'automation-dropoff',
+				'unsubscribe-reasons',
+				// #834
+				'win-rate',
+				'stage-conversion',
+				'lost-reasons',
+				'invoiced-paid-by-month'
+			].sort()
 		);
 		for (const key of ['best-send-times', 'rate-trend', 'tier-mix', 'most-active-contacts', 'segment-health', 'list-growth']) {
 			expect(builtInByKey(key)!.compare, key).toBeUndefined();

@@ -4,6 +4,7 @@ import {
 	accessToken,
 	backfillStart,
 	canSeeBilling,
+	chooseOrganization,
 	clearZohoTokenCache,
 	DAILY_REQUEST_CAP,
 	exchangeGrantCode,
@@ -221,6 +222,55 @@ describe('sync', () => {
 		expect(again.searchParams.get('last_modified_time')).toBe('2026-10-20T11:50:00+0000');
 		const pay = z2.calls.find((u) => u.pathname.endsWith('/customerpayments'))!;
 		expect(pay.searchParams.get('last_modified_time')).toBe('2026-10-20T11:50:00+0000');
+	});
+
+	// #834: where each customer's mirror starts, for the Invoiced and paid by month history.
+	it('records the mirror start on the backfill, keeps it on incremental runs, and clears it on an org switch', async () => {
+		const id = await company('Acme');
+		await linkCustomer(db, id, { zoho_contact_id: '501', contact_name: 'Acme Inc' }, null);
+		const mirrorFrom = () => db.prepare(`SELECT mirror_from FROM company_zoho_contacts WHERE zoho_contact_id = '501'`).first<string | null>('mirror_from');
+		expect(await mirrorFrom()).toBeNull();
+		const docs = { '501': { invoices: [inv('1')], payments: [] } };
+		// Payments hit the rate limit: invoices are mirrored from 2024-10-20, the first full sync is not finished.
+		const z = fakeZoho(docs);
+		z.limitAfter(1);
+		await syncZohoBooks(db, ZENV, { trigger: 'manual', fetch: z.f, now: NOW });
+		expect(await db.prepare(`SELECT mirror_from, payments_cursor, last_synced_at FROM company_zoho_contacts`).first()).toEqual({
+			mirror_from: '2024-10-20',
+			payments_cursor: null,
+			last_synced_at: null
+		});
+		// A day later the payments backfill from 2024-10-21: the later of the two starts wins.
+		await syncZohoBooks(db, ZENV, { trigger: 'cron', fetch: fakeZoho(docs).f, now: new Date('2026-10-21T12:00:00Z') });
+		expect(await mirrorFrom()).toBe('2024-10-21');
+		// Incremental runs keep it.
+		await syncZohoBooks(db, ZENV, { trigger: 'cron', fetch: fakeZoho(docs).f, now: new Date('2026-11-21T12:00:00Z') });
+		expect(await mirrorFrom()).toBe('2024-10-21');
+		// Another organization: the mirror is emptied and its start cleared, then re-read from the next run's backfill.
+		await db.batch([
+			db.prepare(`INSERT INTO app_state (key, value) VALUES ('zoho_books_org', '{"id":"777","name":"Ourco","currency_code":"USD"}')`),
+			db.prepare(
+				`INSERT INTO app_state (key, value) VALUES ('zoho_books_orgs', '[{"id":"777","name":"Ourco","currency_code":"USD"},{"id":"888","name":"Other","currency_code":"USD"}]')`
+			)
+		]);
+		await chooseOrganization(db, '888');
+		expect(await mirrorFrom()).toBeNull();
+		expect(await db.prepare('SELECT COUNT(*) AS n FROM zoho_invoices').first<number>('n')).toBe(0);
+		await syncZohoBooks(db, { ...ZENV, organization_id: '888' }, { trigger: 'cron', fetch: fakeZoho(docs).f, now: new Date('2026-12-01T12:00:00Z') });
+		expect(await mirrorFrom()).toBe('2024-12-01');
+	});
+
+	it('freezes a conservative start for a link synced before mirror_from existed', async () => {
+		const id = await company('Acme');
+		await linkCustomer(db, id, { zoho_contact_id: '501', contact_name: 'Acme Inc' }, null);
+		await db
+			.prepare(
+				`UPDATE company_zoho_contacts SET invoices_cursor = '2026-09-01T00:00:00.000Z', payments_cursor = '2026-09-01T00:00:00.000Z',
+				   last_synced_at = '2026-09-01 00:10:00', mirror_from = NULL`
+			)
+			.run();
+		await syncZohoBooks(db, ZENV, { trigger: 'cron', fetch: fakeZoho({ '501': { invoices: [], payments: [] } }).f, now: NOW });
+		expect(await db.prepare(`SELECT mirror_from FROM company_zoho_contacts`).first<string>('mirror_from')).toBe('2024-09-01');
 	});
 
 	it('stops cleanly at a rate limit and resumes next run', async () => {

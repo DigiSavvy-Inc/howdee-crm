@@ -76,6 +76,8 @@ export type ReportComparison = {
 		cells: Record<string, CompareCell>;
 		/** The row's other text columns from the previous period (pipeline movement's Kind). */
 		fields: Record<string, string>;
+		/** #833: the row's `rowKeys` identity, when the result has them. */
+		rowKey?: string;
 	}[];
 	/** Summary mode: row count, totals of additive counts and pooled rates. */
 	summary: (CompareMetric & { current: number | null; previous: number | null; change: ChangeValue })[];
@@ -749,7 +751,9 @@ export function attachComparison<T extends ComparableResult>(current: T, previou
 					label: String(row[key] ?? ''),
 					current: now,
 					cells: cellsFor(metrics, null, row, { previousHadData: true, direction }),
-					fields
+					fields,
+					// #833: the row's identity when the result gives one (two groups can share a label).
+					...(previous.rowKeys ? { rowKey: id } : {})
 				});
 			});
 		}

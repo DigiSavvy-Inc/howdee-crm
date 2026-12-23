@@ -34,7 +34,12 @@ export function resultData(result: ReportResult, max: number, extra: Record<stri
 		record_ids: capped.recordIds ?? null,
 		// #827: previous period + change (null without comparison); `rows` inside it are parallel to `rows`.
 		compare: compareJson(capped.compare),
-		...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {})
+		// #833: this period's own caveats (e.g. data kept for a limited time).
+		...(result.warnings?.length ? { warnings: result.warnings } : {}),
+		...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {}),
+		// #834: what the numbers hold and how fresh they are; a report waiting on an integration says so.
+		...(result.notices?.length ? { notices: result.notices } : {}),
+		...(result.setup ? { setup: result.setup.text } : {})
 	});
 }
 

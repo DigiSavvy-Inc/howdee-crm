@@ -303,7 +303,10 @@ export async function chooseOrganization(db: D1Database, orgId: string): Promise
 		await db.batch([
 			db.prepare('DELETE FROM zoho_invoices'),
 			db.prepare('DELETE FROM zoho_payments'),
-			db.prepare('UPDATE company_zoho_contacts SET invoices_cursor = NULL, payments_cursor = NULL, last_synced_at = NULL, last_error = NULL'),
+			// #834: the mirror is re-read from the next run's backfill start, so its recorded start goes too.
+			db.prepare(
+				'UPDATE company_zoho_contacts SET invoices_cursor = NULL, payments_cursor = NULL, last_synced_at = NULL, last_error = NULL, mirror_from = NULL'
+			),
 			db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(CUSTOMERS_CACHE_KEY)
 		]);
 	}
@@ -459,6 +462,8 @@ export type LinkRow = {
 	payments_cursor: string | null;
 	last_synced_at: string | null;
 	last_error: string | null;
+	/** #834: the first day this customer's mirror holds (the sync's backfill start); NULL = not recorded. */
+	mirror_from: string | null;
 };
 
 export async function companyLinks(db: D1Database, companyId: number): Promise<LinkRow[]> {
@@ -818,15 +823,30 @@ export async function syncZohoBooks(
 				await upsertInvoices(db, inv);
 				counts.invoices += inv.length;
 				touched.add(link.company_id);
-				// Read to the end: the next run only asks for what changed since.
-				await db.prepare('UPDATE company_zoho_contacts SET invoices_cursor = ? WHERE id = ?').bind(cursorAt, link.id).run();
+				// Read to the end: the next run only asks for what changed since. #834: a backfill (no cursor)
+				// records where the mirror starts; the later of the invoice and payment backfills wins.
+				const from = backfillStart(now);
+				await db
+					.prepare(
+						`UPDATE company_zoho_contacts SET invoices_cursor = ?1,
+						   mirror_from = CASE WHEN ?2 = 1 THEN max(COALESCE(mirror_from, ?3), ?3) ELSE mirror_from END WHERE id = ?4`
+					)
+					.bind(cursorAt, link.invoices_cursor ? 0 : 1, from, link.id)
+					.run();
 				const rawPay = await readList(env, 'payments', link, { fetch: f, budget, now });
 				const pay = rawPay.map((r) => mapPayment(r, { contactId: link.zoho_contact_id })).filter((r): r is PaymentRow => !!r);
 				await upsertPayments(db, pay);
 				counts.payments += pay.length;
 				await db
-					.prepare(`UPDATE company_zoho_contacts SET payments_cursor = ?, last_synced_at = datetime('now'), last_error = NULL WHERE id = ?`)
-					.bind(cursorAt, link.id)
+					.prepare(
+						// A link synced before mirror_from existed keeps the conservative start its last sync gives
+						// (SET reads the row as it was, so this is the previous last_synced_at), frozen from now on.
+						`UPDATE company_zoho_contacts SET payments_cursor = ?1, last_synced_at = datetime('now'), last_error = NULL,
+						   mirror_from = CASE WHEN ?2 = 1 THEN max(COALESCE(mirror_from, ?3), ?3)
+						                      ELSE COALESCE(mirror_from, date(last_synced_at, '-${BACKFILL_MONTHS} months')) END
+						 WHERE id = ?4`
+					)
+					.bind(cursorAt, link.payments_cursor ? 0 : 1, from, link.id)
 					.run();
 				counts.synced++;
 			} catch (e) {

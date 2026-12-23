@@ -21,6 +21,8 @@
 		type RailGroup,
 		type RailKind
 	} from '$lib/groups-rail';
+	import { VIEW_HELP, VIEW_NAME_MAX, filterViews, viewGroupNote, viewsNaming, type RailView, type ViewGroupRef } from '$lib/contact-views';
+	import type { SubmitFunction } from '$app/forms';
 
 	let {
 		groups,
@@ -32,8 +34,32 @@
 		drawerOpen = $bindable(false),
 		onCreate,
 		onImport,
-		onDrawerClosed
+		onDrawerClosed,
+		views = [],
+		viewSave = 'none',
+		openedView = null,
+		currentParams = '',
+		columns = [],
+		activeViewId = null,
+		onViewOpened,
+		viewGroups = []
 	}: {
+		/** #835: the view the rail highlights (the opened one first, see `pickViews`). */
+		activeViewId?: number | null;
+		/** #835: a view was just saved or updated: it is the opened view now. */
+		onViewOpened?: (id: number) => void;
+		/** #835: per saved view, the groups its filter names (for the archive / delete confirm). */
+		viewGroups?: ViewGroupRef[];
+		/** #835: saved views (the Views section at the top). */
+		views?: RailView[];
+		/** #835: which save controls to show (see `viewSaveMode`). */
+		viewSave?: 'update' | 'new' | 'none';
+		/** #835: the view last opened on this page, for Update view. */
+		openedView?: RailView | null;
+		/** #835: the page's address (`?…`), posted for the server to parse. */
+		currentParams?: string;
+		/** #835: the visible table columns, saved with a view. */
+		columns?: string[];
 		groups: Record<RailKind, RailGroup[]>;
 		active: number | null;
 		/** The row's link: `in=<id>`, or the group filter cleared when `id` is the active one. */
@@ -111,15 +137,89 @@
 	// Archive / delete confirm (one dialog each).
 	let confirm = $state<{ op: 'archive' | 'delete'; group: RailGroup; kind: RailKind } | null>(null);
 	let confirmOpen = $state(false);
+	// #835: "N saved views filter by this group…" (no query: the page loaded the views).
+	const confirmViewsNote = $derived(confirm ? viewGroupNote(viewsNaming(viewGroups, [confirm.group.id]), confirm.op) : null);
 	function ask(op: 'archive' | 'delete', group: RailGroup, kind: RailKind) {
 		menuFor = null;
 		confirm = { op, group, kind };
 		confirmOpen = true;
 	}
 
+	// #835: saved views — the rows the search shows, the row menu, rename, the save forms.
+	const shownViews = $derived(filterViews(views, query));
+	let viewMenu = $state<number | null>(null);
+	let viewRenaming = $state<number | null>(null);
+	let viewRenameValue = $state('');
+	let viewError = $state('');
+	let viewNaming = $state(false); // the "Save this view" / "Save as new" name field is open
+	let viewName = $state('');
+	let viewBusy = $state(false);
+	let viewDelete = $state<RailView | null>(null);
+	let viewDeleteOpen = $state(false);
+	const columnsJson = $derived(JSON.stringify(columns));
+	async function startViewRename(v: RailView) {
+		viewMenu = null;
+		viewRenaming = v.id;
+		viewRenameValue = v.name;
+		viewError = '';
+		await tick();
+		root?.querySelector<HTMLInputElement>(`#view-rename-${v.id}`)?.select();
+	}
+	/** The button that opened the name field, to focus again on Cancel or Escape. */
+	let viewNamingFrom = 'view-save-new';
+	async function startViewSave(from: string) {
+		viewNamingFrom = from;
+		viewNaming = true;
+		viewName = '';
+		viewError = '';
+		await tick();
+		root?.querySelector<HTMLInputElement>('#view-save-name')?.focus();
+	}
+	/** Close the name field (Cancel, Escape) and put focus back on the button that opened it. */
+	async function cancelViewSave() {
+		viewNaming = false;
+		await tick();
+		root?.querySelector<HTMLButtonElement>(`#${viewNamingFrom}`)?.focus();
+	}
+	/** Close the rename field (Cancel, Escape) and put focus back on the row's menu button. */
+	async function cancelViewRename() {
+		const id = viewRenaming;
+		viewRenaming = null;
+		await tick();
+		if (id !== null) root?.querySelector<HTMLButtonElement>(`#view-more-${id}`)?.focus();
+	}
+	/**
+	 * One `use:enhance` for every view form. A failure shows its message in the section. On
+	 * success the page reloads its data where it is (`navigate: false`: the form's action address
+	 * has no filters, and following it would drop the filter just saved), then focus moves to
+	 * `focus(id)`. `open`: the saved / updated view becomes the opened one.
+	 */
+	function viewEnhance(opts: { done?: () => void; open?: boolean; focus?: (id: number | null) => string | null } = {}): SubmitFunction {
+		return () => {
+			viewBusy = true;
+			viewError = '';
+			return async ({ result, update }) => {
+				viewBusy = false;
+				if (result.type === 'failure') {
+					viewError = String(result.data?.viewError ?? 'Not saved.');
+					return;
+				}
+				const id = result.type === 'success' && typeof result.data?.viewId === 'number' ? result.data.viewId : null;
+				opts.done?.();
+				if (opts.open && id !== null) onViewOpened?.(id);
+				await update({ navigate: false, reset: false });
+				await tick();
+				const sel = opts.focus?.(id);
+				if (sel) root?.querySelector<HTMLElement>(sel)?.focus();
+			};
+		};
+	}
+	const focusViewLink = (id: number | null) => (id !== null ? `#view-link-${id}` : null);
+	const focusViewMore = (id: number | null) => (id !== null ? `#view-more-${id}` : null);
+
 	// Focus trap for the drawer (a modal dialog under 1024px). The rail's own confirm dialog is a
 	// separate Modal, so the trap stands down while it is open.
-	const trapping = $derived(narrow && drawerOpen && !confirmOpen);
+	const trapping = $derived(narrow && drawerOpen && !confirmOpen && !viewDeleteOpen);
 	function focusables(): HTMLElement[] {
 		return [
 			...(root?.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select, textarea') ?? [])
@@ -147,7 +247,9 @@
 	}
 
 	function onWindowClick(e: MouseEvent) {
-		if (menuFor !== null && !(e.target as HTMLElement | null)?.closest?.('.rail-row')) menuFor = null;
+		const inRow = !!(e.target as HTMLElement | null)?.closest?.('.rail-row');
+		if (menuFor !== null && !inRow) menuFor = null;
+		if (viewMenu !== null && !inRow) viewMenu = null;
 	}
 	function onWindowKey(e: KeyboardEvent) {
 		if (e.key === 'Tab' && trapping) {
@@ -162,12 +264,25 @@
 			e.preventDefault();
 			return;
 		}
+		if (viewMenu !== null) {
+			const id = viewMenu;
+			viewMenu = null;
+			root?.querySelector<HTMLButtonElement>(`#view-more-${id}`)?.focus();
+			e.preventDefault();
+			return;
+		}
+		if (viewRenaming !== null || viewNaming) {
+			if (viewRenaming !== null) void cancelViewRename();
+			if (viewNaming) void cancelViewSave();
+			e.preventDefault();
+			return;
+		}
 		if (renaming !== null) {
 			renaming = null;
 			e.preventDefault();
 			return;
 		}
-		if (drawerOpen && narrow && !confirmOpen) {
+		if (drawerOpen && narrow && !confirmOpen && !viewDeleteOpen) {
 			e.preventDefault();
 			closeDrawer();
 		}
@@ -211,12 +326,134 @@
 			type="search"
 			bind:this={searchInput}
 			bind:value={query}
-			placeholder="Find a list, segment or tag"
-			aria-label="Find a list, segment or tag"
+			placeholder="Find a view, list, segment or tag"
+			aria-label="Find a view, list, segment or tag"
 			autocomplete="off"
 			spellcheck="false"
 		/>
 		<div class="rail-scroll">
+			<!-- #835: saved views, above Lists. Hidden while a search matches none of them. -->
+			{#if !query.trim() || shownViews.length}
+				<section class="rail-sec rail-views" aria-label="Views">
+					<div class="rail-sec-head">
+						<span class="rail-title">Views</span>
+					</div>
+					{#if views.length === 0}
+						<p class="rail-empty muted">{VIEW_HELP}</p>
+					{/if}
+					<ul>
+						{#each shownViews as v (v.id)}
+							<li class="rail-row" class:cur={v.id === activeViewId}>
+								{#if viewRenaming === v.id}
+									<form
+										method="POST"
+										action="?/renameContactView"
+										class="rail-rename"
+										use:enhance={viewEnhance({ done: () => (viewRenaming = null), focus: focusViewMore })}
+									>
+										<input type="hidden" name="id" value={v.id} />
+										<label class="sr-only" for="view-rename-{v.id}">New name for {v.name}</label>
+										<input id="view-rename-{v.id}" name="name" bind:value={viewRenameValue} maxlength={VIEW_NAME_MAX} required autocomplete="off" />
+										<span class="rail-rename-actions">
+											<button type="submit" class="small" disabled={viewBusy}>Save</button>
+											<button type="button" class="secondary small" onclick={cancelViewRename}>Cancel</button>
+										</span>
+									</form>
+								{:else}
+									<a
+										class="rail-pick"
+										href={v.href}
+										data-sveltekit-reset="false"
+										id="view-link-{v.id}"
+										aria-current={v.id === activeViewId ? 'true' : undefined}
+										title={v.id === activeViewId ? `Showing the view ${v.name}` : `Open the view ${v.name}`}
+										onclick={() => {
+											if (narrow) drawerOpen = false;
+										}}
+									>
+										<span class="rail-name">{v.name}</span>
+										{#if v.shared}<span class="rail-rules" title="Everyone on the team sees this view">Shared</span>{/if}
+									</a>
+									{#if v.canEdit || isAdmin}
+										<button
+											type="button"
+											class="rail-icon rail-more"
+											id="view-more-{v.id}"
+											aria-expanded={viewMenu === v.id}
+											aria-controls="view-menu-{v.id}"
+											aria-label="More for the view {v.name}"
+											onclick={() => (viewMenu = viewMenu === v.id ? null : v.id)}
+										>
+											<Icon name="more" size={16} />
+										</button>
+									{/if}
+									{#if viewMenu === v.id}
+										<div class="rail-menu" id="view-menu-{v.id}">
+											{#if v.canEdit}
+												<button type="button" onclick={() => startViewRename(v)}>Rename</button>
+											{/if}
+											{#if isAdmin}
+												<form method="POST" action="?/shareContactView" class="rail-menu-form" use:enhance={viewEnhance({ done: () => (viewMenu = null), focus: focusViewMore })}>
+													<input type="hidden" name="id" value={v.id} />
+													<input type="hidden" name="shared" value={v.shared ? '0' : '1'} />
+													<button type="submit" disabled={viewBusy}>{v.shared ? 'Make private' : 'Share with the team'}</button>
+												</form>
+											{/if}
+											{#if v.canEdit}
+												<button
+													type="button"
+													class="danger-text"
+													onclick={() => {
+														viewMenu = null;
+														viewDelete = v;
+														viewDeleteOpen = true;
+													}}>Delete</button
+												>
+											{/if}
+										</div>
+									{/if}
+								{/if}
+							</li>
+						{/each}
+					</ul>
+					{#if viewSave !== 'none' && !query.trim()}
+						<div class="view-save">
+							{#if viewNaming}
+								<form
+									method="POST"
+									action="?/saveContactView"
+									class="rail-rename"
+									use:enhance={viewEnhance({ done: () => (viewNaming = false), open: true, focus: focusViewLink })}
+								>
+									<input type="hidden" name="params" value={currentParams} />
+									<input type="hidden" name="columns" value={columnsJson} />
+									<label class="sr-only" for="view-save-name">Name for this view</label>
+									<input id="view-save-name" name="name" bind:value={viewName} maxlength={VIEW_NAME_MAX} required autocomplete="off" placeholder="View name" />
+									<span class="rail-rename-actions">
+										<button type="submit" class="small" disabled={viewBusy}>Save</button>
+										<button type="button" class="secondary small" onclick={cancelViewSave}>Cancel</button>
+									</span>
+								</form>
+							{:else if viewSave === 'update' && openedView}
+								<span class="view-save-actions">
+									{#if openedView.canEdit}
+										<form method="POST" action="?/updateContactView" class="view-update" use:enhance={viewEnhance({ open: true, focus: focusViewLink })}>
+											<input type="hidden" name="id" value={openedView.id} />
+											<input type="hidden" name="params" value={currentParams} />
+											<input type="hidden" name="columns" value={columnsJson} />
+											<button type="submit" class="small" disabled={viewBusy} title="Store the current filters, sort and columns in “{openedView.name}”">Update view</button>
+										</form>
+									{/if}
+									<button type="button" class="secondary small" id="view-save-as-new" onclick={() => startViewSave('view-save-as-new')}>Save as new</button>
+								</span>
+							{:else}
+								<button type="button" class="secondary small" id="view-save-new" onclick={() => startViewSave('view-save-new')}>Save this view</button>
+							{/if}
+						</div>
+					{/if}
+					{#if viewError}<p class="rail-err" role="alert">{viewError}</p>{/if}
+				</section>
+			{/if}
 			{#each sections as s (s.kind)}
 				<section class="rail-sec" aria-label={s.title}>
 					<div class="rail-sec-head">
@@ -245,12 +482,16 @@
 											return async ({ result, update }) => {
 												saving = false;
 												if (result.type === 'success') {
+													// #835: refresh in place (the ?/action address has no filters);
+													// focus back on the row's menu button.
 													renaming = null;
-													await update();
+													await update({ navigate: false });
+													await tick();
+													root?.querySelector<HTMLButtonElement>(`#rail-more-${g.id}`)?.focus();
 												} else if (result.type === 'failure') {
 													renameError = String(result.data?.groupError ?? 'Not renamed.');
 												} else {
-													await update();
+													await update({ navigate: false });
 												}
 											};
 										}}
@@ -267,6 +508,7 @@
 								{:else}
 									<a
 										class="rail-pick"
+										id="rail-link-{g.id}"
 										href={hrefFor(g.id)}
 										data-sveltekit-reset="false"
 										aria-current={active === g.id ? 'true' : undefined}
@@ -331,7 +573,7 @@
 					{/if}
 				</section>
 			{/each}
-			{#if query.trim() && sections.length === 0}
+			{#if query.trim() && sections.length === 0 && shownViews.length === 0}
 				<p class="rail-empty muted">No list, segment or tag matches “{query.trim()}”.</p>
 			{/if}
 			<a class="rail-companies" href="/companies">
@@ -349,8 +591,12 @@
 			class="rail-confirm"
 			use:enhance={() =>
 				async ({ update }) => {
+					// #835: refresh in place, keeping the filters (a filter on the group just deleted
+					// or archived then shows its note); focus goes to the rail's search box.
 					confirmOpen = false;
-					await update();
+					await update({ navigate: false });
+					await tick();
+					searchInput?.focus();
 				}}
 		>
 			<input type="hidden" name="id" value={confirm.group.id} />
@@ -362,6 +608,8 @@
 			{:else}
 				<p>The {SINGULAR[confirm.kind]} is deleted; its contacts are kept. This can't be undone.</p>
 			{/if}
+			<!-- #835: saved views (visible to this user) that filter by the group. -->
+			{#if confirmViewsNote}<p class="warn-text">{confirmViewsNote}</p>{/if}
 			<div class="rail-confirm-actions">
 				<button type="button" class="secondary" onclick={() => (confirmOpen = false)}>Cancel</button>
 				<button type="submit" class={confirm.op === 'delete' ? 'danger' : ''}>{confirm.op === 'archive' ? 'Archive' : 'Delete'}</button>
@@ -370,7 +618,48 @@
 	{/if}
 </Modal>
 
+<Modal title={viewDelete ? `Delete the view “${viewDelete.name}”?` : 'Delete view'} bind:open={viewDeleteOpen}>
+	{#if viewDelete}
+		<form
+			method="POST"
+			action="?/deleteContactView"
+			class="rail-confirm"
+			use:enhance={() =>
+				async ({ result, update }) => {
+					viewDeleteOpen = false;
+					if (result.type === 'failure') viewError = String(result.data?.viewError ?? 'Not deleted.');
+					else {
+						// Stay on the filtered page; focus goes back to the rail's search box.
+						await update({ navigate: false });
+						await tick();
+						searchInput?.focus();
+					}
+				}}
+		>
+			<input type="hidden" name="id" value={viewDelete.id} />
+			<p>
+				Only the saved view is deleted. Contacts, lists, segments and tags stay as they are.{#if viewDelete.shared}{' '}It is shared, so it
+					disappears for the whole team.{/if}
+			</p>
+			<div class="rail-confirm-actions">
+				<button type="button" class="secondary" onclick={() => (viewDeleteOpen = false)}>Cancel</button>
+				<button type="submit" class="danger">Delete</button>
+			</div>
+		</form>
+	{/if}
+</Modal>
+
 <style>
+	.view-save { padding: var(--space-xxs) var(--space-xs) 0; }
+	.rail-confirm .warn-text { color: var(--warn); }
+	.view-save-actions { display: flex; flex-wrap: wrap; gap: var(--space-xxs); }
+	.rail-menu-form { margin: 0; display: block; }
+	.rail-menu-form > button {
+		display: block; text-align: left; width: 100%; padding: var(--space-xs) var(--space-s); border: 0; box-shadow: none; background: none;
+		color: var(--text); font: inherit; font-size: var(--size-s); line-height: var(--line-s); border-radius: var(--radius-s); cursor: pointer;
+	}
+	.rail-menu-form > button:hover { background: var(--neutral-muted); }
+	.view-update { margin: 0; }
 	.rail {
 		display: flex; flex-direction: column; gap: var(--space-s); min-width: 0; box-sizing: border-box;
 		padding: var(--space-s); background: var(--surface); border-radius: var(--radius-m);

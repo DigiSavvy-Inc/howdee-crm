@@ -10,7 +10,7 @@ import {
 	recentEnrollments
 } from '../../automation-read';
 import { normalizeLabel } from '../../automation-labels';
-import { triggersOf } from '../../automation-triggers';
+import { triggersForOutput, triggersOf } from '../../automation-triggers';
 import { stepTagChanges } from '$lib/automation-tags';
 import { LIMIT_PROP, ToolInputError, intArg, limitArg, strArg, type Tool, type ToolContext } from './types';
 
@@ -70,11 +70,11 @@ export const automationTools: Tool[] = [
 		summarize: (input) => `automation #${input.automation_id}`,
 		handler: async (ctx, input) => {
 			const a = await requireAutomation(ctx, input);
-			const [steps, counts, triggers] = await Promise.all([automationStepRows(ctx.db, a.id), enrollmentCounts(ctx.db, a.id), triggersOf(ctx.db, a.id)]);
+			const [steps, counts, triggers] = await Promise.all([automationStepRows(ctx.db, a.id), enrollmentCounts(ctx.db, a.id), triggersOf(ctx.db, a.id).then(triggersForOutput)]);
 			return {
 				...a,
 				// #805: every start trigger (`trigger_type` above = the first; none = manual only).
-				triggers: triggers.map((t) => ({ id: t.id, type: t.trigger_type, list_id: t.trigger_list_id, stage_id: t.trigger_stage_id, config: t.trigger_config })),
+				triggers: triggers.map((t) => ({ id: t.id, type: t.trigger_type, list_id: t.trigger_list_id, stage_id: t.trigger_stage_id, config: t.trigger_config })), // #833: parsed (triggersForOutput)
 				enrollments: counts,
 				steps: steps.map((s) => ({
 					id: s.id,

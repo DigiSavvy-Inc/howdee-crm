@@ -154,7 +154,11 @@ function rowsOut(result: ReportResult, max: number) {
 		truncated: capped.truncated,
 		...(capped.recordIds ? { record_ids: capped.recordIds } : {}),
 		...(capped.compare ? { compare: compareJson(capped.compare) } : {}),
-		...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {})
+		...(result.warnings?.length ? { warnings: result.warnings } : {}),
+		...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {}),
+		// #834: what the numbers hold and how fresh they are; a report waiting on an integration says so.
+		...(result.notices?.length ? { notices: result.notices } : {}),
+		...(result.setup ? { setup: result.setup.text } : {})
 	};
 }
 
@@ -186,7 +190,7 @@ const readTools: Tool[] = [
 		name: 'list_reports',
 		tier: 'read',
 		description:
-			'Reports: the built-in library (id "builtin:<key>", with its params) and saved reports (numeric id). Optional folder filter (Email, Contacts, Site, Segments, Pipeline, Clients & integrations).',
+			'Reports: the built-in library (id "builtin:<key>", with its params) and saved reports (numeric id). Optional folder filter (Email, Automations, Contacts, Forms, Site, Segments, Pipeline, Clients & integrations).',
 		input_schema: { type: 'object', properties: { folder: { type: 'string' } } },
 		summarize: (input) => (input.folder ? String(input.folder) : 'all reports'),
 		handler: async (ctx, input) => {

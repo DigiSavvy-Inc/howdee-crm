@@ -2,6 +2,10 @@ import { error, fail, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { createStage, deleteStage, listStages, nudgeStage, reorderStages, updateStage } from '$lib/server/pipeline';
+import { deleteImpact, deleteImpacts } from '$lib/server/delete-impact';
+import { pauseDependents, stageRuleMarks } from '$lib/server/groups-bulk';
+import { DEAD_REF_LABEL } from '$lib/server/rule-health';
+import { impactLines } from '$lib/delete-impact';
 import type { StageKind } from '$lib/pipeline';
 
 // Pipeline stages (#206): admins only — checked in load AND every action (like /settings/users).
@@ -35,7 +39,10 @@ export const load: PageServerLoad = async (event) => {
 		.prepare('SELECT stage_id, COUNT(*) AS n FROM pipeline_cards GROUP BY stage_id')
 		.all<{ stage_id: number; n: number }>();
 	const byStage = new Map(counts.results.map((r) => [r.stage_id, r.n]));
-	return { stages: stages.map((s) => ({ ...s, cards: byStage.get(s.id) ?? 0 })) };
+	// #836: what depends on each stage (rules naming it, traced through segments), for the confirm.
+	// One read of the tables for every stage.
+	const impacts = await deleteImpacts(db, stages.map((s) => ({ stageIds: [s.id] })));
+	return { stages: stages.map((s, i) => ({ ...s, cards: byStage.get(s.id) ?? 0, impact: impactLines(impacts[i]) })) };
 };
 
 export const actions: Actions = {
@@ -92,8 +99,20 @@ export const actions: Actions = {
 		const data = await event.request.formData();
 		const sid = id(data.get('id'));
 		if (!sid) return fail(400, { error: 'Missing stage.', errorId: null });
-		const r = await deleteStage(getDB(event), sid, id(data.get('move_to')));
+		const db = getDB(event);
+		// #836: what depends on the stage, read before it goes.
+		const impact = await deleteImpact(db, { stageIds: [sid] });
+		const r = await deleteStage(db, sid, id(data.get('move_to')));
 		if (!r.ok) return fail(400, { error: r.error, errorId: sid });
+		// Then the automations that use it are paused and labelled, and the rules naming it are
+		// marked "Deleted stage" (a "stage is not" rule already matches nobody once it is gone, so
+		// nothing here can widen; a failure leaves things stricter, never looser).
+		await pauseDependents(db, impact.automations, DEAD_REF_LABEL);
+		const marks = await stageRuleMarks(db, [sid]);
+		const stale = impact.segments.map((sg) => sg.id).filter((x) => !marks.segmentIds.includes(x));
+		const stmts = [...marks.stmts];
+		if (stale.length) stmts.push(db.prepare('UPDATE lists SET member_count_at = NULL WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(stale)));
+		if (stmts.length) await db.batch(stmts);
 		return { ok: r.moved ? `Stage deleted — ${r.moved} card${r.moved === 1 ? '' : 's'} moved.` : 'Stage deleted.' };
 	}
 };

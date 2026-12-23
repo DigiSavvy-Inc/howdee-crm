@@ -1,6 +1,7 @@
 import { autoPublishOnSent } from './newsletter-archive';
 import { sendCampaignEmail } from './send';
 import { readAudience, recipientsForAudience } from './campaign-audience';
+import { AUDIENCE_HELD_MESSAGE, AUDIENCE_HOLD_REASON, audienceProblem, DeadAudienceError, loadRuleHealth, type RuleHealth } from './rule-health';
 import { campaignTopicId } from './topics';
 import { nonOpenerRecipients, performResend } from './resend';
 import type { EngineConfig } from './automations';
@@ -74,6 +75,26 @@ export async function claimScheduledCampaign(db: D1Database, id: number, schedul
 		.bind(...(scheduledAt === undefined ? [id] : [id, scheduledAt]))
 		.run();
 	return res.meta.changes > 0;
+}
+
+/**
+ * #836: hold a scheduled broadcast whose audience uses a deleted list or score: it stays
+ * 'scheduled' with `held_at` set (the claim never takes a held row), `held_reason = 'audience'`
+ * and the owner's message in `error`. Reopening it as a draft (Edit) clears the hold; a release
+ * puts it back on its schedule, where this check runs again. `from` = the status it has now
+ * ('sending' only right after a claim, before anything was sent). True when the row was held.
+ */
+export async function holdForAudience(db: D1Database, id: number, from: 'scheduled' | 'sending'): Promise<boolean> {
+	const res = await db
+		.prepare(
+			`UPDATE campaigns SET status = 'scheduled', held_at = datetime('now'), held_reason = ?, held_check_id = NULL, error = ?,
+			        preflight_retry_until = NULL, preflight_override_by = NULL, preflight_override_user_id = NULL
+			 WHERE id = ? AND status = ?${from === 'scheduled' ? ' AND held_at IS NULL' : ''}
+			   AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)`
+		)
+		.bind(AUDIENCE_HOLD_REASON, AUDIENCE_HELD_MESSAGE, id, from)
+		.run();
+	return (res.meta?.changes ?? 0) > 0;
 }
 
 /** #479: each campaign's share of the tick's fetch budget: equal, at least the minimum. */
@@ -160,6 +181,9 @@ async function fireDue(
 		return policy?.enforcement === 'strict' ? { action: 'skip', report: null } : { action: 'send', report: null, via: 'checker_error' };
 	});
 
+	// #836: one rule-health snapshot for every due campaign of this tick (read on first use).
+	let snapshot: Promise<RuleHealth> | null = null;
+	const health = () => (snapshot ??= loadRuleHealth(db));
 	for (const [i, row] of due.entries()) {
 		const pre = outcomes[i];
 		if (pre.action === 'retry') {
@@ -172,6 +196,20 @@ async function fireDue(
 		}
 		if (pre.action === 'skip') continue; // left as it was (still 'scheduled'), tried next tick
 
+		// #836: an included or excluded group that is gone or a broken segment (a deleted list or
+		// score in its rules) holds the campaign, before the claim: nothing is resolved or sent.
+		// A check that fails leaves it scheduled for the next tick (never sent unchecked).
+		try {
+			const dead = await audienceProblem(db, await readAudience(db, row.id, row.list_id), await health());
+			if (dead) {
+				if (await holdForAudience(db, row.id, 'scheduled')) held++;
+				continue;
+			}
+		} catch (e) {
+			console.error(`audience check failed for campaign ${row.id}:`, e instanceof Error ? e.message : String(e));
+			continue;
+		}
+
 		// From here on: the pre-#479 send path, with the claim pinned to the scheduled_at read
 		// above and the content re-read after the claim.
 		if (!row.scheduled_at || !(await claimScheduledCampaign(db, row.id, row.scheduled_at))) continue; // lost the race, held, rescheduled
@@ -183,6 +221,7 @@ async function fireDue(
 			if (!c) throw new Error('campaign row vanished after the claim');
 			// #332: every included list / segment (union) minus the excluded ones, resolved now.
 			const recipientRows = await recipientsForAudience(db, await readAudience(db, row.id, c.list_id), {
+				health: await health(),
 				topicId: await campaignTopicId(db, row.id) // #414: topic opt-outs hold
 			});
 			const recipients = { results: recipientRows };
@@ -239,6 +278,12 @@ async function fireDue(
 			if (accepted > 0) fired++;
 			else failed++;
 		} catch (e) {
+			// #836: the audience broke between the check and the claim: nothing was sent (the
+			// resolver throws before any send), so the campaign goes back to scheduled, held.
+			if (e instanceof DeadAudienceError && (await holdForAudience(db, row.id, 'sending'))) {
+				held++;
+				continue;
+			}
 			await db
 				.prepare(`UPDATE campaigns SET status = 'failed', error = ? WHERE id = ?`)
 				.bind(e instanceof Error ? e.message.slice(0, 500) : 'send error', row.id)

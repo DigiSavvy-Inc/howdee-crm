@@ -6,7 +6,8 @@ is written to the card's history.
 
 This page describes the deal fields a card carries and the per-stage settings (#788) and the
 read-only insights built from the board's history (#789), the forecast and next-step widgets
-(#790). A later part adds more than one deal per contact (#791). Each section below stands on its own.
+(#790), and the pipeline reports and daily pipeline value history (#834). A later part adds more
+than one deal per contact (#791). Each section below stands on its own.
 
 ## Deal fields
 
@@ -278,3 +279,42 @@ that close's history note (`noteLostReason`).
 The rule `next_step_overdue` (see [Suggestions](suggestions.md)) suggests doing an open deal's
 next step once its due date is before today by at least the rule's days (default 0: any date
 before today; a step due today never fires), today in Settings → Timezone.
+
+## Reports and history (#834)
+
+The Win rate, Stage conversion, Forecast, Next steps due and Recently won and lost data is also in
+**Reports** (Pipeline folder), with a time range, CSV, the API and, where the numbers belong to a
+period, comparison with the previous period. Full list and rules: [`reports.md`](reports.md) →
+Pipeline and money reports.
+
+- The reports call the same functions as the Dashboard. `winRateBetween(db, from, to)` and
+  `stageConversionBetween(db, from, to)` take a window; `winRate(db, now, days)` and
+  `stageConversion(db, now, days)` are those with the last `days` days up to now, so the Dashboard
+  is unchanged (the Dashboard's call skips the lost and still-there subqueries: `outcomes: false`,
+  one query as before). A close or a move counts as it stood at the end of the window: a deal won
+  in March and lost in May is a win for a March window and a loss for a May window.
+- Stage conversion also reports, per stage, how many entrants were **lost** without moving forward
+  first (a later move in the same deal into a lost stage, counted up to the end of the window) and
+  how many are **still there today**. Each entrant is in at most one of moved forward, lost and
+  still there; the rest moved back or left the board. "Still there" is today's card, not the end
+  of the window: a card that entered in March and moved forward in May is in none of the three
+  for a March window (moved forward and lost stop at the end of March, and it isn't there today).
+- `closedDealsBetween(db, from, to)` lists the deals whose final outcome falls in the window, with
+  the same lost reason and value rules as Recently won and lost (value only for the contact's
+  current deal).
+- `nextStepsDue(db, dates, { until })` takes the last due date to include; the Dashboard keeps the
+  end of this week, the report uses today plus 7 days.
+
+**Known limit.** One deal per contact, and a card's value is only kept as it is today. Past deals'
+values were never recorded, so a report never shows them; pipeline value history starts on the
+first day the daily snapshot runs.
+
+**Daily pipeline value** (`pipeline_value_daily`, migration `0153`): one row per UTC day and open
+stage with open deals, total value and weighted value (`weightedValueSql`), active contacts only,
+so a day's rows add up to that day's Open deals, Open value and Weighted pipeline. Written by the
+daily report-history snapshot, once per UTC day (a second run that day changes nothing), kept 3
+years. The stage's name is stored with the row, so a deleted stage keeps its history. The
+Pipeline value over time report reads each week or month from its newest snapshot day only (every
+stage and the total from that one day, `pivotHistory(…, { sameDay: true })`), and a day, week or
+month with no snapshot is a blank row and a break in the line, never 0, up to the current period:
+when the snapshots stopped, the periods since are blank too, so a stale line doesn't look current.

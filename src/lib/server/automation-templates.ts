@@ -10,6 +10,7 @@
 // settings made it (pre-fills for the templates built to sit beside it; the activation check of a
 // start left to choose).
 
+import { removeUnusedGroup } from './group-cleanup';
 import {
 	EDIT_ME_TEXT,
 	PICKER_TYPES,
@@ -616,16 +617,8 @@ export async function createDraftFromTemplate(
 	});
 	if (!created.ok) {
 		// Leave nothing behind: a tag or field this call created and nothing uses yet goes again.
-		for (const tag of tags.created) {
-			await db
-				.prepare(
-					`DELETE FROM lists WHERE id = ? AND kind = 'tag'
-					   AND id NOT IN (SELECT list_id FROM list_members WHERE list_id = ?)
-					   AND id NOT IN (SELECT trigger_list_id FROM automation_triggers WHERE trigger_list_id IS NOT NULL)`
-				)
-				.bind(tag.id, tag.id)
-				.run();
-		}
+		// #836: only through the shared in-use check (never a bare DELETE).
+		for (const tag of tags.created) await removeUnusedGroup(db, tag.id);
 		for (const s of t.settings.filter((x) => x.type === 'date_field' && x.create_label && createdFields.includes(x.create_label))) {
 			await db.prepare('DELETE FROM custom_fields WHERE key = ?').bind(String(p.values[s.key])).run();
 		}

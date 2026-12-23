@@ -95,11 +95,15 @@
 
 {#if error}
 	<p class="err" role="alert">{error}</p>
+{:else if result?.setup}
+	<p class="setup">{result.setup.text} <a href={result.setup.href}>{result.setup.link}</a></p>
 {:else if result}
+	{#each result.notices ?? [] as notice (notice)}<p class="notice">{notice}</p>{/each}
 	<p class="count">
 		{result.total} {result.total === 1 ? (result.rowLabel?.one ?? 'row') : (result.rowLabel?.many ?? 'rows')}
 		{#if result.note}· {result.note}{:else if result.truncated}· showing first {result.rows.length}{/if}
 	</p>
+	{#each result.warnings ?? [] as warning, i (i)}<p class="count warning" role="note">{warning}</p>{/each}
 
 	{#if cmp}
 		<div class="compare-info">
@@ -260,6 +264,13 @@
 		color: var(--error);
 		margin: 0 0 var(--space-s);
 	}
+	.setup,
+	.notice {
+		margin: 0 0 var(--space-s);
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		letter-spacing: var(--letter-spacing-s);
+	}
 	.count {
 		margin: 0 0 var(--space-s);
 		color: var(--muted);
@@ -320,6 +331,11 @@
 	}
 	.compare-info .note {
 		color: var(--text);
+	}
+	/* #833: the period's own numbers are incomplete; plain text, not colour alone. */
+	.count.warning {
+		color: var(--text);
+		font-weight: 600;
 	}
 	.not-compared {
 		margin: 0 0 var(--space-s);

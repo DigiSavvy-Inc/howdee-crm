@@ -22,7 +22,8 @@ export async function syncCompanyMembership(
 	db: D1Database,
 	contactId: number,
 	companyName: string | null,
-	opts: { enroll?: boolean } = {} // false: skip autoEnroll (the assistant never enrolls, #301)
+	opts: { enroll?: boolean; prune?: boolean } = {} // enroll false: skip autoEnroll (the assistant never enrolls, #301)
+	// #836: prune false = the caller syncs many contacts and calls pruneEmptyCompanies once after.
 ): Promise<void> {
 	const name = (companyName ?? '').trim();
 
@@ -76,19 +77,41 @@ export async function syncCompanyMembership(
 		}
 	}
 
-	await pruneEmptyCompanies(db);
+	if (opts.prune !== false) await pruneEmptyCompanies(db);
 }
 
+/** Company groups named by id in a rule (`list` rules of segments, Condition steps, contact
+ *  conditions, rules waits, scoring conditions), a campaign audience or an exit goal. */
+const RULE_LIST_IDS = (table: string, col: string, path = '$.rules') =>
+	`SELECT CAST(json_extract(j.value, '$.value') AS INTEGER) FROM ${table} t,
+	   json_each(CASE WHEN json_valid(t.${col}) THEN t.${col} ELSE '{}' END, '${path}') j
+	 WHERE t.${col} IS NOT NULL AND j.type = 'object' AND json_extract(j.value, '$.field') = 'list'
+	   AND json_extract(j.value, '$.value') IS NOT NULL`;
+
 /** Companies are derived, so a group left with zero members (after a move/clear) is
- *  noise — delete it, UNLESS an automation trigger references it (deleting would break
- *  the trigger). Lists/segments/tags are never touched. */
-async function pruneEmptyCompanies(db: D1Database): Promise<void> {
+ *  noise: delete it, UNLESS something names it: an automation trigger, a campaign audience,
+ *  an exit goal, or (#836) a rule that names it by id. Such a group is kept, empty: "is not in
+ *  <company>" then stays true for everyone, as it should for an empty group, instead of reading
+ *  as a deleted one. Lists/segments/tags are never touched. */
+export async function pruneEmptyCompanies(db: D1Database): Promise<void> {
 	await db
 		.prepare(
 			`DELETE FROM lists
 			 WHERE kind = 'company'
 			   AND id NOT IN (SELECT DISTINCT list_id FROM list_members)
-			   AND id NOT IN (SELECT trigger_list_id FROM automation_triggers WHERE trigger_list_id IS NOT NULL)`
+			   AND id NOT IN (SELECT trigger_list_id FROM automation_triggers WHERE trigger_list_id IS NOT NULL)
+			   AND id NOT IN (SELECT list_id FROM campaign_audiences WHERE list_id IS NOT NULL)
+			   AND id NOT IN (SELECT list_id FROM campaigns WHERE list_id IS NOT NULL)
+			   AND id NOT IN (SELECT gate_ref_id FROM automation_steps WHERE gate_kind = 'list-member' AND gate_ref_id IS NOT NULL)
+			   AND id NOT IN (${RULE_LIST_IDS('lists', 'rules')})
+			   AND id NOT IN (${RULE_LIST_IDS('automation_steps', 'gate_rules')})
+			   AND id NOT IN (${RULE_LIST_IDS('automation_steps', 'wait_config', '$.rules.rules')})
+			   AND id NOT IN (${RULE_LIST_IDS('automations', 'entry_rules')})
+			   AND id NOT IN (${RULE_LIST_IDS('score_rules', 'rules')})
+			   AND id NOT IN (SELECT CAST(json_extract(j.value, '$.list_id') AS INTEGER) FROM automations a,
+			                    json_each(CASE WHEN json_valid(a.exit_rules) THEN a.exit_rules ELSE '[]' END) j
+			                  WHERE a.exit_rules IS NOT NULL AND j.type = 'object' AND json_extract(j.value, '$.kind') = 'segment'
+			                    AND json_extract(j.value, '$.list_id') IS NOT NULL)`
 		)
 		.run();
 }
@@ -218,7 +241,8 @@ export async function updateCompany(
 	if (rename !== null) {
 		const linked = await db.prepare('SELECT id FROM contacts WHERE company_id = ?').bind(id).all<{ id: number }>();
 		await db.prepare('UPDATE contacts SET company = ? WHERE company_id = ?').bind(rename, id).run();
-		for (const c of linked.results) await syncCompanyMembership(db, c.id, rename, opts);
+		for (const c of linked.results) await syncCompanyMembership(db, c.id, rename, { ...opts, prune: false });
+		await pruneEmptyCompanies(db); // #836: once for the whole rename
 	}
 	return { ok: true };
 }

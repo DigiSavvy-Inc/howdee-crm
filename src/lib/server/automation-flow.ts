@@ -2,6 +2,7 @@
 // evaluation, exit goals, the frequency cap, status history and triggers recorded while paused.
 // No engine / send / enroll imports here, so the write layer and read paths can use it.
 
+import { displayLinksInText } from '$lib/link-display';
 import { localParts, localToUtc, sqliteUtc } from './businessdays';
 import { foldedRestarts } from './restart-prune';
 import type { IgnoredReason } from '$lib/automation-reentry';
@@ -116,6 +117,14 @@ export async function logEnrolled(db: D1Database, enrollmentIds: number[], detai
 	}
 }
 
+/**
+ * #833: a start trigger's line ("clicked <link> in …") shows its link as the shared cleaner does,
+ * also for lines stored before links were stored that way.
+ */
+export function timelineDetail(kind: string, detail: string | null): string | null {
+	return kind.startsWith('trigger:') ? displayLinksInText(detail) : detail;
+}
+
 /** Every event of these passes, oldest first, grouped by pass. */
 export async function timelineFor(db: D1Database, enrollmentIds: number[]): Promise<Map<number, TimelineEvent[]>> {
 	const out = new Map<number, TimelineEvent[]>();
@@ -129,7 +138,7 @@ export async function timelineFor(db: D1Database, enrollmentIds: number[]): Prom
 			.all<TimelineEvent & { enrollment_id: number }>();
 		for (const r of rows.results) {
 			const list = out.get(r.enrollment_id) ?? [];
-			list.push({ step_id: r.step_id, kind: r.kind, detail: r.detail, at: r.at });
+			list.push({ step_id: r.step_id, kind: r.kind, detail: timelineDetail(r.kind, r.detail), at: r.at });
 			out.set(r.enrollment_id, list);
 		}
 	}

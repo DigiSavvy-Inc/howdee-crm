@@ -6,6 +6,8 @@
 // no pass yet uses a stand-in, and a branch that tests an email the contact hasn't received
 // yet reads today's data (usually NO).
 
+import { ENTRY_DEAD_REF, GOAL_DEAD_REF, loadRuleHealth } from './rule-health';
+import { parseGateRules } from '$lib/condition-rules';
 import { notifyRecipients } from './automation-actions';
 import { actionTitles, notifyPeople } from './automation-action-config';
 import { addressList } from '$lib/automation-actions';
@@ -70,9 +72,9 @@ export async function simulateContact(
 	opts: { triggerId?: number | null } = {}
 ): Promise<SimResult | null> {
 	const auto = await db
-		.prepare('SELECT id, reentry, restart_window_seconds, resend_guard_days, exit_rules FROM automations WHERE id = ?')
+		.prepare('SELECT id, reentry, restart_window_seconds, resend_guard_days, exit_rules, entry_rules FROM automations WHERE id = ?')
 		.bind(automationId)
-		.first<{ id: number; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null; exit_rules: string | null }>();
+		.first<{ id: number; reentry: string; restart_window_seconds: number | null; resend_guard_days: number | null; exit_rules: string | null; entry_rules: string | null }>();
 	const contact = await db
 		.prepare('SELECT id, email, name, subscribed, archived_at FROM contacts WHERE id = ?')
 		.bind(contactId)
@@ -172,8 +174,14 @@ export async function simulateContact(
 		end
 	});
 
+	// #836: where the engine would pause the automation (an undecidable rule), the preview stops and
+	// says so: contact conditions, exit goals on a broken segment, Condition steps and rules waits.
+	const health = await loadRuleHealth(db);
+	const entry = parseGateRules(auto.entry_rules);
+	if (entry && health.ruleSetUnknown(entry.rules)) return result([], `${ENTRY_DEAD_REF} Nobody is enrolled meanwhile.`);
 	// Exit goals that are already met (tag / segment — reply and stage only count after enrolling).
 	const rules = parseExitRules(auto.exit_rules);
+	if (rules.some((g) => g.kind === 'segment' && !health.missingGroup(g.list_id) && health.brokenGroup(g.list_id))) return result([], GOAL_DEAD_REF);
 	if (rules.length) {
 		const kind = await goalHit(db, rules, { contact_id: contactId, enrolled_at: now.toISOString().replace('T', ' ').slice(0, 19) });
 		if (kind) return result([], `An exit goal (${kind}) is already met — the pass would complete before the first step.`);
@@ -230,10 +238,15 @@ export async function simulateContact(
 		} else if (s.type === 'branch') {
 			const label = await previewBranch(db, s, contactId, passId);
 			const lane = label === 'yes' ? 'yes' : 'no';
-			row.decision = label === 'misconfigured' ? 'NO — the condition isn’t configured' : lane.toUpperCase();
+			row.decision =
+				label === 'unknown'
+					? 'Paused: the condition uses a deleted list, tag, score or stage, or a segment that does'
+					: label === 'misconfigured'
+						? 'NO — the condition isn’t configured'
+						: lane.toUpperCase();
 			if (s.gate_kind === 'split' && !current) row.note = `Split ${s.split_pct ?? 50}% YES — picked per pass; a new pass may go the other way.`;
 			else if (!s.gate_rules && (s.gate_kind === 'opened' || s.gate_kind === 'clicked')) row.note = 'Checked against today’s data — engagement after enrolling isn’t known yet.';
-			next = firstLane(s.id, lane);
+			next = label === 'unknown' ? null : firstLane(s.id, lane);
 			decided = !!next;
 		} else if (s.type === 'wait') {
 			const w = parseWait(s.wait_config ?? null);
@@ -252,8 +265,12 @@ export async function simulateContact(
 				// #626: today's data — a match goes "Did it" now; else the time limit, or no limit.
 				// #809: "Only count what happens after the wait starts" — nothing has happened after it yet.
 				const since = w.since_start === true ? sqliteUtc(new Date(now.getTime() + elapsed * 1000)) : undefined;
-				const { pass } = w.rules ? await evaluateRules(db, contactId, w.rules, { stepId: s.id, enrollmentId: passId || null, since }) : { pass: false };
-				if (pass) {
+				const unknown = !!w.rules && health.ruleSetUnknown(w.rules.rules);
+				const { pass } = w.rules && !unknown ? await evaluateRules(db, contactId, w.rules, { stepId: s.id, enrollmentId: passId || null, since, health }) : { pass: false };
+				if (unknown) {
+					row.decision = 'Paused: the wait uses a deleted list, tag, score or stage, or a segment that does';
+					next = null;
+				} else if (pass) {
 					row.decision = `${WAIT_LANE_LABELS.yes} — matches the conditions today`;
 					next = firstLane(s.id, 'yes');
 				} else if (w.timeout_seconds) {

@@ -455,6 +455,17 @@ export async function setUserDisabled(db: D1Database, id: number, disabled: bool
 }
 
 export async function deleteUser(db: D1Database, id: number): Promise<void> {
+	// #835: the user's private saved contact views go with them; shared ones stay (owner NULL by the
+	// foreign key). Before migration 0154 there is no such table: delete the user alone.
+	try {
+		await db.batch([
+			db.prepare(`DELETE FROM contact_views WHERE owner_user_id = ? AND shared = 0`).bind(id),
+			db.prepare(`DELETE FROM users WHERE id = ?`).bind(id)
+		]);
+		return;
+	} catch (e) {
+		if (!(e instanceof Error && /no such table: contact_views/i.test(e.message))) throw e;
+	}
 	await db.prepare(`DELETE FROM users WHERE id = ?`).bind(id).run();
 }
 

@@ -20,6 +20,7 @@ import { parseTopicChoice, topicDisplay } from '$lib/topics';
 import { sendTestEmail } from '$lib/server/test-send';
 import { forPicker } from '$lib/server/group-archive';
 import { prepareBroadcast, storeScheduled, writeTopic } from '$lib/server/campaign-schedule';
+import { AUDIENCE_DEAD_MESSAGE } from '$lib/server/rule-health';
 
 // Shared UTC-string format for scheduled_at / resend_at — 'YYYY-MM-DD HH:MM:SS',
 // directly comparable to SQLite's datetime('now').
@@ -360,7 +361,7 @@ export const actions: Actions = {
 		let bodyMd = body.md;
 		const preheader = String(data.get('preheader') ?? '').trim();
 		// #332: included lists / segments (union) minus excluded ones.
-		const { audience } = await existingGroups(db, audienceFromForm(data));
+		const { audience, missing } = await existingGroups(db, audienceFromForm(data));
 		const listId = audience.include[0] ?? 0;
 		// #414: the topic this email belongs to (its opt-outs are left out of the send).
 		const topic = parseTopicChoice(data.get('topic_id'));
@@ -467,6 +468,9 @@ export const actions: Actions = {
 		// #802: validation, recipients, the pre-send checks and rendering live in one shared helper
 		// (also behind POST /api/v1/campaigns/:id/schedule). A block needs the explicit "Send
 		// anyway" tick, from a role the Settings policy lets override.
+		// #836: a chosen group that no longer exists is never dropped from the audience (an exclusion
+		// dropped would widen the send): the send or schedule is refused.
+		if (missing.length) return fail(400, { error: AUDIENCE_DEAD_MESSAGE, values });
 		const content = { subject, from, body, preheader, audience, topic, templateId, bestTime, scheduledAt };
 		const prepared = await prepareBroadcast(db, content, {
 			env: event.platform?.env,

@@ -1,4 +1,6 @@
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
+import { conditionFrozen, conditionReconcileCount } from '$lib/server/scoring/engine';
+import { loadRuleHealth } from '$lib/server/rule-health';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { parseFilter, validateRule, validateScore } from '$lib/scoring';
@@ -156,8 +158,23 @@ export const actions: Actions = {
 		if (ruleId) {
 			const rule = await getRule(db, ruleId);
 			if (!rule || rule.score_id !== score.id) return fail(404, { ruleError: 'That rule no longer exists.', ruleId });
+			// #836: a frozen condition (it named something deleted) being fixed: say how many people
+			// its re-check will move, before it runs.
+			let reconcile: number | null = null;
+			if (rule.kind === 'condition' && v.value.kind === 'condition') {
+				const stored = await db.prepare('SELECT rules FROM score_rules WHERE id = ?').bind(ruleId).first<{ rules: string | null }>();
+				const health = await loadRuleHealth(db);
+				const next = v.value.rules ? JSON.stringify(v.value.rules) : null;
+				if (conditionFrozen(stored?.rules ?? null, health) && !conditionFrozen(next, health)) reconcile = await conditionReconcileCount(db, ruleId, next);
+			}
 			const r = await updateRule(db, ruleId, v.value);
 			if (!r.ok) return fail(400, { ruleError: r.error, ruleId });
+			if (reconcile !== null) {
+				return {
+					ruleDone: `Rule saved. It was frozen; about ${reconcile.toLocaleString('en-US')} contact${reconcile === 1 ? '' : 's'} will gain or lose these points as it is re-checked over the next few minutes.`,
+					ruleId
+				};
+			}
 			return { ruleDone: v.value.kind === 'condition' ? 'Rule saved — matching contacts are being re-checked.' : 'Rule saved. New points use it; Rebuild applies it to past activity.', ruleId };
 		}
 		const r = await createRule(db, score.id, v.value);

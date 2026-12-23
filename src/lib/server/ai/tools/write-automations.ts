@@ -13,6 +13,7 @@
 // (./automation-input.ts). Undo replays the earlier state while the automation is still as the
 // assistant left it.
 
+import { removeUnusedGroup } from '../../group-cleanup';
 import { addStep, createFromSpec, deleteStep, readSpec, reorderSteps, updateStep, validateSpec, type Actor, type WriteOpts } from '../../automation-write';
 import { parseGateRules } from '$lib/condition-rules';
 import { adminOnlyStepError } from '$lib/automation-actions';
@@ -357,12 +358,8 @@ async function createFlow(ctx: ToolContext, input: Record<string, unknown>, tool
 	const r = await createFromSpec(ctx.db, p.spec, actorOf(ctx), { defaultFrom: await defaultFrom(ctx.db) });
 	if (!r.ok) {
 		// #805: never one a start trigger already uses (any trigger, first or not).
-		for (const t of tags) {
-			await ctx.db
-				.prepare("DELETE FROM lists WHERE id = ? AND kind = 'tag' AND id NOT IN (SELECT trigger_list_id FROM automation_triggers WHERE trigger_list_id IS NOT NULL)")
-				.bind(t.id)
-				.run();
-		}
+		// #836: only through the shared in-use check (never a bare DELETE).
+		for (const t of tags) await removeUnusedGroup(ctx.db, t.id);
 		refused(r);
 	}
 	const id = r.data.automation_id;
@@ -443,7 +440,7 @@ export async function undoCreated(ctx: ToolContext, after: unknown): Promise<voi
 		]);
 	}
 	for (const t of a.created_tags ?? []) {
-		if (await tagUnused(ctx.db, t)) await ctx.db.prepare("DELETE FROM lists WHERE id = ? AND kind = 'tag'").bind(t.id).run();
+		if (await tagUnused(ctx.db, t)) await removeUnusedGroup(ctx.db, t.id); // #836: also segment / entry rules naming it
 	}
 }
 

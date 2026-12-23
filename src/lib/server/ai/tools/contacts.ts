@@ -12,6 +12,8 @@ import {
 import { contactsOrder, contactsWhere, parseContactsFilter, resolveContactsFilter } from '../../contacts-query';
 import { engagementProfile } from '../../engagement-query';
 import { conversationsFor } from '../../conversations';
+import { excerptLinksShown } from '$lib/link-display';
+import { linkOptions } from '../../link-display';
 import { siteTimeline } from '../../site-activity';
 import { apiHistoryFor } from '../../pipeline-api';
 import { subscriptionStatusText } from '$lib/double-optin';
@@ -151,6 +153,7 @@ export const contactTools: Tool[] = [
 		handler: async (ctx, input) => {
 			const c = await requireContact(ctx, input);
 			const limit = limitArg(input, 25);
+			const linkOpts = await linkOptions(ctx.db);
 			const [convs, site, pipeline] = await Promise.all([
 				conversationsFor(ctx.db, c.id),
 				siteTimeline(ctx.db, c.id, limit),
@@ -172,7 +175,8 @@ export const contactTools: Tool[] = [
 						subject: m.subject,
 						status: m.status,
 						signals: m.signals,
-						text: m.text ? m.text.slice(0, 500) : (m.snippet ?? null)
+						// #833: links inside the text go through displayLink, before it is cut.
+						text: excerptLinksShown(m.text ?? m.snippet ?? null, 500, linkOpts)
 					}))
 				})),
 				site_activity: site,

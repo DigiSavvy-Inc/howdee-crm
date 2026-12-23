@@ -310,7 +310,7 @@
 											<!-- #479 / #305: a held scheduled send. -->
 											<div>
 												<a class="badge failed" href="/campaign/{c.id}" title="Open it to re-check, edit or release"
-													>Held: {c.held_reason === 'preflight' ? heldSummary(parseReport(c.preflight_report)) : 'deliverability alert'}</a
+													>Held: {c.held_reason === 'preflight' ? heldSummary(parseReport(c.preflight_report)) : c.held_reason === 'audience' ? 'audience uses a deleted list or score' : 'deliverability alert'}</a
 												>
 											</div>
 										{/if}

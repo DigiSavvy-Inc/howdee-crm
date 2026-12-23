@@ -1,0 +1,270 @@
+// #836: dead references and broken segments, the one place that decides them.
+//
+// A rule reference is DEAD when it names a score, a pipeline stage or a group (list, segment,
+// topic) by id that no longer exists, or the rule already carries a deleted marker
+// (`DELETED_LIST`, `DELETED_SCORE`, `DELETED_TAG`, `DELETED_STAGE`). Tag rules name a tag, and a
+// tag never created yet is not deleted: a tag rule is dead only once a tag delete has marked it.
+// A segment is BROKEN when one of its rules is dead, or one of its `list` rules names a broken
+// segment (followed through any number of segments; a cycle is not by itself broken and never
+// loops: brokenness spreads from the directly broken segments to the segments that name them).
+//
+// Automation rules (entry rules, Condition steps, rules waits, exit goals) read them two ways:
+//  - a POSITIVE reference to something deleted ("is in list X", "has tag X", "score above N")
+//    is simply false: nobody is in a list that no longer exists. Determinate, as before.
+//  - a NEGATIVE reference to something deleted ("is not in list X", "does not have tag X",
+//    "score is not in band", "stage is not S") and ANY reference to a broken segment is UNKNOWN:
+//    it is false for matching, and the engine pauses the automation the first time a pass meets it.
+//
+// What the rest of the app does with it:
+//  - the compilers make a dead rule match nobody (never left out of its group, never wrapped in
+//    NOT to match everyone), and any use of a broken segment in automation rules match nobody;
+//  - a campaign whose include or exclude groups hold a dead or broken group is not sent: refused
+//    when scheduled or sent, held at its scheduled time (`AUDIENCE_DEAD_MESSAGE`);
+//  - automations that use one are paused on delete, and at run time on an UNKNOWN reference;
+//  - a broken segment's trigger is not polled, and its snapshot is kept.
+// A snapshot (`loadRuleHealth`, 4 reads) is complete: callers load one per request or tick and
+// pass it down. Reads only. Nothing here sends, schedules, activates or enrolls.
+
+import { ruleScoreId } from '$lib/condition-rules';
+import type { BrokenCause, DeadKind } from '$lib/broken-segment';
+import { parseRules } from './segment-query';
+
+/** The owner-facing message on a campaign held or refused for its audience. */
+export const AUDIENCE_DEAD_MESSAGE = 'Not sent: the audience uses a deleted list or score. Fix the audience and send again.';
+
+/** On a scheduled campaign held at its send time for its audience. Nothing releases it by itself:
+ *  the owner fixes the audience and schedules it again. */
+export const AUDIENCE_HELD_MESSAGE = 'Held, not sent. Fix the audience, then open the campaign and schedule it again.';
+
+/** `last_error` on a pass whose automation was paused at a Condition or rules wait step that
+ *  can't be decided (a "not" rule on something deleted, or a broken segment). */
+export const CONDITION_DEAD_REF = 'Paused: a condition uses a deleted list, tag, score or stage, or a segment that does. Fix it, then resume the automation.';
+
+/** Same, for an exit goal on a broken segment. */
+export const GOAL_DEAD_REF = 'Paused: an exit goal uses a segment with a deleted list, tag or score. Fix it, then resume the automation.';
+
+/** Same, for contact conditions checked at a start. */
+export const ENTRY_DEAD_REF = 'Paused: the contact conditions use a deleted list, tag, score or stage, or a segment that does. Fix them, then resume the automation.';
+
+/** Label put on an automation paused because something it uses was deleted (also by a delete). */
+export const DEAD_REF_LABEL = 'uses deleted list';
+
+/** `held_reason` of a campaign held for a dead or broken audience. */
+export const AUDIENCE_HOLD_REASON = 'audience';
+
+/** Thrown by the audience resolvers instead of returning a narrower or wider set. */
+export class DeadAudienceError extends Error {
+	constructor() {
+		super(AUDIENCE_DEAD_MESSAGE);
+		this.name = 'DeadAudienceError';
+	}
+}
+
+/** Any rule shape (segment rule or Condition rule). */
+export type RuleRef = { field: string; op?: string; value?: string; value2?: string; invalid?: string };
+
+/** `segment`: a segment's stored rules. `condition`: automation rules (entry, Condition, waits). */
+export type RuleCtx = 'segment' | 'condition';
+
+/** What a delete is about to remove: used to see what WOULD break, before anything is written. */
+export type Gone = { groupIds?: number[]; scoreIds?: number[]; tagNames?: string[]; stageIds?: number[] };
+
+function positiveId(v: unknown): number | null {
+	const n = Number(String(v ?? '').trim());
+	return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/** The group id a rule names by id (`list`, `topic`), or null. */
+export function ruleGroupId(r: RuleRef): number | null {
+	return r.field === 'list' || r.field === 'topic' ? positiveId(r.value) : null;
+}
+
+/** The tag name a rule names, or null. */
+export function ruleTagName(r: RuleRef): string | null {
+	if (r.field !== 'tag') return null;
+	const v = (r.value ?? '').trim();
+	return v || null;
+}
+
+/** The pipeline stage id a `pipeline_stage` "is" / "is not" rule names, or null. */
+export function ruleStageId(r: RuleRef): number | null {
+	return r.field === 'pipeline_stage' && (r.op === 'is' || r.op === 'not') ? positiveId(r.value) : null;
+}
+
+/** The score id a rule names, or null; never throws on a malformed stored rule. */
+function scoreIdOf(r: RuleRef): number | null {
+	return ruleScoreId({ field: String(r.field ?? ''), value2: r.value2 === undefined || r.value2 === null ? undefined : String(r.value2) });
+}
+
+/** True when a rule names something by reference (so its health needs the database). */
+export function ruleHasRef(r: RuleRef): boolean {
+	return !!r.invalid || ruleGroupId(r) !== null || ruleStageId(r) !== null || scoreIdOf(r) !== null;
+}
+
+/** A NEGATIVE use: true for people OUTSIDE the thing it names ("not in", "does not have", "not in
+ *  band", "stage is not"). Once that thing is gone, nobody can say who is outside it. */
+export function ruleIsNegative(r: RuleRef): boolean {
+	if (!r || typeof r !== 'object') return false;
+	switch (r.field) {
+		case 'list':
+		case 'tag':
+		case 'score_band':
+		case 'pipeline_stage':
+			return r.op === 'not';
+		// "Opted out of topic X": read as false once X is gone, it would send to people who unticked it.
+		case 'topic':
+			return r.op === 'out';
+		default:
+			return false;
+	}
+}
+
+/** A snapshot of what exists, built by `loadRuleHealth`. Synchronous to query. */
+export type RuleHealth = {
+	/** True when the rule's reference is dead (see the file comment), whatever its polarity. */
+	deadRule(r: RuleRef, ctx?: RuleCtx): boolean;
+	/** An automation rule that can't be decided: a negative dead reference, or any reference to a
+	 *  broken segment. (A positive dead reference is false, not unknown.) */
+	ruleUnknown(r: RuleRef): boolean;
+	/** Some rule of the set is unknown (see `ruleUnknown`). */
+	ruleSetUnknown(rules: readonly RuleRef[]): boolean;
+	/** True when the group is missing, or is a broken segment. */
+	brokenGroup(id: number): boolean;
+	/** True when the group id does not exist. */
+	missingGroup(id: number): boolean;
+	/** True when the score id does not exist. */
+	scoreMissing(id: number): boolean;
+	/** True when the pipeline stage id does not exist. */
+	stageMissing(id: number): boolean;
+	/** A rule set has a dead rule, or names (by a `list` rule) a broken segment. */
+	ruleSetDead(rules: readonly RuleRef[], ctx?: RuleCtx): boolean;
+	/** Every broken rule-based segment. */
+	brokenSegments: ReadonlySet<number>;
+	/** Rule-based segments by id (name, rules, match). */
+	segments: ReadonlyMap<number, { id: number; name: string; rules: RuleRef[]; match: 'all' | 'any' }>;
+};
+
+/**
+ * One complete snapshot: every group id, every rule-based segment (the segment graph whole, so
+ * brokenness is exact), every score id and every pipeline stage id. Four reads, whatever the
+ * rules asked about, so one snapshot serves a whole request or tick. `gone` pretends those are
+ * already deleted (to see what a delete WOULD break).
+ */
+export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {}): Promise<RuleHealth> {
+	const goneGroups = new Set(opts.gone?.groupIds ?? []);
+	const goneScores = new Set(opts.gone?.scoreIds ?? []);
+	const goneStages = new Set(opts.gone?.stageIds ?? []);
+	const [groupRows, segRows, scoreRows, stageRows] = await db.batch([
+		db.prepare('SELECT id FROM lists'),
+		db.prepare("SELECT id, name, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL"),
+		db.prepare('SELECT id FROM score_defs'),
+		db.prepare('SELECT id FROM pipeline_stages')
+	]);
+	const groups = new Set<number>();
+	for (const r of groupRows.results as { id: number }[]) if (!goneGroups.has(r.id)) groups.add(r.id);
+	const segments = new Map<number, { id: number; name: string; rules: RuleRef[]; match: 'all' | 'any' }>();
+	for (const s of segRows.results as { id: number; name: string; rules: string }[]) {
+		const parsed = parseRules(s.rules);
+		if (parsed && !goneGroups.has(s.id)) segments.set(s.id, { id: s.id, name: s.name, rules: parsed.rules as RuleRef[], match: parsed.match });
+	}
+	const scores = new Set<number>();
+	for (const r of scoreRows.results as { id: number }[]) if (!goneScores.has(r.id)) scores.add(r.id);
+	const stages = new Set<number>();
+	for (const r of stageRows.results as { id: number }[]) if (!goneStages.has(r.id)) stages.add(r.id);
+
+	const missingGroup = (id: number) => !groups.has(id);
+	const deadRule = (r: RuleRef): boolean => {
+		if (!r || typeof r !== 'object') return false;
+		if (typeof r.invalid === 'string' && r.invalid) return true; // DELETED_LIST / _SCORE / _TAG / _STAGE
+		const g = ruleGroupId(r);
+		if (g !== null) return missingGroup(g);
+		const st = ruleStageId(r);
+		if (st !== null) return !stages.has(st);
+		const sc = scoreIdOf(r);
+		if (sc !== null) return !scores.has(sc);
+		return false;
+	};
+
+	// Directly broken segments, then spread to every segment that names one (reverse edges).
+	const broken = new Set<number>();
+	const namedBy = new Map<number, number[]>();
+	for (const s of segments.values()) {
+		if (s.rules.some((r) => deadRule(r))) broken.add(s.id);
+		for (const r of s.rules) {
+			const g = r && r.field === 'list' ? positiveId(r.value) : null;
+			if (g === null) continue;
+			const list = namedBy.get(g) ?? [];
+			list.push(s.id);
+			namedBy.set(g, list);
+		}
+	}
+	const queue = [...broken];
+	while (queue.length) {
+		const id = queue.pop()!;
+		for (const parent of namedBy.get(id) ?? []) {
+			if (broken.has(parent)) continue;
+			broken.add(parent);
+			queue.push(parent);
+		}
+	}
+
+	const namesBroken = (r: RuleRef) => {
+		const g = r && r.field === 'list' ? positiveId(r.value) : null;
+		return g !== null && broken.has(g);
+	};
+	const ruleUnknown = (r: RuleRef) => !!r && typeof r === 'object' && ((deadRule(r) && ruleIsNegative(r)) || namesBroken(r));
+	return {
+		deadRule,
+		ruleUnknown,
+		ruleSetUnknown: (rules) => rules.some(ruleUnknown),
+		missingGroup,
+		scoreMissing: (id) => !scores.has(id),
+		stageMissing: (id) => !stages.has(id),
+		brokenGroup: (id) => missingGroup(id) || broken.has(id),
+		brokenSegments: broken,
+		segments,
+		ruleSetDead: (rules) => rules.some((r) => deadRule(r) || namesBroken(r))
+	};
+}
+
+/** True when an automation rule set can't be decided (see `ruleUnknown`). No read when none of
+ *  its rules names anything; otherwise `health` (or one fresh snapshot). */
+export async function ruleSetUnknownRef(db: D1Database, rules: readonly RuleRef[], health?: RuleHealth): Promise<boolean> {
+	if (!rules.some((r) => r && typeof r === 'object' && ruleHasRef(r))) return false;
+	return (health ?? (await loadRuleHealth(db))).ruleSetUnknown(rules);
+}
+
+/** True when the group is missing or a broken segment. */
+export async function groupIsBroken(db: D1Database, id: number, health?: RuleHealth): Promise<boolean> {
+	return (health ?? (await loadRuleHealth(db))).brokenGroup(id);
+}
+
+/** The audience problem of a campaign, or null: any included or excluded group that is missing
+ *  or a broken segment. */
+export async function audienceProblem(db: D1Database, audience: { include: number[]; exclude: number[] }, health?: RuleHealth): Promise<string | null> {
+	const ids = [...audience.include, ...audience.exclude];
+	if (!ids.length) return null;
+	const h = health ?? (await loadRuleHealth(db));
+	return ids.some((id) => h.brokenGroup(id)) ? AUDIENCE_DEAD_MESSAGE : null;
+}
+
+/** #836: why segment `id` is broken (its own dead rules by kind, and the broken segments it names),
+ *  or null when it isn't. Worded by `$lib/broken-segment`. */
+export function brokenCause(health: RuleHealth, id: number): BrokenCause | null {
+	if (!health.brokenSegments.has(id)) return null;
+	const seg = health.segments.get(id);
+	if (!seg) return null;
+	const own = new Set<DeadKind>();
+	const via = new Map<number, { id: number; name: string }>();
+	for (const r of seg.rules) {
+		if (!r || typeof r !== 'object') continue;
+		if (health.deadRule(r)) {
+			own.add(r.field === 'tag' ? 'tag' : r.field === 'pipeline_stage' ? 'stage' : r.field === 'score_value' || r.field === 'score_band' ? 'score' : 'list');
+			continue;
+		}
+		const g = r.field === 'list' ? positiveId(r.value) : null;
+		if (g !== null && health.brokenSegments.has(g)) via.set(g, { id: g, name: health.segments.get(g)?.name ?? `segment #${g}` });
+	}
+	const order: DeadKind[] = ['list', 'tag', 'score', 'stage'];
+	return { own: order.filter((k) => own.has(k)), via: [...via.values()], matchAll: seg.match !== 'any' };
+}

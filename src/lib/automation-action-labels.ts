@@ -276,6 +276,7 @@ export function ruleText(r: ConditionRule, names: RuleNames = {}): string {
 	const not = r.op === 'not';
 	switch (r.field) {
 		case 'tag':
+			if (r.invalid) return `uses a deleted tag “${v}” (matches nobody)`; // #836
 			return `${not ? 'does not have' : 'has'} tag “${v}”`;
 		case 'field':
 			if (r.op === 'exists') return `field “${v2}” exists`;
@@ -356,6 +357,11 @@ export function ruleText(r: ConditionRule, names: RuleNames = {}): string {
 			return `pipeline stage ${not ? 'is not' : 'is'} “${named(names.stage, v, '(choose a stage)')}”`;
 		case 'created':
 			return r.op === 'within' ? `added in the last ${days(v)}` : `added ${r.op} ${v}`;
+		// #836: a score rule whose score was deleted counts as false.
+		case 'score_value':
+		case 'score_band':
+			if (r.invalid) return 'uses a deleted score (matches nobody)';
+			return `${r.field} ${r.op} ${v}`.trim();
 		default:
 			return `${r.field} ${r.op} ${v}`.trim();
 	}

@@ -8,15 +8,14 @@ import {
 	findMetric,
 	isFieldColumn,
 	isSensitiveKey,
-	zohoReportsEnabled,
 	type MetricFormat,
 	type ReportEntity
 } from '$lib/report-metrics';
 
 export type { ReportEntity } from '$lib/report-metrics';
 
-// #445: the billing company metrics stay out of reports (zohoReportsEnabled() is off), so the
-// spec only knows the Timing + GitHub ones.
+// #445: the billing company metrics stay out of report filters, so the spec only knows the
+// Timing + GitHub ones. (#834's Zoho report columns are catalog columns, not these metrics.)
 const REPORT_COMPANY_METRICS = visibleMetrics(false);
 function metricDef(key: string) {
 	const def = anyMetricDef(key);
@@ -623,11 +622,7 @@ function parseColumns(entity: ReportEntity, value: unknown): string[] {
 		if (seen.has(key)) throw new ReportError(`Duplicate column "${key}".`);
 		seen.add(key);
 		const metric = findMetric(entity, key);
-		if (metric) {
-			if (metric.feature === 'zoho' && !zohoReportsEnabled()) {
-				throw new ReportError(`Zoho Books metrics aren't available yet (${key}).`);
-			}
-		} else if (!(entity === 'contacts' && isFieldColumn(key) && fieldColumnKey(key))) {
+		if (!metric && !(entity === 'contacts' && isFieldColumn(key) && fieldColumnKey(key))) {
 			throw new ReportError(`Unknown column "${key}" for ${entity}.`);
 		}
 		columns.push(key);

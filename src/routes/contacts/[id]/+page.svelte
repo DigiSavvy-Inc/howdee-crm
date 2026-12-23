@@ -890,7 +890,8 @@
 					<span class="act-dot {actClass(a.kind)}" aria-hidden="true"></span>
 					<span class="act-main">
 						<span class="act-verb">{actVerb(a.kind)}</span>
-						{#if a.url}<a class="act-url" href={a.url} target="_blank" rel="noopener">{a.url}</a>
+						{#if a.url && a.href}<a class="act-url" href={a.href} target="_blank" rel="noopener">{a.url}</a>
+						{:else if a.url}<span class="act-url">{a.url}</span>
 						{:else if a.campaign_id}<a href={viewEmailHref(a.campaign_id, { contactId: c.id })}>{a.label}</a>
 						{:else if a.label}<span class="muted">{a.label}</span>{/if}
 					</span>

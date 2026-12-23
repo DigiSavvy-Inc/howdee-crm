@@ -345,6 +345,10 @@ describe('built-in library', () => {
 			expect(rows!.length, key).toBeGreaterThan(0);
 			return expect(rows!.every((r) => r.awarded === 0 && r.contacts === 0 && r.share === null), key).toBe(true);
 		}
+		// #834: one summary row and one row per open stage, all zero. Invoiced and paid by month has no
+		// rows: with no company linked to a Zoho customer there is no history, so no month reads 0.
+		if (key === 'win-rate') return expect(rows, key).toEqual([{ scope: 'Closed in the range', won: 0, lost: 0, win_rate: null, avg_days_to_close: null }]);
+		if (key === 'stage-conversion') return expect(rows!.every((r) => r.entered === 0 && r.conversion_rate === null), key).toBe(true);
 		if (key !== 'best-send-times') return expect(rows, key).toEqual([]);
 		expect(rows, key).toHaveLength(168);
 		expect(rows!.every((r) => r.count === 0 && r.pct === null), key).toBe(true);
@@ -648,9 +652,15 @@ describe('clients & integrations', () => {
 		expect(result.rows[1]).toMatchObject({ name: 'Beta', last_reply: null });
 	});
 
-	it('revenue per hour: hidden until Zoho is connected, then invoiced 90 days ÷ hours 90 days', async () => {
+	it('revenue per hour: a Connect state until Zoho is connected, then invoiced 90 days ÷ hours 90 days', async () => {
 		const f = await seed();
-		expect((await builtInsFor(db, admin)).map((report) => report.key)).not.toContain('revenue-per-hour');
+		// #834: listed for admins with a plain Connect state (no run, no error); never for members.
+		expect((await builtInsFor(db, admin)).map((report) => report.key)).toContain('revenue-per-hour');
+		expect((await builtInsFor(db, member)).map((report) => report.key)).not.toContain('revenue-per-hour');
+		const waiting = await report('revenue-per-hour');
+		expect(waiting.setup).toEqual({ text: 'Connect Zoho Books to see this report.', href: '/settings/integrations', link: 'Settings → Integrations' });
+		expect(waiting.rows).toEqual([]);
+		await expect(report('revenue-per-hour', {}, member)).rejects.toThrow(/admins only/i);
 		await connectZoho(f.acme);
 		expect((await builtInsFor(db, admin)).map((report) => report.key)).toContain('revenue-per-hour');
 		expect((await builtInsFor(db, member)).map((report) => report.key)).not.toContain('revenue-per-hour');

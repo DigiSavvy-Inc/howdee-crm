@@ -88,8 +88,14 @@ import {
 import {
 	configEmailIds,
 	isEngagementKind,
+	LINK_OPS,
+	linkMatches,
+	linkNeedsReview,
 	normalizeEngagementConfig,
 	parseEngagementConfig,
+	patternValue,
+	type LinkOp,
+	PATTERN_REVIEW_PROBLEM,
 	type EmailRef,
 	type EngagementTriggerConfig,
 	type ExcludeEntry
@@ -143,7 +149,68 @@ export type WriteOpts = {
 	mailKey?: string;
 	/** #810: the app's own hosts (a webhook may not call them); read from the settings when unset. */
 	ownHosts?: string[];
+	/**
+	 * #833: site addresses the owner confirmed, in the builder's trigger drawer, that a click
+	 * trigger should match (every click to that site), for a link condition held for review. Set
+	 * only by that control's own form field; never by the API, MCP or the assistant.
+	 */
+	confirmSiteLinks?: string[];
 };
+
+/** #805/#833: the stored trigger id an incoming trigger names: a positive whole number (a
+ *  numeric string counts, as the write coerces it), else none. One rule for the write and the
+ *  held check. */
+export function storedTriggerId(raw: unknown): number | undefined {
+	if (raw === undefined || raw === null || raw === '') return undefined;
+	const id = Number(raw);
+	return Number.isInteger(id) && id > 0 ? id : undefined;
+}
+
+/** #833: why a save that writes back a link condition held for review is refused. */
+export const HELD_PATTERN_ERROR =
+	'This link condition needs to be set again: it was saved with a value that belongs to one recipient, and without it the link is just the site’s address. Enter the page you mean.';
+
+/**
+ * #833: while a click trigger's MAIN link is held for review (`review`: a stored pattern that is
+ * only a site's address once the app's values are out), a save of THAT row may not bring back a
+ * link that matches every click to the site: any non-`equals` pattern that the real matcher finds
+ * matching the site's address itself (http and https, with and without the trailing slash).
+ * `equals` (only the home page) and any narrower link are fine. Refused unless the owner confirmed
+ * that site in the builder (`opts.confirmSiteLinks`). Only rows written under the held row's own id
+ * are checked: other triggers, new rows, and a list that drops the held row are not (removing it
+ * and adding a new one is a deliberate act). A held exclusion never refuses anything (exclusions
+ * only narrow).
+ */
+function heldPatternProblem(current: { id: number; cols: TriggerCols }[], incoming: (TriggerSpec | (Omit<TriggerSpec, 'id'> & { id?: unknown }))[], opts: WriteOpts): string | null {
+	const originOf = (v: string): string | null => {
+		try {
+			return new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`).host.toLowerCase();
+		} catch {
+			return null;
+		}
+	};
+	const confirmed = new Set((opts.confirmSiteLinks ?? []).map((v) => originOf(v.trim())).filter(Boolean));
+	for (const t of incoming) {
+		if (!t || t.type !== 'email_clicked') continue;
+		// The same id rule as the write (triggerListColumns), so a row the write keeps is checked.
+		const id = storedTriggerId((t as { id?: unknown }).id);
+		if (id === undefined) continue;
+		const stored = current.find((c) => c.id === id);
+		if (!stored || stored.cols.trigger_type !== 'email_clicked') continue;
+		const held = parseEngagementConfig('email_clicked', stored.cols.trigger_config ?? null, { allowRefs: true }).link;
+		if (held === 'any' || !held.review) continue;
+		const host = originOf(held.value.trim());
+		if (!host || confirmed.has(host)) continue;
+		const link = (t as { link?: unknown }).link;
+		if (!link || typeof link !== 'object') continue;
+		const op = String((link as { op?: unknown }).op ?? '') as LinkOp;
+		const value = typeof (link as { value?: unknown }).value === 'string' ? patternValue(String((link as { value: string }).value).trim()) : '';
+		if (!value || op === 'equals' || !LINK_OPS.some((l) => l.op === op)) continue;
+		const variants = [`https://${host}/`, `https://${host}`, `http://${host}/`, `http://${host}`];
+		if (variants.some((v) => linkMatches(v, { op, value }))) return HELD_PATTERN_ERROR;
+	}
+	return null;
+}
 
 export type WriteFailure = {
 	ok: false;
@@ -523,9 +590,9 @@ async function triggerListColumns(
 	for (const [i, t] of real.entries()) {
 		const r = await triggerColumns(db, t, opts);
 		if (!r.ok) return real.length > 1 ? fail(`Trigger ${i + 1}: ${r.error}`, r.status) : r;
-		const id = Number((t as { id?: unknown }).id);
+		const id = storedTriggerId((t as { id?: unknown }).id);
 		const omits = omitsRealPeople(t); // #808
-		out.push(Number.isInteger(id) && id > 0 ? { id, cols: r.cols, omitsRealPeople: omits } : { cols: r.cols, omitsRealPeople: omits });
+		out.push(id !== undefined ? { id, cols: r.cols, omitsRealPeople: omits } : { cols: r.cols, omitsRealPeople: omits });
 	}
 	return { ok: true, cols: out };
 }
@@ -724,6 +791,8 @@ export async function setTriggers(
 	if (!g.ok) return g;
 	// Paired with the stored rows by id, then by being the same trigger (matchTriggerRows).
 	const current = await triggerCols(db, automationId);
+	const held = heldPatternProblem(current, input.triggers, opts);
+	if (held) return fail(held);
 	return { ok: true, data: { trigger_ids: await writeTriggerRows(db, automationId, matchTriggerRows(current, t.cols)) } };
 }
 
@@ -764,6 +833,8 @@ export async function updateTrigger(
 	const current = await triggerCols(db, automationId);
 	const at = current.findIndex((c) => c.id === input.trigger_id);
 	if (at < 0) return fail('That trigger no longer exists.', 404);
+	const held = heldPatternProblem(current, [{ ...input.trigger, id: input.trigger_id }], opts);
+	if (held) return fail(held);
 	await writeTriggerRows(db, automationId, current.map((c, i) => (i === at ? { id: c.id, cols: t.cols } : c)));
 	return { ok: true, data: null };
 }
@@ -2771,6 +2842,9 @@ export async function replaceSpec(
 	if (enrolled > 0) return fail(`“${a.name}” has ${enrolled} enrollment${enrolled === 1 ? '' : 's'}; its flow can't be replaced.`, 409);
 
 	const current = await triggerCols(db, automationId);
+	// #833: before anything is changed.
+	const held = heldPatternProblem(current, specTriggers(spec).map((x) => x.trigger), opts);
+	if (held) return fail(held);
 	opts = { ...opts, replaceOf: automationId };
 	const problems = await validateSpec(db, spec, { ...opts, storedTriggers: current.length });
 	if (problems.length) {
@@ -3177,6 +3251,8 @@ export type StoredStep = SpecRow;
 
 /** Why one stored trigger can't fire, or null. */
 export async function storedTriggerProblem(db: D1Database, a: TriggerCols): Promise<string | null> {
+	// #833: a stored link condition that, without one recipient's value, is only a site's address.
+	if (a.trigger_type === 'email_clicked' && linkNeedsReview(parseEngagementConfig('email_clicked', a.trigger_config ?? null))) return PATTERN_REVIEW_PROBLEM;
 	const t = await triggerColumns(db, triggerSpec(a));
 	if (!t.ok) return t.error;
 	if (t.cols.trigger_list_id) {

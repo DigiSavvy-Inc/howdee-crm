@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { IMPACT_PART_LABELS } from '$lib/delete-impact';
 	import { TEST_TOOLS_NEED_ALLOWLIST } from '$lib/test-tools';
 	import { enhance } from '$app/forms';
 	import type { SubmitFunction } from '$app/forms';
@@ -121,6 +122,27 @@
 					<li><a href="/campaign/{h.id}">{h.subject}</a>: Held: {h.summary}</li>
 				{/each}
 			</ul>
+		</div>
+	{/if}
+
+	{#if data.brokenAttention && (data.brokenAttention.segments.length || data.brokenAttention.campaigns.length || data.brokenAttention.automations.length)}
+		<!-- #836: things that use a deleted list, tag or score. Each links to where it is fixed. -->
+		{@const ba = data.brokenAttention}
+		<div class="notice err" role="alert">
+			<strong>Needs attention: something uses a deleted list, tag or score.</strong> A rule like that matches nobody, so
+			these are held or paused until fixed. Nothing was sent to the people it left out.
+			<ul class="held-list">
+				{#each ba.campaigns as c (c.id)}
+					<li>Campaign <a href="/campaign/{c.id}">{c.subject || '(no subject)'}</a>: {c.held ? 'held, not sent' : c.status === 'scheduled' ? 'will be held at its send time' : 'cannot be sent'}. Fix the audience.</li>
+				{/each}
+				{#each ba.automations as a (a.id)}
+					<li>Automation <a href="/automations/{a.id}">{a.name}</a> ({a.status}): fix its {a.parts.map((p) => IMPACT_PART_LABELS[p]).join(', ')}.</li>
+				{/each}
+				{#each ba.segments as sg (sg.id)}
+					<li>Segment <a href="/lists/{sg.id}">{sg.name}</a>: {sg.why || 'Broken rule.'} Remove or re-pick that rule.</li>
+				{/each}
+			</ul>
+			{#if ba.segments.length}<a href="/groups/segment?broken=1">All segments with a Broken rule</a>{/if}
 		</div>
 	{/if}
 

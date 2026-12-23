@@ -12,6 +12,9 @@
 	import RuleBuilder from '$lib/components/RuleBuilder.svelte';
 	import type { SegmentRules } from '$lib/server/segment-query';
 	import { createLiveCounter, postRulesCount } from '$lib/live-count';
+	import DeleteImpactList from '$lib/components/DeleteImpactList.svelte';
+	import { ownCauseText, viaCauseParts } from '$lib/broken-segment';
+	import { viewGroupNote } from '$lib/contact-views';
 	import { conditionLabel, encodeCondition, groupMetrics, opsFor, visibleMetrics, type MetricCondition } from '$lib/company-metrics';
 
 	let { data, form } = $props();
@@ -330,7 +333,8 @@
 				method="POST"
 				action="?/archiveGroup"
 				use:enhance={({ cancel }) => {
-					if (!confirm(`Archive “${g.name}”? It's hidden from pickers; members and history are kept.`)) cancel();
+					const viewsNote = viewGroupNote(data.viewsUsing, 'archive');
+					if (!confirm(`Archive “${g.name}”? It's hidden from pickers; members and history are kept.${viewsNote ? ` ${viewsNote}` : ''}`)) cancel();
 				}}
 				class="archive-form"
 			>
@@ -476,6 +480,8 @@
 						{data.manage.unlinking.join(', ')}.
 					</p>
 				{/if}
+				<DeleteImpactList impact={data.manage.impact} />
+				{#if viewGroupNote(data.viewsUsing, 'delete')}<p class="warn-text">{viewGroupNote(data.viewsUsing, 'delete')}</p>{/if}
 				{#if data.manage.needsTyped}
 					<label class="delete-confirm">
 						Type <strong>delete</strong> to confirm
@@ -499,13 +505,16 @@
 		</div>
 		{#if data.dynamic}
 			<p class="muted sr-note">Membership is computed live from the rules. Filters narrow this view; bulk actions apply to the filtered contacts.</p>
-			{#if data.deletedRules > 0}
-				<!-- #228: list rules whose group was deleted are left out of the compiled rules. -->
-				<p class="sr-deleted" role="status">
-					<Icon name="alert" size={16} />
-					{data.deletedRules === 1 ? '1 rule references a deleted list and is ignored.' : `${data.deletedRules} rules reference a deleted list and are ignored.`}
-					Edit rules to pick another list or remove {data.deletedRules === 1 ? 'it' : 'them'}.
-				</p>
+			{#if data.brokenWhy}
+				<!-- #836: one note per real cause (this segment's own rule, another segment, or both). -->
+				{@const ownText = ownCauseText(data.brokenWhy)}
+				{#if ownText}
+					<p class="sr-deleted" role="status"><Icon name="alert" size={16} /> {ownText}</p>
+				{/if}
+				{#each data.brokenWhy.via as v (v.id)}
+					{@const p = viaCauseParts(v)}
+					<p class="sr-deleted" role="status"><Icon name="alert" size={16} /> {p.before}<a href="/lists/{p.id}">{p.name}</a>{p.after}</p>
+				{/each}
 			{/if}
 		{:else if !rulesOpen}
 			<p class="muted sr-note">This is a hand-picked segment. Add rules to make it auto-update as contacts match (e.g. "tag is hot AND opened in the last 30 days").</p>
@@ -523,6 +532,7 @@
 					tags={data.groups.filter((x) => x.kind === 'tag').map((x) => x.name)}
 					groups={data.groups.filter((x) => x.kind !== 'tag' && !x.dynamic && x.id !== g.id)}
 					metrics={visibleMetrics(data.billing)}
+					deadKeys={(data.deadKeys ?? []) as string[]}
 				/>
 				<input type="hidden" name="rules" value={JSON.stringify(rules)} />
 				<!-- #826: counted like the member count above, so it doesn't change on save. -->

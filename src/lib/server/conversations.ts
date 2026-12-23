@@ -41,6 +41,8 @@
 // on the thread page; off, threads made only of Gmail mail are left out. The contact page
 // (`conversationsFor`) always loads all Gmail.
 
+import { excerptLinksShown, type DisplayLinkOptions } from '$lib/link-display';
+import { linkOptions } from './link-display';
 import { messageIdKey, parseReferences } from '$lib/message-id';
 import { gmailInConversations } from './mail-sync';
 import { cleanMessageText, decodeEntities, displayText, looksLikeHtml } from '$lib/email-text';
@@ -172,9 +174,21 @@ function ms(at: string): number {
  * Group ONE party's messages into threads (see the rules at the top of this file).
  * Pure — the unit the tests drive. Returns threads newest-activity first.
  */
+/**
+ * #833: a thread's preview: a bounded window of the text (the preview length plus the longest
+ * link, cut back to a space) has its links shown through `displayLink`, then whitespace is
+ * collapsed and the result cut to {@link PREVIEW_MAX}.
+ */
+export function previewText(text: string | null | undefined, linkOpts: DisplayLinkOptions = {}): string | null {
+	// Cleaned before whitespace is collapsed (a wrapped link is joined first); read with room to spare.
+	const pv = (excerptLinksShown(text, PREVIEW_MAX * 4, linkOpts) ?? '').replace(/\s+/g, ' ').trim();
+	return pv ? pv.slice(0, PREVIEW_MAX) : null;
+}
+
 export function threadMessages(
 	messages: ConvMessage[],
-	party: { contact_id: number | null; email: string; name: string | null }
+	party: { contact_id: number | null; email: string; name: string | null },
+	linkOpts: DisplayLinkOptions = {}
 ): Conversation[] {
 	// Oldest first; on a tie our send comes before their reply.
 	const sorted = [...messages].sort((a, b) =>
@@ -182,6 +196,7 @@ export function threadMessages(
 	);
 
 	const threads: Conversation[] = [];
+	const lastOf = new Map<Conversation, ConvMessage>();
 	const byCampaign = new Map<number, Conversation>();
 	const byMessageId = new Map<string, Conversation>();
 	const byGmailThread = new Map<string, Conversation>();
@@ -302,9 +317,10 @@ export function threadMessages(
 		th.last_at = m.at;
 		th.last_dir = m.dir;
 		th.awaiting = m.dir === 'in';
-		const pv = (m.source === 'gmail' ? m.snippet : m.text)?.replace(/\s+/g, ' ').trim();
-		th.preview = pv ? pv.slice(0, PREVIEW_MAX) : null;
+		lastOf.set(th, m);
 	}
+	// #833: the preview, once per thread, from its last message only.
+	for (const [th, m] of lastOf) th.preview = previewText(m.source === 'gmail' ? m.snippet : m.text, linkOpts);
 
 	return threads.sort((a, b) => (a.last_at === b.last_at ? 0 : a.last_at < b.last_at ? 1 : -1));
 }
@@ -482,7 +498,8 @@ function threadAll(
 	outRows: OutRow[],
 	inRows: InRow[],
 	signals?: Map<number, SendSignals>,
-	gmailRows: GmailRow[] = []
+	gmailRows: GmailRow[] = [],
+	linkOpts: DisplayLinkOptions = {}
 ): Conversation[] {
 	type Party = { contact_id: number | null; email: string; name: string | null; messages: ConvMessage[] };
 	const parties = new Map<string, Party>();
@@ -504,7 +521,7 @@ function threadAll(
 	for (const r of gmailRows) party(r).messages.push(gmailMessage(r));
 
 	const out: Conversation[] = [];
-	for (const p of parties.values()) out.push(...threadMessages(p.messages, p));
+	for (const p of parties.values()) out.push(...threadMessages(p.messages, p, linkOpts));
 	return out.sort((a, b) => (a.last_at === b.last_at ? 0 : a.last_at < b.last_at ? 1 : -1));
 }
 
@@ -545,7 +562,7 @@ export async function conversationsFor(db: D1Database, contactId: number): Promi
 		db,
 		outRows.results.map((r) => r.recipient_id)
 	);
-	return threadAll(outRows.results, inRows.results, signals, gmailRows.results);
+	return threadAll(outRows.results, inRows.results, signals, gmailRows.results, await linkOptions(db));
 }
 
 /**
@@ -568,7 +585,7 @@ export async function conversationKeys(
 		db.prepare(`${IN_SQL} WHERE rp.contact_id ${IN_IDS}`).bind(ids).all<InRow>(),
 		db.prepare(`${GMAIL_SQL} WHERE mmc.contact_id ${IN_IDS}`).bind(ids).all<GmailRow>()
 	]);
-	for (const t of threadAll(outRows.results, inRows.results, undefined, gmailRows.results)) {
+	for (const t of threadAll(outRows.results, inRows.results, undefined, gmailRows.results, await linkOptions(db))) {
 		for (const m of t.messages) {
 			if (m.reply_id != null) replies.set(m.reply_id, t.key);
 			if (m.mail_message_id != null && !gmail.has(m.mail_message_id)) gmail.set(m.mail_message_id, t.key);
@@ -597,7 +614,7 @@ export async function findConversation(
 			db.prepare(`${OUT_SQL} WHERE r.contact_id IS NULL AND LOWER(r.email) = ?`).bind(email).all<OutRow>(),
 			db.prepare(`${IN_SQL} WHERE rp.contact_id IS NULL AND LOWER(rp.from_email) = ?`).bind(email).all<InRow>()
 		]);
-		threads = threadAll(outRows.results, inRows.results);
+		threads = threadAll(outRows.results, inRows.results, undefined, [], await linkOptions(db));
 	}
 	return threads.find((t) => t.key === key) ?? null;
 }
@@ -695,7 +712,7 @@ export async function listedThreads(db: D1Database, search?: string, withGmail?:
 		archivedStates(db)
 	]);
 
-	let threads = threadAll(outRows.results, inRows.results, undefined, gmailRows.results).filter(
+	let threads = threadAll(outRows.results, inRows.results, undefined, gmailRows.results, await linkOptions(db)).filter(
 		(t) =>
 			(t.replies > 0 || t.root_kind === 'direct' || t.root_kind === 'gmail') &&
 			(gmail || t.messages.some((m) => m.source !== 'gmail'))

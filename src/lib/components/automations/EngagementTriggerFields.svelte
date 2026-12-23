@@ -14,6 +14,9 @@
 	import SearchSelect from '$lib/components/SearchSelect.svelte';
 	import { groupOptionsFromLists } from '$lib/search-select';
 	import {
+		PATTERN_HELD_NOTE,
+		PATTERN_STRIPPED_NOTE,
+		patternValue,
 		LINK_OPS,
 		MAX_TRIGGER_EXCLUDES,
 		type EmailRef,
@@ -24,7 +27,7 @@
 	} from '$lib/engagement-trigger';
 
 	type Names = { campaigns: { id: number; subject: string }[]; steps: { id: number; label: string }[] };
-	type Row = { key: number; type: 'email'; ref: EmailRef; label: string } | { key: number; type: 'link'; op: LinkOp; value: string };
+	type Row = { key: number; type: 'email'; ref: EmailRef; label: string } | { key: number; type: 'link'; op: LinkOp; value: string; held?: boolean };
 
 	let {
 		automationId,
@@ -56,7 +59,10 @@
 	let listId = $state<number | ''>(start.list_id ?? '');
 	let linkMode = $state<'any' | 'pattern'>(start.link === 'any' ? 'any' : 'pattern');
 	let linkOp = $state<LinkOp>(start.link === 'any' ? 'contains' : start.link.op);
-	let linkValue = $state(start.link === 'any' ? '' : start.link.value);
+	// #833: a link held for review starts empty; keeping it as the site's address takes the box below.
+	const heldSite = start.link !== 'any' && start.link.review ? start.link.value : null;
+	let linkValue = $state(start.link === 'any' || heldSite ? '' : start.link.value);
+	let confirmSite = $state(false);
 	let ignoreProxy = $state(start.ignore_proxy_opens);
 	// #808: "Count only real people" — for opens it is the auto-open switch above.
 	let realClicks = $state(start.real_people);
@@ -64,7 +70,9 @@
 	let nextKey = 1;
 	let rows = $state<Row[]>(
 		start.exclude.map((e) =>
-			'link' in e ? { key: nextKey++, type: 'link', op: e.link.op, value: e.link.value } : { key: nextKey++, type: 'email', ref: e as EmailRef, label: nameOf(e) }
+			'link' in e
+				? { key: nextKey++, type: 'link', op: e.link.op, value: e.link.review ? '' : e.link.value, held: !!e.link.review }
+				: { key: nextKey++, type: 'email', ref: e as EmailRef, label: nameOf(e) }
 		)
 	);
 
@@ -73,7 +81,7 @@
 		JSON.stringify({
 			email,
 			list_id: listId === '' ? null : Number(listId),
-			link: clicks && linkMode === 'pattern' ? { op: linkOp, value: linkValue } : 'any',
+			link: clicks && linkMode === 'pattern' ? { op: linkOp, value: confirmSite && heldSite ? heldSite : linkValue } : 'any',
 			exclude: rows
 				.filter((r) => clicks || r.type === 'email')
 				.map((r) => (r.type === 'link' ? { link: { op: r.op, value: r.value } } : r.ref)),
@@ -123,6 +131,7 @@
 </script>
 
 <input type="hidden" name="trigger_config" value={json} />
+{#if confirmSite && heldSite}<input type="hidden" name="confirm_site_link" value={heldSite} />{/if}
 
 <div class="field">
 	<span>{clicks ? 'When a contact clicks a link in' : 'When a contact opens'}</span>
@@ -166,6 +175,14 @@
 			<p class="hint muted">
 				{email === 'any' ? 'Matched against the clicked link, case-insensitive.' : 'Pick one of the links in that email (or that people clicked), or type a pattern.'}
 			</p>
+			{#if heldSite}
+				<p class="hint" role="note">{PATTERN_HELD_NOTE}</p>
+				<label class="checkbox"><input type="checkbox" bind:checked={confirmSite} /> Match every click to {heldSite}</label>
+			{/if}
+			<!-- #833: the stored link loses the values this app adds for one recipient. -->
+			{#if linkValue.trim() && patternValue(linkValue.trim()) !== linkValue.trim()}
+				<p class="hint" role="note">{PATTERN_STRIPPED_NOTE}</p>
+			{/if}
 		{/if}
 	</fieldset>
 {/if}
@@ -222,6 +239,7 @@
 				{/if}
 				<button type="button" class="iconbtn" aria-label="Remove condition" onclick={() => removeRow(r.key)}><Icon name="close" size={16} /></button>
 			</div>
+			{#if r.type === 'link' && r.held && !r.value.trim()}<p class="hint" role="note">{PATTERN_HELD_NOTE}</p>{/if}
 		{/each}
 		{#if rows.length < MAX_TRIGGER_EXCLUDES}
 			<div class="et-add">

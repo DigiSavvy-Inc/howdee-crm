@@ -4,6 +4,8 @@ import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { getMailProvider } from '$lib/server/mail';
 import { checkSegmentRules, parseRules, segmentMembershipSql, type SegmentRules } from '$lib/server/segment-query';
+import { brokenCause, loadRuleHealth, type RuleHealth } from '$lib/server/rule-health';
+import type { DeleteImpact } from '$lib/delete-impact';
 import { refreshSegmentCount, segmentRulesCount } from '$lib/server/segment-counts';
 import {
 	contactsFilterParams,
@@ -11,6 +13,7 @@ import {
 	contactsWhere,
 	isNarrowed,
 	parseContactsFilter,
+	resolveContactsFilter,
 	type ContactsFilter
 } from '$lib/server/contacts-query';
 import { applyFilterRule, filterRuleOptions } from '$lib/server/segment-filter-rule';
@@ -23,7 +26,7 @@ import {
 	type BulkFormAction,
 	type IdQuery
 } from '$lib/server/contact-bulk';
-import { emptyFilter, filterParams, isFiltered, memberQuery, parseFilter } from '$lib/server/contact-filter';
+import { emptyFilter, filterParams, isFiltered, memberQuery, parseFilter, resolveMemberFilter } from '$lib/server/contact-filter';
 import { stageOptions } from '$lib/server/pipeline-query';
 import { topicPicker } from '$lib/server/topics';
 import { scorePicker } from '$lib/server/scoring/query';
@@ -35,17 +38,21 @@ import {
 	deleteGroupsConfirmed,
 	deleteProblem,
 	healDanglingListRules,
+	healDanglingScoreRules,
 	isManageableKind,
 	loadArchiveChecks,
 	planGroupDelete,
 	renameGroup,
 	restoreGroups,
-	rulesToHandPicked
+	rulesToHandPicked,
+	handPickedProblem
 } from '$lib/server/groups-bulk';
 import { forPicker, ruleListIds } from '$lib/server/group-archive';
-import { isDeletedListRule } from '$lib/condition-rules';
+import { deadRuleKey, isDeletedListRule, isDeletedScoreRule } from '$lib/condition-rules';
 import { cleanTopicFields } from '$lib/topics';
 import { canSeeBilling } from '$lib/server/integrations/zoho';
+import { loadContactViews, viewGroupIds } from '$lib/server/contact-views';
+import { viewsNaming } from '$lib/contact-views';
 import {
 	activeContactSql,
 	hiddenArchivedSql,
@@ -138,7 +145,7 @@ async function bulkPickers(db: D1Database, pageIds: number[], matched: number, a
  *  campaign was sent to it); `needsTyped` = the shared typed-`delete` rule. */
 async function manageInfo(db: D1Database, id: number, kind: string) {
 	if (!isManageableKind(kind)) {
-		return { manageable: false, deleteBlock: null, needsTyped: false, members: 0, automations: [] as string[], pausing: [] as string[], unlinking: [] as string[] };
+		return { manageable: false, deleteBlock: null, needsTyped: false, impact: null as DeleteImpact | null, members: 0, automations: [] as string[], pausing: [] as string[], unlinking: [] as string[] };
 	}
 	const plan = await planGroupDelete(db, [id], kind);
 	const g = plan.groups[0];
@@ -147,6 +154,7 @@ async function manageInfo(db: D1Database, id: number, kind: string) {
 		manageable: true,
 		deleteBlock: g ? deleteProblem(g) : null,
 		needsTyped: plan.needsTyped,
+		impact: plan.impact as DeleteImpact | null,
 		members: plan.members,
 		automations: names(plan.automations),
 		// Deleting pauses only the active ones; a draft or paused one just loses the trigger.
@@ -181,12 +189,25 @@ export const load: PageServerLoad = async (event) => {
 	// "filterable": filters/sort/columns/select-all-matching all work against it.
 	let segRules = group.kind === 'segment' ? parseRules(group.rules) : null;
 	// #228: a `list` rule whose group is gone is marked invalid (and then ignored).
-	if (segRules && (await healDanglingListRules(db, segRules))) {
+	// #836: the same for a score rule whose score is gone (counts as false, shows "Deleted score").
+	// Both heals read the rules as loaded and write to the database, so both always run.
+	const healedLists = segRules ? await healDanglingListRules(db, segRules) : false;
+	const healedScores = segRules ? await healDanglingScoreRules(db, segRules) : false;
+	if (healedLists || healedScores) {
 		const row = await db.prepare('SELECT rules FROM lists WHERE id = ?').bind(id).first<{ rules: string | null }>();
 		group.rules = row?.rules ?? null;
 		segRules = parseRules(group.rules);
 	}
 	const deletedRules = (segRules?.rules ?? []).filter(isDeletedListRule).length;
+	const deletedScoreRules = (segRules?.rules ?? []).filter(isDeletedScoreRule).length;
+	// #836: rules whose list, tag or score is gone (marked or not), as the editor's keys, and
+	// whether the segment is broken (also through a segment it names).
+	// #836: one snapshot for this load (dead rules, the broken note, the not-in filters, the bulk pickers).
+	const ruleHealth = await loadRuleHealth(db);
+	const deadKeys: string[] = (segRules?.rules ?? []).filter((r) => !r.invalid && ruleHealth?.deadRule(r, 'segment')).map(deadRuleKey);
+	const brokenSegment = !!ruleHealth?.brokenSegments.has(id);
+	// #836: what makes it broken (its own rule, another segment, or both), for the note.
+	const brokenWhy = ruleHealth ? brokenCause(ruleHealth, id) : null;
 	const dynamic = !!segRules;
 	const filterable = !dynamic;
 
@@ -223,6 +244,8 @@ export const load: PageServerLoad = async (event) => {
 	const archive = { isAdmin, archivable: group.kind === 'list' || group.kind === 'segment', block: archiveBlock };
 	// #826: Rename / Delete here, with the same rules as /groups/[kind] (planGroupDelete).
 	const manage = await manageInfo(db, id, group.kind);
+	// #835: saved views the user can see that filter by this group (for the archive / delete confirm).
+	const viewsUsing = viewsNaming(viewGroupIds(await loadContactViews(db, event.locals?.user ?? null)), [id]);
 	// #826: "Build with rules" on /contacts lands here with the rule editor open.
 	const openRules = group.kind === 'segment' && event.url.searchParams.get('rules') === 'open';
 
@@ -248,7 +271,8 @@ export const load: PageServerLoad = async (event) => {
 	if (dynamic) {
 		// #224: the rules as a predicate AND'd to the full /contacts filter and sort. The
 		// header count stays the whole membership; `matched` is the filtered view.
-		const cfilter = groupViewFilter(parseContactsFilter(event.url.searchParams), segRules);
+		// #836: "not in" a deleted group or a broken segment matches nobody (resolveContactsFilter).
+		const cfilter = groupViewFilter(await resolveContactsFilter(db, parseContactsFilter(event.url.searchParams), ruleHealth), segRules);
 		const { sort, dir, orderExpr } = contactsOrder(event.url.searchParams);
 		const seg = segmentMembershipSql(segRules!);
 		// #705: the header count is the active audience (or what the rules ask for); `hidden` =
@@ -302,6 +326,10 @@ export const load: PageServerLoad = async (event) => {
 			segRules: segRules ?? { match: 'all', rules: [] },
 			billing,
 			deletedRules,
+			deletedScoreRules,
+			deadKeys,
+			brokenSegment,
+			brokenWhy,
 			companyPicker,
 			stagePicker,
 			topicOptions,
@@ -309,12 +337,13 @@ export const load: PageServerLoad = async (event) => {
 			fieldPicks,
 			formOptions,
 		adjustScores,
-			...(await bulkPickers(db, ids, matched, memberIdQuery(id, group, event.url.searchParams))),
+			...(await bulkPickers(db, ids, matched, await memberIdQuery(db, id, group, event.url.searchParams, ruleHealth))),
 			members: members.results,
 			tagsByContact: await tagsFor(ids),
 			groups,
 			archive,
 			manage,
+			viewsUsing,
 			openRules,
 			activeAutomations,
 			total,
@@ -344,7 +373,7 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	// Filterable path: list_members-backed (list / tag / hand-picked segment / company).
-	const filter = parseFilter(event.url.searchParams);
+	const filter = await resolveMemberFilter(db, parseFilter(event.url.searchParams), ruleHealth);
 	const { where, params, orderBy } = memberQuery(id, filter);
 
 	// #705: the header count is the active audience; `hidden` = members it leaves out, split
@@ -394,6 +423,10 @@ export const load: PageServerLoad = async (event) => {
 		segRules: segRules ?? { match: 'all', rules: [] },
 		billing,
 		deletedRules,
+		deletedScoreRules,
+		deadKeys,
+		brokenSegment,
+		brokenWhy,
 		companyPicker,
 		stagePicker,
 		topicOptions,
@@ -401,12 +434,13 @@ export const load: PageServerLoad = async (event) => {
 		fieldPicks,
 		formOptions,
 		adjustScores,
-		...(await bulkPickers(db, ids, matched, memberIdQuery(id, group, event.url.searchParams))),
+		...(await bulkPickers(db, ids, matched, await memberIdQuery(db, id, group, event.url.searchParams, ruleHealth))),
 		members: members.results,
 		tagsByContact,
 		groups,
 		archive,
 		manage,
+		viewsUsing,
 		openRules,
 		activeAutomations,
 		total,
@@ -435,17 +469,20 @@ export const load: PageServerLoad = async (event) => {
  * /contacts filter (#224); everything else via `memberQuery` with the filter posted
  * alongside `all=1`.
  */
-function memberIdQuery(
+async function memberIdQuery(
+	db: D1Database,
 	listId: number,
 	group: { kind: string; rules: string | null },
-	src: FormData | URLSearchParams
-): IdQuery {
+	src: FormData | URLSearchParams,
+	health?: RuleHealth
+): Promise<IdQuery> {
 	const segRules = group.kind === 'segment' ? parseRules(group.rules) : null;
 	if (segRules) {
-		const { where, params } = dynamicWhere(segRules, parseContactsFilter(src));
+		// #836: resolved like /contacts, so "not in" a deleted or broken group matches nobody.
+		const { where, params } = dynamicWhere(segRules, await resolveContactsFilter(db, parseContactsFilter(src), health));
 		return { sql: `SELECT id FROM contacts ${where}`, binds: params };
 	}
-	const { where, params } = memberQuery(listId, parseFilter(src));
+	const { where, params } = memberQuery(listId, await resolveMemberFilter(db, parseFilter(src), health));
 	return {
 		sql: `SELECT c.id AS id FROM list_members lm JOIN contacts c ON c.id = lm.contact_id WHERE ${where}`,
 		binds: params
@@ -462,7 +499,7 @@ async function bulk(event: RequestEvent, action: BulkFormAction) {
 		.first<{ kind: string; rules: string | null }>();
 	if (!group) return fail(404, { bulkError: 'List not found.' });
 	const out = await runBulkForm(db, data, action, {
-		query: () => memberIdQuery(id, group, data),
+		query: () => memberIdQuery(db, id, group, data),
 		currentGroup: id,
 		postmark: await getMailProvider(db, event.platform?.env),
 		actor: event.locals?.user?.github_login
@@ -494,6 +531,9 @@ export const actions: Actions = {
 	clearRules: async (event) => {
 		const db = getDB(event);
 		const id = Number(event.params.id);
+		// #836: refused while the segment is broken (it would keep nobody and stop being broken).
+		const problem = await handPickedProblem(db, id);
+		if (problem) return fail(400, { rulesError: problem });
 		const kept = await rulesToHandPicked(db, id);
 		if (kept === null) return fail(400, { rulesError: 'This is not a rule-based segment.' });
 		return { rulesCleared: kept };

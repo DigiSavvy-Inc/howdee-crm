@@ -233,7 +233,37 @@ describe('report routes', () => {
 		expect(asAdmin.result).not.toBeNull();
 		expect(asAdmin.offeredByEntity.contacts.map((column) => column.key)).toContain('pipeline_value');
 		expect(asAdmin.offeredByEntity.companies.map((column) => column.key)).toContain('hours_30d');
-		expect(asAdmin.offeredByEntity.companies.some((column) => column.key.startsWith('zoho_'))).toBe(false);
+		// #834: the Zoho billing columns are offered to admins only. A member is offered none, and a
+		// link, a save or a CSV that uses one is refused as admins only, saying nothing about Zoho.
+		expect(asAdmin.offeredByEntity.companies.filter((column) => column.key.startsWith('zoho_')).map((column) => column.key)).toEqual([
+			'zoho_ar',
+			'zoho_invoiced',
+			'zoho_paid'
+		]);
+		const billing = parseReportSpec({
+			entity: 'companies',
+			filters: { match: 'all', rules: [] },
+			columns: ['name', 'zoho_ar', 'zoho_invoiced', 'zoho_paid'],
+			sort: { key: 'zoho_ar', dir: 'desc' }
+		});
+		const billingAsMember = await loadNew(pageEvent(`/reports/new?spec=${encodeSpec(billing)}`, member));
+		expect(billingAsMember.result).toBeNull();
+		expect(billingAsMember.error).toMatch(/^Admins only: zoho_ar, zoho_invoiced, zoho_paid\./);
+		expect(billingAsMember.error).not.toMatch(/Zoho Books|Connect|Integrations/);
+		const billingSaved = await newActions.save(
+			postEvent('/reports/new', member, {}, { name: 'r355-billing', folder: 'Clients & integrations', spec: JSON.stringify(billing) })
+		);
+		expect(billingSaved).toMatchObject({ status: 400, data: { error: expect.stringMatching(/^Admins only/) } });
+		expect(await db.prepare(`SELECT id FROM reports WHERE name = 'r355-billing'`).first()).toBeNull();
+		const billingAt = await redirectLocation(
+			newActions.save(postEvent('/reports/new', admin, {}, { name: 'r355-billing-admin', folder: 'Clients & integrations', spec: JSON.stringify(billing) }))
+		);
+		const billingId = idFromLocation(billingAt);
+		await expect(csvGET(pageEvent(`/reports/${billingId}.csv`, member, { id: String(billingId) }))).rejects.toMatchObject({
+			status: 403,
+			body: { message: expect.stringMatching(/^Admins only/) }
+		});
+		await expect(runReport(db, billing, member)).rejects.toThrow(/^Admins only/);
 
 		const refused = await newActions.save(
 			postEvent('/reports/new', member, {}, {
@@ -390,11 +420,14 @@ describe('report routes', () => {
 		expect(JSON.stringify(opened.result)).not.toContain('9000');
 		expect(JSON.stringify(opened.result)).not.toContain('9,000');
 
+		// #834: the pinned card is left off a member's home (never an "Admins only" card), and nothing
+		// on the home carries its value; an admin still gets the card with the value.
 		const home = await loadHome(pageEvent('/reports', member));
-		const card = home.pinned.find((item) => item.id === saved.id);
-		expect(card?.result).toBeNull();
-		expect(card?.error).toMatch(/Admins only/);
-		expect(JSON.stringify(card?.result)).not.toContain('9000');
+		expect(home.pinned.find((item) => item.id === saved.id)).toBeUndefined();
+		expect(home.pinned.some((item) => (item.error ?? '').startsWith('Admins only'))).toBe(false);
+		expect(JSON.stringify(home.pinned)).not.toContain('9000');
+		const adminHome = await loadHome(pageEvent('/reports', admin));
+		expect(adminHome.pinned.find((item) => item.id === saved.id)?.error).toBeNull();
 
 		const asAdmin = await loadSaved(pageEvent(`/reports/${saved.id}`, admin, { id: String(saved.id) }));
 		expect(asAdmin.error).toBeNull();

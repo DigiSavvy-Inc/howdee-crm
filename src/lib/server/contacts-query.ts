@@ -8,6 +8,7 @@
  * The live search `?q=` (#91) composes with everything below via `buildContactSearch`.
  */
 
+import { loadRuleHealth, type RuleHealth } from './rule-health';
 import { buildContactSearch } from './contact-search';
 import { parseMetricConditions, serializeMetricConditions, type MetricCondition } from '$lib/company-metrics';
 import { metricClause } from './company-metrics';
@@ -50,6 +51,9 @@ export type ContactsFilter = {
 	// `in` / `notin` (null = hand-picked, matched on list_members; undefined = not resolved yet).
 	inRules?: SegmentRules | null;
 	notInRules?: SegmentRules | null;
+	/** #836: `notin` names a deleted group or a broken segment (resolveContactsFilter): the
+	 *  filter matches nobody rather than everyone. */
+	notInDead?: boolean;
 	// #825: set by `guardContactsFilter` when the WHERE would bind more than D1 allows (two big
 	// rule segments): the filter then matches nobody and the page shows this message.
 	blocked?: string;
@@ -440,7 +444,9 @@ export function contactsWhere(f: ContactsFilter): { where: string; params: (stri
 		}
 	}
 	if (f.notInGroup) {
-		if (f.notInRules) {
+		if (f.notInDead) {
+			clauses.push('0=1');
+		} else if (f.notInRules) {
 			const seg = segmentMembershipSql(f.notInRules, 'contacts.id');
 			clauses.push(`NOT (${seg.sql})`);
 			params.push(...(seg.params as (string | number)[]));
@@ -553,6 +559,12 @@ export function contactsWhere(f: ContactsFilter): { where: string; params: (stri
 		clauses.push(c.clause);
 		params.push(...(c.binds as (string | number)[]));
 	}
+	// #835: a score that no longer exists matches nobody. Without this, "below N" on a deleted
+	// score would read every contact as 0 and match everyone (a saved view must never widen).
+	if (f.score) {
+		clauses.push('EXISTS (SELECT 1 FROM score_defs sd WHERE sd.id = ?)');
+		params.push(f.score.scoreId);
+	}
 
 	const arch = archivedClause(f.archived);
 	if (arch) clauses.push(arch);
@@ -562,13 +574,29 @@ export function contactsWhere(f: ContactsFilter): { where: string; params: (stri
 	return { where: `WHERE ${clauses.join(' AND ')}`, params };
 }
 
+/** #836: every field `resolveContactsFilter` / `guardContactsFilter` fill in about `in` / `notin`
+ *  (none survives a trip through URL params). `awaitingIds` is left out: it depends on each
+ *  filter's own `awaiting_days`. A new resolved field goes here and nowhere else. */
+const RESOLVED_GROUP_FIELDS = ['inRules', 'notInRules', 'notInDead', 'blocked'] as const satisfies readonly (keyof ContactsFilter)[];
+
+/**
+ * #836: `f` (rebuilt from URL params with the same `in` / `notin` as `from`) with `from`'s resolved
+ * fields carried across, so a rebuilt filter can never match more than the one it came from (a
+ * missing `notInDead` would read "not in" a deleted group as everyone).
+ */
+export function carryResolved(f: ContactsFilter, from: ContactsFilter): ContactsFilter {
+	const out: ContactsFilter = { ...f };
+	for (const k of RESOLVED_GROUP_FIELDS) (out as Record<string, unknown>)[k] = from[k];
+	return out;
+}
+
 /**
  * #423: fill in what `contactsWhere` can't compute in SQL — the `awaiting` contact ids
  * (conversation threading runs in JS), and (#825) the rules of a rule-based segment named by
  * `in` / `notin`. Call before `contactsWhere` wherever a filter comes from a URL or a form;
  * a no-op when neither is set (or both are already resolved).
  */
-export async function resolveContactsFilter(db: D1Database, f: ContactsFilter): Promise<ContactsFilter> {
+export async function resolveContactsFilter(db: D1Database, f: ContactsFilter, health?: RuleHealth): Promise<ContactsFilter> {
 	let out = f;
 	// #825: `in` / `notin` naming a rule-based segment carry its rules (one lookup for both).
 	if ((f.inGroup && f.inRules === undefined) || (f.notInGroup && f.notInRules === undefined)) {
@@ -582,6 +610,8 @@ export async function resolveContactsFilter(db: D1Database, f: ContactsFilter): 
 			return g?.kind === 'segment' ? parseRules(g.rules) : null;
 		};
 		out = { ...out, inRules: rulesOf(f.inGroup), notInRules: rulesOf(f.notInGroup) };
+		// #836: "not in" a group that is gone or a broken segment can't say who is outside it.
+		if (f.notInGroup) out.notInDead = (health ?? (await loadRuleHealth(db))).brokenGroup(f.notInGroup);
 	}
 	if (out.awaiting && !out.awaitingIds) {
 		out = { ...out, awaitingIds: await awaitingContactIds(db, { olderThanDays: out.awaitingDays ?? 0 }) };

@@ -2,6 +2,7 @@
 // actions on /automations/[id] share `activationProblems` (#395) and `deleteAutomations` so both
 // paths apply the same rules. Every statement binds ≤ 40 ids (D1 caps a query at 100 vars).
 
+import { automationDeadRefProblems } from './delete-impact';
 import { cleanResendGuard, cleanRestartWindow, RESEND_GUARD_ERROR, RESTART_NEEDS_TRIGGER, RESTART_WINDOW_ERROR } from '$lib/automation-reentry';
 import { MAX_LABELS_PER_AUTOMATION, normalizeLabel } from './automation-labels';
 import { STEP_COLS } from './automation-tree';
@@ -175,8 +176,14 @@ export async function activationProblems(db: D1Database, automationId: number): 
 	if (startProblem) problems.push({ step_id: null, code: 'no trigger', message: startProblem });
 
 	// #812: an exit goal whose tag was deleted is inert: name it.
-	for (const tag of await deletedGoalTags(db, a.exit_rules)) {
+	const goneGoalTags = await deletedGoalTags(db, a.exit_rules);
+	for (const tag of goneGoalTags) {
 		problems.push({ step_id: null, message: `Exit goal: the tag “${tag}” was deleted, so the goal can never be met. Pick another tag in Exit goals, or remove the goal.` });
+	}
+	// #836: a deleted list, tag or score, or a segment that uses one, anywhere in the automation
+	// (trigger, contact conditions, Condition and wait rules, exit goals) keeps it off until fixed.
+	for (const message of await automationDeadRefProblems(db, automationId)) {
+		problems.push({ step_id: null, message });
 	}
 
 	// #806: "restart if they are already in it" only happens when a start trigger fires.

@@ -10,7 +10,7 @@
 import { ruleText, type RuleNames } from '$lib/automation-action-labels';
 import { opsFor, visibleMetrics } from '$lib/company-metrics';
 import { TIERS } from '$lib/engagement-view';
-import { metricsFor, zohoReportsEnabled, type MetricFormat } from '$lib/report-metrics';
+import { metricsFor, type MetricFormat } from '$lib/report-metrics';
 import {
 	DEFAULT_REPORT_LIMIT,
 	ENTITY_FILTERS,
@@ -135,7 +135,6 @@ export function reportCatalog(viewer: ReportViewer, records: NlRecords = EMPTY_R
 		entity,
 		label: ENTITY_LABELS[entity],
 		columns: metricsFor(entity)
-			.filter((m) => m.feature !== 'zoho' || zohoReportsEnabled())
 			.filter((m) => viewer.role === 'admin' || !isAdminOnlyField(entity, m.key))
 			.map((m) => ({ key: m.key, label: m.label, format: m.format, definition: m.definition })),
 		groupBy: groupByOptions(entity).filter((key) => viewer.role === 'admin' || !isAdminOnlyField(entity, key)),

@@ -6,6 +6,8 @@
 //   contact ticking consent, #541) → enroll_automation actions → submission row (+ fired
 //   outcome ids) → (activity is read from the row) → notify → the form webhook (#620, fire
 //   and forget)
+import { displayAddress, linkOptions } from './link-display';
+import { normalHost, stripAppValues } from '$lib/link-strip';
 import { fireWatchedChange, removeTagAndFire, watchSnapshot, type WatchValues } from './contact-triggers';
 import {
 	answerText,
@@ -542,6 +544,39 @@ export async function notifySubmission(
 	return sent;
 }
 
+/** #833: the app's own host names for a submission: its known hosts and the origins of this request. */
+async function storedAddressHosts(db: D1Database, origins: (string | null | undefined)[] | undefined): Promise<string[]> {
+	const out = new Set((await linkOptions(db)).appHosts ?? []);
+	for (const o of origins ?? []) {
+		try {
+			if (o) out.add(normalHost(new URL(o).hostname));
+		} catch {
+			/* skip */
+		}
+	}
+	return [...out];
+}
+
+/**
+ * #833: an address as stored: `stripAppValues`; on the app's own host a referrer also loses its
+ * query and fragment. Not an http(s) link: stored as received (a referrer) or not at all.
+ */
+export function storedAddress(value: string | null, appHosts: string[], referrer: boolean): string | null {
+	if (!value) return null;
+	const s = stripAppValues(value, { appHosts });
+	if (s.kind === 'unsubscribe') return null;
+	if (s.kind === 'other') return referrer ? value : null;
+	if (referrer) {
+		try {
+			const u = new URL(s.text);
+			if (appHosts.includes(normalHost(u.hostname))) return `${u.protocol}//${u.host}${u.pathname}`;
+		} catch {
+			/* keep */
+		}
+	}
+	return s.text;
+}
+
 export async function handleSubmission(
 	db: D1Database,
 	env: SubmitEnv,
@@ -553,12 +588,16 @@ export async function handleSubmission(
 	const hash = await ipHash(ctx.ip, env.SESSION_SECRET);
 	// #515: the host page of an embedded form (http(s) only, no credentials — `pageUrl`), stored on
 	// the row; the #620 webhook sends this stored value (and the referrer only when it is absent).
-	const embedPageUrl = pageUrl(input.pageUrl);
+	// #833: addresses are stored without this app's values (a form link's c, dsv, the unsubscribe
+	// t, token routes); a referrer on the app's own host keeps no query or fragment at all (reports
+	// read only its host).
+	const appHosts = await storedAddressHosts(db, ctx.crmOrigins);
+	const embedPageUrl = storedAddress(pageUrl(input.pageUrl), appHosts, false);
 	const base = {
 		form_id: form.id,
 		form_version: form.version,
 		utm: input.utm ?? null,
-		referrer: input.referrer ?? null,
+		referrer: storedAddress(input.referrer ?? null, appHosts, true),
 		page_url: embedPageUrl,
 		ip_hash: hash,
 		user_agent: input.userAgent ?? null
@@ -866,7 +905,8 @@ async function afterSubmissionRow(
 						submitted_at: (ctx.now ?? new Date()).toISOString(),
 						// #515's stored host page for an embedded form (there `referrer` is the host page's own
 						// referrer); otherwise the page the visitor came from (#620).
-						page_url: row.pageUrl
+						// #833: sent through displayLink, like every other output of an address.
+						page_url: displayAddress(row.pageUrl, await linkOptions(db))
 					},
 					key,
 					{ fetch: ctx.fetch, now: ctx.now }

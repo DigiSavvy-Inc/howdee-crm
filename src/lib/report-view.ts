@@ -5,7 +5,6 @@ import { visibleMetrics, type CompanyMetricDef } from '$lib/company-metrics';
 import {
 	findMetric,
 	metricsFor,
-	zohoReportsEnabled,
 	type MetricFormat,
 	type ReportEntity
 } from '$lib/report-metrics';
@@ -39,7 +38,10 @@ type CsvColumn = { key: string; label: string; format: MetricFormat };
 
 export const REPORT_FOLDERS = [
 	'Email',
+	// #833: the form and automation built-ins.
+	'Automations',
 	'Contacts',
+	'Forms',
 	'Site',
 	'Segments',
 	'Pipeline',
@@ -181,7 +183,6 @@ export function columnGroups(entity: ReportEntity, role: ReportViewer['role']): 
 export function metricOffered(entity: ReportEntity, key: string, role: ReportViewer['role']): boolean {
 	const metric = findMetric(entity, key);
 	if (!metric) return entity === 'contacts' && fieldColumnKey(key) != null;
-	if (metric.feature === 'zoho' && !zohoReportsEnabled()) return false;
 	if (metric.sensitive && role !== 'admin') return false;
 	return true;
 }
@@ -467,8 +468,10 @@ export function csvChange(change: ChangeValue): string {
 export function reportCsv(
 	columns: CsvColumn[],
 	rows: Record<string, unknown>[],
-	opts: { tz?: string; compare?: ReportComparison | null } = {}
+	opts: { tz?: string; compare?: ReportComparison | null; notes?: string[]; warnings?: string[] } = {}
 ): string {
+	// #834: a report with no columns (a Connect state) is only its notes.
+	if (!columns.length) return CSV_BOM + (opts.notes ?? []).map(csvCell).join('\r\n') + '\r\n';
 	const compare = opts.compare && opts.compare.mode !== 'summary' ? opts.compare : null;
 	const metrics = compare?.metrics ?? [];
 	// #827: a number that isn't a figure for the period gets one "change" column saying so.
@@ -503,8 +506,13 @@ export function reportCsv(
 	}
 	// #827: what the comparison means (windows, notes such as who is counted, what isn't compared),
 	// as one-cell rows after a blank row, in every mode, so the table above stays a plain table.
+	// #834: what the report holds (data limits, freshness) goes first, the same way.
+	// #833: this period's own caveats (data kept for a limited time) come after the table too.
+	const warnings = opts.warnings ?? [];
+	if (opts.compare || opts.notes?.length || warnings.length) body.push('');
+	for (const line of opts.notes ?? []) body.push(csvCell(line));
+	for (const warning of warnings) body.push(csvCell(`Warning: ${warning}`));
 	if (opts.compare) {
-		body.push('');
 		for (const line of compareNotesForCsv(opts.compare)) body.push(csvCell(line));
 	}
 	return CSV_BOM + [header, ...body].join('\r\n') + '\r\n';

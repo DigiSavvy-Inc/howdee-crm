@@ -4,6 +4,8 @@
 import { CAMPAIGN_STATUSES, getCampaign, listCampaigns, type CampaignStatusFilter } from '../../campaigns-api';
 import { engagementBreakdown } from '../../campaign-engagement';
 import { campaignLinks, campaignReplies } from '../../campaign-read';
+import { excerptLinksShown } from '$lib/link-display';
+import { linkOptions } from '../../link-display';
 import { LIMIT_PROP, ToolInputError, intArg, limitArg, strArg, type Tool, type ToolContext } from './types';
 
 async function requireCampaign(ctx: ToolContext, input: Record<string, unknown>) {
@@ -89,10 +91,12 @@ export const campaignTools: Tool[] = [
 		handler: async (ctx, input) => {
 			const c = await requireCampaign(ctx, input);
 			const replies = await campaignReplies(ctx.db, c.id);
+			const linkOpts = await linkOptions(ctx.db);
 			return {
 				campaign_id: c.id,
 				total: replies.length,
-				replies: replies.slice(0, limitArg(input)).map((r) => ({ ...r, text: r.text ? r.text.slice(0, 1000) : null }))
+				// #833: links inside the text go through displayLink, before it is cut.
+				replies: replies.slice(0, limitArg(input)).map((r) => ({ ...r, text: r.text ? excerptLinksShown(r.text, 1000, linkOpts) : null }))
 			};
 		}
 	}

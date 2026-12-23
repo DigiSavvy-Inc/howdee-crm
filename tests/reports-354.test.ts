@@ -5,7 +5,6 @@ import { compileSegment } from '../src/lib/server/segment-query';
 import { compileReportQuery, reportContactIds, runReport, specToSegmentRules } from '../src/lib/server/reports/engine';
 import { utcWeekStart } from '../src/lib/report-spec';
 import { adminOnlyKeys, isAdminOnlyField, parseReportSpec, ReportError } from '../src/lib/report-spec';
-import { zohoReportsEnabled } from '../src/lib/report-metrics';
 import {
 	createReport,
 	deleteReport,
@@ -97,15 +96,41 @@ describe('report spec', () => {
 		expect(() => contactsSpec({ timeRange: { from: '2026-03-02', to: '2026-03-01' } })).toThrow(/after/i);
 	});
 
-	it('keeps Zoho metrics off', () => {
-		expect(zohoReportsEnabled()).toBe(false);
-		expect(() =>
-			parseReportSpec({
-				entity: 'companies',
-				filters: { match: 'all', rules: [] },
-				columns: ['zoho_ar']
-			})
-		).toThrow(/zoho/i);
+	// #834: the Zoho columns read the company billing roll-up, admins only, only while Zoho is connected.
+	it('Zoho columns: admin only, refused until Zoho Books is connected, then the roll-up', async () => {
+		const spec = parseReportSpec({
+			entity: 'companies',
+			filters: { match: 'all', rules: [] },
+			columns: ['name', 'zoho_ar', 'zoho_invoiced', 'zoho_paid']
+		});
+		await expect(runReport(db, spec, member)).rejects.toThrow(/admins only/i);
+		await db.batch([
+			db.prepare(`DELETE FROM integration_secrets WHERE provider = 'zoho_books'`),
+			db.prepare(`DELETE FROM app_state WHERE key = 'zoho_books_org'`)
+		]);
+		await expect(runReport(db, spec, admin)).rejects.toThrow(/Connect Zoho Books in Settings/);
+		await db.batch([
+			db.prepare(`DELETE FROM company_metrics WHERE company_id IN (SELECT id FROM companies WHERE name = 'Zoho Co 834')`),
+			db.prepare(`DELETE FROM companies WHERE name = 'Zoho Co 834'`)
+		]);
+		const co = await id(`INSERT INTO companies (name) VALUES ('Zoho Co 834') RETURNING id`);
+		await db
+			.prepare(`INSERT INTO company_metrics (company_id, ar_outstanding, invoiced_12m, paid_12m, billing_currency) VALUES (?, 1250.5, 9000, 7750.5, 'USD')`)
+			.bind(co)
+			.run();
+		await db.batch([
+			db.prepare(`INSERT INTO integration_secrets (provider, blob, last4, set_at) VALUES ('zoho_books', 'v1.SEALED', 'abcd', datetime('now'))`),
+			db.prepare(`INSERT INTO app_state (key, value) VALUES ('zoho_books_org', '{"id":"1","name":"Org","currency_code":"USD"}')`)
+		]);
+		const result = await runReport(db, spec, admin);
+		expect(result.rows).toEqual([{ name: 'Zoho Co 834', zoho_ar: 1250.5, zoho_invoiced: 9000, zoho_paid: 7750.5 }]);
+		// Child rows first: the metrics row, then the company.
+		await db.batch([
+			db.prepare(`DELETE FROM integration_secrets WHERE provider = 'zoho_books'`),
+			db.prepare(`DELETE FROM app_state WHERE key = 'zoho_books_org'`),
+			db.prepare(`DELETE FROM company_metrics WHERE company_id = ?`).bind(co),
+			db.prepare(`DELETE FROM companies WHERE id = ?`).bind(co)
+		]);
 	});
 });
 

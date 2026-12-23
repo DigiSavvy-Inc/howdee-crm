@@ -10,6 +10,7 @@ import {
 	type ActivityItem
 } from '../src/lib/server/activity';
 import {
+	carryResolved,
 	contactsFilterParams,
 	contactsOrder,
 	contactsWhere,
@@ -254,6 +255,38 @@ describe('overview tiles (#423)', () => {
 		const href = ov.tiles.find((t) => t.key === 'never_opened')!.href!;
 		expect(href).toContain('source=csv');
 		expect(ov.attention.every((a) => a.n > 0)).toBe(true);
+	});
+
+	it('#836: Not in a deleted group, or in a broken segment that still exists, counts nobody on every tile and attention row', async () => {
+		await seed();
+		const opts = { period: '30d' as const, tz: 'UTC' };
+		const gone = await id(`INSERT INTO lists (name, kind) VALUES ('Gone 836', 'tag') RETURNING id`);
+		// Before the delete the same filter counts people (so the zeros below are the fix, not the seed).
+		const before = await loadContactsOverview(db, parseContactsFilter(new URLSearchParams(`notin=${gone}`)), opts);
+		expect(before.scopeCount).toBe(2);
+		expect(before.tiles.find((t) => t.key === 'subscribed')!.value).toBeGreaterThan(0);
+		expect(before.attention.length).toBeGreaterThan(0);
+		await db.prepare('DELETE FROM lists WHERE id = ?').bind(gone).run();
+		// A segment that still exists, broken by a rule on the deleted group.
+		const broken = await id(
+			`INSERT INTO lists (name, kind, rules) VALUES ('Broken 836', 'segment', ?) RETURNING id`,
+			JSON.stringify({ match: 'all', rules: [{ field: 'list', op: 'in', value: String(gone) }] })
+		);
+		for (const qs of [`notin=${gone}`, `notin=${broken}`]) {
+			const ov = await loadContactsOverview(db, parseContactsFilter(new URLSearchParams(qs)), opts);
+			expect(ov.scopeCount, qs).toBe(0);
+			for (const t of ov.tiles) expect(t.value, `${qs} ${t.key}`).toBe(0);
+			expect(ov.attention, qs).toEqual([]);
+			// The tile links reproduce their (zero) counts.
+			for (const t of ov.tiles.filter((x) => x.href)) expect(await countFor(t.href!.split('?')[1] ?? ''), `${qs} ${t.key}`).toBe(0);
+		}
+	});
+
+	it('#836: carryResolved copies every resolved field onto a filter rebuilt from params', async () => {
+		const base = { ...parseContactsFilter(new URLSearchParams('notin=5&in=6')), inRules: null, notInRules: null, notInDead: true, blocked: 'too big' };
+		const rebuilt = mergedFilter(base, { status: 'subscribed' });
+		expect(rebuilt.notInDead).toBeUndefined();
+		expect(carryResolved(rebuilt, base)).toMatchObject({ status: 'subscribed', inRules: null, notInRules: null, notInDead: true, blocked: 'too big' });
 	});
 
 	it('awaiting needs resolving; unresolved it matches nobody', async () => {

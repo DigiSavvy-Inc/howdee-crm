@@ -412,7 +412,7 @@
 						<button type="submit">Duplicate to customize</button>
 					</form>
 				{/if}
-				{#if !data.builtIn.pinned || !data.builtIn.pinnedHere}
+				{#if data.builtIn.canPin && (!data.builtIn.pinned || !data.builtIn.pinnedHere)}
 					<form method="POST" action="?/pin" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
 						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
@@ -420,7 +420,7 @@
 						<button type="submit" class="secondary">{data.builtIn.pinned ? 'Pin these settings' : 'Pin to Reports home'}</button>
 					</form>
 				{/if}
-				{#if data.builtIn.pinned}
+				{#if data.builtIn.canPin && data.builtIn.pinned}
 					<form method="POST" action="?/pin" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
 						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
@@ -458,6 +458,16 @@
 						<select name="p_{param.key}" value={param.value || data.pickers.scores[0]?.slug || ''}>
 							{#each data.pickers.scores as score (score.slug)}<option value={score.slug}>{score.name}</option>{/each}
 							{#if !data.pickers.scores.length}<option value="">No active score</option>{/if}
+						</select>
+					{:else if param.kind === 'automation'}
+						<select name="p_{param.key}" value={param.value || String(data.pickers.automations[0]?.id ?? '')}>
+							{#each data.pickers.automations as automation (automation.id)}<option value={String(automation.id)}>{automation.name}</option>{/each}
+							{#if !data.pickers.automations.length}<option value="">No automations yet</option>{/if}
+						</select>
+					{:else if param.kind === 'campaign'}
+						<select name="p_{param.key}" value={param.value}>
+							<option value="">Every campaign sent in the range</option>
+							{#each data.pickers.campaigns as campaign (campaign.id)}<option value={String(campaign.id)}>{campaign.subject}</option>{/each}
 						</select>
 					{:else if param.kind === 'field'}
 						<input name="p_{param.key}" value={param.value} list="report-field-keys" placeholder="Field name" />
@@ -790,6 +800,8 @@
 	.params .field {
 		margin: 0;
 		min-width: 10rem;
+		/* #833: a long campaign subject or automation name must not push the page sideways. */
+		max-width: 100%;
 	}
 	.param-num {
 		display: flex;

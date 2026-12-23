@@ -541,6 +541,12 @@ not to you, and the app only sees refusals at send time.
 - **One-click unsubscribe on every broadcast.** Each broadcast carries the app's unsubscribe link,
   `List-Unsubscribe` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. A broadcast missing
   them is never sent. The unsubscribe page records the reason.
+- **An audience that uses a deleted list, tag or score is never sent.** A campaign whose included or
+  excluded group is gone, or is a segment with a rule on something deleted, is refused when you
+  send or schedule it and held at its scheduled time ("Not sent: the audience uses a deleted list
+  or score. Fix the audience and send again." when refused; "Held, not sent. Fix the audience, then
+  open the campaign and schedule it again." when held), before anything reaches the provider. See
+  [Contacts and groups](contacts-groups.md) → Rules that use a deleted list, tag, score or stage.
 - **The assistant never sends.** It has no tool that sends, schedules, activates or enrolls, with
   any provider. It can't read or change Settings → Sending.
 - **Credentials are never logged**, never shown after saving and never included in backups.

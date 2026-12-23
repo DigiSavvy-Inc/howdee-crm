@@ -12,6 +12,7 @@
 // allowlist (`testToolsOn`); the routes check it and answer 404 otherwise. Every simulated event
 // and every ageing is written to `test_tool_log` with who did it.
 import { ingestMailEvent, type EventRecipient } from './mail-event-ingest';
+import { displayLinkText } from '$lib/link-display';
 import { getEngagementConfig } from './engagement';
 import { storeSiteEvent } from './site-event-store';
 import { replyReactions } from './reply-reactions';
@@ -339,7 +340,8 @@ async function runSimulation(
 			const url = input.url || links[0] || 'https://example.test/';
 			if (!/^https?:\/\//i.test(url)) return { ok: false, status: 400, error: 'The link must start with http:// or https://.' };
 			await ingest({ RecordType: 'Click', ...common, ReceivedAt: iso(now), UserAgent: OPEN_UA, OriginalLink: url, ClickLocation: 'HTML', Platform: 'Desktop', Geo: {} }, 'click', now);
-			return { ok: true, type, detail: url.slice(0, 200) };
+			// #833: the log and the response show the link like every other surface.
+			return { ok: true, type, detail: displayLinkText(url).slice(0, 200) };
 		}
 
 		if (type === 'clicked_scanner') {

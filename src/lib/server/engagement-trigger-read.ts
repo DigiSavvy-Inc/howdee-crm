@@ -7,6 +7,8 @@ import { triggerConfigEmailIds } from '$lib/contact-triggers';
 import { extractLinks } from '$lib/presend-checks';
 import { stepNumbers } from '$lib/automation-action-labels';
 import { CLICK_LINK_SQL } from './event-detail';
+import { displayLink } from '$lib/link-display';
+import { MATCH_STRIP, stripAppValues } from '$lib/link-strip';
 import { containsSql } from './sql-match';
 
 export type TriggerEmailNames = { campaigns: { id: number; subject: string }[]; steps: { id: number; label: string }[] };
@@ -138,11 +140,19 @@ export async function triggerLinkOptions(db: D1Database, email: { campaign_id?: 
 	}
 	const seen = new Set<string>();
 	const out: string[] = [];
+	// #833: offered without this app's values (`stripAppValues`, as matching reads them), so the
+	// stored pattern matches everyone who clicked that link and nothing more. A link that shows
+	// differently once masked for output (it carries another value that looks personal) is not
+	// offered: the email's own links cover it. Unsubscribe and unreadable links are not offered.
 	const add = (href: string) => {
-		const h = href.trim();
-		if (!/^https?:\/\//i.test(h) || h.includes('%%UNSUB_URL%%') || seen.has(h)) return;
-		seen.add(h);
-		out.push(h);
+		const raw = href.trim();
+		if (!/^https?:\/\//i.test(raw) || raw.includes('%%UNSUB_URL%%')) return;
+		const stripped = stripAppValues(raw, MATCH_STRIP);
+		if (stripped.kind !== 'link' || seen.has(stripped.text)) return;
+		const shown = displayLink(stripped.text);
+		if (shown.kind !== 'link' || shown.changed) return;
+		seen.add(stripped.text);
+		out.push(stripped.text);
 	};
 	for (const html of htmls) for (const l of extractLinks(html)) add(l.href);
 	if (campaignIds.length) {
@@ -153,7 +163,8 @@ export async function triggerLinkOptions(db: D1Database, email: { campaign_id?: 
 					`SELECT DISTINCT ${link} AS url FROM events ev
 					 WHERE ev.type = 'click' AND ev.campaign_id IN (SELECT value FROM json_each(?)) AND ${link} IS NOT NULL LIMIT ?`
 				)
-				.bind(JSON.stringify(campaignIds), TRIGGER_LINK_LIMIT)
+				// Many stored links are one shown link (one per person): read more than are offered.
+				.bind(JSON.stringify(campaignIds), TRIGGER_LINK_LIMIT * 20)
 				.all<{ url: string }>()
 		).results;
 		for (const r of clicked) add(String(r.url));

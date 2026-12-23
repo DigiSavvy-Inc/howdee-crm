@@ -9,6 +9,9 @@
 	import BulkBar from '$lib/components/BulkBar.svelte';
 	import SortCaret from '$lib/components/SortCaret.svelte';
 	import { NOT_COUNTED } from '$lib/groups-rail';
+	import DeleteImpactList from '$lib/components/DeleteImpactList.svelte';
+	import { impactNeedsTyped, mergeImpacts } from '$lib/delete-impact';
+	import { viewGroupNote, viewsNaming } from '$lib/contact-views';
 	let { data, form } = $props();
 	const canCreate = $derived(data.kind !== 'company'); // companies derive from contacts.company
 	const kindWord = $derived(data.label.toLowerCase());
@@ -63,7 +66,11 @@
 	const deleteConditions = $derived([
 		...new Map(deleteRefs.filter((r) => r.kind === 'condition').map((r) => [r.id, r])).values()
 	]);
-	const needTyped = $derived(deleteMembers > data.confirmMembers || deleteAutos.length > 0);
+	// #836: everything that depends on the deletable groups, traced through segments.
+	const deleteImpact = $derived(mergeImpacts(selectedRows.filter((g) => g.campaign_count === 0).map((g) => data.impacts[g.id])));
+	// #835: saved views that filter by the selection (delete: they show nobody; archive: they keep working).
+	const deleteViewsNote = $derived(viewGroupNote(viewsNaming(data.viewGroups, selectedRows.filter((g) => g.campaign_count === 0).map((g) => g.id)), 'delete', selected.length > 1));
+	const needTyped = $derived(deleteMembers > data.confirmMembers || deleteAutos.length > 0 || impactNeedsTyped(deleteImpact));
 
 	let mergeOpen = $state(false);
 	let mergeInto = $state('');
@@ -95,6 +102,7 @@
 	let restoreOpen = $state(false);
 	const archiveRefs = $derived(data.ruleRefs.filter((r) => selected.includes(r.groupId) && !data.archiveBlocks[r.groupId]));
 	const archiveOk = $derived(selectedRows.filter((g) => !data.archiveBlocks[g.id]));
+	const archiveViewsNote = $derived(viewGroupNote(viewsNaming(data.viewGroups, archiveOk.map((g) => g.id)), 'archive', selected.length > 1));
 
 	function viewHref(archived: boolean): string {
 		const p = new URLSearchParams();
@@ -185,6 +193,16 @@
 {#if form?.bulkMessage}<p class="bulk-flash" role="status">{form.bulkMessage}</p>
 {:else if deletedNote && !form}<p class="bulk-flash" role="status">Deleted “{deletedNote}”. Contacts kept.</p>{/if}
 {#if form?.bulkError}<p class="bulk-flash err" role="alert">{form.bulkError}</p>{/if}
+{#if data.kind === 'segment' && (data.brokenOnly || data.brokenCount > 0)}
+	<!-- #836: segments whose rules use a deleted list, tag or score. -->
+	<p class="broken-filter">
+		{#if data.brokenOnly}
+			Showing segments with a Broken rule. <a href={data.archived ? '?archived=1' : '?'}>Show all segments</a>
+		{:else}
+			{data.brokenCount} segment{data.brokenCount === 1 ? ' has' : 's have'} a Broken rule. <a href={data.archived ? '?archived=1&broken=1' : '?broken=1'}>Show only those</a>
+		{/if}
+	</p>
+{/if}
 
 <section class="card">
 	{#if data.groups.length === 0}
@@ -257,6 +275,7 @@
 									{#if form?.renameError && form?.renameId === g.id}<p class="err">{form.renameError}</p>{/if}
 								{:else}
 									<a href="/lists/{g.id}">{g.name}</a>
+									{#if g.broken}<span class="badge failed" title={g.brokenWhy ?? 'A rule uses something that was deleted.'}>Broken rule</span>{/if}
 									{#if g.description}<div class="muted desc">{g.description}</div>{/if}
 									{#if form?.renameError && form?.renameId === g.id}<p class="err">{form.renameError}</p>{/if}
 								{/if}
@@ -342,7 +361,7 @@
 						Used in {deleteSegRules.length} segment rule{deleteSegRules.length === 1 ? '' : 's'} /
 						{deleteConditions.length} condition{deleteConditions.length === 1 ? '' : 's'}.
 					</strong>
-					Those rules will be marked “Deleted list”: a segment ignores them, a condition counts them as not matching.
+					Those rules will be marked “Deleted list” and match nobody, in segments and in conditions.
 				</p>
 				<ul>
 					{#each deleteSegRules as r, i (i)}<li>Segment <a href="/lists/{r.id}">{r.name}</a></li>{/each}
@@ -350,6 +369,8 @@
 				</ul>
 			</div>
 		{/if}
+		<DeleteImpactList impact={deleteImpact} />
+		{#if deleteViewsNote}<p class="warn-text">{deleteViewsNote}</p>{/if}
 		{#if deleteSent.length > 0}
 			<p class="muted">A group a campaign was sent to is kept for the send history — empty it instead.</p>
 		{/if}
@@ -415,6 +436,7 @@
 				Archived {data.plural.toLowerCase()} are hidden from pickers and this page's Active view. Members, campaign
 				history and reports are kept, and Restore brings them back exactly as they were.
 			</p>
+			{#if archiveViewsNote}<p class="warn-text">{archiveViewsNote}</p>{/if}
 			{#if archiveRefs.length > 0}
 				<div class="warn-box">
 					<p><strong>Still used in rules.</strong> These keep working (members stay), but the group is hidden from pickers:</p>
@@ -547,6 +569,7 @@
 		line-height: var(--line-s);
 		letter-spacing: var(--letter-spacing-s);
 	}
+	.warn-text { color: var(--warn); }
 	.warn-box ul { margin: var(--space-xs) 0 0; padding-left: var(--space-m); }
 	.field,
 	.confirm-field { display: flex; flex-direction: column; gap: var(--space-xxs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }

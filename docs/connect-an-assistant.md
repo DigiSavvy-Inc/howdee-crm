@@ -136,6 +136,15 @@ Paging: `limit` (default 50, max 200) and `offset`.
 | Cancel an enrollment | `POST /automations/:id/enrollments/:enrollmentId/cancel` | `read_write` |
 | Reports | `GET /reports`, `GET /reports/:ref/run`, `POST /reports/run` | `read` |
 
+**Links in API output.** `GET /events` returns in `detail` only the fields listed for each event
+type: the recipient address, `Metadata`, bounce `Details` and `Content`, and the IP address and
+coordinates are no longer returned. A clicked link (`detail.OriginalLink`) is shown without the
+values the app adds for one recipient and without parameters that look like personal or signed
+values; it may be a label instead of a URL ("Unsubscribe page", "Link"), and `detail.link_kind`
+says which: `url`, `unsubscribe` or `hidden`. Form submissions' `referrer` and `page_url`, and
+links quoted in conversation and reply text, are shown the same way. The rule is in
+[docs/reports.md](reports.md) → How links are shown.
+
 All paths are under `/api/v1`. Some notes:
 
 - `POST /contacts/bulk` with a `filter`: `in` / `notin` naming a rule-based segment match the

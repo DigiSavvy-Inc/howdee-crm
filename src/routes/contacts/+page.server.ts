@@ -1,10 +1,12 @@
 import { fail, isActionFailure, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
+import { impactIsEmpty } from '$lib/delete-impact';
 import { anyWatching, fireTagRemovedTriggers, fireWatchedChanges, watchSnapshots, type WatchValues } from '$lib/server/contact-triggers';
 import { STANDARD_WATCH_FIELDS } from '$lib/contact-triggers';
 import type { PageServerLoad } from './$types';
 import Papa from 'papaparse';
 import { unguardCsvCell } from '$lib/csv';
 import { getDB } from '$lib/server/db';
+import { loadRuleHealth } from '$lib/server/rule-health';
 import { getMailProvider } from '$lib/server/mail';
 import { isEmail } from '$lib/csv';
 import { hygieneInvalid, type Hygiene } from '$lib/email-hygiene';
@@ -18,7 +20,7 @@ import {
 } from '$lib/server/import-hygiene';
 import { autoEnrollByEmails, listActiveAutomations } from '$lib/server/automations';
 import { planAlsoSegment, planMainTarget, presetImportTarget, resolveTargets, samePlan, type ImportGroup } from '$lib/server/import-targets';
-import { syncCompanyMembership } from '$lib/server/companies';
+import { pruneEmptyCompanies, syncCompanyMembership } from '$lib/server/companies';
 import { conditionLabel, encodeCondition } from '$lib/company-metrics';
 import { canSeeBilling } from '$lib/server/integrations/zoho';
 import {
@@ -40,6 +42,21 @@ import {
 	renameGroup
 } from '$lib/server/groups-bulk';
 import { loadContactGroups } from '$lib/server/contact-groups';
+import {
+	canonicalView,
+	createContactView,
+	deleteContactView,
+	filterIsAView,
+	filterReferenceNotes,
+	viewGroupIds,
+	loadContactViews,
+	railViews,
+	renameContactView,
+	shareContactView,
+	updateContactView,
+	type ViewResult
+} from '$lib/server/contact-views';
+import { VIEW_PARAM } from '$lib/contact-views';
 import { refreshSegmentCount } from '$lib/server/segment-counts';
 import {
 	contactsFilterParams,
@@ -109,10 +126,18 @@ export const load: PageServerLoad = async (event) => {
 	// cached count. #472: archived lists / segments are left out of the rail, the sidebar, filters,
 	// bulk "add to" and the import target, except a group the current In / Not in names.
 	const keepGroups = [Number(event.url.searchParams.get('in')), Number(event.url.searchParams.get('notin'))];
-	const [{ list: lists, segment: segments, tag: tags, company: companies }, activeAutomations] = await Promise.all([
+	const viewer = event.locals?.user ?? null;
+	// #835: the saved views this user may see (one query whatever the number of views).
+	const [{ list: lists, segment: segments, tag: tags, company: companies }, activeAutomations, viewRows] = await Promise.all([
 		loadContactGroups(db, { keep: keepGroups }),
-		listActiveAutomations(db)
+		listActiveAutomations(db),
+		loadContactViews(db, viewer)
 	]);
+	// #835: a view link carries its stored filter exactly (never widened); notes about a deleted
+	// or archived group it names come from the filter itself, below.
+	const currentView = canonicalView(event.url.searchParams);
+	const views = railViews(viewRows, { user: viewer, current: currentView });
+	const openedView = views.find((v) => v.id === Number(event.url.searchParams.get(VIEW_PARAM))) ?? null;
 
 	const totals = await db
 		.prepare(
@@ -134,7 +159,11 @@ export const load: PageServerLoad = async (event) => {
 
 	// #825: a filter whose WHERE would bind more than D1 allows (two big rule segments) matches
 	// nobody and the page says why (`filterError`), instead of a 500.
-	const filter = guardContactsFilter(await resolveContactsFilter(db, parseContactsFilter(event.url.searchParams)));
+	// #836: one rule-health snapshot when the filter names a group: it decides `notInDead` and the
+	// broken-segment notes below (one source for "broken").
+	const parsedFilter = parseContactsFilter(event.url.searchParams);
+	const ruleHealth = parsedFilter.inGroup || parsedFilter.notInGroup ? await loadRuleHealth(db) : null;
+	const filter = guardContactsFilter(await resolveContactsFilter(db, parsedFilter, ruleHealth ?? undefined));
 	const { where, params } = contactsWhere(filter);
 	const narrowed = isNarrowed(filter);
 
@@ -232,11 +261,13 @@ export const load: PageServerLoad = async (event) => {
 	// #516: the "Submitted form" filter's picker + chip name.
 	const formOptions = (await formPicker(db)).map((f) => ({ id: f.id, name: f.status === 'archived' ? `${f.name} (archived)` : f.name }));
 	let campaignLabel = '';
+	let campaignFound = false;
 	if (filter.campaign) {
 		const camp = await db
 			.prepare('SELECT subject FROM campaigns WHERE id = ?')
 			.bind(filter.campaign)
 			.first<{ subject: string | null }>();
+		campaignFound = !!camp;
 		const name = camp ? `“${camp.subject || '(no subject)'}”` : `campaign #${filter.campaign} (deleted)`;
 		campaignLabel = `Contacts who ${CAMPAIGN_WHO_LABELS[filter.campaignWho || 'sent']} ${name}`;
 	}
@@ -257,6 +288,33 @@ export const load: PageServerLoad = async (event) => {
 		billing
 	});
 	const pipelineChip = pipelineChipLabel(filter.pipeline, stagePicker);
+
+	// #835: a filter naming something deleted or archived says so, on every load while it is on
+	// screen. Read from what the page already loaded; only a score the picker doesn't list (paused
+	// or deleted) costs one lookup.
+	const namedScores = [filter.score?.scoreId, filter.band?.scoreId].filter((n): n is number => n !== undefined);
+	let scoreIds = scorePicks.map((s) => s.id);
+	if (namedScores.some((id) => !scoreIds.includes(id))) {
+		const found = await db
+			.prepare('SELECT id FROM score_defs WHERE id IN (SELECT value FROM json_each(?))')
+			.bind(JSON.stringify(namedScores))
+			.all<{ id: number }>();
+		scoreIds = [...scoreIds, ...found.results.map((r) => r.id)];
+	}
+	const viewNotes = filterReferenceNotes(
+		filter,
+		{
+			groups: [...lists, ...segments, ...tags, ...companies],
+			brokenSegmentIds: ruleHealth ? [...ruleHealth.brokenSegments] : [],
+			companyFound: !!companyFilter,
+			stageIds: stagePicker.map((s) => s.id),
+			topicIds: topicOptions.map((t) => t.id),
+			formIds: formOptions.map((f) => f.id),
+			scoreIds,
+			campaignFound
+		},
+		filterIsAView(viewRows, currentView)
+	);
 	const deliveryChips = filterChips.filter((c) => DELIVERY_CHIP_KINDS.has(c.kind));
 
 	const scoresByContact = Object.fromEntries(
@@ -330,6 +388,16 @@ export const load: PageServerLoad = async (event) => {
 		adjustScores: event.locals?.user?.role === 'admin' ? scorePicks : [],
 		// #825: the groups rail's Archive item is admin-only (the action re-checks).
 		isAdmin: (event.locals?.user ?? null)?.role === 'admin',
+		// #835: saved views (the rail's Views section), the one matching the page, the one the link
+		// opened, whether anything a view stores is set, and the notes for a filter that names
+		// something deleted or archived.
+		views,
+		activeViewId: views.find((v) => v.active)?.id ?? null,
+		openedViewId: openedView?.id ?? null,
+		viewable: Object.keys(currentView.filter).length > 0,
+		// The groups each view names, for the rail's archive / delete confirm (no query).
+		viewGroups: viewGroupIds(viewRows),
+		viewNotes,
 		filterChips,
 		campaignLabel,
 		stageByContact,
@@ -453,6 +521,11 @@ function overviewActions(filter: ReturnType<typeof parseContactsFilter>, period:
 	// Live only when the rules pass the editor's check (`saveView` runs it again).
 	const live = rules.length > 0 && unmapped.length === 0 && checkSegmentRules(JSON.stringify({ match: 'all', rules })).ok;
 	return { live, unmapped, reportHref, reportBlocked: null };
+}
+
+/** #835: a saved-view action's result as the page's form data. */
+function viewOutcome(r: ViewResult) {
+	return r.ok ? { viewMessage: r.message, viewId: r.id } : fail(r.status, { viewError: r.error });
 }
 
 async function bulk(event: RequestEvent, action: BulkFormAction) {
@@ -717,11 +790,17 @@ export const actions: Actions = {
 						.all<{ id: number; email: string }>();
 					for (const c of ids.results) {
 						try {
-							await syncCompanyMembership(db, c.id, byEmail.get(c.email) ?? null);
+							await syncCompanyMembership(db, c.id, byEmail.get(c.email) ?? null, { prune: false });
 						} catch (e) {
 							console.error('company sync (import) failed:', e);
 						}
 					}
+				}
+				// #836: empty company groups are pruned once for the whole import.
+				try {
+					await pruneEmptyCompanies(db);
+				} catch (e) {
+					console.error('company prune (import) failed:', e);
 				}
 			}
 		}
@@ -963,6 +1042,44 @@ export const actions: Actions = {
 		return isActionFailure(out) ? fail(out.status, { bulkError: (out.data as unknown as { bulkError: string }).bulkError, viewSaved: true }) : { ...out, viewSaved: true };
 	},
 
+	// #835: saved views. Every action checks the user on the server (contact-views.ts): a private
+	// view of someone else is "View not found.", a shared one only its owner or an admin changes,
+	// and only admins share or make private. Nothing here sends, schedules or enrolls.
+	saveContactView: async (event) => {
+		const data = await event.request.formData();
+		return viewOutcome(
+			await createContactView(getDB(event), event.locals?.user ?? null, {
+				name: data.get('name'),
+				params: data.get('params'),
+				columns: data.get('columns')
+			})
+		);
+	},
+	updateContactView: async (event) => {
+		const data = await event.request.formData();
+		return viewOutcome(
+			await updateContactView(getDB(event), event.locals?.user ?? null, {
+				id: data.get('id'),
+				params: data.get('params'),
+				columns: data.get('columns')
+			})
+		);
+	},
+	renameContactView: async (event) => {
+		const data = await event.request.formData();
+		return viewOutcome(await renameContactView(getDB(event), event.locals?.user ?? null, { id: data.get('id'), name: data.get('name') }));
+	},
+	shareContactView: async (event) => {
+		const data = await event.request.formData();
+		return viewOutcome(
+			await shareContactView(getDB(event), event.locals?.user ?? null, { id: data.get('id'), shared: data.get('shared') === '1' })
+		);
+	},
+	deleteContactView: async (event) => {
+		const data = await event.request.formData();
+		return viewOutcome(await deleteContactView(getDB(event), event.locals?.user ?? null, { id: data.get('id') }));
+	},
+
 	// #825: the groups rail's row menu. The same server logic as /groups/[kind] (groups-bulk.ts).
 	// Rename: members and admins alike, as on the Groups pages.
 	renameGroup: async (event) => {
@@ -1011,6 +1128,8 @@ export const actions: Actions = {
 			plan.members > DELETE_CONFIRM_MEMBERS ? `has more than ${DELETE_CONFIRM_MEMBERS} members` : '',
 			plan.automations.length ? 'starts an automation' : '',
 			refs.length ? 'is used by segment rules or automation conditions' : '',
+			// #836: anything that depends on it, traced through segments.
+			!refs.length && !impactIsEmpty(plan.impact) ? 'is used by segments, automations, campaigns or reports' : '',
 			campaigns ? 'was sent a campaign' : ''
 		].filter(Boolean);
 		if (why.length) {

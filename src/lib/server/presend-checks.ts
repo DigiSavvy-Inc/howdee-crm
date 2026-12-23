@@ -32,6 +32,7 @@ import { renderBody, renderBodyInTemplate, storedBlocks, type ComposeBody } from
 import type { TemplateRow } from './templates';
 import { type SendableRow } from './segments';
 import { includedMemberIds, readAudience, recipientsForAudience, type Audience } from './campaign-audience';
+import { audienceProblem, loadRuleHealth, type RuleHealth } from './rule-health';
 import { companyMergeFields } from './company-metrics';
 import { getSettings } from './settings';
 import { checkLinks, type FetchBudget, type Fetcher, type Limiter } from './link-check';
@@ -60,6 +61,8 @@ export type PresendDeps = {
 	fetcher?: Fetcher;
 	/** Recipients already resolved by the caller (the send action). */
 	recipients?: SendableRow[];
+	/** #836: the caller's rule-health snapshot (one per request). */
+	health?: RuleHealth;
 	/** #479: link-check knobs (tests: 0 ms retry delay; the tick: its deadline and its slice of
 	 *  the tick's fetch budget). Unset = the interactive defaults (LINK_CHECK_DEADLINE_MS,
 	 *  LINK_CHECK_MAX_FETCHES). Schedule-time softening is applyPolicy's `scheduling` option, so
@@ -203,12 +206,12 @@ function inputAudience(input: { audience?: Audience; listId?: number | null }): 
 	return input.audience ?? { include: input.listId ? [input.listId] : [], exclude: [] };
 }
 
-export async function audienceStats(db: D1Database, audienceOrListId: Audience | number, recipients: SendableRow[], excludeCampaignId?: number | null): Promise<AudienceStats> {
+export async function audienceStats(db: D1Database, audienceOrListId: Audience | number, recipients: SendableRow[], excludeCampaignId?: number | null, health?: RuleHealth): Promise<AudienceStats> {
 	const audience = typeof audienceOrListId === 'number' ? { include: [audienceOrListId], exclude: [] } : audienceOrListId;
 	const ids = recipients.map((r) => r.id);
 	const recipientSet = new Set(ids);
 	// Members of the included groups the send leaves out (unsubscribed, archived or excluded).
-	const left = (await includedMemberIds(db, audience)).filter((id) => !recipientSet.has(id));
+	const left = (await includedMemberIds(db, audience, health)).filter((id) => !recipientSet.has(id));
 	const last = await db
 		.prepare(
 			`SELECT c.id, c.subject,
@@ -263,8 +266,13 @@ export async function runPresendChecks(db: D1Database, input: PresendInput, deps
 	checks.push(...contentChecks({ subject: input.subject, preheader: input.preheader, html, text, headers, contentText, mailingAddress: settings.mailing_address }));
 
 	const audience = inputAudience(input);
-	const topicId = audience.include.length ? await resolveTopicId(db, input.topicId, audience) : null;
-	const recipients = audience.include.length ? (deps.recipients ?? (await recipientsForAudience(db, audience, { topicId }))) : null;
+	// #836: a missing group or a broken segment (a deleted list or score in its rules), included or
+	// excluded, blocks: the audience is not resolved at all (never with the exclusion dropped).
+	const health = deps.health ?? (audience.include.length || audience.exclude.length ? await loadRuleHealth(db) : undefined);
+	const dead = await audienceProblem(db, audience, health);
+	const usable = audience.include.length > 0 && !dead;
+	const topicId = usable ? await resolveTopicId(db, input.topicId, audience) : null;
+	const recipients = usable ? (deps.recipients ?? (await recipientsForAudience(db, audience, { topicId, health }))) : null;
 	const tags = findMergeTags(input.subject, input.preheader, html);
 	let coverageRecipients: CoverageRecipient[] | null = null;
 	if (recipients) {
@@ -274,11 +282,12 @@ export async function runPresendChecks(db: D1Database, input: PresendInput, deps
 	}
 	checks.push(...mergeTagChecks(tags.unknown, coverageRecipients ? mergeTagCoverage(tags.used, coverageRecipients) : null));
 
-	if (audience.include.length && recipients) checks.push(...audienceChecks(await audienceStats(db, audience, recipients, input.campaignId)));
+	if (dead) checks.push({ id: 'audience.deleted', category: 'audience', level: 'block', title: dead });
+	else if (audience.include.length && recipients) checks.push(...audienceChecks(await audienceStats(db, audience, recipients, input.campaignId, health)));
 	else checks.push({ id: 'audience.count', category: 'audience', level: 'block', title: 'No list or segment chosen' });
 	// #414: who the topic's opt-outs leave out (counted against the audience without them).
 	if (topicId && recipients) {
-		const base = await recipientsForAudience(db, audience);
+		const base = await recipientsForAudience(db, audience, { health });
 		const skipped = (await optedOutIds(db, base.map((r) => r.id), topicId)).size;
 		if (skipped) checks.push(topicSkipCheck(skipped, (await topicLabel(db, topicId)) ?? 'this topic'));
 	}

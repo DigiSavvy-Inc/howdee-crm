@@ -114,6 +114,146 @@ the same banner text as the Lists, Segments and Tags pages.
 - The Overview no longer has a **Groups** card: the rail (or, on small screens, the **Groups**
   button) is the one place for lists, segments and tags.
 
+## Saved views
+
+Issue #835.
+
+A **view** is a named set of filters, a sort and the visible columns of the contacts table, kept
+in the groups rail and opened with one click. It is a way of looking at your contacts. A
+**segment** is a group you can send to; a view is not, and saving one never changes who is in
+any group.
+
+### Where they are
+
+- A **Views** section at the top of the groups rail, above Lists. Each row is the view's name;
+  a shared view carries a small **Shared** marker.
+- Clicking a row opens `/contacts` with that view's filters, sort and columns. The row shows as
+  active while the page's filters and sort match the view (search, status, every Filters choice,
+  In group, Not in group, Archived, sort and its direction). Paging (page, page size) and the
+  Overview's own options (period, feed) are not part of a view. Like the other rail rows, a view
+  link keeps your place on the page.
+- The rail's search box filters views too.
+- While you have no views, the section shows one line of help: "A view remembers your filters.
+  A segment is a group you can send to."
+- Under 1024px the section is in the Groups drawer like the rest of the rail; at 390px nothing
+  scrolls sideways.
+
+### Saving and updating
+
+- When at least one filter or a search is set (the Archived view alone counts) and the page
+  matches no saved view, the section shows **Save this view**. It asks for a name (1 to 60
+  characters) and saves the current filters, sort and visible columns as a private view.
+- After you open a view and change a filter, the sort or the columns yourself, the section shows
+  **Update view** (stores the current filters, sort and columns in that view) and **Save as new**
+  (asks for a name). Update view is offered only when you may change that view. Opening a view
+  never offers it by itself.
+- Names: one person can't have two views with the same name. Spaces at either end are removed,
+  runs of spaces inside count as one, and capital letters don't count as a difference, accented
+  ones included ("Été" and "été" are the same name). Other people may use the same name. When an
+  admin renames someone else's shared view to a name its owner already uses, the message says the
+  owner already has a view with that name.
+- After **Save this view**, **Update view**, **Save as new**, **Rename**, **Share with the team**,
+  **Make private** or **Delete**, you stay on the same filtered page. A saved or updated view is
+  shown as the active view, and focus moves to its row (to the row's menu button after Rename or
+  sharing, to the rail's search box after Delete).
+- When two views have the same filters and sort, the one you opened is the one highlighted and
+  the one Update view writes to. Switching workspace mode loads that mode's columns and does not
+  count as a change to the view.
+- Limits: one person keeps at most 100 views, and at most 100 views are shared with the team.
+  Saving past a limit is refused with a plain message; nothing is replaced.
+- An address too long to store (over 4,000 characters) is refused with "This filter is too long
+  to save as a view. Remove a filter and try again." It is never cut short, so a view never
+  stores fewer filters than you see.
+- The same company metric conditions in another order are the same view.
+- What is stored: the page address is read through the same filter parser the table uses, and
+  only the parameters it recognises are kept, in a fixed (canonical) form. Anything else in the
+  address is dropped, and no raw query string is ever stored or replayed. The sort is kept only
+  when it is one of the table's sortable columns. Columns are kept only when they are known table
+  columns.
+
+### Row menu
+
+| Item | Who | What |
+| --- | --- | --- |
+| Rename | the owner, or an admin for a shared view | Renames the view (1 to 60 characters). |
+| Share with the team | admins | Everyone signed in sees the view, with the **Shared** marker. |
+| Make private | admins | Only the owner sees it again. |
+| Delete | the owner, or an admin for a shared view | Deletes the view after a confirm step. Contacts and groups are not touched. |
+
+- A private view is seen only by the person who made it; nobody else, admins included, sees it
+  or can change it.
+- A shared view shows for everyone. Only its owner or an admin can rename, update or delete it.
+- The server checks every change: a hand-made request for someone else's private view answers
+  "View not found.", and a member changing someone else's shared view is refused. The same
+  permission is part of every write, so a view that changed hands after it was read is not
+  written ("View not found.").
+- Deleting a user deletes their private views. Their shared views stay (with no owner), and
+  admins can still change or delete them.
+
+### When a view no longer fits
+
+A saved view never opens wider than it was saved. Its link carries the stored filter exactly as
+saved; nothing is dropped from it.
+
+- **In group names a deleted group:** the filter stays, so the table shows nobody (as the same
+  address typed by hand does; group ids are never reused). A note above the table says: "This
+  view filters by a group that was deleted, so it shows nobody. Change the filter or delete the
+  view."
+- **In group or Not in group names an archived group:** the filter still works and a note says
+  the group is archived (unless it is also a broken segment, below).
+- **Not in group names a deleted group:** who is outside a deleted group can't be known, so the
+  table shows nobody (#836, as for a broken segment), and a bulk action on "all matching" reaches
+  nobody. The filter stays in the view and a note says so.
+- **Not in group names a broken segment** (one that still exists, archived or not): the table shows
+  nobody, the same as for a deleted group, and the note says the segment's rule is broken: fix the
+  segment's rule or change the filter.
+- **In group names a broken segment:** the table shows who the segment matches now, the same as
+  the segment's own page (its broken rule matches nobody), and the note says the view may not show
+  the contacts it should: fix the segment's rule or change the filter.
+- The Overview's tiles and Needs attention rows use the same filter, so with Not in a deleted group
+  or a broken segment every number there is 0 too.
+- **Anything else a view can name** (a company, a pipeline stage, a form, a campaign, a score in
+  Score or Band): when it was deleted, the filter matches nobody and a note says which kind it
+  was. A score filter on a deleted score matches nobody even though a missing score otherwise
+  reads as 0. A topic no longer on the preference page keeps matching the opt-outs still on
+  record, with a note.
+- The note comes from the filter on screen, not from the link, so it stays while that filter is
+  shown: after a sort, a new page or another load. The same filter typed by hand gets the same
+  note, worded for a filter instead of a view.
+- A view in this state is still shown as the active view (what is on screen is what it stores),
+  and Update view is not offered until you change something.
+- **Before it happens:** deleting or archiving a list, segment or tag (rail menu, the Lists,
+  Segments and Tags pages, a group's own page) says how many saved views you can see use it. For
+  Delete the two kinds are counted apart: "N saved views filter by this group and will show
+  nobody. M saved views leave this group out and will leave nobody out." For Archive: "N saved
+  views filter by this group. They will keep working and show a note."
+- **Rail actions keep your place:** renaming, archiving or deleting a list, segment or tag from the
+  rail, and creating one with the rail's +, keep the current filters, sort and scroll position.
+  Focus returns to the row's menu after Rename, to the rail's search box after Delete or Archive,
+  and to the new row after creating one. **Build with rules** still opens the new segment's page.
+  If the group you just deleted or archived is in the filter on screen, its note appears at once. The Contacts page counts them from the views it already
+  loaded; the Groups pages and a group's page read the views with one query.
+- **A filter too large for one query** (two big rule-based segments): the view opens and the
+  table shows the usual message, "This filter combines too many segment rules. Remove a filter
+  and try again.", never an error page.
+
+### Columns and workspace modes
+
+Column choices are saved in this browser, per workspace mode (`contactColumnsStorageKey`:
+`contacts.columns` in Email, `contacts.columns.<mode>` in CRM and Sales). Views are **not** per
+mode: a view is stored on the server, so it is the same in every mode and on every device. Its
+columns are applied when you open it, and saved into the current mode's column choice, exactly as
+if you had picked them in the column menu. A view saved with no column list leaves your columns
+as they are. Saving with no column ticked stores no column list.
+
+### Storage
+
+Migration `0154`: table `contact_views` (`owner_user_id` → users, `name`, `filter` = the canonical
+parameters as a JSON object, `sort`, `dir`, `columns` = a JSON array or NULL, `shared` 0/1,
+`position` = order in the rail, oldest first, `created_at`, `updated_at`). The Contacts page reads
+every view it may show in one query, so the number of queries does not grow with the number of
+views or groups.
+
 ## Segment rules
 
 Issue #826.
@@ -160,8 +300,9 @@ when:
 - the saved rules would be longer than 8,000 characters (nothing is ever cut short);
 - a condition is not finished or not valid (the message names it: "Condition 2 is not finished").
 
-A condition marked as using a deleted list (shown as "Deleted list") is kept as it is and ignored,
-as before; at least one other condition must work.
+A condition marked as using a deleted list, tag or score (shown as "Deleted list", "Deleted tag" or
+"Deleted score") is kept as it is and matches nobody (see below); at least one other condition must
+work.
 
 The shortcuts that add a condition for you (Exclude or Require from a filter, and **Exclude from
 this segment** in the bulk bar) follow the same 30-condition and 8,000-character limits and say so
@@ -187,9 +328,143 @@ Tags pages do, with the same code:
 - **Rename**: unique per kind (case does not matter), 60 characters at most; tag and list names
   used elsewhere (segment rules, automation steps, webhook keys) follow the new name.
 - **Delete**: removes the group and its memberships, never the contacts. A group a campaign was
-  sent to can't be deleted. You must type `delete` to confirm when it has more than 100 members or
-  an automation starts from it. An active automation that starts from it is paused; a draft or
-  paused one just loses that trigger. Rules and conditions that used it are marked as using a
-  deleted list. The delete dialog lists those automations and says which will be paused. A
-  rule-based segment has no stored members, so its dialog says only that contacts are kept.
-  After deleting you land on the Lists, Segments or Tags page with a "Deleted" note.
+  sent to can't be deleted. The dialog lists everything that depends on it (see "Deleting a list,
+  segment, tag or score" below). You must type `delete` to confirm when it has more than 100
+  members, an automation starts from it, or an active automation or a scheduled campaign depends
+  on it; the server checks this again when you confirm. An active automation that starts from it
+  is paused; a draft or paused one just loses that trigger. Rules and conditions that used it are
+  marked as using a deleted list or tag. A rule-based segment has no stored members, so its dialog
+  says only that contacts are kept. After deleting you land on the Lists, Segments or Tags page
+  with a "Deleted" note.
+
+### Rules that use a deleted list, tag, score or stage
+
+A condition can name a list or segment (**is in / is not in**), a tag, a topic, a score (**Score
+value**, **Score band**) or a pipeline stage (**is / is not**). When that thing is deleted:
+
+- **In a segment** the condition matches nobody. It is never left out of its segment: a segment that
+  matches **all** conditions then matches nobody (its count is 0, nothing is sent to it, nobody is
+  enrolled from it); one that matches **any** condition keeps its other conditions. This holds for
+  "is" and "is not" alike.
+- **In an automation** it depends on where the condition is and how it reads. In one list:
+  - **Contact conditions, Condition steps and "Until specific conditions are met" waits.** A
+    condition about being **in** the thing ("is in list X", "has tag X", "score is above 20",
+    "stage is S") is simply **false**: a Condition step takes its NO lane, as before. A condition
+    about being **outside** it ("is not in list X", "does not have tag X", "score is not in band",
+    "stage is not S", "opted out of topic X") can't be answered any more, because nobody can say
+    who was outside something that is gone. It counts as false, and the first time a contact
+    reaches it the automation is **paused** and tagged **uses deleted list**; the contact stays
+    where they were and nothing is sent. Contacts who start while it is paused wait as pending
+    starts, and so does the contact whose start found the problem. Each pending start keeps the
+    rules its live start would have had: for a "Restart if they are already in it" automation, a
+    start the automation caused itself (its own tag step, say) never restarts a running pass, and a
+    contact who was already a member is not restarted, when you later choose **Enroll pending**.
+  - **Exit goals.** A goal on a list, segment, tag or stage that no longer exists can never be met,
+    which would remove the automation's stop condition, so the automation can't be activated or
+    resumed until the goal is changed or removed (the activation check names it). A goal on a
+    segment with a Broken rule pauses the automation the first time a contact is checked.
+  - **"Added to segment" starts** on a broken segment are not checked at all while it is broken
+    (nobody starts, nobody is paused by it); see below for what happens on repair.
+  - Fix or remove the condition, then resume the automation; the activation check names what to
+    fix.
+
+**Broken segments.** A rule-based segment with such a condition, or one whose condition names a
+segment that has one (at any depth), shows **Broken rule** on the Segments page and on its own page.
+The Segments page can show only those (**Show only those**, `?broken=1`). A broken segment is never
+used as if it were whole:
+
+- **In automation conditions** any use of it ("is in segment X" or "is not in segment X") can't be
+  answered: it counts as false and the automation is paused the first time a contact reaches it.
+  Exit goals and starts on it work as described above.
+- **In the Contacts and segment member filters**, "not in" a deleted group or a broken segment
+  matches nobody, so a bulk action on "all matching" can't reach everyone.
+- **Inside another segment's rules**, an "is in / is not in" condition reads the named group's stored
+  members. A rule-based segment has none, so such a condition does not follow the named segment's
+  rules; the outer segment is marked broken when the named one is, so it gets every protection
+  above and below.
+- **Campaigns**: a campaign whose audience includes or excludes a broken segment, or a group that no
+  longer exists, is not sent. Sending or scheduling it (Compose or the Data API) is refused with
+  "Not sent: the audience uses a deleted list or score. Fix the audience and send again." A
+  campaign already scheduled is held at its send time: it stays scheduled, nobody is sent to, and it
+  shows "Held, not sent. Fix the audience, then open the campaign and schedule it again." on the
+  campaign, the Campaigns page, the activity feed and the Dashboard's Needs attention notice. Nothing
+  releases it by itself: choose **Edit**, fix the audience, then schedule or send it again. An
+  exclusion is never dropped to let a send go ahead.
+- **"Added to segment" starts** on a broken segment are not checked while it is broken: the people
+  already in it stay recorded, so fixing it does not start them again. Someone who started matching
+  while it was broken is new when it is fixed and starts then (as a pending start if the automation
+  is paused, which a delete does).
+- **Turn into a hand-picked segment** is refused while the segment is broken (it would keep nobody
+  and silently empty any campaign exclusion that uses it). Remove or fix the condition first; the
+  segment is then whatever its remaining conditions say, and the page shows the count.
+
+**Scoring conditions.** A score condition (Settings → Scoring) that names a deleted list, tag, topic
+or stage, or a broken segment, is **frozen**: it awards nothing new and takes back nothing, so a
+delete never moves people across score-based audiences. **Rebuild** keeps a frozen condition's
+points too. Fixing the condition starts it again: it is re-checked at once, in chunks over the next
+few heartbeats, and that can move many people across bands at the same moment (which can start
+"Score changes" automations). Saving the fix says roughly how many contacts will gain or lose its
+points.
+
+**Tags deleted before this release.** Tag conditions name the tag, so a tag deleted before this
+release looks exactly like a tag nobody has used yet: "does not have tag X" for it still matches
+everyone, as it always did. To check, open the segment or automation and look for a tag that no
+longer appears in the Tags list; remove or re-pick that condition. Deleting a tag from now on marks
+every condition that names it (**Deleted tag**), matched the way each place matches tags: exactly in
+segments and scoring, ignoring case in automation rules.
+
+**Company groups.** A company group is derived from contacts' company and is removed when its last
+member leaves, unless a condition, a campaign audience, a start trigger or an exit goal names it.
+Then it is kept, empty, so "is not in <company>" stays true for everyone, as for any empty group.
+Company groups removed this way before this release are gone: a condition that still names one
+reads as naming a group that no longer exists (it matches nobody, and in an automation "is not in"
+it pauses the automation), and the editor marks it. To fix it, remove the condition, or pick the
+company again (its group comes back as soon as a contact has that company). In a segment, removing
+the condition gives exactly the behaviour from before this release: an emptied company group
+excluded nobody, and a segment without the condition doesn't either.
+
+**In the rule editor** such a condition shows **Deleted list**, **Deleted tag**, **Deleted score** or
+**Deleted stage**. Remove it, or pick another one to clear the mark. Data from before this existed
+needs no step: a stored condition already marked as using a deleted list matches nobody from the
+first load (so a segment like "tag is customer AND is in list VIP" whose VIP was deleted earlier now
+matches nobody rather than everyone tagged customer), and it is listed under Needs attention.
+
+### Deleting a list, segment, tag, score or stage
+
+The delete dialog (the Lists, Segments and Tags pages, a group's own page, Settings → Scoring, the
+pipeline stage editor) lists everything that depends on it, traced through segments: rule-based
+segments that use it directly or through another segment, automations with the part that uses it
+(and whether they will be paused), draft and scheduled campaigns that send to or exclude such a
+segment (a scheduled one is named as "will be held, not sent"), saved reports whose filters use it,
+and scores with a condition that uses it (frozen, with what reads each score). The typed `delete`
+gate is required when an active automation or a scheduled campaign depends on it; the server checks
+it again when you confirm.
+
+Some deletes are refused: a group a campaign was sent to, and a list that is the email topic of a
+draft, scheduled or sending campaign or of any automation (deleting a topic would drop its opt-outs,
+so a later send on it would reach people who unticked it; pick another topic there first). A merge
+is refused when one campaign sends to one of the groups and excludes another.
+
+When you confirm:
+
+1. every active automation that depends on it is paused first, and each one that uses it gets a tag
+   (**uses deleted list** or **score deleted**);
+2. then, in one step that either all happens or not at all: the conditions that name it are marked
+   (segments, Condition steps, contact conditions, waits, scoring conditions), the cached counts of
+   the segments that depend on it are refreshed, and it is deleted. Deleting a score also clears its
+   queued score changes and the starts waiting for a paused "Score changes" automation;
+3. a pinned score report set to that score is unpinned.
+
+If step 2 fails, nothing is deleted and the message says so; the automations stay paused (resume
+them once you have checked them). A failure can leave things stricter than before, never looser.
+A pipeline stage is deleted first and then its dependents are paused and its conditions marked; a
+"stage is not" condition already matches nobody once the stage is gone, so nothing in between can
+widen. Nothing is sent, scheduled or enrolled by a delete.
+
+**Score specifics.** An **Adjust score** step on a deleted score is skipped, so on its own it pauses
+nothing. The /contacts Score and Score band filters fail closed for a deleted score. Saved reports
+can't filter by a score directly, but can by a segment that uses one.
+
+**A paused score is not a deleted one.** Pausing keeps the score and every contact's value; it
+only stops new points. Conditions on a paused score keep matching on the values as they stood
+when it was paused.

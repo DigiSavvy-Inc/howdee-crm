@@ -100,7 +100,9 @@ function formEvent(kind: string, action: string, fields: [string, string][]) {
 }
 
 describe('compiling a rule marked invalid', () => {
-	it('leaves it out of a segment; only-invalid rules select nobody', () => {
+	// #836: a marked rule is no longer left out of its group: it counts as false (0=1), so an
+	// `all` group holding one is empty and an `any` group keeps its other rules.
+	it('counts it as false in a segment; only-invalid rules select nobody', () => {
 		const set = {
 			match: 'all' as const,
 			rules: [
@@ -109,8 +111,9 @@ describe('compiling a rule marked invalid', () => {
 			]
 		};
 		const c = compileSegment(set);
-		expect(c.sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND ((c.subscribed = ?))');
+		expect(c.sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND ((c.subscribed = ?) AND (0=1))');
 		expect(c.binds).toEqual([1]);
+		expect(compileSegment({ ...set, match: 'any' }).sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND ((c.subscribed = ?) OR (0=1))');
 		expect(compileSegment({ match: 'all', rules: [set.rules[1]] }).sql).toContain('0=1');
 		expect(compileSegment({ match: 'all', rules: [] }).sql).toContain('1=1');
 	});
@@ -170,7 +173,8 @@ describe('deleting a group (#228)', () => {
 		expect(await invalidateGroupRules(db, [gone])).toEqual({ segmentRules: 0, conditions: 0 });
 	});
 
-	it('the ignored rule no longer narrows the segment; a condition counts it false', async () => {
+	// #836: was "the ignored rule no longer narrows the segment" (count 2 after the delete).
+	it('the marked rule empties an all segment; a condition counts it false', async () => {
 		const gone = await group('Old', 'list');
 		const kept = await group('Kept', 'list');
 		const [a, b] = [await contact('a@x.example.net'), await contact('b@x.example.net')];
@@ -187,7 +191,7 @@ describe('deleting a group (#228)', () => {
 		expect(await dynamicMemberCount(db, JSON.stringify(await segRules(seg)))).toBe(1);
 
 		await deleteGroups(db, [gone], 'list');
-		expect(await dynamicMemberCount(db, JSON.stringify(await segRules(seg)))).toBe(2);
+		expect(await dynamicMemberCount(db, JSON.stringify(await segRules(seg)))).toBe(0);
 		expect(await dynamicMemberCount(db, JSON.stringify(await segRules(only)))).toBe(0);
 
 		const auto = await automation('Flow');

@@ -145,13 +145,19 @@ export async function setScoreStatus(db: D1Database, id: number, status: ScoreSt
 }
 
 /** Delete a score with its rules, ledger and cache. */
-export async function deleteScore(db: D1Database, id: number): Promise<boolean> {
-	const res = await db.batch([
+/** The writes that delete a score (cached values, points, rules, the score; the last one is the
+ *  score row). #836: a delete that also marks rules runs these in its own batch. */
+export function deleteScoreStatements(db: D1Database, id: number): D1PreparedStatement[] {
+	return [
 		db.prepare('DELETE FROM contact_scores WHERE score_id = ?').bind(id),
 		db.prepare('DELETE FROM score_points WHERE score_id = ?').bind(id),
 		db.prepare('DELETE FROM score_rules WHERE score_id = ?').bind(id),
 		db.prepare('DELETE FROM score_defs WHERE id = ?').bind(id)
-	]);
+	];
+}
+
+export async function deleteScore(db: D1Database, id: number): Promise<boolean> {
+	const res = await db.batch(deleteScoreStatements(db, id));
 	return (res[3].meta.changes ?? 0) > 0;
 }
 

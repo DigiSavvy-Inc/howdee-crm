@@ -125,7 +125,9 @@
 					action="?/delete"
 					class="del"
 					use:enhance={({ cancel }) => {
-						if (!confirm(stageDeleteConfirm(s.name, s.kind))) cancel();
+						// #836: what depends on the stage (it is paused or marked "Deleted stage").
+						const deps = s.impact.length ? `\n\nThese use it and will be paused or show Deleted stage:\n${s.impact.join('\n')}` : '';
+						if (!confirm(stageDeleteConfirm(s.name, s.kind) + deps)) cancel();
 						return async ({ update }) => update();
 					}}
 				>

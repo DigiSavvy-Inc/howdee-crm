@@ -4,6 +4,7 @@
 // delete actions with their permission checks, the loader's query count, and the rail helpers.
 import { describe, it, expect, beforeEach } from 'vitest';
 import { env } from 'cloudflare:test';
+import { parseRules } from '../src/lib/server/segment-query';
 import {
 	CONTACTS_WHERE_MAX_BINDS,
 	FILTER_TOO_BIG_MESSAGE,
@@ -564,6 +565,11 @@ describe('review fixes (#825)', () => {
 		expect(row.member_count).toBe(1); // still shown until recounted, and first in line for it
 		expect([...(await refreshStaleSegmentCounts(db, { now: NOW })).keys()]).toEqual([seg]);
 
+		// #836: a segment with a marked (deleted) rule is broken: turning it hand-picked is refused (it
+		// would keep nobody and stop being broken). Removing the marked rule is the way out.
+		await expect(rulesToHandPicked(db, seg)).rejects.toThrow(/condition 2 uses something that was deleted/);
+		expect(parseRules((await one<{ rules: string }>('SELECT rules FROM lists WHERE id = ?', seg)).rules)?.rules).toHaveLength(2);
+		await db.prepare('UPDATE lists SET rules = ? WHERE id = ?').bind(JSON.stringify(sourceIs('event-825')), seg).run();
 		expect(await rulesToHandPicked(db, seg)).toBe(1);
 		const after = await one<{ member_count: number | null; member_count_at: string | null }>('SELECT member_count, member_count_at FROM lists WHERE id = ?', seg);
 		expect(after).toEqual({ member_count: null, member_count_at: null });

@@ -3,7 +3,7 @@
 	import type { SegmentRules, SegmentRule } from '$lib/server/segment-query';
 	import { BILLING_HIDDEN_LABEL, groupMetrics, isBillingMetric, opsFor, visibleMetrics, type MetricGroup } from '$lib/company-metrics';
 	import { TIERS, TIER_LABELS } from '$lib/engagement-view';
-	import { AUTOMATION_RULE_OPS, formAnswerOp, formAnswerRef, isDeletedListRule, ruleKindGroups } from '$lib/condition-rules';
+	import { AUTOMATION_RULE_OPS, DELETED_STAGE, DELETED_TAG, deadRuleKey, formAnswerOp, formAnswerRef, isDeletedListRule, isDeletedScoreRule, ruleKindGroups } from '$lib/condition-rules';
 	import { UNARY_OPS as FORM_UNARY_OPS } from '$lib/form-logic';
 	import SearchSelect from '$lib/components/SearchSelect.svelte';
 	import { groupOptionsFromLists } from '$lib/search-select';
@@ -35,7 +35,8 @@
 		forms = null,
 		automation = null,
 		noun = 'condition',
-		metrics = visibleMetrics(false)
+		metrics = visibleMetrics(false),
+		deadKeys = []
 	}: {
 		rules?: SegmentRules;
 		companies?: { id: number; name: string }[];
@@ -54,7 +55,22 @@
 		/** Company-metric picker. Reports passes a role-filtered list so members are not offered hours;
 		 *  other pages pass `visibleMetrics(billing)` (#445). The default leaves the billing group out. */
 		metrics?: { key: string; label: string; kind: string; group?: MetricGroup }[];
+		/** #836: rules (as `deadRuleKey`) whose list, tag or score no longer exists though not marked:
+		 *  shown as Deleted list / tag / score until removed or re-picked. */
+		deadKeys?: string[];
 	} = $props();
+
+	const deadSet = $derived(new Set(deadKeys));
+	/** #836: which word the deleted marker uses for an unmarked rule whose reference is gone. */
+	function deadWord(r: { field: string; op: string; value?: string; value2?: string; invalid?: string }): string | null {
+		if (r.invalid === DELETED_TAG) return 'Deleted tag';
+		if (r.invalid === DELETED_STAGE) return 'Deleted stage';
+		if (r.invalid || !deadSet.has(deadRuleKey(r))) return null;
+		if (r.field === 'tag') return 'Deleted tag';
+		if (r.field === 'score_value' || r.field === 'score_band') return 'Deleted score';
+		if (r.field === 'pipeline_stage') return 'Deleted stage';
+		return 'Deleted list';
+	}
 
 	const uid = $props.id();
 
@@ -254,6 +270,7 @@
 
 	{#each rules.rules as r, i (i)}
 		<div class="rb-row">
+			{#if deadWord(r)}<span class="rb-deleted" title="What this rule used no longer exists. The rule matches nobody until you re-pick it or remove it."><Icon name="alert" size={14} /> {deadWord(r)}</span>{/if}
 			{#if hiddenMetric(r)}
 			<span class="rb-hidden" title="Only people who may see billing can view or edit this {noun}.">Company metric: {BILLING_HIDDEN_LABEL}</span>
 			{:else}
@@ -284,7 +301,9 @@
 				</select>
 			{/if}
 			{#if r.field === 'score_value' || r.field === 'score_band'}
-				<select value={r.value2 ?? ''} onchange={(e) => patch(i, { value2: (e.target as HTMLSelectElement).value, ...(r.field === 'score_band' ? { value: '' } : {}) })} aria-label="Score">
+				<!-- #836: the score this rule used was deleted; picking another clears the mark. -->
+				{#if isDeletedScoreRule(r)}<span class="rb-deleted" title="The score this rule used was deleted. The rule matches nobody until you pick another score."><Icon name="alert" size={14} /> Deleted score</span>{/if}
+				<select value={isDeletedScoreRule(r) ? '' : (r.value2 ?? '')} onchange={(e) => patch(i, { value2: (e.target as HTMLSelectElement).value, invalid: undefined, ...(r.field === 'score_band' ? { value: '' } : {}) })} aria-label="Score">
 					<option value="">Choose a score…</option>
 					{#each scores as sc (sc.id)}<option value={String(sc.id)}>{sc.name}</option>{/each}
 				</select>
@@ -313,7 +332,7 @@
 			{/if}
 			{#if r.field === 'list'}
 				<!-- #228: the group this rule pointed at was deleted; picking another clears the mark. -->
-				{#if isDeletedListRule(r)}<span class="rb-deleted" title="The list this rule used was deleted. It is ignored until you pick another list."><Icon name="alert" size={14} /> Deleted list</span>{/if}
+				{#if isDeletedListRule(r)}<span class="rb-deleted" title="The list this rule used was deleted. The rule matches nobody until you pick another list or remove it."><Icon name="alert" size={14} /> Deleted list</span>{/if}
 				<SearchSelect
 					value={isDeletedListRule(r) ? '' : (r.value ?? '')}
 					options={groupOptionsFromLists(automation?.lists ?? groups, String)}

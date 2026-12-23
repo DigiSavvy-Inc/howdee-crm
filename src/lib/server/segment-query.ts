@@ -27,7 +27,9 @@ export type SegmentRule = {
 	// field:<name> rules: the custom-field key. visited/event rules (#153): the window in
 	// days ("in the last N days"; blank = any time). company_metric rules (#170): the metric key.
 	value2?: string;
-	// #228: `DELETED_LIST` on a `list` rule whose group was deleted — never compiled.
+	// #228: `DELETED_LIST` on a `list` rule whose group was deleted; #836 `DELETED_SCORE` on a score
+	// rule, `DELETED_TAG` on a tag rule. A marked rule matches nobody (compileSegment) and
+	// compileRule returns null for it.
 	invalid?: string;
 };
 
@@ -38,6 +40,9 @@ export type SegmentRules = {
 
 export type CompiledSegment = { sql: string; binds: unknown[] };
 
+/** Tag rules name the tag, so a tag never created yet is not "deleted" ("has not tag X" is then
+ *  true for everyone, as before). #836: deleting a tag marks the rules naming it (`DELETED_TAG`),
+ *  and a marked rule matches nobody (compileSegment). */
 function tagExists(negate: boolean): string {
 	const inner = `SELECT 1 FROM list_members lm JOIN lists l ON l.id = lm.list_id
 		WHERE lm.contact_id = c.id AND l.kind = 'tag' AND l.name = ?`;
@@ -113,7 +118,7 @@ export function isAbsenceRule(r: Pick<SegmentRule, 'field' | 'op' | 'value'>): b
  *  #809: `since` = only count activity strictly after that moment (rules about what the contact
  *  did; state rules ignore it). */
 export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { clause: string; binds: unknown[] } | null {
-	if (r.invalid) return null; // #228: a rule marked invalid (deleted list) is ignored
+	if (r.invalid) return null; // #228 / #836: a marked rule (deleted list or score) has no clause; it counts as false
 	// #809: "did not" rules stay unbounded (isAbsenceRule).
 	const since = opts.since && !isAbsenceRule(r) ? opts.since : undefined;
 	const v = (r.value ?? '').trim();
@@ -132,7 +137,9 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 			const id = Number(v);
 			if (!Number.isInteger(id) || id <= 0) return null;
 			const inner = 'SELECT 1 FROM list_members lm WHERE lm.list_id = ? AND lm.contact_id = c.id';
-			return { clause: r.op === 'not' ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`, binds: [id] };
+			// #836: "not in X" needs X to exist: a deleted group can't say who was outside it.
+			if (r.op === 'not') return { clause: `EXISTS (SELECT 1 FROM lists dl WHERE dl.id = ?) AND NOT EXISTS (${inner})`, binds: [id, id] };
+			return { clause: `EXISTS (${inner})`, binds: [id] };
 		}
 
 		case 'subscribed':
@@ -236,7 +243,12 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 			if (r.op !== 'is' && r.op !== 'not') return null;
 			const id = Number(v);
 			if (!Number.isInteger(id) || id <= 0) return null;
-			return pipelineClause(id, 'c.id', r.op === 'not');
+			if (r.op === 'not') {
+				// #836: "stage is not S" needs S to exist: a deleted stage can't say who is outside it.
+				const c = pipelineClause(id, 'c.id', true);
+				return { clause: `EXISTS (SELECT 1 FROM pipeline_stages ds WHERE ds.id = ?) AND (${c.clause})`, binds: [id, ...c.binds] };
+			}
+			return pipelineClause(id, 'c.id', false);
 		}
 
 		// Deliverability (#279) — shared with the /contacts bounce/spam filters (bounce-filter.ts).
@@ -320,17 +332,16 @@ export function balancedJoin(parts: string[], joiner: string): string {
  * Compile a rule group to a SQL fragment selecting matching contact ids. The returned
  * `sql` is a full `SELECT c.id FROM contacts c WHERE …` (or selects all when the group is
  * empty), always excluding archived contacts (#280). Callers either run it directly or
- * embed `c.id IN (sql)`. Rules marked invalid
- * (#228, a deleted list) are left out; when they are ALL that's left, it selects nobody
- * rather than everybody.
+ * embed `c.id IN (sql)`. #836: a rule marked as naming a deleted list or score (`invalid`) is
+ * never left out: it counts as false (`0=1`), so an `all` group holding one matches nobody and an
+ * `any` group keeps its other rules. (Before #836 a deleted list rule was left out of its group.)
  */
 export function compileSegment(rules: SegmentRules | null | undefined, opts: { includeArchived?: boolean } = {}): CompiledSegment {
 	const parts: string[] = [];
 	const binds: unknown[] = [];
-	let ignored = 0;
 	for (const r of rules?.rules ?? []) {
 		if (r.invalid) {
-			ignored++;
+			parts.push('(0=1)');
 			continue;
 		}
 		const c = compileRule(r);
@@ -340,7 +351,7 @@ export function compileSegment(rules: SegmentRules | null | undefined, opts: { i
 		}
 	}
 	const joiner = rules?.match === 'any' ? ' OR ' : ' AND ';
-	const where = parts.length ? balancedJoin(parts, joiner) : ignored ? '0=1' : '1=1';
+	const where = parts.length ? balancedJoin(parts, joiner) : '1=1';
 	// #280: archived contacts are never in a dynamic segment (sends, counts, enroll,
 	// branch conditions all resolve through here).
 	// `includeArchived` (#535's restore guard only): who would match once restored.
@@ -426,7 +437,7 @@ export function checkSegmentRules(raw: string): SegmentRulesCheck {
 		}
 		rules.push(rule);
 	}
-	if (!working) return { ok: false, error: 'Every condition uses a deleted list. Pick another list or add a condition.' };
+	if (!working) return { ok: false, error: 'Every condition uses a deleted list or score. Pick another one or add a condition.' };
 	const out: SegmentRules = { match: obj.match === 'any' ? 'any' : 'all', rules };
 	const json = JSON.stringify(out);
 	if (json.length > SEGMENT_RULES_MAX_CHARS) {

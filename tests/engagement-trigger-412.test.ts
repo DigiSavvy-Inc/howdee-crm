@@ -440,7 +440,9 @@ describe('webhook detail JSON', () => {
 		expect(JSON.parse(row.detail)).toMatchObject({ RecordType: 'Click', Client: { Name: 'Chrome' }, Geo: { Country: 'US' }, Truncated: true });
 		const small = { RecordType: 'Open', MessageID: 'x' };
 		expect(compactEventDetail(small)).toBe(JSON.stringify(small));
-		expect(await triggerLinkOptions(db, { campaign_id: c1 })).toEqual(['https://site.test/pricing', link]);
+		// #833: offered as shown by the shared link cleaner: the long q value is dropped, so the clicked
+		// link is the same option as the one in the email.
+		expect(await triggerLinkOptions(db, { campaign_id: c1 })).toEqual(['https://site.test/pricing']);
 	});
 });
 

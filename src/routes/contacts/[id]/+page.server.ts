@@ -1,3 +1,5 @@
+import { displayLink } from '$lib/link-display';
+import { linkOptions } from '$lib/server/link-display';
 import { error, fail, type Actions } from '@sveltejs/kit';
 import { fireTagRemovedTriggers, fireWatchedChange, watchSnapshot } from '$lib/server/contact-triggers';
 import type { PageServerLoad } from './$types';
@@ -188,6 +190,8 @@ export const load: PageServerLoad = async (event) => {
 		.bind(id)
 		.all<{ type: string; at: string; campaign_id: number | null; subject: string | null; url: string | null }>();
 
+	const linkOpts = await linkOptions(db, event.platform?.env);
+
 	// #604: snapshot approvals join the timeline only while SNAPSHOT_MODE turns snapshots on.
 	const approvals = snapshot.enabled(event.platform?.env) ? await snapshot.contactApprovals(db, id) : [];
 
@@ -211,13 +215,19 @@ export const load: PageServerLoad = async (event) => {
 					: row.approved_via || row.domain,
 			url: null
 		})),
-		evRows.results.map((e) => ({
-			kind: e.type,
-			at: e.at,
-			campaign_id: e.campaign_id,
-			label: e.subject ?? (e.campaign_id ? `campaign #${e.campaign_id}` : ''),
-			url: e.url
-		})),
+		// #833: a clicked link is shown by the shared cleaner, and linked only when nothing was
+		// taken out of it (never the stored link).
+		evRows.results.map((e) => {
+			const shown = e.url != null ? displayLink(e.url, linkOpts) : null;
+			return {
+				kind: e.type,
+				at: e.at,
+				campaign_id: e.campaign_id,
+				label: e.subject ?? (e.campaign_id ? `campaign #${e.campaign_id}` : ''),
+				url: shown ? shown.text : null,
+				href: shown && shown.kind === 'link' && !shown.changed ? shown.text : null
+			};
+		}),
 		replies.results.map((r) => ({
 			kind: 'reply',
 			at: r.received_at,

@@ -15,8 +15,11 @@
 //  - `campaign_audiences` (#332)    → counted with campaigns (delete skips the group); merge
 //                                     repoints it.
 //  - Condition rule sets (`automation_steps.gate_rules`, #221) and dynamic segment rules
-//    (#224) → merge repoints `list` rules; delete marks them `invalid` (#228: a segment
-//    ignores them, a condition counts them false, the builders show "Deleted list").
+//    (#224) → merge repoints `list` rules; delete marks them `invalid` (#228; #836: a marked
+//    rule matches nobody in a segment and counts false in a condition, the builders show
+//    "Deleted list"). #836: tag rules naming a deleted tag get `DELETED_TAG`, and entry rules and
+//    rules waits are marked too. Everything that depends on a deleted group (traced through
+//    segments, delete-impact.ts) is paused first.
 //    Tag names are rewritten (below).
 //  - tag NAMES (segment `tag` rules, tag / gate / tag-on-open|click steps, campaign
 //    tag-on-open|click, webhook key default tags, #812 exit goals' tag name and id) and list NAMES (webhook key default
@@ -24,13 +27,16 @@
 
 import { addLabel } from './automation-labels';
 import { legacyMirror } from './automation-triggers';
-import { DELETED_LIST, parseGateRules, type ConditionRule } from '$lib/condition-rules';
+import { DELETED_LIST, DELETED_SCORE, DELETED_STAGE, DELETED_TAG, parseGateRules, ruleScoreId, type ConditionRule } from '$lib/condition-rules';
 import { compileSegment, parseRules, type SegmentRules } from './segment-query';
 import { segmentAudienceSql } from './active-audience';
 import { segmentRulesCount } from './segment-counts';
 import { snapshot } from './snapshot';
 import { cleanTagNames, legacyTagColumns, stepTagChanges } from '$lib/automation-tags';
 import { parseExitRules } from '$lib/automation-flow';
+import { deleteImpact } from './delete-impact';
+import { emptyImpact, impactNeedsTyped, TYPED_DELETE_ERROR, type DeleteImpact } from '$lib/delete-impact';
+import { DEAD_REF_LABEL, loadRuleHealth, type Gone, type RuleRef } from './rule-health';
 
 /** The snapshot feature's release tag (#608: via the feature seam; null when not installed). */
 const APPROVED_TAG = snapshot.protectedTag;
@@ -78,6 +84,8 @@ export type GroupInfo = {
 	members: number; // list_members rows (a dynamic segment has none)
 	campaigns: number; // campaigns sent/scheduled to it
 	dynamic: boolean;
+	/** #836: draft / scheduled / sending campaigns and automations whose email topic it is (names). */
+	topicUses: string | null;
 };
 
 export type TriggerAutomation = { id: number; name: string; status: string; trigger_list_id: number };
@@ -91,7 +99,13 @@ export async function loadGroups(db: D1Database, rawIds: unknown[]): Promise<Gro
 				`SELECT l.id, l.name, l.kind, l.rules,
 				        (SELECT COUNT(*) FROM list_members lm WHERE lm.list_id = l.id) AS members,
 				        (SELECT COUNT(*) FROM campaigns c WHERE c.list_id = l.id
-				           OR EXISTS (SELECT 1 FROM campaign_audiences ca WHERE ca.campaign_id = c.id AND ca.list_id = l.id)) AS campaigns
+				           OR EXISTS (SELECT 1 FROM campaign_audiences ca WHERE ca.campaign_id = c.id AND ca.list_id = l.id)) AS campaigns,
+				        (SELECT GROUP_CONCAT(n, ', ') FROM (
+				           SELECT '“' || COALESCE(NULLIF(c.subject, ''), 'no subject') || '”' AS n FROM campaigns c
+				            WHERE c.topic_list_id = l.id AND c.status IN ('draft', 'scheduled', 'sending')
+				           UNION ALL
+				           SELECT a.name AS n FROM automations a WHERE a.topic_list_id = l.id
+				           LIMIT 5)) AS topicUses
 				 FROM lists l WHERE l.id IN (${ph(part.length)})`
 			)
 			.bind(...part)
@@ -128,12 +142,17 @@ export type DeleteResult = {
 	automationsPaused: { id: number; name: string }[];
 	skipped: Skipped[];
 	rulesInvalidated: { segmentRules: number; conditions: number };
+	/** #836: set when the delete itself failed after automations were paused (nothing deleted). */
+	failed?: string;
 };
 
 /** Why a group can't be deleted, or null. */
-export function deleteProblem(g: Pick<GroupInfo, 'kind' | 'campaigns'>): string | null {
+export function deleteProblem(g: Pick<GroupInfo, 'kind' | 'campaigns'> & { topicUses?: string | null }): string | null {
 	if (!isManageableKind(g.kind)) return 'derived from contacts';
 	if (g.campaigns > 0) return `sent to by ${g.campaigns} campaign${g.campaigns === 1 ? '' : 's'}`;
+	// #836: deleting a topic drops its opt-outs, so a later send on that topic would reach people
+	// who unticked it.
+	if (g.topicUses) return `it is the email topic of ${g.topicUses}; pick another topic there first`;
 	return null;
 }
 
@@ -204,12 +223,44 @@ async function releaseGoalTags(db: D1Database, ids: number[]): Promise<{ id: num
 	return paused;
 }
 
+/** #836: label put on an automation that used a deleted list, segment or tag (or a segment that does). */
+export const GROUP_DELETED_LABEL = DEAD_REF_LABEL;
+
+/** #836: what a delete of these groups removes, for the impact check. */
+export function groupsGone(groups: Pick<GroupInfo, 'id' | 'kind' | 'name'>[]): Gone {
+	return { groupIds: groups.map((g) => g.id), tagNames: groups.filter((g) => g.kind === 'tag').map((g) => g.name) };
+}
+
+/** #836: pause the active automations among `autos` and label all of them. Returns the paused ones. */
+export async function pauseDependents(db: D1Database, autos: { id: number; name: string; status: string; parts: string[] }[], label: string): Promise<{ id: number; name: string }[]> {
+	const toPause = autos.filter((a) => a.status === 'active' && a.parts.some((p) => p !== 'adjust'));
+	let paused: { id: number; name: string }[] = [];
+	if (toPause.length) {
+		const res = await db
+			.prepare(`UPDATE automations SET status = 'paused' WHERE status = 'active' AND id IN (SELECT value FROM json_each(?)) RETURNING id, name`)
+			.bind(JSON.stringify(toPause.map((a) => a.id)))
+			.all<{ id: number; name: string }>();
+		paused = res.results;
+	}
+	for (const a of autos) {
+		// Best-effort note; an automation already at its label cap just doesn't get it.
+		await addLabel(db, a.id, label);
+	}
+	return paused;
+}
+
 /**
  * Delete groups. Memberships go, the group row goes (a segment's rules with it); contacts
  * are never touched. Automations triggering from a deleted group lose the trigger: the
  * active ones are paused (and returned), every one gets the "trigger deleted" label.
  * A company group, or one a campaign was sent to, is skipped with a reason. Segment and
  * Condition rules pointing at a deleted group are marked invalid (#228).
+ *
+ * #836: every automation that uses a deleted group, or a segment that uses one (rule-health.ts),
+ * anywhere (trigger, contact conditions, Condition and wait rules, exit goals) is paused and
+ * labelled FIRST. Then the rule marks, the stale counts of the affected segments and the delete
+ * itself run in one batch (all or none). So a failure can leave automations paused with nothing
+ * deleted (over-restricted, reported in `failed`), never a group gone with its rules unmarked.
  */
 export async function deleteGroups(db: D1Database, rawIds: unknown[], kind?: string): Promise<DeleteResult> {
 	const groups = await loadGroups(db, rawIds);
@@ -230,17 +281,41 @@ export async function deleteGroups(db: D1Database, rawIds: unknown[], kind?: str
 	};
 	if (ids.length === 0) return result;
 
-	result.automationsPaused = await releaseTriggerGroups(db, ids);
-	result.rulesInvalidated = await invalidateGroupRules(db, ids);
+	// 1. Pause first: what depends on the groups stops before anything is removed.
+	const impact = await deleteImpact(db, groupsGone(ok));
+	// An automation whose only use is a start trigger on a deleted group is paused and labelled
+	// "trigger deleted" by releaseTriggerGroups below; every other dependent is handled here.
+	const direct = new Set((await triggeringAutomations(db, ids)).map((a) => a.id));
+	const depPaused = await pauseDependents(
+		db,
+		impact.automations.filter((a) => !(direct.has(a.id) && a.parts.every((p) => p === 'trigger'))),
+		GROUP_DELETED_LABEL
+	);
+	const trigPaused = await releaseTriggerGroups(db, ids);
+	result.automationsPaused = [...depPaused, ...trigPaused.filter((t) => !depPaused.some((d) => d.id === t.id))];
 
+	// 2. Marks + stale counts + delete, in one batch.
+	const marks = await groupRuleMarks(db, ids, ok.filter((g) => g.kind === 'tag').map((g) => g.name));
+	const stale = impact.segments.map((sg) => sg.id).filter((id) => !marks.segmentIds.includes(id));
+	const stmts: D1PreparedStatement[] = [...marks.stmts];
+	if (stale.length) stmts.push(db.prepare('UPDATE lists SET member_count_at = NULL WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(stale))); // #825
+	const counters: { members: number; lists: number }[] = [];
 	for (const part of chunk(ids)) {
 		const bind = ph(part.length);
-		const [members, lists] = await db.batch([
-			db.prepare(`DELETE FROM list_members WHERE list_id IN (${bind})`).bind(...part),
-			db.prepare(`DELETE FROM lists WHERE id IN (${bind})`).bind(...part)
-		]);
-		result.membersRemoved += members.meta.changes ?? 0;
-		result.deleted += lists.meta.changes ?? 0;
+		counters.push({ members: stmts.length, lists: stmts.length + 1 });
+		stmts.push(db.prepare(`DELETE FROM list_members WHERE list_id IN (${bind})`).bind(...part));
+		stmts.push(db.prepare(`DELETE FROM lists WHERE id IN (${bind})`).bind(...part));
+	}
+	try {
+		const res = await db.batch(stmts);
+		for (const c of counters) {
+			result.membersRemoved += res[c.members].meta.changes ?? 0;
+			result.deleted += res[c.lists].meta.changes ?? 0;
+		}
+		result.rulesInvalidated = { segmentRules: marks.segmentRules, conditions: marks.conditions };
+	} catch (e) {
+		console.error('group delete failed:', e instanceof Error ? e.message : String(e));
+		result.failed = 'The delete did not go through: nothing was deleted. Automations that use it were paused; resume them once you have checked them.';
 	}
 	return result;
 }
@@ -254,7 +329,10 @@ export type DeletePlan = {
 	/** Stored members of the groups of this kind (a rules segment has none). */
 	members: number;
 	automations: TriggerAutomation[];
-	/** Typed `delete` is needed: more than DELETE_CONFIRM_MEMBERS members, or an automation starts from one. */
+	/** #836: everything that depends on the groups (traced through segments). */
+	impact: DeleteImpact;
+	/** Typed `delete` is needed: more than DELETE_CONFIRM_MEMBERS members, an automation starts from
+	 *  one, or (#836) an active automation or a scheduled campaign depends on one. */
 	needsTyped: boolean;
 };
 
@@ -264,7 +342,15 @@ export async function planGroupDelete(db: D1Database, rawIds: unknown[], kind: s
 	const groups = (await loadGroups(db, rawIds)).filter((g) => g.kind === kind);
 	const members = groups.reduce((n, g) => n + g.members, 0);
 	const automations = await triggeringAutomations(db, groups.map((g) => g.id));
-	return { groups, members, automations, needsTyped: members > DELETE_CONFIRM_MEMBERS || automations.length > 0 };
+	const deletable = groups.filter((g) => !deleteProblem(g));
+	const impact = deletable.length ? await deleteImpact(db, groupsGone(deletable)) : emptyImpact();
+	return {
+		groups,
+		members,
+		automations,
+		impact,
+		needsTyped: members > DELETE_CONFIRM_MEMBERS || automations.length > 0 || impactNeedsTyped(impact)
+	};
 }
 
 function plural(n: number, word: string): string {
@@ -273,6 +359,11 @@ function plural(n: number, word: string): string {
 
 /** #826: the banner for a delete (shared by `/groups/[kind]` and a group's own page). */
 export function deleteGroupsMessage(r: DeleteResult, kind: string): string {
+	if (r.failed) {
+		let msg = r.failed;
+		if (r.automationsPaused.length) msg += ` Paused: ${r.automationsPaused.map((a) => a.name).join(', ')}.`;
+		return msg;
+	}
 	let msg = `Deleted ${plural(r.deleted, kind)} and removed ${plural(r.membersRemoved, 'membership')} (contacts kept).`;
 	const inv = r.rulesInvalidated;
 	if (inv.segmentRules || inv.conditions) {
@@ -282,7 +373,7 @@ export function deleteGroupsMessage(r: DeleteResult, kind: string): string {
 		msg += ` Marked ${parts.join(' and ')} as using a deleted list.`;
 	}
 	if (r.automationsPaused.length) {
-		msg += ` Paused ${r.automationsPaused.map((a) => a.name).join(', ')}: their trigger was deleted.`;
+		msg += ` Paused ${r.automationsPaused.map((a) => a.name).join(', ')}: they used it.`;
 	}
 	if (r.skipped.length) msg += ` Skipped: ${r.skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`;
 	return msg;
@@ -290,12 +381,13 @@ export function deleteGroupsMessage(r: DeleteResult, kind: string): string {
 
 export type ConfirmedDelete = { ok: true; result: DeleteResult; message: string } | { ok: false; error: string };
 
-/** #826: delete with the confirmation rule re-checked on the server (`confirm` = what was typed). */
+/** #826: delete with the confirmation rule re-checked on the server (`confirm` = what was typed).
+ *  #836: the check reads the database at delete time (never the page's data). */
 export async function deleteGroupsConfirmed(db: D1Database, rawIds: unknown[], kind: string, confirm: string): Promise<ConfirmedDelete> {
 	if (!isManageableKind(kind)) return { ok: false, error: 'That group type cannot be deleted here.' };
 	if (cleanGroupIds(rawIds).length === 0) return { ok: false, error: `Select at least one ${kind}.` };
 	const plan = await planGroupDelete(db, rawIds, kind);
-	if (plan.needsTyped && confirm.trim().toLowerCase() !== 'delete') return { ok: false, error: 'Type “delete” to confirm.' };
+	if (plan.needsTyped && confirm.trim().toLowerCase() !== 'delete') return { ok: false, error: TYPED_DELETE_ERROR };
 	// All the ids go to deleteGroups, so one of another kind is reported "Skipped: X (not a <kind>)".
 	const result = await deleteGroups(db, rawIds, kind);
 	return { ok: true, result, message: deleteGroupsMessage(result, kind) };
@@ -452,19 +544,25 @@ export async function groupRuleRefs(db: D1Database, rawIds: number[]): Promise<G
 	return out;
 }
 
-/**
- * Mark every rule that points at the groups `ids` as invalid (#228): dynamic segment `list`
- * rules and Condition rule-set `list` rules get `invalid: DELETED_LIST`; a legacy
- * list-member gate becomes a one-rule set carrying that mark (so it reads NO instead of
- * failing open). Idempotent. Returns how many segment rules / condition steps changed.
- */
-export async function invalidateGroupRules(db: D1Database, rawIds: number[]): Promise<{ segmentRules: number; conditions: number }> {
-	const ids = new Set(rawIds);
-	const out = { segmentRules: 0, conditions: 0 };
-	if (ids.size === 0) return out;
-	const hits = (r: { field: string; value?: string; invalid?: string }) =>
-		r.field === 'list' && !r.invalid && ids.has(Number((r.value ?? '').trim()));
+/** Rule-marking writes, built but not run, so a delete can run them in its own batch (#836). */
+export type RuleMarks = { stmts: D1PreparedStatement[]; segmentRules: number; conditions: number; segmentIds: number[] };
 
+/**
+ * The one rule invalidation (#228, shared by #836): every rule that `hits` in a dynamic segment's
+ * rules or a Condition step's rule set gets `invalid: marker`. A changed segment's cached count is
+ * marked stale (#825). Returns the writes (not run) and how many segment rules / condition steps
+ * they change. Idempotent as long as `hits` skips rules already marked.
+ */
+export async function ruleMarkStatements(
+	db: D1Database,
+	// `ctx`: 'segment' for segment and scoring rules (tag names compared exactly, as compileRule
+	// does), 'condition' for automation rules (compared ignoring case, as compileConditionRule does).
+	hitsIn: (r: { field: string; value?: string; value2?: string; invalid?: string }, ctx: 'segment' | 'condition') => boolean,
+	marker: string | ((r: { field: string }) => string)
+): Promise<RuleMarks> {
+	const markOf = typeof marker === 'string' ? () => marker : marker;
+	let hits = (r: { field: string; value?: string; value2?: string; invalid?: string }) => hitsIn(r, 'segment');
+	const out: RuleMarks = { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [] };
 	const segs = await db
 		.prepare("SELECT id, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL")
 		.all<{ id: number; rules: string }>();
@@ -473,13 +571,197 @@ export async function invalidateGroupRules(db: D1Database, rawIds: number[]): Pr
 		if (!rules) continue;
 		const n = rules.rules.filter(hits).length;
 		if (!n) continue;
-		const next: SegmentRules = { match: rules.match, rules: rules.rules.map((r) => (hits(r) ? { ...r, invalid: DELETED_LIST } : r)) };
-		await db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next), s.id).run(); // #825: cached count stale
+		const next: SegmentRules = { match: rules.match, rules: rules.rules.map((r) => (hits(r) ? { ...r, invalid: markOf(r) } : r)) };
+		out.stmts.push(db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(JSON.stringify(next), s.id)); // #825: cached count stale
 		out.segmentRules += n;
+		out.segmentIds.push(s.id);
 	}
+	// Scoring conditions compile like segments.
+	const scoreConds = await db.prepare("SELECT id, rules FROM score_rules WHERE kind = 'condition' AND rules IS NOT NULL").all<{ id: number; rules: string }>();
+	for (const sr of scoreConds.results) {
+		// Rewritten as stored (never normalised: nothing else in the rule set changes).
+		let set: { rules?: unknown } | null = null;
+		try {
+			set = JSON.parse(sr.rules) as { rules?: unknown };
+		} catch {
+			continue;
+		}
+		if (!set || typeof set !== 'object' || !Array.isArray(set.rules)) continue;
+		const list = set.rules as { field: string; value?: string; value2?: string; invalid?: string }[];
+		if (!list.some((r) => r && typeof r === 'object' && hits(r))) continue;
+		const next = { ...set, rules: list.map((r) => (r && typeof r === 'object' && hits(r) ? { ...r, invalid: markOf(r) } : r)) };
+		out.stmts.push(db.prepare('UPDATE score_rules SET rules = ? WHERE id = ?').bind(JSON.stringify(next), sr.id));
+		out.conditions++;
+	}
+	hits = (r) => hitsIn(r, 'condition');
+	const steps = await db
+		.prepare('SELECT id, gate_rules FROM automation_steps WHERE gate_rules IS NOT NULL')
+		.all<{ id: number; gate_rules: string }>();
+	for (const row of steps.results) {
+		const set = parseGateRules(row.gate_rules);
+		if (!set || !set.rules.some(hits)) continue;
+		const rules = set.rules.map((r) => (hits(r) ? { ...r, invalid: markOf(r) } : r));
+		out.stmts.push(db.prepare('UPDATE automation_steps SET gate_rules = ? WHERE id = ?').bind(JSON.stringify({ ...set, rules }), row.id));
+		out.conditions++;
+	}
+	// #836: an automation's contact conditions and "until conditions are met" waits get the same
+	// marking (each counts as one condition).
+	const entries = await db.prepare('SELECT id, entry_rules FROM automations WHERE entry_rules IS NOT NULL').all<{ id: number; entry_rules: string }>();
+	for (const a of entries.results) {
+		const set = parseGateRules(a.entry_rules);
+		if (!set || !set.rules.some(hits)) continue;
+		const rules = set.rules.map((r) => (hits(r) ? { ...r, invalid: markOf(r) } : r));
+		out.stmts.push(db.prepare('UPDATE automations SET entry_rules = ? WHERE id = ?').bind(JSON.stringify({ ...set, rules }), a.id));
+		out.conditions++;
+	}
+	const waits = await db.prepare('SELECT id, wait_config FROM automation_steps WHERE wait_config IS NOT NULL').all<{ id: number; wait_config: string }>();
+	for (const w of waits.results) {
+		let cfg: { rules?: unknown } | null = null;
+		try {
+			cfg = JSON.parse(w.wait_config) as { rules?: unknown };
+		} catch {
+			continue;
+		}
+		const set = cfg && typeof cfg === 'object' && cfg.rules && typeof cfg.rules === 'object' ? (cfg.rules as { match?: unknown; rules?: unknown }) : null;
+		if (!set || !Array.isArray(set.rules)) continue;
+		const list = set.rules as { field: string; value?: string; value2?: string; invalid?: string }[];
+		if (!list.some((r) => r && typeof r === 'object' && hits(r))) continue;
+		const next = { ...cfg, rules: { ...set, rules: list.map((r) => (r && typeof r === 'object' && hits(r) ? { ...r, invalid: markOf(r) } : r)) } };
+		out.stmts.push(db.prepare('UPDATE automation_steps SET wait_config = ? WHERE id = ?').bind(JSON.stringify(next), w.id));
+		out.conditions++;
+	}
+	return out;
+}
 
-	out.conditions += await rewriteGateRules(db, (r) => (hits(r) ? { ...r, invalid: DELETED_LIST } : null));
+/** Run rule marks in one batch (all or none). */
+async function runMarks(db: D1Database, marks: RuleMarks): Promise<{ segmentRules: number; conditions: number }> {
+	if (marks.stmts.length) await db.batch(marks.stmts);
+	return { segmentRules: marks.segmentRules, conditions: marks.conditions };
+}
 
+/** Mark rules invalid now (see `ruleMarkStatements`). */
+export async function markRulesInvalid(
+	db: D1Database,
+	hits: (r: { field: string; value?: string; value2?: string; invalid?: string }) => boolean,
+	marker: string
+): Promise<{ segmentRules: number; conditions: number }> {
+	return runMarks(db, await ruleMarkStatements(db, hits, marker));
+}
+
+/** #836: the score rules (`score_value` / `score_band`) naming one of `scoreIds` and not yet marked. */
+function scoreRuleHits(scoreIds: Set<number>) {
+	return (r: { field: string; value2?: string; invalid?: string }) => {
+		if (r.invalid) return false;
+		const id = ruleScoreId(r);
+		return id !== null && scoreIds.has(id);
+	};
+}
+
+/** #836: the writes marking every segment rule and Condition step rule that names one of the
+ *  deleted scores `scoreIds` with `invalid: DELETED_SCORE` (the rule editor shows "Deleted score";
+ *  compiled, it counts as false). Same code path as a deleted list. */
+export async function scoreRuleMarks(db: D1Database, rawIds: number[]): Promise<RuleMarks> {
+	const ids = new Set(rawIds.filter((n) => Number.isInteger(n) && n > 0));
+	if (ids.size === 0) return { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [] };
+	return ruleMarkStatements(db, scoreRuleHits(ids), DELETED_SCORE);
+}
+
+/** #836: the writes marking every `pipeline_stage` "is" / "is not" rule naming one of `stageIds`
+ *  with `invalid: DELETED_STAGE` (same code path as a deleted list). */
+export async function stageRuleMarks(db: D1Database, rawIds: number[]): Promise<RuleMarks> {
+	const ids = new Set(rawIds.filter((n) => Number.isInteger(n) && n > 0));
+	if (ids.size === 0) return { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [] };
+	return ruleMarkStatements(
+		db,
+		(r) => !r.invalid && r.field === 'pipeline_stage' && ((r as { op?: string }).op === 'is' || (r as { op?: string }).op === 'not') && ids.has(Number((r.value ?? '').trim())),
+		DELETED_STAGE
+	);
+}
+
+/** #836: mark the rules naming the deleted scores now (see `scoreRuleMarks`). Idempotent. */
+export async function invalidateScoreRules(db: D1Database, rawIds: number[]): Promise<{ segmentRules: number; conditions: number }> {
+	return runMarks(db, await scoreRuleMarks(db, rawIds));
+}
+
+/**
+ * #836: a segment page's rules naming a score that no longer exists (deleted before #836, or
+ * some other way) get the same marking as a delete. Returns true when something was marked.
+ */
+export async function healDanglingScoreRules(db: D1Database, rules: SegmentRules | null): Promise<boolean> {
+	const ids = [
+		...new Set(
+			(rules?.rules ?? [])
+				.filter((r) => !r.invalid)
+				.map((r) => ruleScoreId(r))
+				.filter((n): n is number => n !== null)
+		)
+	];
+	if (ids.length === 0) return false;
+	const found = await db
+		.prepare('SELECT id FROM score_defs WHERE id IN (SELECT value FROM json_each(?))')
+		.bind(JSON.stringify(ids))
+		.all<{ id: number }>();
+	const have = new Set(found.results.map((r) => r.id));
+	const missing = ids.filter((id) => !have.has(id));
+	if (missing.length === 0) return false;
+	await invalidateScoreRules(db, missing);
+	return true;
+}
+
+/**
+ * The writes marking every rule that points at the groups `ids` as invalid (#228): dynamic segment
+ * `list` rules and Condition rule-set `list` rules get `invalid: DELETED_LIST`; a legacy
+ * list-member gate becomes a one-rule set carrying that mark (so it is held, never routed).
+ */
+export async function groupRuleMarks(db: D1Database, rawIds: number[], tagNames: string[] = []): Promise<RuleMarks> {
+	const ids = new Set(rawIds);
+	if (ids.size === 0) return { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [] };
+	// #836: `tag` rules naming a deleted tag get `DELETED_TAG` in the same pass, matched the way
+	// each place matches tags: exactly in segments and scoring, ignoring case in automation rules.
+	const exact = new Set(tagNames.map((t) => t.trim()).filter(Boolean));
+	// Ignoring case, a name another surviving tag still answers is left alone (two tags can differ
+	// only by case): those rules and gates still have something to match.
+	const surviving = exact.size
+		? new Set(
+				(
+					await db
+						.prepare("SELECT name FROM lists WHERE kind = 'tag' AND id NOT IN (SELECT value FROM json_each(?))")
+						.bind(JSON.stringify([...ids]))
+						.all<{ name: string }>()
+				).results.map((r) => r.name.trim().toLowerCase())
+			)
+		: new Set<string>();
+	const lower = new Set([...exact].map((t) => t.toLowerCase()).filter((t) => !surviving.has(t)));
+	const tagHit = (v: string, ctx: 'segment' | 'condition') => (ctx === 'segment' ? exact.has(v.trim()) : lower.has(v.trim().toLowerCase()));
+	const out = await ruleMarkStatements(
+		db,
+		(r, ctx) =>
+			!r.invalid &&
+			// #836: `topic` rules name the topic list by id too.
+			(((r.field === 'list' || r.field === 'topic') && ids.has(Number((r.value ?? '').trim()))) || (r.field === 'tag' && tagHit(r.value ?? '', ctx))),
+		(r) => (r.field === 'tag' ? DELETED_TAG : DELETED_LIST)
+	);
+	// #836: a legacy single tag gate on a deleted tag becomes a one-rule set carrying the mark ("has no
+	// tag" = a "not" rule: the automation pauses at it; "has tag": false, as on main).
+	if (lower.size) {
+		const gates = await db
+			.prepare("SELECT id, gate_kind, gate_name FROM automation_steps WHERE gate_kind IN ('tag', 'no-tag') AND gate_rules IS NULL AND gate_name IS NOT NULL")
+			.all<{ id: number; gate_kind: string; gate_name: string }>();
+		for (const st of gates.results) {
+			if (!lower.has(st.gate_name.trim().toLowerCase())) continue;
+			const set = { match: 'all', rules: [{ field: 'tag', op: st.gate_kind === 'no-tag' ? 'not' : 'has', value: st.gate_name.trim(), invalid: DELETED_TAG }] };
+			out.stmts.push(
+				db
+					.prepare(
+						`UPDATE automation_steps
+						 SET gate_rules = ?, gate_kind = NULL, gate_name = NULL, gate_value = NULL, gate_ref_id = NULL, split_pct = NULL
+						 WHERE id = ?`
+					)
+					.bind(JSON.stringify(set), st.id)
+			);
+			out.conditions++;
+		}
+	}
 	for (const part of chunk([...ids])) {
 		const legacy = await db
 			.prepare(`SELECT id, gate_ref_id FROM automation_steps WHERE gate_kind = 'list-member' AND gate_rules IS NULL AND gate_ref_id IN (${ph(part.length)})`)
@@ -487,18 +769,25 @@ export async function invalidateGroupRules(db: D1Database, rawIds: number[]): Pr
 			.all<{ id: number; gate_ref_id: number }>();
 		for (const st of legacy.results) {
 			const set = { match: 'all', rules: [{ field: 'list', op: 'in', value: String(st.gate_ref_id), invalid: DELETED_LIST }] };
-			await db
-				.prepare(
-					`UPDATE automation_steps
-					 SET gate_rules = ?, gate_kind = NULL, gate_name = NULL, gate_value = NULL, gate_ref_id = NULL, split_pct = NULL
-					 WHERE id = ?`
-				)
-				.bind(JSON.stringify(set), st.id)
-				.run();
+			out.stmts.push(
+				db
+					.prepare(
+						`UPDATE automation_steps
+						 SET gate_rules = ?, gate_kind = NULL, gate_name = NULL, gate_value = NULL, gate_ref_id = NULL, split_pct = NULL
+						 WHERE id = ?`
+					)
+					.bind(JSON.stringify(set), st.id)
+			);
 			out.conditions++;
 		}
 	}
 	return out;
+}
+
+/** Mark the rules pointing at the groups `ids` now (see `groupRuleMarks`). Idempotent. Returns how
+ *  many segment rules / condition steps changed. */
+export async function invalidateGroupRules(db: D1Database, rawIds: number[]): Promise<{ segmentRules: number; conditions: number }> {
+	return runMarks(db, await groupRuleMarks(db, rawIds));
 }
 
 /**
@@ -813,6 +1102,25 @@ export async function mergeGroups(db: D1Database, target: MergeTarget, rawFromId
 	}
 	if (sources.length === 0) return { ok: false, error: `Select at least one other ${kind} to merge.` };
 
+	// #836: a campaign that sends to one of these groups and excludes another would lose its
+	// exclusion (the merged group can't be both): refused, with the campaigns named.
+	const involved = [...sources.map((g) => g.id), ...(into.created ? [] : [into.id])];
+	const mixed = await db
+		.prepare(
+			`SELECT c.id, c.subject FROM campaigns c WHERE c.id IN (
+			   SELECT ca.campaign_id FROM campaign_audiences ca WHERE ca.list_id IN (SELECT value FROM json_each(?))
+			   GROUP BY ca.campaign_id HAVING COUNT(DISTINCT ca.mode) > 1) ORDER BY c.id LIMIT 5`
+		)
+		.bind(JSON.stringify(involved))
+		.all<{ id: number; subject: string }>();
+	if (mixed.results.length) {
+		const list = mixed.results.map((c) => `“${c.subject || 'no subject'}”`).join(', ');
+		return {
+			ok: false,
+			error: `These can't be merged: ${list} sends to one of them and excludes another, and the merged ${kind} can't be both. Change that campaign's audience first.`
+		};
+	}
+
 	if (into.created) {
 		const row = await db
 			.prepare('INSERT INTO lists (name, kind) VALUES (?, ?) RETURNING id')
@@ -916,10 +1224,36 @@ export { segmentRulesCount };
  * replaced — and the rules are removed, in one batch. Nobody is enrolled. Returns the new member
  * count, or null when the group isn't a rule-based segment.
  */
+export class BrokenSegmentError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = 'BrokenSegmentError';
+	}
+}
+
+/** #836: why a rule-based segment can't be turned hand-picked, or null. A broken segment (a rule on
+ *  a deleted list, tag, score or stage, or naming a segment that has one) would keep nobody and
+ *  stop being broken, which would silently empty an exclusion and release a held campaign. */
+export async function handPickedProblem(db: D1Database, id: number): Promise<string | null> {
+	const g = await db.prepare('SELECT rules FROM lists WHERE id = ?').bind(id).first<{ rules: string | null }>();
+	const parsed = parseRules(g?.rules ?? null);
+	if (!parsed) return null;
+	const health = await loadRuleHealth(db);
+	if (!health.brokenSegments.has(id)) return null;
+	const n = parsed.rules.findIndex((r) => health.deadRule(r as RuleRef));
+	const which =
+		n >= 0
+			? `condition ${n + 1} uses something that was deleted`
+			: 'one of its conditions names a segment that uses something that was deleted';
+	return `This segment can't be turned into a hand-picked one yet: ${which}. Remove or fix that condition first, then try again.`;
+}
+
 export async function rulesToHandPicked(db: D1Database, id: number): Promise<number | null> {
 	const g = await db.prepare('SELECT kind, rules FROM lists WHERE id = ?').bind(id).first<{ kind: string; rules: string | null }>();
 	const parsed = g?.kind === 'segment' ? parseRules(g.rules) : null;
 	if (!g || !parsed) return null;
+	const problem = await handPickedProblem(db, id);
+	if (problem) throw new BrokenSegmentError(problem);
 	const c = compileSegment(parsed);
 	const [, inserted] = await db.batch([
 		db.prepare('DELETE FROM list_members WHERE list_id = ?').bind(id),

@@ -7,16 +7,18 @@
 // db.batch. A rule that can't be compiled (unknown kind, incomplete, deleted list) counts as
 // false and is logged once per step id.
 
-import { formAnswerOp, formAnswerRef, isDeletedListRule, ruleSetProblem, type ConditionRule, type ConditionRuleSet } from '$lib/condition-rules';
+import { formAnswerOp, formAnswerRef, isDeletedListRule, isDeletedScoreRule, isDeletedTagRule, ruleScoreId, ruleSetProblem, type ConditionRule, type ConditionRuleSet } from '$lib/condition-rules';
 import { evaluateRule } from '$lib/form-logic';
 import { normalizeFormSpec } from '$lib/forms';
 import { compileRule, compileSegment, parseRules } from './segment-query';
 import { proxyOpenSql } from './engagement';
 import { submissionForRule } from './form-reads';
 import { containsSql, endsWithSql, notContainsSql } from './sql-match';
+import { loadRuleHealth, type RuleHealth } from './rule-health';
 
 export type CompiledRule = { clause: string; binds: unknown[] };
-type ListInfo = { kind: string; rules: string | null };
+/** `broken` (#836): a rule-based segment that is broken (rule-health.ts): a negative use of it matches nobody. */
+type ListInfo = { kind: string; rules: string | null; broken?: boolean };
 
 function positiveId(v: string | undefined): number | null {
 	const id = Number((v ?? '').trim());
@@ -28,7 +30,7 @@ function positiveId(v: string | undefined): number | null {
  * set references (a dynamic segment compiles through its own rules); a missing id = deleted.
  */
 export function compileConditionRule(r: ConditionRule, lists: Map<number, ListInfo>, opts: { since?: string } = {}): CompiledRule | null {
-	if (r.invalid) return null; // #228: deleted list → counts as false
+	if (r.invalid) return null; // #228 deleted list, #836 deleted score / tag → counts as false
 	const v = (r.value ?? '').trim();
 	switch (r.field) {
 		// Tag names match case-insensitively, the same as the legacy tag / no-tag gate.
@@ -36,6 +38,7 @@ export function compileConditionRule(r: ConditionRule, lists: Map<number, ListIn
 			if (!v || (r.op !== 'has' && r.op !== 'not')) return null;
 			const inner = `SELECT 1 FROM list_members lm JOIN lists l ON l.id = lm.list_id
 				WHERE lm.contact_id = c.id AND l.kind = 'tag' AND l.name = ? COLLATE NOCASE`;
+			// #836: a tag rule whose tag was deleted is marked (DELETED_TAG) and never gets here.
 			return { clause: r.op === 'not' ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`, binds: [v] };
 		}
 
@@ -43,7 +46,10 @@ export function compileConditionRule(r: ConditionRule, lists: Map<number, ListIn
 			const id = positiveId(r.value);
 			if (!id || (r.op !== 'in' && r.op !== 'not')) return null;
 			const list = lists.get(id);
-			if (!list) return null; // deleted
+			if (!list) return null; // deleted: counts as false, in or not in
+			// #836: any use of a broken segment X (a deleted list, tag or score somewhere in its rules)
+			// is unknown: it matches nobody, "in" or "not in" (the engine pauses the automation).
+			if (list.broken) return { clause: '0=1', binds: [] };
 			const rules = list.kind === 'segment' ? parseRules(list.rules) : null;
 			let clause: string;
 			let binds: unknown[];
@@ -109,18 +115,21 @@ export async function evaluateFormAnswer(
 	return evaluateRule({ field: ref.key, op, value: r.value ?? '' }, answers);
 }
 
-/** The list/segment rows a set's `list` rules point at (missing = deleted). */
-export async function loadRuleLists(db: D1Database, set: ConditionRuleSet): Promise<Map<number, ListInfo>> {
+/** The list/segment rows a set's `list` rules point at (missing = deleted). #836: a rule-based
+ *  segment among them carries `broken` (rule-health.ts). */
+export async function loadRuleLists(db: D1Database, set: ConditionRuleSet, given?: RuleHealth): Promise<Map<number, ListInfo>> {
 	const ids = [
 		...new Set(set.rules.filter((r) => r.field === 'list').map((r) => positiveId(r.value)).filter((n): n is number => n !== null))
 	];
 	const out = new Map<number, ListInfo>();
 	if (ids.length === 0) return out;
 	const rows = await db
-		.prepare(`SELECT id, kind, rules FROM lists WHERE id IN (${ids.map(() => '?').join(',')})`)
-		.bind(...ids)
+		.prepare('SELECT id, kind, rules FROM lists WHERE id IN (SELECT value FROM json_each(?))')
+		.bind(JSON.stringify(ids))
 		.all<{ id: number; kind: string; rules: string | null }>();
-	for (const row of rows.results) out.set(row.id, { kind: row.kind, rules: row.rules });
+	const dynamic = rows.results.some((row) => row.kind === 'segment' && row.rules);
+	const health = dynamic ? (given ?? (await loadRuleHealth(db))) : null;
+	for (const row of rows.results) out.set(row.id, { kind: row.kind, rules: row.rules, broken: health?.brokenSegments.has(row.id) ?? false });
 	return out;
 }
 
@@ -143,6 +152,29 @@ export async function conditionRulesProblem(
 	for (const [i, r] of set.rules.entries()) {
 		const n = i + 1;
 		if (isDeletedListRule(r)) return `Rule ${n}: its list was deleted — pick another list or remove the rule.`;
+		// #836: a deleted tag, or a segment that uses a deleted list, tag or score.
+		if (isDeletedTagRule(r)) return `Rule ${n}: its tag was deleted. Pick another tag or remove the rule.`;
+		if (r.field === 'topic') {
+			const topic = positiveId(r.value);
+			if (r.invalid || (topic && !(await db.prepare('SELECT 1 FROM lists WHERE id = ?').bind(topic).first()))) {
+				return `Rule ${n}: its topic no longer exists. Pick another topic or remove the rule.`;
+			}
+		}
+		if (r.field === 'pipeline_stage' && (r.op === 'is' || r.op === 'not')) {
+			const stage = positiveId(r.value);
+			if (r.invalid || (stage && !(await db.prepare('SELECT 1 FROM pipeline_stages WHERE id = ?').bind(stage).first()))) {
+				return `Rule ${n}: its pipeline stage was deleted. Pick another stage or remove the rule.`;
+			}
+		}
+		if (r.field === 'list' && lists.get(positiveId(r.value) ?? 0)?.broken) {
+			return `Rule ${n}: that segment uses a deleted list, tag or score. Fix the segment, pick another one or remove the rule.`;
+		}
+		// #836: a score rule must name a score that still exists.
+		if (isDeletedScoreRule(r)) return `Rule ${n}: its score was deleted. Pick another score or remove the rule.`;
+		const scoreId = ruleScoreId(r);
+		if (scoreId && !(await db.prepare('SELECT 1 FROM score_defs WHERE id = ?').bind(scoreId).first())) {
+			return `Rule ${n}: that score no longer exists.`;
+		}
 		if (r.field === 'list') {
 			const list = lists.get(positiveId(r.value) ?? 0);
 			if (!list || (list.kind !== 'list' && list.kind !== 'segment')) return `Rule ${n}: that list or segment no longer exists.`;
@@ -175,9 +207,9 @@ export async function conditionRulesProblem(
  * compile rules as `evaluateRules` — a rule that can't be compiled counts as false — but one
  * query per 500 ids instead of one per contact. Order of `contactIds` is kept.
  */
-export async function contactsMatchingRules(db: D1Database, set: ConditionRuleSet, contactIds: number[]): Promise<number[]> {
+export async function contactsMatchingRules(db: D1Database, set: ConditionRuleSet, contactIds: number[], health?: RuleHealth): Promise<number[]> {
 	if (contactIds.length === 0) return [];
-	const lists = await loadRuleLists(db, set);
+	const lists = await loadRuleLists(db, set, health);
 	const parts: string[] = [];
 	const binds: unknown[] = [];
 	for (const r of set.rules) {
@@ -223,9 +255,9 @@ export async function evaluateRules(
 	set: ConditionRuleSet,
 	// #516: `enrollmentId` = the pass, so a `form_answer` rule reads the submission that started it.
 	// #809: `since` = a rules wait's "Only count what happens after the wait starts" (its start).
-	opts: { stepId?: number; enrollmentId?: number | null; since?: string } = {}
+	opts: { stepId?: number; enrollmentId?: number | null; since?: string; health?: RuleHealth } = {}
 ): Promise<{ pass: boolean; results: boolean[] }> {
-	const lists = await loadRuleLists(db, set);
+	const lists = await loadRuleLists(db, set, opts.health);
 	const results: boolean[] = set.rules.map(() => false);
 	const stmts: { index: number; stmt: D1PreparedStatement }[] = [];
 	for (const [i, r] of set.rules.entries()) {

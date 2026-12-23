@@ -7,6 +7,7 @@
 import { memberIds, recipientsForList, type ListRow, type SendableRow } from './segments';
 import { audienceLabel, type AudienceGroup, type AudienceView } from '$lib/campaign-audience';
 import { optedOutIds } from './topics';
+import { audienceProblem, DeadAudienceError, type RuleHealth } from './rule-health';
 
 export type Audience = { include: number[]; exclude: number[] };
 
@@ -130,9 +131,22 @@ async function excludedIds(db: D1Database, exclude: number[]): Promise<Set<numbe
 	return out;
 }
 
+/**
+ * #836: refuse to resolve an audience that holds a missing group or a broken segment (a deleted
+ * list or score somewhere in its rules), included or excluded. Every resolver below calls it, so
+ * no caller can get a narrower exclusion (a wider send) by accident: it throws
+ * `DeadAudienceError` (message `AUDIENCE_DEAD_MESSAGE`) instead. Senders check `audienceProblem`
+ * first and hold or refuse with that message.
+ */
+export async function assertAudienceHealthy(db: D1Database, a: Audience, health?: RuleHealth): Promise<void> {
+	if (await audienceProblem(db, a, health)) throw new DeadAudienceError();
+}
+
 /** Send recipients: the union of the included groups (one row per contact) minus every member
- *  of an excluded group. Subscribed / archived rules are recipientsForList's, unchanged. */
-export async function recipientsForAudience(db: D1Database, a: Audience, opts: { topicId?: number | null } = {}): Promise<SendableRow[]> {
+ *  of an excluded group. Subscribed / archived rules are recipientsForList's, unchanged.
+ *  #836: throws `DeadAudienceError` for a dead or broken group (assertAudienceHealthy). */
+export async function recipientsForAudience(db: D1Database, a: Audience, opts: { topicId?: number | null; health?: RuleHealth } = {}): Promise<SendableRow[]> {
+	await assertAudienceHealthy(db, a, opts.health);
 	const seen = new Map<number, SendableRow>();
 	for (const id of a.include) {
 		for (const r of await recipientsForList(db, id, opts)) if (!seen.has(r.id)) seen.set(r.id, r);
@@ -143,14 +157,16 @@ export async function recipientsForAudience(db: D1Database, a: Audience, opts: {
 
 /** Contact ids of every member of the included groups (any subscription state) — for the
  *  pre-send "who was left out" stats. */
-export async function includedMemberIds(db: D1Database, a: Audience): Promise<number[]> {
+export async function includedMemberIds(db: D1Database, a: Audience, health?: RuleHealth): Promise<number[]> {
+	await assertAudienceHealthy(db, a, health);
 	const out = new Set<number>();
 	for (const list of await listRows(db, a.include)) for (const id of await memberIds(db, list)) out.add(id);
 	return [...out];
 }
 
 /** How many contacts a send would reach now (same rules as recipientsForAudience). */
-export async function audienceCount(db: D1Database, a: Audience, opts: { topicId?: number | null } = {}): Promise<number> {
+export async function audienceCount(db: D1Database, a: Audience, opts: { topicId?: number | null; health?: RuleHealth } = {}): Promise<number> {
+	await assertAudienceHealthy(db, a, opts.health);
 	const seen = new Set<number>();
 	for (const list of await listRows(db, a.include)) for (const id of await memberIds(db, list, true)) seen.add(id);
 	if (seen.size && a.exclude.length) for (const id of await excludedIds(db, a.exclude)) seen.delete(id);

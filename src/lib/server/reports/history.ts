@@ -11,13 +11,14 @@
 
 import { utcMonth, utcWeekStart } from '$lib/report-spec';
 import { compileSegment, parseRules } from '$lib/server/segment-query';
+import { weightedValueSql } from '$lib/server/pipeline-dashboard';
 
 export const HISTORY_KEEP_DAYS = 1096; // 3 years
 const STAMP_KEY = 'report_history_day';
 
 export type HistoryBucket = 'day' | 'week' | 'month';
 
-export type HistorySnapshot = { written: boolean; day: string; companies: number; lists: number; pruned: number };
+export type HistorySnapshot = { written: boolean; day: string; companies: number; lists: number; pipeline: number; pruned: number };
 
 function utcDay(now: Date): string {
 	return now.toISOString().slice(0, 10);
@@ -31,7 +32,7 @@ function utcDay(now: Date): string {
 export async function snapshotReportHistory(db: D1Database, now: Date = new Date()): Promise<HistorySnapshot> {
 	const day = utcDay(now);
 	const stamp = await db.prepare(`SELECT value FROM app_state WHERE key = ?`).bind(STAMP_KEY).first<{ value: string }>();
-	if (stamp?.value === day) return { written: false, day, companies: 0, lists: 0, pruned: 0 };
+	if (stamp?.value === day) return { written: false, day, companies: 0, lists: 0, pipeline: 0, pruned: 0 };
 
 	const companies = await db
 		.prepare(
@@ -82,10 +83,13 @@ export async function snapshotReportHistory(db: D1Database, now: Date = new Date
 		lists++;
 	}
 
+	const pipeline = await snapshotPipelineValue(db, day);
+
 	const cutoff = utcDay(new Date(now.getTime() - HISTORY_KEEP_DAYS * 86_400_000));
-	const [a, b] = await db.batch([
+	const [a, b, c] = await db.batch([
 		db.prepare(`DELETE FROM company_metrics_daily WHERE day < ?`).bind(cutoff),
 		db.prepare(`DELETE FROM list_size_daily WHERE day < ?`).bind(cutoff),
+		db.prepare(`DELETE FROM pipeline_value_daily WHERE day < ?`).bind(cutoff),
 		db
 			.prepare(
 				`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, datetime('now'))
@@ -98,8 +102,64 @@ export async function snapshotReportHistory(db: D1Database, now: Date = new Date
 		day,
 		companies: companies.meta?.changes ?? 0,
 		lists,
-		pruned: (a.meta?.changes ?? 0) + (b.meta?.changes ?? 0)
+		pipeline,
+		pruned: (a.meta?.changes ?? 0) + (b.meta?.changes ?? 0) + (c.meta?.changes ?? 0)
 	};
+}
+
+/**
+ * #834: one `pipeline_value_daily` row per open stage for `day`: open deals, total value and
+ * weighted value (`weightedValueSql`), cards of active contacts only, so a day's rows add up to
+ * that moment's Open deals, Open value and Weighted pipeline (`loadPipelineSummary`). A stage with
+ * no cards gets a row of zeros. `INSERT OR REPLACE`, so a re-run of the day never duplicates.
+ */
+export async function snapshotPipelineValue(db: D1Database, day: string): Promise<number> {
+	const weighted = weightedValueSql('pc', 's');
+	const res = await db
+		.prepare(
+			`INSERT OR REPLACE INTO pipeline_value_daily (day, stage_id, stage_name, open_deals, total_value, weighted_value)
+			 SELECT ?, s.id, s.name, COUNT(c.id),
+			        COALESCE(SUM(CASE WHEN c.id IS NOT NULL THEN pc.value END), 0),
+			        COALESCE(SUM(CASE WHEN c.id IS NOT NULL THEN ${weighted} END), 0)
+			 FROM pipeline_stages s
+			 LEFT JOIN pipeline_cards pc ON pc.stage_id = s.id
+			 LEFT JOIN contacts c ON c.id = pc.contact_id AND c.archived_at IS NULL
+			 WHERE s.kind = 'open'
+			 GROUP BY s.id`
+		)
+		.bind(day)
+		.run();
+	return res.meta?.changes ?? 0;
+}
+
+export type PipelineHistoryMeasure = 'open_deals' | 'total_value' | 'weighted_value';
+const PIPELINE_COLUMNS: readonly PipelineHistoryMeasure[] = ['open_deals', 'total_value', 'weighted_value'];
+
+/** #834: daily pipeline points per stage since `days` ago. `measure` is whitelisted before it reaches SQL. */
+export async function pipelineValueHistory(
+	db: D1Database,
+	measure: PipelineHistoryMeasure,
+	opts: { days: number; now: Date }
+): Promise<{ points: HistoryPoint[]; names: Map<number, string>; firstDay: string | null }> {
+	if (!PIPELINE_COLUMNS.includes(measure)) throw new Error(`Unknown pipeline history measure "${measure}".`);
+	const since = utcDay(new Date(opts.now.getTime() - opts.days * 86_400_000));
+	const [rows, first] = await db.batch([
+		db
+			.prepare(
+				`SELECT day, stage_id AS id, ${measure} AS value, stage_name AS name FROM pipeline_value_daily
+				 WHERE day >= ? ORDER BY day, stage_id`
+			)
+			.bind(since),
+		db.prepare(`SELECT MIN(day) AS day FROM pipeline_value_daily`)
+	]);
+	const points: HistoryPoint[] = [];
+	const names = new Map<number, string>();
+	for (const row of (rows.results ?? []) as (HistoryPoint & { name: string })[]) {
+		points.push({ day: row.day, id: row.id, value: row.value });
+		names.set(row.id, row.name); // rows come oldest first, so the newest name wins
+	}
+	const firstDay = ((first.results ?? []) as { day: string | null }[])[0]?.day ?? null;
+	return { points, names, firstDay };
 }
 
 /** The period a `YYYY-MM-DD` snapshot day falls in. */
@@ -119,10 +179,26 @@ export type Pivot = {
 	values: Map<string, Map<number, number | null>>;
 };
 
-/** Bucket daily points: per period and series, keep the value of the newest day. */
-export function pivotHistory(points: HistoryPoint[], bucket: HistoryBucket): Pivot {
+/**
+ * Bucket daily points: per period and series, keep the value of the newest day. With `sameDay`
+ * (#834, pipeline value) every series in a period is read from the period's newest snapshot day
+ * only: a series missing that day is missing (null), never carried over from an earlier day, so
+ * the period's values and total are one moment's, never a mix of days (a stage deleted midweek
+ * whose cards moved to another stage would otherwise be counted twice).
+ */
+export function pivotHistory(points: HistoryPoint[], bucket: HistoryBucket, opts: { sameDay?: boolean } = {}): Pivot {
 	const latest = new Map<string, Map<number, { day: string; value: number | null }>>();
-	for (const point of points) {
+	let source = points;
+	if (opts.sameDay) {
+		const newest = new Map<string, string>();
+		for (const point of points) {
+			const period = bucketOf(point.day, bucket);
+			const have = newest.get(period);
+			if (!have || point.day > have) newest.set(period, point.day);
+		}
+		source = points.filter((point) => newest.get(bucketOf(point.day, bucket)) === point.day);
+	}
+	for (const point of source) {
 		const period = bucketOf(point.day, bucket);
 		let row = latest.get(period);
 		if (!row) latest.set(period, (row = new Map()));

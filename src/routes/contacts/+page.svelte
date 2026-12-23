@@ -3,7 +3,8 @@
 	import SortCaret from '$lib/components/SortCaret.svelte';
 	import { enhance, deserialize } from '$app/forms';
 	import { browser } from '$app/env';
-	import { goto } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
+	import { VIEW_PARAM, pickViews, viewColumnsChanged, viewSaveMode } from '$lib/contact-views';
 	import { page } from '$app/state';
 	import Papa from 'papaparse';
 	import { guessColumns } from '$lib/csv';
@@ -22,7 +23,7 @@
 	import { bulkTargetOptions } from '$lib/bulk-targets';
 	import type { SearchOption } from '$lib/search-select';
 	import { chipOverrides } from '$lib/contact-filter-chips';
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { MODE_CONFIG, contactColumnsStorageKey, parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
 
 	let { data, form } = $props();
@@ -55,11 +56,15 @@
 	let visibleCols = $state(untrack(() => loadCols(mode)));
 	// Switching mode loads that mode's columns; it never writes another mode's saved choice.
 	let colsMode = untrack(() => mode);
+	// #835: the saved view whose columns this page applied (a later column change offers Update
+	// view). Another mode's columns are not a change the user made to the view: cleared here.
+	let appliedViewId = $state<number | null>(null);
 	$effect(() => {
 		const m = mode;
 		if (m === colsMode) return;
 		colsMode = m;
 		visibleCols = loadCols(m);
+		appliedViewId = null;
 	});
 	let gearOpen = $state(false);
 	function toggleCol(key: string) {
@@ -401,6 +406,44 @@
 	let railDrawer = $state(false);
 	let groupsButton = $state<HTMLButtonElement | null>(null);
 
+	// #835: saved views. `openedViewId` = the view the user opened (its link, or the one just saved
+	// or updated); it stays while filters change, so the rail can offer Update view / Save as new,
+	// and it wins over another view with the same filters for the highlight and the Update target
+	// (`pickViews`). A view link carries `view=<id>`: on arrival its columns are applied (saved
+	// under this mode's column key, as a pick in the column menu would be) and the parameter is
+	// dropped with a shallow, replacing goto.
+	let openedViewId = $state<number | null>(untrack(() => pickViews(data.views, { fromLink: data.openedViewId, previous: null }).openedId));
+	$effect(() => {
+		const views = data.views;
+		openedViewId = pickViews(views, { fromLink: null, previous: untrack(() => openedViewId) }).openedId;
+	});
+	const picked = $derived(pickViews(data.views, { fromLink: null, previous: openedViewId }));
+	const openedView = $derived(data.views.find((v) => v.id === picked.openedId) ?? null);
+	const columnsChanged = $derived(viewColumnsChanged(openedView, appliedViewId, visibleCols));
+	const viewSave = $derived(
+		viewSaveMode({ narrowed: data.viewable, activeId: picked.activeId, opened: openedView?.id ?? null, columnsChanged })
+	);
+	afterNavigate((nav) => {
+		if (nav.shallow || !nav.to) return;
+		const raw = nav.to.url.searchParams.get(VIEW_PARAM);
+		if (!raw) return;
+		const v = data.views.find((x) => String(x.id) === raw);
+		if (v) openedViewId = v.id;
+		if (v?.columns) {
+			appliedViewId = v.id;
+			visibleCols = v.columns.filter((k) => ALL_COLUMNS.some((c) => c.key === k));
+			try {
+				localStorage.setItem(contactColumnsStorageKey(colsMode), JSON.stringify(visibleCols));
+			} catch {
+				/* storage blocked: the columns still apply on this page */
+			}
+		}
+		const next = new URL(nav.to.url.href);
+		next.searchParams.delete(VIEW_PARAM);
+		// Only the address bar changes; if it fails the parameter just stays.
+		goto(next, { shallow: true, replace: true, state: {} }).catch(() => {});
+	});
+
 	const allSelected = $derived(
 		data.contacts.length > 0 && selected.length === data.contacts.length
 	);
@@ -507,6 +550,14 @@
 	onCreate={openCreate}
 	onImport={(id) => openImport({ id })}
 	onDrawerClosed={() => groupsButton?.focus()}
+	views={data.views}
+	{viewSave}
+	{openedView}
+	currentParams={page.url.search}
+	columns={visibleCols}
+	activeViewId={picked.activeId}
+	onViewOpened={(id) => (openedViewId = id)}
+	viewGroups={data.viewGroups}
 />
 <div class="contacts-col">
 
@@ -801,8 +852,15 @@
 		action="?/createGroup"
 		use:enhance={() =>
 			async ({ update, result }) => {
-				await update();
-				if (result.type === 'success') createOpen = false;
+				// #835: refresh in place so the filters stay (the ?/action address has none). A
+				// redirect (Build with rules → the new segment's page) is still followed.
+				await update({ navigate: false });
+				if (result.type === 'success') {
+					createOpen = false;
+					const id = (result.data?.groupCreated as { id?: number } | undefined)?.id;
+					await tick();
+					if (id) document.getElementById(`rail-link-${id}`)?.focus();
+				}
 			}}
 		class="create-group"
 	>
@@ -850,6 +908,11 @@
 </Modal>
 
 {#if form?.groupMessage}<p class="ok banner" role="status">{form.groupMessage}</p>{/if}
+<!-- #835: saved views: the result of a save / update / rename / share / delete, and a note for a
+     filter (a view's or typed) that names something deleted or archived. It comes from the filter
+     on screen, so it stays after the view= parameter is stripped. -->
+{#if form?.viewMessage}<p class="ok banner" role="status">{form.viewMessage}</p>{/if}
+{#each data.viewNotes as note (note)}<p class="notice warn banner" role="status">{note}</p>{/each}
 {#if form?.groupError}
 	<p class="err banner" role="alert">{form.groupError}{#if 'groupHref' in form && typeof form.groupHref === 'string'}{' '}<a href={form.groupHref}>Open the Groups page</a>{/if}</p>
 {/if}

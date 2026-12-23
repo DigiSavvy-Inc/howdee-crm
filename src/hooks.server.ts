@@ -1,3 +1,4 @@
+import { rememberLinkEnv } from '$lib/server/link-display';
 import { formFrameHeaders } from '$lib/server/form-embed'; // #515
 import { redirect } from '@sveltejs/kit';
 import type { Handle } from '@sveltejs/kit/hooks';
@@ -197,6 +198,8 @@ const appHandle: Handle = async ({ event, resolve }) => {
 // (the form's allowed origins) decides who may frame them. Every other /f/* response keeps
 // X-Frame-Options: DENY on top of its frame-ancestors 'self'.
 export const handle: Handle = async (input) => {
+	// #833: the link rules count PUBLIC_BASE_URL as the app's own host on every surface.
+	rememberLinkEnv(input.event.platform?.env);
 	const res = await appHandle(input);
 	const path = input.event.url.pathname;
 	const wanted: Record<string, string> = {

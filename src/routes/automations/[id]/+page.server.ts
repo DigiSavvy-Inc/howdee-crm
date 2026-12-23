@@ -1,4 +1,5 @@
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
+import { triggerConfigForOutput } from '$lib/engagement-trigger';
 import { isValidKey } from '$lib/server/crypto-box';
 import { WEBHOOK_CLEARED_NOTE } from '$lib/automation-actions';
 import { appHosts, notifyOutsideWarnings, notifyUnverifiedWarnings, withActionTitles } from '$lib/server/automation-action-config';
@@ -11,7 +12,7 @@ import { enrollSkipText } from '$lib/server/contact-bulk';
 import { enrollSkipReason, enrollSkipRows } from '$lib/server/enroll-reason';
 import { enrollFromList, listEnrollPreview } from '$lib/server/automation-enroll';
 import { ensureSegmentBaseline, segmentBaselineExists, segmentEligibleCount, segmentTriggersOf } from '$lib/server/segment-trigger';
-import { triggersOf, type TriggerRow } from '$lib/server/automation-triggers';
+import { triggersForOutput, triggersOf, type TriggerRow } from '$lib/server/automation-triggers';
 import { fromAllowed, getSettings, getTimezone } from '$lib/server/settings';
 import { formatDateTime } from '$lib/report-view';
 import { dismissFailingTriggers, failingTriggers } from '$lib/server/contact-triggers';
@@ -265,14 +266,15 @@ export const load: PageServerLoad = async (event) => {
 	const testLog = testTools ? (await recentTestToolLog(db, { type: 'automation', id })).map((r) => ({ at: r.created_at, text: logRowText(r) })) : [];
 
 	return {
-		automation,
+		// #833: open / click configs go to the page as parsed, never as stored.
+		automation: { ...automation, trigger_config: triggerConfigForOutput(automation.trigger_type, automation.trigger_config) },
 		testTools,
 		testLog,
 		tagLoopWarning: tagLoop ? tagLoopWarning(tagLoop) : null,
 		// #807: the chain warning's last time, in Settings → Timezone.
 		chainCappedAt: automation.chain_capped_at ? formatDateTime(automation.chain_capped_at, await getTimezone(db)) : null,
 		triggerFailing: failing.count ? { count: failing.count, at: failing.failed_at ? formatDateTime(failing.failed_at, await getTimezone(db)) : null } : null,
-		triggers,
+		triggers: triggersForOutput(triggers),
 		// #254: blocks parsed + sanitised for the editor (NULL = a markdown step).
 		steps: steps.map((s) => ({ ...s, body_blocks: storedBlocks(s.body_blocks) })),
 		counts,
@@ -384,12 +386,16 @@ export const actions: Actions = {
 		const triggerId = Number(data.get('trigger_id')) || 0;
 		const adding = String(data.get('add') ?? '') === '1';
 		const spec = triggerFromForm(data);
+		// #833: the drawer's "Match every click to <site>" box, the only way to keep a link held for
+		// review as the site's address. Its own field, never read from the posted config.
+		const confirmed = String(data.get('confirm_site_link') ?? '').trim();
+		const triggerOpts = confirmed ? { confirmSiteLinks: [confirmed] } : {};
 		if (!(adding && spec.type === 'manual')) {
 			const r = triggerId
-				? await updateTrigger(db, id, { trigger_id: triggerId, trigger: spec }, actorOf(event))
+				? await updateTrigger(db, id, { trigger_id: triggerId, trigger: spec }, actorOf(event), triggerOpts)
 				: adding
-					? await addTrigger(db, id, spec, actorOf(event))
-					: await setTrigger(db, id, spec, actorOf(event));
+					? await addTrigger(db, id, spec, actorOf(event), triggerOpts)
+					: await setTrigger(db, id, spec, actorOf(event), triggerOpts);
 			if (!r.ok) return fail(r.status ?? 400, { error: r.error });
 		}
 		if (entry?.ok) {

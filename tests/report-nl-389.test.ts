@@ -97,7 +97,8 @@ describe('#389 catalog is generated from the engine', () => {
 	it('lists every entity, metric and group-by key the engine has', () => {
 		expect(cat.entities.map((e) => e.entity)).toEqual([...REPORT_ENTITIES]);
 		for (const e of cat.entities) {
-			const engine = metricsFor(e.entity).filter((m) => m.feature !== 'zoho').map((m) => m.key);
+			// #834: every catalog column, the Zoho billing columns included (this is an admin's catalog).
+			const engine = metricsFor(e.entity).map((m) => m.key);
 			expect(e.columns.map((c) => c.key)).toEqual(engine);
 			expect(e.groupBy).toEqual([...groupByOptions(e.entity)]);
 			expect(e.entityFilters.map((f) => f.field)).toEqual(ENTITY_FILTERS[e.entity].map((f) => f.field));
@@ -140,8 +141,12 @@ describe('#389 catalog is generated from the engine', () => {
 
 	it('leaves admin-only fields out of a member catalog', () => {
 		const text = catalogPrompt(reportCatalog({ role: 'member' }));
-		for (const key of ['hours_30d', 'hours_total', 'pipeline_value', 'last_tracked_at']) expect(text).not.toContain(`"${key}"`);
+		for (const key of ['hours_30d', 'hours_total', 'pipeline_value', 'last_tracked_at', 'zoho_ar', 'zoho_invoiced', 'zoho_paid']) expect(text).not.toContain(`"${key}"`);
+		expect(text).not.toMatch(/zoho/i);
+		const memberCompanies = reportCatalog({ role: 'member' }).entities.find((e) => e.entity === 'companies')!;
+		expect(memberCompanies.columns.filter((c) => metricsFor('companies').find((m) => m.key === c.key)?.sensitive)).toEqual([]);
 		expect(catalogPrompt(cat)).toContain('"hours_30d"');
+		expect(catalogPrompt(cat)).toContain('"zoho_ar"');
 	});
 
 	it('offers 8 example prompts', () => {

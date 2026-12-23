@@ -265,6 +265,8 @@ export type NextStepRow = {
 	owner_user_id: number | null;
 	owner_login: string | null;
 	owner_name: string | null;
+	/** #834: the card's stage. */
+	stage_name: string;
 };
 
 export type NextStepGroupKey = 'overdue' | 'today' | 'week';
@@ -282,14 +284,17 @@ export const NEXT_STEPS_LIMIT = 5;
 export async function nextStepsDue(
 	db: D1Database,
 	dates: DealDates,
-	opts: { mine?: number | null; limit?: number } = {}
+	opts: { mine?: number | null; limit?: number; until?: string } = {}
 ): Promise<NextStepsDue> {
 	const limit = opts.limit ?? NEXT_STEPS_LIMIT;
+	// #834: the last due date included: the Dashboard's is the end of this week, the report's
+	// today + 7 days. Dates after today land in the third group either way.
+	const until = opts.until ?? dates.week_end;
 	const mine = typeof opts.mine === 'number' ? opts.mine : null;
 	const rows = await db
 		.prepare(
 			`SELECT c.id AS contact_id, c.name, c.email, pc.next_step, pc.next_step_due_on, pc.owner_user_id,
-			        u.github_login AS owner_login, u.name AS owner_name
+			        u.github_login AS owner_login, u.name AS owner_name, s.name AS stage_name
 			 FROM pipeline_cards pc
 			 JOIN pipeline_stages s ON s.id = pc.stage_id AND s.kind = 'open'
 			 JOIN contacts c ON c.id = pc.contact_id AND c.archived_at IS NULL
@@ -298,7 +303,7 @@ export async function nextStepsDue(
 			   ${mine != null ? 'AND pc.owner_user_id = ?' : ''}
 			 ORDER BY pc.next_step_due_on ASC, pc.id ASC`
 		)
-		.bind(...(mine != null ? [dates.week_end, mine] : [dates.week_end]))
+		.bind(...(mine != null ? [until, mine] : [until]))
 		.all<NextStepRow>();
 	const keyOf = (r: NextStepRow): NextStepGroupKey =>
 		r.next_step_due_on < dates.today ? 'overdue' : r.next_step_due_on === dates.today ? 'today' : 'week';

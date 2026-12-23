@@ -2,6 +2,7 @@ import { error, json, type RequestHandler } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
 import { audienceCount, audienceFromForm } from '$lib/server/campaign-audience';
 import { resolveTopicId } from '$lib/server/topics';
+import { audienceProblem, loadRuleHealth } from '$lib/server/rule-health';
 import { parseTopicChoice } from '$lib/topics';
 
 // #332: compose's live recipient count for the chosen audience — union of the included lists /
@@ -18,6 +19,10 @@ export const POST: RequestHandler = async (event) => {
 	const db = getDB(event);
 	const audience = audienceFromForm(data);
 	const topicId = await resolveTopicId(db, parseTopicChoice(data.get('topic_id')), audience);
-	const count = await audienceCount(db, audience, { topicId });
+	// #836: a deleted group or a broken segment in the audience: no count, the reason instead.
+	const health = await loadRuleHealth(db); // one snapshot for the check and the count
+	const problem = await audienceProblem(db, audience, health);
+	if (problem) return json({ count: 0, problem }, { headers: { 'cache-control': 'no-store' } });
+	const count = await audienceCount(db, audience, { topicId, health });
 	return json({ count }, { headers: { 'cache-control': 'no-store' } });
 };

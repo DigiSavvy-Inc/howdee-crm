@@ -17,6 +17,8 @@
 //                       (kept in step with it); clicks wait out the settle time and skip a
 //                       click later judged a security scanner's (docs/automation-triggers.md)
 
+import { hasAppToken, MATCH_STRIP, stripAppValues, UNSUBSCRIBE_PAGE_LABEL } from '$lib/link-strip';
+
 export const ENGAGEMENT_TRIGGER_KINDS = ['email_opened', 'email_clicked'] as const;
 export type EngagementTriggerKind = (typeof ENGAGEMENT_TRIGGER_KINDS)[number];
 
@@ -30,7 +32,12 @@ export const LINK_OPS = [
 	{ op: 'starts_with', label: 'starts with', verb: 'starting with' }
 ] as const;
 export type LinkOp = (typeof LINK_OPS)[number]['op'];
-export type LinkPattern = { op: LinkOp; value: string };
+/**
+ * `review` (#833): a pattern stored before that, once this app's values are taken out of it, is
+ * only a site's address. It never matches (the trigger enrolls nobody) until the owner sets it
+ * again; activation reports it.
+ */
+export type LinkPattern = { op: LinkOp; value: string; review?: true };
 
 export type EmailRef = 'any' | { campaign_id: number } | { step_id: number } | { step_ref: string };
 export type ExcludeEntry = { campaign_id: number } | { step_id: number } | { step_ref: string } | { link: LinkPattern };
@@ -73,7 +80,46 @@ function emailRef(raw: unknown, allowRefs: boolean): EmailRef | { campaign_id: n
 	return null;
 }
 
-function linkPattern(raw: unknown): LinkPattern | string {
+/** #833: why a link pattern can't be saved: without the app's values it is only a site's address. */
+export const BARE_ORIGIN_PATTERN_ERROR =
+	'Without the value that belongs to one recipient, this link is only the site’s address and would match every click on it. Enter the page you mean.';
+
+/** #833: a link that is only a site's address (scheme optional), or nothing. */
+function bareOrigin(text: string): boolean {
+	const t = text.trim();
+	if (!t) return true;
+	try {
+		const u = new URL(/^https?:\/\//i.test(t) ? t : `https://${t}`);
+		return (u.pathname === '/' || u.pathname === '') && !u.search && !u.hash;
+	} catch {
+		return false;
+	}
+}
+
+/** #833: the same refusal when what was taken out doesn't have the shape of a recipient's value. */
+export const PLAIN_BARE_ORIGIN_ERROR =
+	'Without its tracking value, this link is only the site’s address and would match every click on it. Enter the page you mean.';
+
+/** #833: why a pattern on the unsubscribe page can't be saved. */
+export const UNSUBSCRIBE_PATTERN_ERROR = 'An unsubscribe link never starts this trigger. Enter the page you mean.';
+
+/** #833: the problem activation reports for a stored pattern that needs review. */
+export const PATTERN_REVIEW_PROBLEM =
+	'A link condition was stored with a value that belongs to one recipient and, without it, is only a site’s address. Set the link again before this trigger enrolls anyone.';
+
+/** #833: the note the trigger editor shows for a link condition held for review (its field starts empty). */
+export const PATTERN_HELD_NOTE =
+	'This link needs to be set again. It was saved with a value that belongs to one recipient, and without it the link is just the site’s home address.';
+
+/** #833: the note the trigger editor shows when the app's values were taken out of a typed link. */
+export const PATTERN_STRIPPED_NOTE =
+	'This link carried a value that belongs to one recipient. The trigger now matches everyone who clicks the link.';
+
+/**
+ * `stored` = a config read back from the database: a pattern that strips to a bare origin is kept
+ * marked `review` instead of being refused (refusing would read as "any link").
+ */
+function linkPattern(raw: unknown, stored = false): LinkPattern | string {
 	if (!raw || typeof raw !== 'object') return 'A link condition needs an operator and a value.';
 	const o = raw as Record<string, unknown>;
 	const op = String(o.op ?? '');
@@ -81,7 +127,51 @@ function linkPattern(raw: unknown): LinkPattern | string {
 	const value = typeof o.value === 'string' ? o.value.trim() : '';
 	if (!value) return 'Type the link (or part of it) to match.';
 	if (value.length > LINK_VALUE_MAX) return `A link pattern can be at most ${LINK_VALUE_MAX} characters.`;
-	return { op: op as LinkOp, value };
+	const stripped = patternValue(value);
+	// An unsubscribe link never fires this trigger (those clicks are not clicks), so a pattern on it
+	// can only be a mistake.
+	if (stripped.trim().toLowerCase() === UNSUBSCRIBE_PAGE_LABEL.toLowerCase()) {
+		if (!stored) return UNSUBSCRIBE_PATTERN_ERROR;
+		return { op: op as LinkOp, value: stripped, review: true };
+	}
+	if (o.review === true || (stripped !== value && bareOrigin(stripped))) {
+		if (!stored) return o.review === true || hasAppToken(value) ? BARE_ORIGIN_PATTERN_ERROR : PLAIN_BARE_ORIGIN_ERROR;
+		return { op: op as LinkOp, value: stripped, review: true };
+	}
+	return { op: op as LinkOp, value: stripped };
+}
+
+/**
+ * #833: a pattern that is a whole link loses exactly the values this app adds to links or signs
+ * (`stripAppValues` in its host-free mode, the same for every click): stored that way, and a
+ * config stored before is read that way. A pattern and a click carrying no app-minted value are
+ * compared exactly as before (both come back unchanged); the one change is that a link copied
+ * from one person's click matches everyone who clicked that link.
+ */
+export function patternValue(value: string): string {
+	if (/^https?:\/\//i.test(value)) return stripAppValues(value, MATCH_STRIP).text;
+	// A link typed without its scheme (`site.example/a?dsv=…`): the same rule, read as https.
+	if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/|\?|#|$)/i.test(value)) {
+		const out = stripAppValues(`https://${value}`, MATCH_STRIP);
+		if (out.kind === 'unsubscribe') return out.text;
+		if (out.kind === 'link' && out.changed && out.text.startsWith('https://')) return out.text.slice('https://'.length);
+	}
+	return value;
+}
+
+/** #833: whether any link condition of a click trigger needs review (the trigger then enrolls nobody). */
+export function linkNeedsReview(cfg: EngagementTriggerConfig): boolean {
+	return (cfg.link !== 'any' && !!cfg.link.review) || cfg.exclude.some((x) => 'link' in x && !!x.link.review);
+}
+
+/**
+ * #833: does a clicked link match a trigger's link pattern? Both sides lose exactly the values
+ * this app adds or signs (`stripAppValues`), so every person who clicked the same link matches,
+ * and nothing else is widened. A pattern that needs review never matches.
+ */
+export function clickedLinkMatches(url: string | null | undefined, p: LinkPattern): boolean {
+	if (url == null || url === '' || p.review) return false;
+	return linkMatches(stripAppValues(url, MATCH_STRIP).text, { op: p.op, value: patternValue(p.value) });
 }
 
 /**
@@ -92,9 +182,10 @@ function linkPattern(raw: unknown): LinkPattern | string {
 export function normalizeEngagementConfig(
 	kind: EngagementTriggerKind,
 	raw: Record<string, unknown> | null | undefined,
-	opts: { allowRefs?: boolean } = {}
+	opts: { allowRefs?: boolean; stored?: boolean } = {}
 ): { ok: true; config: EngagementTriggerConfig } | { ok: false; error: string } {
 	const src = raw && typeof raw === 'object' ? raw : {};
+	const stored = !!opts.stored;
 	const cfg = defaultEngagementConfig();
 	const allowRefs = !!opts.allowRefs;
 
@@ -110,7 +201,7 @@ export function normalizeEngagementConfig(
 
 	if (src.link !== undefined && src.link !== null && src.link !== 'any') {
 		if (kind !== 'email_clicked') return { ok: false, error: 'A link only applies to the “clicks a link” trigger.' };
-		const p = linkPattern(src.link);
+		const p = linkPattern(src.link, stored);
 		if (typeof p === 'string') return { ok: false, error: p };
 		cfg.link = p;
 	}
@@ -122,7 +213,7 @@ export function normalizeEngagementConfig(
 			const n = i + 1;
 			if (e && typeof e === 'object' && 'link' in e) {
 				if (kind !== 'email_clicked') return { ok: false, error: `Condition ${n}: a link only applies to the “clicks a link” trigger.` };
-				const p = linkPattern((e as { link: unknown }).link);
+				const p = linkPattern((e as { link: unknown }).link, stored);
 				if (typeof p === 'string') return { ok: false, error: `Condition ${n}: ${p}` };
 				cfg.exclude.push({ link: p });
 				continue;
@@ -158,11 +249,23 @@ export function parseEngagementConfig(
 	if (!json) return stored(defaultEngagementConfig(), null);
 	try {
 		const raw = JSON.parse(json);
-		const r = normalizeEngagementConfig(kind, raw, opts);
+		const r = normalizeEngagementConfig(kind, raw, { ...opts, stored: true });
 		return stored(r.ok ? r.config : defaultEngagementConfig(), r.ok ? raw : null);
 	} catch {
 		return stored(defaultEngagementConfig(), null);
 	}
+}
+
+/**
+ * #833: a stored trigger config as it may be output (pages, the assistant, MCP): an open / click
+ * config is the parsed config (its link patterns without this app's values, `review` kept), so
+ * a config stored before with one person's link never reaches output as stored. Other kinds as
+ * stored.
+ */
+export function triggerConfigForOutput(type: string | null | undefined, json: string | null | undefined): string | null {
+	if (json == null) return null;
+	if (!isEngagementKind(type)) return json;
+	return JSON.stringify(parseEngagementConfig(type, json, { allowRefs: true }));
 }
 
 /** Does a clicked URL match the pattern? Case-insensitive; `equals` ignores a trailing slash. */
@@ -204,7 +307,8 @@ function emailName(ref: EmailRef | ExcludeEntry, names: EngagementNames): string
  *  in “Onboarding #2” (list “Clients”)". */
 export function engagementTriggerText(kind: EngagementTriggerKind, cfg: EngagementTriggerConfig, names: EngagementNames): string {
 	const email = emailName(cfg.email, names);
-	const except = cfg.exclude.map((e) => ('link' in e ? `links ${linkVerb(e.link.op)} “${e.link.value}”` : emailName(e, names)));
+	const review = (p: LinkPattern) => (p.review ? ' (needs review)' : '');
+	const except = cfg.exclude.map((e) => ('link' in e ? `links ${linkVerb(e.link.op)} “${e.link.value}”${review(e.link)}` : emailName(e, names)));
 	const exceptText = except.length ? ` except ${except.join(', ')}` : '';
 	let listText = '';
 	if (cfg.list_id) {
@@ -215,7 +319,7 @@ export function engagementTriggerText(kind: EngagementTriggerKind, cfg: Engageme
 		const proxy = cfg.ignore_proxy_opens ? '' : ' · incl. auto-opens';
 		return `When opens ${email}${exceptText}${listText}${proxy}`;
 	}
-	const link = cfg.link === 'any' ? 'any link' : `a link ${linkVerb(cfg.link.op)} “${cfg.link.value}”`;
+	const link = cfg.link === 'any' ? 'any link' : `a link ${linkVerb(cfg.link.op)} “${cfg.link.value}”${review(cfg.link)}`;
 	const real = cfg.real_people ? ' · real people only' : '';
 	return `When clicks ${link} in ${email}${exceptText}${listText}${real}`;
 }

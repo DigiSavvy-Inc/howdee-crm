@@ -7,6 +7,7 @@
 import { auditStatement, type ApiAuditCtx } from './api-audit';
 import { applyWeekdayOnly } from './businessdays';
 import { existingGroups } from './campaign-audience';
+import { AUDIENCE_DEAD_MESSAGE } from './rule-health';
 import { prepareBroadcast, storeScheduled } from './campaign-schedule';
 import { sendingStatus } from './mail/configured';
 import { presendInputForCampaign } from './presend-checks';
@@ -154,7 +155,10 @@ export async function scheduleDraft(
 	if (d.status !== 'draft') return { ok: false, status: 409, error: `Only a draft can be scheduled (this one is ${d.status}).` };
 
 	const problems: string[] = [];
-	const { audience } = await existingGroups(db, input.audience ?? { include: [], exclude: [] });
+	const { audience, missing } = await existingGroups(db, input.audience ?? { include: [], exclude: [] });
+	// #836: a group of the audience that no longer exists is never dropped (an exclusion dropped
+	// would widen the send); prepareBroadcast refuses a broken segment the same way.
+	if (missing.length) problems.push(AUDIENCE_DEAD_MESSAGE);
 	const held = await heldGroups(db, audience.include);
 	if (held.length) problems.push(`Deliverability hold on ${held.map((n) => `“${n}”`).join(', ')}: an admin releases it in Deliverability first.`);
 

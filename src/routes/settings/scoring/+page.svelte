@@ -3,6 +3,8 @@
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { relTime } from '$lib/reltime';
 	import { decayText } from '$lib/scoring';
+	import { scoreDeleteConfirm } from '$lib/score-delete';
+	import { impactNeedsTyped } from '$lib/delete-impact';
 
 	let { data, form } = $props();
 
@@ -92,10 +94,22 @@
 					use:enhance
 					class="inline"
 					onsubmit={(e) => {
-						if (!confirm(`Delete the score "${s.name}" and every point it holds? This can't be undone.`)) e.preventDefault();
+						const u = data.usage[s.id];
+						const msg = scoreDeleteConfirm(s.name, u);
+						// #836: an active automation or a scheduled campaign depends on it: typed gate (re-checked on the server).
+						if (u && impactNeedsTyped(u)) {
+							const typed = prompt(`${msg}\n\nAn active automation or a scheduled campaign depends on it. Type delete to confirm.`);
+							if ((typed ?? '').trim().toLowerCase() !== 'delete') {
+								e.preventDefault();
+								return;
+							}
+							const box = (e.currentTarget as HTMLFormElement).elements.namedItem('confirm');
+							if (box instanceof HTMLInputElement) box.value = 'delete';
+						} else if (!confirm(msg)) e.preventDefault();
 					}}
 				>
 					<input type="hidden" name="id" value={s.id} />
+					<input type="hidden" name="confirm" value="" />
 					<button type="submit" class="secondary sm danger-text">Delete</button>
 				</form>
 			</div>

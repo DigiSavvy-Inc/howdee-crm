@@ -22,9 +22,11 @@
 // (computePairs / markPairsDirty `{ quiet }`) or through points earned from source rows it
 // wrote (`withQuietScoreSources` → score_quiet_sources).
 
+import { loadRuleHealth, type RuleHealth, type RuleRef } from '$lib/server/rule-health';
 import { compileRule, type SegmentRule } from '$lib/server/segment-query';
 import { proxyOpenSql } from '$lib/server/engagement';
 import { hardBounceSql } from '$lib/server/bounce-filter';
+import { MATCH_STRIP, strippedLinkText } from '$lib/link-strip';
 import { CLICK_LINK_SQL } from '$lib/server/event-detail';
 import {
 	SOURCE_TABLES,
@@ -380,13 +382,31 @@ export async function readSource(db: D1Database, source: SourceTable, after: num
 	}
 }
 
+/**
+ * #833: the scoring rule "link contains". It matches as before (the stored link contains the
+ * value), and also when the link without this app's values (`stripAppValues`) contains the value
+ * without them: so the one change is that a click carrying one recipient's value matches a rule
+ * on the link without it. Rules and clicks with no app-minted value give the same result as before.
+ */
+const SCORING_STRIP = { ...MATCH_STRIP, endsOnly: true };
+
+export function urlContains(url: string, value: string): boolean {
+	const v = value.toLowerCase();
+	if (url.toLowerCase().includes(v)) return true;
+	// Only the ends of a query lose a value here, so no two neighbours are ever joined into text the
+	// stored link didn't hold.
+	const stripped = strippedLinkText(url, SCORING_STRIP);
+	if (stripped === url) return false;
+	return stripped.toLowerCase().includes(strippedLinkText(value, SCORING_STRIP).toLowerCase());
+}
+
 /** Does a source row satisfy an event rule's type + filter? */
 export function ruleMatches(eventType: EventType, filter: RuleFilter, row: SourceRow): boolean {
 	if (!row.types.includes(eventType)) return false;
 	if (eventType === 'email_bounce' && !filter.any && !row.hard) return false;
 	if (filter.campaign_id != null && row.campaign_id !== filter.campaign_id) return false;
 	if (filter.automation_id != null && row.automation_id !== filter.automation_id) return false;
-	if (filter.url_contains && !(row.url ?? '').toLowerCase().includes(filter.url_contains.toLowerCase())) return false;
+	if (filter.url_contains && !urlContains(row.url ?? '', filter.url_contains)) return false;
 	if (filter.key_id != null && row.key_id !== filter.key_id) return false;
 	if (filter.name && (row.name ?? '').toLowerCase() !== filter.name.toLowerCase()) return false;
 	if (filter.stage_id != null && row.stage_id !== filter.stage_id) return false;
@@ -789,6 +809,19 @@ export function conditionSql(rulesJson: string | null): { sql: string; binds: un
 	return { sql: `SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND (${where}) AND c.id > ? AND c.id <= ?`, binds };
 }
 
+/** #836: true when a stored condition rule set names something deleted (or a broken segment). */
+export function conditionFrozen(rulesJson: string | null, health: RuleHealth): boolean {
+	let raw: unknown = null;
+	try {
+		raw = rulesJson ? JSON.parse(rulesJson) : null;
+	} catch {
+		return false;
+	}
+	const rules = raw && typeof raw === 'object' ? (raw as { rules?: unknown }).rules : null;
+	if (!Array.isArray(rules)) return false;
+	return health.ruleSetDead(rules.filter((r) => r && typeof r === 'object') as RuleRef[]);
+}
+
 export type ConditionStep = { rules: number; contacts: number; added: number; removed: number; done: boolean };
 
 /** One chunk of a condition run. Starts the daily run when none is going. */
@@ -832,7 +865,12 @@ export async function processConditions(db: D1Database, now: Date): Promise<Cond
 	let removed = 0;
 	const touched: Pair[] = [];
 	const nowIso = now.toISOString();
+	// #836: a condition that names a deleted list, tag, score or stage, or a segment that uses one,
+	// is FROZEN: it awards nothing new and takes nothing back (points held stay as they were), so a
+	// delete never moves people across score-based audiences. One snapshot per chunk.
+	const health = rules.length ? await loadRuleHealth(db) : null;
 	for (const rule of rules) {
+		if (health && conditionFrozen(rule.rules, health)) continue;
 		const q = conditionSql(rule.rules);
 		const match = q ? (await db.prepare(q.sql).bind(...q.binds, lo, hi).all<{ id: number }>()).results.map((r) => r.id) : [];
 		const have = (
@@ -1078,8 +1116,21 @@ async function decayTick(db: D1Database, now: Date): Promise<boolean> {
  * replaying is idempotent for the other scores (the unique ledger index).
  */
 export async function rebuildScore(db: D1Database, scoreId: number, now: Date = new Date()): Promise<void> {
+	// #836: a frozen condition (it names something deleted) keeps its points: the condition run
+	// skips it, so points removed here would never come back.
+	const condRules = await db
+		.prepare(`SELECT id, rules FROM score_rules WHERE score_id = ? AND kind = 'condition'`)
+		.bind(scoreId)
+		.all<{ id: number; rules: string | null }>();
+	const health = condRules.results.length ? await loadRuleHealth(db) : null;
+	const frozen = health ? condRules.results.filter((r) => conditionFrozen(r.rules, health)).map((r) => r.id) : [];
 	await db.batch([
-		db.prepare(`DELETE FROM score_points WHERE score_id = ? AND source_type NOT IN ('manual', 'automation')`).bind(scoreId),
+		db
+			.prepare(
+				`DELETE FROM score_points WHERE score_id = ? AND source_type NOT IN ('manual', 'automation')
+				   AND NOT (source_type = 'condition' AND rule_id IN (SELECT value FROM json_each(?)))`
+			)
+			.bind(scoreId, JSON.stringify(frozen)),
 		db.prepare('UPDATE contact_scores SET dirty = 1 WHERE score_id = ?').bind(scoreId)
 	]);
 	const wm = await getWatermarks(db);
@@ -1092,6 +1143,7 @@ export async function rebuildScore(db: D1Database, scoreId: number, now: Date = 
 		.prepare(`SELECT id FROM score_rules WHERE score_id = ? AND kind = 'condition' AND active = 1`)
 		.bind(scoreId)
 		.all<{ id: number }>();
+	// (A frozen rule is queued too; the condition run skips it.)
 	await queueConditionRules(
 		db,
 		conds.results.map((r) => r.id)
@@ -1174,4 +1226,20 @@ export async function runScoringJob(db: D1Database, now: Date = new Date()): Pro
 /** The last run (Settings → Scoring). */
 export async function lastScoringRun(db: D1Database): Promise<{ at: string; awarded: number; computed: number; remaining: number } | null> {
 	return getJson(db, STATE_KEYS.lastRun);
+}
+
+/** #836: how many contacts would gain or lose a condition rule's points when it next runs (a
+ *  frozen rule being fixed; `rulesJson` = the rules about to be saved, else the stored ones): the
+ *  symmetric difference of who matches and who holds its points. Null when it can't be compiled. */
+export async function conditionReconcileCount(db: D1Database, ruleId: number, rulesJson?: string | null): Promise<number | null> {
+	const rule = await db.prepare(`SELECT score_id, rules FROM score_rules WHERE id = ? AND kind = 'condition'`).bind(ruleId).first<{ score_id: number; rules: string | null }>();
+	if (!rule) return null;
+	const q = conditionSql(rulesJson === undefined ? rule.rules : rulesJson);
+	if (!q) return null;
+	const held = `SELECT contact_id FROM score_points WHERE score_id = ? AND rule_id = ? AND source_type = 'condition'`;
+	const row = await db
+		.prepare(`SELECT (SELECT COUNT(*) FROM (${q.sql} EXCEPT ${held})) + (SELECT COUNT(*) FROM (${held} EXCEPT ${q.sql})) AS n`)
+		.bind(...q.binds, 0, Number.MAX_SAFE_INTEGER, rule.score_id, ruleId, rule.score_id, ruleId, ...q.binds, 0, Number.MAX_SAFE_INTEGER)
+		.first<{ n: number }>();
+	return row?.n ?? 0;
 }

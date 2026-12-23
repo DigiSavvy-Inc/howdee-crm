@@ -9,6 +9,7 @@
 // then every count in one batch); no AI.
 
 import {
+	carryResolved,
 	contactsFilterParams,
 	contactsWhere,
 	guardContactsFilter,
@@ -178,10 +179,11 @@ export async function loadContactsOverview(
 	const [addedRows, unsubRows, sourceRows, listRows] = charts;
 
 	// Round 2: every count — the scope itself, then each tile and attention row's merged filter.
-	// #825: a merged filter comes back through URL params, so it gets the page's resolved segment
-	// rules back (the tile / attention extras never change `in` / `notin`).
+	// #825: a merged filter comes back through URL params, so it gets the page's resolved fields
+	// back (the tile / attention extras never change `in` / `notin`). #836: all of them, through
+	// `carryResolved`, so "not in" a deleted group or a broken segment counts nobody here too.
 	const resolve = (f: ContactsFilter): ContactsFilter => {
-		const g = { ...f, inRules: base.inRules, notInRules: base.notInRules, blocked: base.blocked };
+		const g = carryResolved(f, base);
 		return g.awaiting ? { ...g, awaitingIds: awaitingIdsFrom(threads, g.awaitingDays ?? 0, now) } : g;
 	};
 	const tiles = tileDefs(period, start);

@@ -7,7 +7,7 @@
 //     refused it", anything else unknown "an internal error" (the detail stays in the app's UI);
 //   - bounded: the 20 most recent passes (`before` = an enrollment id cursor, `passes_more`), at
 //     most 200 timeline lines per pass (the most recent, oldest first, `events_more`).
-import { stepTitles } from './automation-flow';
+import { stepTitles, timelineDetail } from './automation-flow';
 import { FREQUENCY_CAP_PREFIX, parseWait, timelineText, waitLaneLabels } from '$lib/automation-flow';
 import { ACTION_RATE_HOLDS, NOTIFY_NO_ONE, parseNotify } from '$lib/automation-actions';
 import { BRANCH_NOT_CONFIGURED, TOPIC_OPTED_OUT } from '$lib/automation-action-labels';
@@ -55,6 +55,8 @@ export function safeError(text: string | null | undefined, step?: StepInfo | nul
 function safeDetail(kind: string, detail: string | null, step: StepInfo | null): string | null {
 	if (detail === null) return null;
 	if (kind === 'failed' || kind === 'held') return safeError(detail, step);
+	// #833: a start trigger's line shows its link as the shared cleaner does.
+	if (kind.startsWith('trigger:')) return timelineDetail(kind, detail);
 	if (step?.type === 'action' && step.action_kind === 'notify') return safeNotifyLabel(detail);
 	return detail;
 }

@@ -8,8 +8,10 @@ import { logEvent, recordPendingTriggers } from './automation-flow';
 import { classifyProxyOpen } from './engagement';
 import { evaluateRules } from './condition-eval';
 import { sqliteUtc } from './businessdays';
+import { MATCH_STRIP, strippedLinkText } from '$lib/link-strip';
 import {
-	linkMatches,
+	clickedLinkMatches,
+	linkNeedsReview,
 	parseEngagementConfig,
 	type EmailRef,
 	type EngagementTriggerKind,
@@ -48,6 +50,15 @@ export function emailMatches(ref: EmailRef | ExcludeEntry, c: CampaignRef): bool
 	if ('campaign_id' in ref) return ref.campaign_id === c.id;
 	if ('step_id' in ref) return c.automation_step_id !== null && ref.step_id === c.automation_step_id;
 	return false;
+}
+
+/**
+ * #833: the timeline line a new pass gets ("clicked <link> in “Subject”"). The link is stored
+ * without this app's values (`stripAppValues`); it is shown through `displayLink` when read.
+ */
+export function engagementNote(kind: EngagementTriggerKind, link: string | null, campaign: { id: number; subject: string | null }): string {
+	const email = `“${campaign.subject ?? `email #${campaign.id}`}”`;
+	return (kind === 'email_opened' ? `opened ${email}` : `clicked ${link ? strippedLinkText(link, MATCH_STRIP) : 'a link'} in ${email}`).slice(0, 300);
 }
 
 /**
@@ -93,9 +104,7 @@ export async function fireEngagementTriggers(db: D1Database, ev: EngagementEvent
 		return proxy;
 	};
 
-	const detailText = (
-		kind === 'email_opened' ? `opened “${campaign.subject ?? `email #${campaign.id}`}”` : `clicked ${link ?? 'a link'} in “${campaign.subject ?? `email #${campaign.id}`}”`
-	).slice(0, 300);
+	const detailText = engagementNote(kind, link, campaign);
 
 	for (const a of autos.results) {
 		const cfg = parseEngagementConfig(kind, a.trigger_config);
@@ -105,9 +114,11 @@ export async function fireEngagementTriggers(db: D1Database, ev: EngagementEvent
 			if (phase === 'settled' && !cfg.real_people) continue;
 		} else if (ev.phase === 'settled') continue;
 		if (!emailMatches(cfg.email, campaign)) continue;
-		if (kind === 'email_clicked' && cfg.link !== 'any' && !linkMatches(link, cfg.link)) continue;
+		// #833: a link condition that needs review: this trigger enrolls nobody until it is set again.
+		if (kind === 'email_clicked' && linkNeedsReview(cfg)) continue;
+		if (kind === 'email_clicked' && cfg.link !== 'any' && !clickedLinkMatches(link, cfg.link)) continue;
 		const excluded = cfg.exclude.some((x) =>
-			'link' in x ? kind === 'email_clicked' && linkMatches(link, x.link) : emailMatches(x, campaign)
+			'link' in x ? kind === 'email_clicked' && clickedLinkMatches(link, x.link) : emailMatches(x, campaign)
 		);
 		if (excluded) continue;
 		if (cfg.list_id) {

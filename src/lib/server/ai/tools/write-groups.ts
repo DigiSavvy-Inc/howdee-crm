@@ -5,6 +5,7 @@
 // used by a campaign, an automation or another rule) — never a group anyone has used.
 
 import { ensureGroup } from '../../contact-bulk';
+import { groupInUse, removeUnusedGroup } from '../../group-cleanup';
 import {
 	ARCHIVABLE_KINDS,
 	archiveGroups,
@@ -81,7 +82,10 @@ async function removeUntouched(ctx: ToolContext, after: unknown, noun: string): 
 	if (!g) return; // already gone — nothing to undo
 	const [members, campaigns, triggers, refs] = await Promise.all([
 		ctx.db.prepare('SELECT COUNT(*) AS n FROM list_members WHERE list_id = ?').bind(g.id).first<{ n: number }>(),
-		ctx.db.prepare('SELECT COUNT(*) AS n FROM campaigns WHERE list_id = ?').bind(g.id).first<{ n: number }>(),
+		ctx.db
+			.prepare('SELECT COUNT(*) AS n FROM campaigns c WHERE c.list_id = ? OR EXISTS (SELECT 1 FROM campaign_audiences ca WHERE ca.campaign_id = c.id AND ca.list_id = ?)')
+			.bind(g.id, g.id)
+			.first<{ n: number }>(),
 		ctx.db.prepare('SELECT COUNT(*) AS n FROM automation_triggers WHERE trigger_list_id = ?').bind(g.id).first<{ n: number }>(),
 		groupRuleRefs(ctx.db, [g.id])
 	]);
@@ -98,7 +102,11 @@ async function removeUntouched(ctx: ToolContext, after: unknown, noun: string): 
 							? 'a segment or condition rule points at it'
 							: null;
 	if (why) throw new UndoRefused(`The ${noun} “${g.name}” was kept: ${why}.`);
-	await ctx.db.prepare('DELETE FROM lists WHERE id = ?').bind(g.id).run();
+	// #836: the same checks as any delete (campaign audiences included or excluded, segments,
+	// automations and reports that depend on it), never a bare DELETE.
+	const inUse = await groupInUse(ctx.db, g.id);
+	if (inUse) throw new UndoRefused(`The ${noun} “${g.name}” was kept: ${inUse}.`);
+	if (!(await removeUnusedGroup(ctx.db, g.id))) throw new UndoRefused(`The ${noun} “${g.name}” was kept.`);
 }
 
 function createTool(kind: 'tag' | 'list'): WriteTool {

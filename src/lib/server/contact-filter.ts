@@ -6,6 +6,7 @@
  * checked rows on the current page).
  */
 
+import { loadRuleHealth, type RuleHealth } from './rule-health';
 import { parseMetricConditions, serializeMetricConditions, type MetricCondition } from '$lib/company-metrics';
 import { metricClause } from './company-metrics';
 import { formSubmittedClause } from './form-reads';
@@ -28,6 +29,8 @@ export type MemberFilter = {
 	addedTo: string; // YYYY-MM-DD (inclusive)
 	inGroup: number | null; // also a member of this list/segment/tag
 	notInGroup: number | null; // NOT a member of this list/segment/tag
+	/** #836: `notInGroup` is a deleted group or a broken segment (resolveMemberFilter): matches nobody. */
+	notInDead?: boolean;
 	hasCompany: 'yes' | 'no' | ''; // #170: linked to any companies row / to none
 	metrics: MetricCondition[]; // #170: company metric conditions (`cm`), ALL must match
 	form: FormFilter | null; // #516: `form=any|<id>` submitted a form…
@@ -192,7 +195,9 @@ export function memberQuery(
 		clauses.push('EXISTS (SELECT 1 FROM list_members x WHERE x.contact_id = c.id AND x.list_id = ?)');
 		params.push(f.inGroup);
 	}
-	if (f.notInGroup) {
+	if (f.notInGroup && f.notInDead) {
+		clauses.push('0=1'); // #836: "not in" a deleted group or a broken segment can't say who is outside it
+	} else if (f.notInGroup) {
 		clauses.push(
 			'NOT EXISTS (SELECT 1 FROM list_members x WHERE x.contact_id = c.id AND x.list_id = ?)'
 		);
@@ -221,4 +226,11 @@ export function memberQuery(
 		params,
 		orderBy: `${ORDER_EXPR[f.sort]} ${dir}, c.id DESC`
 	};
+}
+
+/** #836: fill in `notInDead` (a deleted group or a broken segment named by `notin`). Call before
+ *  `memberQuery` wherever the filter comes from a URL or a form (pages and "all matching"). */
+export async function resolveMemberFilter(db: D1Database, f: MemberFilter, health?: RuleHealth): Promise<MemberFilter> {
+	if (!f.notInGroup) return f;
+	return { ...f, notInDead: (health ?? (await loadRuleHealth(db))).brokenGroup(f.notInGroup) };
 }

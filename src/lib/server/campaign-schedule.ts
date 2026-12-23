@@ -11,6 +11,7 @@ import { bodyBlocksColumn, bodyIsEmpty, renderBody, renderBodyInTemplate, type C
 import { getSignature } from './email-signature';
 import { getSettings, fromAllowed } from './settings';
 import { recipientsForAudience, writeAudience, type Audience } from './campaign-audience';
+import { audienceProblem, loadRuleHealth } from './rule-health';
 import { runPresendChecks } from './presend-checks';
 import { getPresendPolicy } from './presend-policy';
 import { sendingSetupMissing } from './mail/configured';
@@ -29,7 +30,8 @@ export type BroadcastInput = {
 	from: string;
 	body: ComposeBody;
 	preheader: string;
-	/** Included groups that still exist (existingGroups), minus excluded ones. */
+	/** Included groups that still exist (existingGroups), minus excluded ones. #836: callers refuse
+	 *  with `AUDIENCE_DEAD_MESSAGE` when `existingGroups` reports a missing one. */
 	audience: Audience;
 	topic: number | null;
 	templateId: number;
@@ -89,7 +91,13 @@ export async function prepareBroadcast(
 		}
 	}
 
-	const recipients = await recipientsForAudience(db, c.audience, { topicId: await resolveTopicId(db, c.topic, c.audience) });
+	// #836: an included or excluded group that is a broken segment (a deleted list or score in its
+	// rules) refuses the send or schedule up front; nothing is stored.
+	const health = await loadRuleHealth(db); // #836: one snapshot for the audience and the checks
+	const dead = await audienceProblem(db, c.audience, health);
+	if (dead) return { ok: false, error: dead };
+
+	const recipients = await recipientsForAudience(db, c.audience, { topicId: await resolveTopicId(db, c.topic, c.audience), health });
 	if (recipients.length === 0) {
 		const many = c.audience.include.length > 1 || c.audience.exclude.length;
 		return { ok: false, error: many ? 'That audience has no subscribed contacts.' : 'That list has no subscribed contacts.' };
@@ -101,7 +109,7 @@ export async function prepareBroadcast(
 		await runPresendChecks(
 			db,
 			{ subject: c.subject, preheader: c.preheader, body: c.body, templateId: c.templateId || null, audience: c.audience, topicId: c.topic },
-			{ media: opts.media, recipients, checkLinks: true }
+			{ media: opts.media, recipients, checkLinks: true, health }
 		),
 		policy,
 		{ scheduling: !!c.scheduledAt }

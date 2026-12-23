@@ -6,7 +6,7 @@
 // written after every change, so code that still reads one trigger sees the first one.
 
 import { startSourceText, triggerStartedBy, type StartSource, type TriggerContext, type TriggerRowFields } from '$lib/automation-trigger';
-import { isEngagementKind, parseEngagementConfig } from '$lib/engagement-trigger';
+import { isEngagementKind, parseEngagementConfig, triggerConfigForOutput } from '$lib/engagement-trigger';
 import { isSubscriptionKind, parseSubscriptionConfig } from '$lib/subscription-trigger';
 import { isScoreTriggerKind, parseScoreTriggerConfig } from '$lib/score-trigger';
 import { isFormTriggerKind, parseFormTriggerConfig } from '$lib/form-trigger';
@@ -44,6 +44,14 @@ export async function triggersOf(db: D1Database, automationId: number): Promise<
 		.bind(automationId)
 		.all<TriggerRow>();
 	return rows.results;
+}
+
+/**
+ * #833: trigger rows as they go out (a page, the assistant): open / click configs as parsed
+ * (`triggerConfigForOutput`). Never used for rows that are written back.
+ */
+export function triggersForOutput(rows: TriggerRow[]): TriggerRow[] {
+	return rows.map((r) => ({ ...r, trigger_config: triggerConfigForOutput(r.trigger_type, r.trigger_config ?? null) }));
 }
 
 /** Several automations' triggers, keyed by automation id (each list in order; none = absent). */

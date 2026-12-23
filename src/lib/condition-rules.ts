@@ -8,9 +8,10 @@
 
 import { RULE_OPS as FORM_RULE_OPS, RULE_OP_LABELS as FORM_RULE_OP_LABELS, UNARY_OPS as FORM_UNARY_OPS, type FormRuleOp } from './form-logic';
 
-// `invalid` (#228): set on a `list` rule whose group was deleted (`DELETED_LIST`). Such a
-// rule is never compiled — a segment ignores it, a Condition step counts it false — and
-// the builders show it with a "Deleted list" chip until another list is picked.
+// `invalid` (#228): set on a `list` rule whose group was deleted (`DELETED_LIST`); #836 also
+// `DELETED_SCORE` and `DELETED_TAG`. Such a rule is never compiled: it matches nobody (a segment
+// counts it as false, never leaves it out; a Condition step counts it false), and the builders
+// show it with a "Deleted list / score / tag" chip until another one is picked.
 export type ConditionRule = { field: string; op: string; value?: string; value2?: string; invalid?: string };
 export type ConditionRuleSet = { match: 'all' | 'any'; rules: ConditionRule[] };
 
@@ -20,6 +21,45 @@ export const DELETED_LIST = 'deleted_list';
 /** True for a `list` rule marked as pointing at a deleted group (#228). */
 export function isDeletedListRule(r: { field: string; invalid?: string }): boolean {
 	return r.field === 'list' && r.invalid === DELETED_LIST;
+}
+
+/** #836: `invalid` marker for a `score_value` / `score_band` rule whose score was deleted. Unlike a
+ *  deleted list, such a rule counts as false everywhere (a segment matching all its conditions
+ *  then matches nobody), so deleting a score never adds anyone to an audience. */
+export const DELETED_SCORE = 'deleted_score';
+
+/** #836: `invalid` marker for a `tag` rule whose tag was deleted. Tag rules name a tag, so a tag that
+ *  was never created is not "deleted": only a delete writes this marker. Counts as false. */
+export const DELETED_TAG = 'deleted_tag';
+
+/** #836: `invalid` marker for a `pipeline_stage` "is" / "is not" rule whose stage was deleted. */
+export const DELETED_STAGE = 'deleted_stage';
+
+/** True for a tag rule marked as naming a deleted tag (#836). */
+export function isDeletedTagRule(r: { field: string; invalid?: string }): boolean {
+	return r.field === 'tag' && r.invalid === DELETED_TAG;
+}
+
+/** The rule kinds that name a score in `value2` (#467). */
+export const SCORE_RULE_FIELDS: readonly string[] = ['score_value', 'score_band'];
+
+/** True for a score rule marked as pointing at a deleted score (#836). */
+export function isDeletedScoreRule(r: { field: string; invalid?: string }): boolean {
+	return SCORE_RULE_FIELDS.includes(r.field) && r.invalid === DELETED_SCORE;
+}
+
+/** The score id a `score_value` / `score_band` rule names, or null (#836). */
+export function ruleScoreId(r: { field: string; value2?: unknown }): number | null {
+	if (!SCORE_RULE_FIELDS.includes(r.field)) return null;
+	// Never throws on a malformed stored rule (a non-string value2 names no score).
+	const raw = typeof r.value2 === 'string' ? r.value2 : typeof r.value2 === 'number' ? String(r.value2) : '';
+	const id = Number(raw.trim());
+	return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+/** #836: a rule's identity for the "this reference is gone" marker (field, op, values). */
+export function deadRuleKey(r: { field: string; op: string; value?: string; value2?: string }): string {
+	return JSON.stringify([r.field, r.op, r.value ?? '', r.value2 ?? '']);
 }
 
 export const MAX_CONDITION_RULES = 10;
@@ -161,6 +201,9 @@ export function normalizeRuleSet(raw: unknown): ConditionRuleSet | null {
 		if (value !== undefined) rule.value = value;
 		if (value2 !== undefined) rule.value2 = value2;
 		if (o.invalid === DELETED_LIST) rule.invalid = DELETED_LIST;
+		else if (o.invalid === DELETED_SCORE) rule.invalid = DELETED_SCORE; // #836
+		else if (o.invalid === DELETED_TAG) rule.invalid = DELETED_TAG; // #836
+		else if (o.invalid === DELETED_STAGE) rule.invalid = DELETED_STAGE; // #836
 		rules.push(rule);
 	}
 	if (rules.length === 0) return null;

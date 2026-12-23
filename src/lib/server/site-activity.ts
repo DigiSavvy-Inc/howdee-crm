@@ -4,7 +4,9 @@
 
 import { containsSql } from './sql-match';
 
-export type TimelineItem = { kind: string; at: string; campaign_id: number | null; label: string; url: string | null };
+/** `url` = the text shown for a clicked link (#833: the shared cleaner's output); `href` = the URL
+ *  it may link to (only when nothing was taken out of the link). */
+export type TimelineItem = { kind: string; at: string; campaign_id: number | null; label: string; url: string | null; href?: string | null };
 
 /** Newest first, rows without a time dropped, cut to `limit`. Stable for equal times. */
 export function mergeTimeline(sources: TimelineItem[][], limit: number): TimelineItem[] {
