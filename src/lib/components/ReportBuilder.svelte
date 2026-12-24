@@ -47,6 +47,7 @@
 	import type { SegmentRules } from '$lib/server/segment-query';
 	import { alignText, compareModeFor, compareOverrides, comparisonWindows, NOT_POOLABLE, NOT_SUMMABLE, comparisonLine } from '$lib/report-compare';
 	import { findMetric, metricComparability } from '$lib/report-metrics';
+	import { periodText } from '$lib/business-review-view';
 
 	let {
 		data,
@@ -416,6 +417,7 @@
 					<form method="POST" action="?/pin" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
 						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
+						{#if data.builtIn.localDays}<input type="hidden" name="p_localdays" value="1" />{/if}
 						<input type="hidden" name="pinned" value="1" />
 						<button type="submit" class="secondary">{data.builtIn.pinned ? 'Pin these settings' : 'Pin to Reports home'}</button>
 					</form>
@@ -424,6 +426,7 @@
 					<form method="POST" action="?/pin" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
 						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
+						{#if data.builtIn.localDays}<input type="hidden" name="p_localdays" value="1" />{/if}
 						<input type="hidden" name="pinned" value="0" />
 						<button type="submit" class="secondary">Unpin</button>
 					</form>
@@ -435,6 +438,11 @@
 	{#if dirty && data.saved}<p class="dirty">Unsaved changes</p>{/if}
 	{#if data.builtIn}<p class="desc">{data.builtIn.description}</p>{/if}
 	{#if data.builtIn?.readback}<p class="readback">{data.builtIn.readback}</p>{/if}
+	{#if data.builtIn?.localDays}
+		<!-- #862: a link with p_localdays=1 (the Business review's) reads the custom dates as local days. -->
+		{@const day = (key: string) => data.builtIn?.params.find((param) => param.key === key)?.value ?? ''}
+		<p class="readback">Showing {periodText({ fromDay: day('from'), toDay: day('to') })}, as whole days in {data.tz}, not UTC days.</p>
+	{/if}
 	{#if form?.error}<p class="err" role="alert">{form.error}</p>{/if}
 	{#if describe && !readOnly}<ReportDescribe status={describe} current={serialized} onspec={applyDescribed} />{/if}
 
@@ -477,10 +485,11 @@
 					{:else}
 						<input name="p_{param.key}" value={param.value} maxlength="300" />
 					{/if}
-					{#if param.help}<span class="def">{param.help}</span>{/if}
+					{#if param.help}<span class="def">{data.builtIn.localDays && param.key === 'to' ? `Dates in ${data.tz}, at most 2 years apart.` : param.help}</span>{/if}
 				</label>
 				{/if}
 			{/each}
+			{#if data.builtIn.localDays}<input type="hidden" name="p_localdays" value="1" />{/if}
 			{#if data.builtIn.compare}
 				<label class="field">Compare to
 					<select name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'}>

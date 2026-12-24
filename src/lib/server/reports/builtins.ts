@@ -247,6 +247,8 @@ export type BuiltInInfo = {
 	canPin: boolean;
 	/** #468: a plain-English line for built-ins the spec readback can't describe. */
 	readback: string | null;
+	/** #862: `p_localdays=1` is on and the range is custom: the dates are whole local days (Settings → Timezone). */
+	localDays?: boolean;
 };
 
 const FETCH_ALL = 5000;
@@ -391,7 +393,9 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				limit: 100,
 				chart: 'table'
 			}),
-		run: async ({ db, viewer }, spec) => perContactCampaigns(db, await runReport(db, spec, viewer), { chart: 'table' })
+		// #862: the per-contact counts behind the rows are left in `memo` (never in the output) for the
+		// Business review, which adds them up (clickers, hard bounces) over the period.
+		run: async ({ db, viewer, memo }, spec) => perContactCampaigns(db, await runReport(db, spec, viewer), { chart: 'table', memo })
 	},
 	{
 		key: 'campaign-comparison',
@@ -2903,9 +2907,11 @@ export function resolveParams(
 		const raw = source?.get(`p_${param.key}`);
 		out[param.key] = cleanParam(param, typeof raw === 'string' ? raw : null);
 	}
-	const kinds = new Map((def.params ?? []).map((param) => [param.key, param.kind]));
-	if (kinds.get('from') === 'date' && kinds.get('to') === 'date') {
-		Object.assign(out, customRange(out.from ?? '', out.to ?? '', now, def.compareZone ? zone : undefined));
+	// #862: `p_localdays=1` (opt-in, a link's choice) reads a custom range as whole local days.
+	const local = wantsLocalDays(def, source);
+	if (local) out[LOCAL_DAYS_PARAM] = LOCAL_DAYS;
+	if (hasDateRange(def)) {
+		Object.assign(out, customRange(out.from ?? '', out.to ?? '', now, def.compareZone || local ? zone : undefined));
 	}
 	// #827: `p_compare` = previous | off (also true / false / on / none); else the built-in's default.
 	// A built-in that offers no comparison keeps an asked-for `previous`, so the run can say why not.
@@ -2913,6 +2919,35 @@ export function resolveParams(
 	if (def.compare) out.compare = choice ?? compareDefault(def);
 	else if (choice === COMPARE_ON) out.compare = COMPARE_ON;
 	return out;
+}
+
+/**
+ * #862: the value of the opt-in link parameter `p_localdays` that makes a built-in read a custom range's
+ * `from` / `to` as whole local days in Settings → Timezone (the Business review's links), through the
+ * same `localDayRange` the local-period reports (`compareZone`) use, the comparison window included.
+ * Without it a custom range means what it always meant (UTC days). A `compareZone` report already
+ * reads local days and ignores it.
+ */
+export const LOCAL_DAYS = '1';
+/** #862: the param's key (`p_localdays` in a link). No built-in may declare a param of this name. */
+export const LOCAL_DAYS_PARAM = 'localdays';
+
+/** The built-in has a custom range (`from` / `to` date params). */
+function hasDateRange(def: BuiltInDef): boolean {
+	const kinds = new Map((def.params ?? []).map((param) => [param.key, param.kind]));
+	return kinds.get('from') === 'date' && kinds.get('to') === 'date';
+}
+
+/** #862: `p_localdays=1` asked for, on a built-in it changes (a custom range, not `compareZone`). */
+function wantsLocalDays(def: BuiltInDef, source?: { get(name: string): unknown } | null): boolean {
+	if (def.compareZone || !hasDateRange(def)) return false;
+	const raw = source?.get(`p_${LOCAL_DAYS_PARAM}`);
+	return typeof raw === 'string' && raw.trim() === LOCAL_DAYS;
+}
+
+/** #862: this run reads its custom range as whole local days (`p_localdays=1` on a custom range). */
+export function localDaysOn(def: BuiltInDef, params: ParamValues): boolean {
+	return !def.compareZone && hasDateRange(def) && params[LOCAL_DAYS_PARAM] === LOCAL_DAYS && params.range === 'custom';
 }
 
 /** #827: a compare value from a URL, a pin or a tool: previous / off, or null for "as the report is set". */
@@ -2955,7 +2990,7 @@ export async function resolveParamsIn(
 	source?: { get(name: string): unknown } | null,
 	now: Date = new Date()
 ): Promise<ParamValues> {
-	return resolveParams(def, source, now, def.compareZone ? await getTimezone(db) : undefined);
+	return resolveParams(def, source, now, def.compareZone || wantsLocalDays(def, source) ? await getTimezone(db) : undefined);
 }
 
 export function customRange(fromRaw: string, toRaw: string, now: Date = new Date(), zone?: string): { from: string; to: string } {
@@ -2988,6 +3023,8 @@ export function paramQuery(def: BuiltInDef, params: ParamValues): string {
 	}
 	// #827: only a choice that differs from the built-in's default is part of the link.
 	if (def.compare && params.compare && params.compare !== compareDefault(def)) query.set('p_compare', params.compare);
+	// #862: the opt-in local days travel with the link (CSV, pin).
+	if (localDaysOn(def, params)) query.set(`p_${LOCAL_DAYS_PARAM}`, LOCAL_DAYS);
 	return query.toString();
 }
 
@@ -3060,7 +3097,8 @@ export function builtInInfo(def: BuiltInDef, params: ParamValues): BuiltInInfo {
 		pinned: false,
 		pinnedHere: false,
 		canPin: true,
-		readback: null
+		readback: null,
+		localDays: localDaysOn(def, params)
 	};
 }
 
@@ -3104,8 +3142,9 @@ export async function runBuiltIn(
 	if (opts.limit != null && Number.isFinite(opts.limit) && opts.limit >= 1) {
 		spec = { ...spec, limit: Math.min(Math.floor(opts.limit), CAMPAIGN_FETCH_CAP) };
 	}
-	// #843: a report of local periods reads a custom range's dates as local days too.
-	const zone = def.compareZone ? await getTimezone(db) : undefined;
+	// #843: a report of local periods reads a custom range's dates as local days too; #862: so does
+	// any built-in with a custom range when the link asks for it (`p_localdays=1`).
+	const zone = def.compareZone || localDaysOn(def, params) ? await getTimezone(db) : undefined;
 	if (zone) spec = { ...spec, timeRange: localDayRange(spec.timeRange, zone) };
 	const base: PassOptions = def.allContacts ? { allContacts: true } : {};
 	const ctx: RunContext = { db, viewer, params, now, memo: new Map(), ...(zone ? { zone } : {}) };
@@ -3137,6 +3176,34 @@ export async function runBuiltIn(
 		]
 	});
 	return limits.rows ? unknownPrevious(result, limits.rows) : result;
+}
+
+/**
+ * #862: run a built-in over exact UTC bounds (`from` / `to` 'YYYY-MM-DD HH:MM:SS', both included), without
+ * comparison: the Business review's local days. Otherwise `runBuiltIn`'s uncompared path (the admin and Zoho checks,
+ * the row limit, `run` else the engine), so a figure read from the rows is the report's own. `zone` is handed to
+ * the run (a report of local periods uses it instead of reading Settings → Timezone again).
+ */
+export async function runBuiltInBetween(
+	db: D1Database,
+	def: BuiltInDef,
+	params: ParamValues,
+	viewer: ReportViewer,
+	bounds: { from: string; to: string },
+	now: Date,
+	opts: { zone?: string; limit?: number | null; memo?: Map<string, unknown> } = {}
+): Promise<ReportResult> {
+	if (def.adminOnly && viewer.role !== 'admin') throw new ReportError(adminOnlyMessage([def.name]));
+	if (def.requires === 'zoho' && !(await zohoConnected(db))) return zohoSetupResult();
+	let spec: ReportSpec = { ...def.spec(params, viewer), timeRange: { from: bounds.from, to: bounds.to } };
+	if (opts.limit != null && Number.isFinite(opts.limit) && opts.limit >= 1) {
+		spec = { ...spec, limit: Math.min(Math.floor(opts.limit), CAMPAIGN_FETCH_CAP) };
+	}
+	const pass: PassOptions = def.allContacts ? { allContacts: true } : {};
+	// `memo` (optional) lets the caller read what the run left there (the review's campaign counts,
+	// Audience growth's today line and tier record state), so nothing is read twice.
+	const ctx: RunContext = { db, viewer, params, now, memo: opts.memo ?? new Map(), pass, ...(opts.zone ? { zone: opts.zone } : {}) };
+	return (def.run ? await def.run(ctx, spec) : null) ?? (await runReportPass(db, spec, viewer, pass));
 }
 
 /** #833: the given rows' given numbers have no known previous value (n/a), whatever the run read. */
@@ -3552,10 +3619,10 @@ export function localDayRange(range: ReportSpec['timeRange'], zone: string): Rep
 }
 
 /** #843: Audience growth's memo key for today's quiet line. */
-const QUIET_MEMO = 'audience-growth:quiet';
+export const QUIET_MEMO = 'audience-growth:quiet';
 
 /** #854: Audience growth's memo key for the tier record's state (read once, both passes). */
-const TIER_STATE_MEMO = 'audience-growth:tier-state';
+export const TIER_STATE_MEMO = 'audience-growth:tier-state';
 
 /** #854: the blank and so-far rules, in Audience growth's Went quiet / Came back definitions. */
 const TIER_BLANK_DEFINITION =
@@ -3702,6 +3769,9 @@ function keyedResult(
 
 const CAMPAIGN_ROW_LABEL = { one: 'campaign', many: 'campaigns' };
 
+/** #862: Campaign performance's memo key for its per-contact counts (`Map<campaign id, CampaignCounts>`). */
+export const CAMPAIGN_COUNTS_MEMO = 'campaign-performance:counts';
+
 /**
  * #457: an engine campaign run recounted per contact (one recipient and one opener per
  * contact over the original and the resend), plus the Resend pair when a campaign in it
@@ -3710,10 +3780,11 @@ const CAMPAIGN_ROW_LABEL = { one: 'campaign', many: 'campaigns' };
 async function perContactCampaigns(
 	db: D1Database,
 	result: ReportResult,
-	opts: { chart: ReportChart; yKeys?: string[]; total?: number }
+	opts: { chart: ReportChart; yKeys?: string[]; total?: number; memo?: Map<string, unknown> }
 ): Promise<ReportResult> {
 	const ids = (result.recordIds ?? []).filter((id): id is number => id != null);
 	const { counts, resent } = await campaignCounts(db, ids, { perContact: true });
+	opts.memo?.set(CAMPAIGN_COUNTS_MEMO, counts);
 	const passes = new Map(await Promise.all([...resent].map(async (id) => [id, await resendPassBreakdown(db, id)] as const)));
 	const rows = result.rows.map((source, index) => {
 		const id = result.recordIds?.[index] ?? null;

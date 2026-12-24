@@ -26,6 +26,9 @@ import {
 	builtInVisible,
 	pinAdminOnly,
 	isDuplicable,
+	LOCAL_DAYS,
+	LOCAL_DAYS_PARAM,
+	localDaysOn,
 	paramQuery,
 	resolveParamsIn,
 	runBuiltIn,
@@ -542,6 +545,8 @@ export async function pinBuiltInAction(event: RequestEvent) {
 	}
 	// #827: a compare choice that isn't the built-in's default is part of the pin.
 	if (new URLSearchParams(paramQuery(def, params)).has('p_compare') && params.compare) stored.compare = params.compare;
+	// #862: a custom range read as local days (a Business review link) keeps that reading in the pin.
+	if (localDaysOn(def, params)) stored[LOCAL_DAYS_PARAM] = LOCAL_DAYS;
 	await setBuiltInPin(db, def.key, data.get('pinned') === '1' ? stored : null);
 	const query = paramQuery(def, params);
 	redirect(303, `/reports/b/${def.key}${query ? `?${query}` : ''}`);

@@ -9,7 +9,9 @@
 // Openers follow the engine's rule (#453): a click, or an open `classifyProxyOpen` doesn't
 // flag — checked against the delivery of the same recipient row (the same pass).
 
+import { hardBounceSql } from '$lib/server/bounce-filter';
 import { classifyProxyOpen } from '$lib/server/engagement';
+import { visibleCampaignSql } from '$lib/server/system-mail';
 import { reportPct } from '$lib/report-metrics';
 
 export type CampaignCounts = {
@@ -20,6 +22,8 @@ export type CampaignCounts = {
 	clicks: number;
 	unsubs: number;
 	bounces: number;
+	/** #862: hard bounces only (`hardBounceSql`, the Deliverability rule). Not a report column. */
+	hard_bounces: number;
 	spam: number;
 	replies: number;
 };
@@ -60,6 +64,7 @@ type EventRow = {
 	type: string;
 	detail: string | null;
 	recorded_at: string;
+	hard: number;
 };
 
 const SEND_TIME = `COALESCE(
@@ -74,6 +79,7 @@ type Sets = {
 	clicks: Set<string>;
 	unsubs: Set<string>;
 	bounces: Set<string>;
+	hardBounces: Set<string>;
 	spam: Set<string>;
 	contacts: Set<number>;
 };
@@ -87,6 +93,7 @@ function emptySets(): Sets {
 		clicks: new Set(),
 		unsubs: new Set(),
 		bounces: new Set(),
+		hardBounces: new Set(),
 		spam: new Set(),
 		contacts: new Set()
 	};
@@ -111,7 +118,8 @@ export async function campaignCounts(db: D1Database, ids: number[], opts: CountO
 			db
 				.prepare(
 					`SELECT e.campaign_id, e.recipient_id, e.contact_id, e.type,
-					        CASE WHEN e.type = 'open' THEN e.detail END AS detail, e.recorded_at
+					        CASE WHEN e.type = 'open' THEN e.detail END AS detail, e.recorded_at,
+					        CASE WHEN e.type = 'bounce' AND ${hardBounceSql('e')} THEN 1 ELSE 0 END AS hard
 					 FROM events e
 					 WHERE e.campaign_id IN (${m}) AND e.type IN ('delivery', 'open', 'click', 'unsubscribe', 'bounce', 'spam')`
 				)
@@ -190,6 +198,7 @@ export async function campaignCounts(db: D1Database, ids: number[], opts: CountO
 					break;
 				case 'bounce':
 					s.bounces.add(id);
+					if (Number(ev.hard) === 1) s.hardBounces.add(id);
 					break;
 				case 'spam':
 					s.spam.add(id);
@@ -217,6 +226,7 @@ export async function campaignCounts(db: D1Database, ids: number[], opts: CountO
 			clicks: s.clicks.size,
 			unsubs: s.unsubs.size,
 			bounces: s.bounces.size,
+			hard_bounces: s.hardBounces.size,
 			spam: s.spam.size,
 			replies: replyCount
 		});
@@ -259,4 +269,30 @@ function chunks<T>(items: T[], size: number): T[][] {
 	const out: T[][] = [];
 	for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
 	return out;
+}
+
+/**
+ * #862: accepted recipient rows of the broadcasts Campaign performance lists (sent, not automation, with a
+ * list, not system mail) sent in each window (UTC 'YYYY-MM-DD HH:MM:SS', both included), in one statement
+ * that reads no events. A cheap upper bound on the per-contact Sent figure: the Business review checks it
+ * before loading every event of every campaign.
+ */
+export async function campaignSendRows(db: D1Database, windows: { from: string; to: string }[]): Promise<number[]> {
+	if (!windows.length) return [];
+	const sums = windows.map((_, i) => `COALESCE(SUM(CASE WHEN at >= ?${i * 2 + 1} AND at <= ?${i * 2 + 2} THEN 1 ELSE 0 END), 0) AS w${i}`);
+	const row = await db
+		.prepare(
+			`SELECT ${sums.join(', ')} FROM (
+			   SELECT COALESCE(cp.sent_at, cp.created_at) AS at FROM recipients r JOIN campaigns cp ON cp.id = r.campaign_id
+			   WHERE ${visibleCampaignSql('cp')} AND cp.status = 'sent' AND cp.list_id IS NOT NULL
+			     AND cp.automation_step_id IS NULL AND cp.automation_id IS NULL AND r.status = 'accepted'
+			     AND COALESCE(cp.sent_at, cp.created_at) >= ?${windows.length * 2 + 1} AND COALESCE(cp.sent_at, cp.created_at) <= ?${windows.length * 2 + 2})`
+		)
+		.bind(
+			...windows.flatMap((w) => [w.from, w.to]),
+			windows.reduce((min, w) => (w.from < min ? w.from : min), windows[0]!.from),
+			windows.reduce((max, w) => (w.to > max ? w.to : max), windows[0]!.to)
+		)
+		.first<Record<string, number>>();
+	return windows.map((_, i) => Number(row?.[`w${i}`]) || 0);
 }

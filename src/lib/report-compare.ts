@@ -947,8 +947,11 @@ function ratio(rows: Record<string, unknown>[], num: string, den: string, fine =
 	return Math.round(p * scale) / scale;
 }
 
-/** Σ(rate × weight) ÷ Σ weight at the rows' precision; null when nothing was sent. Used only without the rate's parts. */
-function pooled(rows: Record<string, unknown>[], key: string, weight: string, fine = false): number | null {
+/**
+ * Σ(rate × weight) ÷ Σ weight at the rows' precision; null when nothing was sent. Used only without the rate's parts.
+ * #862: exported so the Business review's rates equal a report's summary line exactly.
+ */
+export function pooled(rows: Record<string, unknown>[], key: string, weight: string, fine = false): number | null {
 	let num = 0;
 	let den = 0;
 	for (const row of rows) {

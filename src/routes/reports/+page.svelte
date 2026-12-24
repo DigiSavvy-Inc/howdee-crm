@@ -35,6 +35,12 @@
 	<a href="/reports/new"><button>New report</button></a>
 </div>
 
+<!-- #862: the Business review, first thing on the page at any width. -->
+<a class="card review-link" href="/reports/review">
+	<span class="name">Business review</span>
+	<span class="question">What changed and what to do: findings from these reports for the last 30 days, in plain words.</span>
+</a>
+
 {#if data.pinned.length}
 	<section class="pinned" aria-label="Pinned reports">
 		<h2>Pinned</h2>
@@ -148,6 +154,19 @@
 	}
 	.pinned {
 		margin-top: var(--space-l);
+	}
+	a.review-link {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-xxs);
+		margin-top: var(--space-m);
+		min-width: 0;
+		overflow-wrap: anywhere;
+		color: var(--text);
+		text-decoration: none;
+	}
+	a.review-link:hover {
+		text-decoration: none;
 	}
 	.pins {
 		display: grid;

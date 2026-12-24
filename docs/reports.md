@@ -271,7 +271,19 @@ exported as CSV, pinned, and run through the API (`builtin:<key>`) and the assis
 built-in. None of them shows hours, billing or pipeline value, so members and API keys see them
 in full. They only read: nothing here sends, schedules, activates or enrolls.
 
-All times are UTC. A preset range ends now; a custom range covers whole UTC days.
+All times are UTC. A preset range ends now; a custom range covers whole UTC days, unless the link
+asks for local days (`p_localdays=1`, below).
+
+**Local days in a link (`p_localdays=1`, #862).** Any built-in with a custom range reads `p_from` /
+`p_to` as whole days in Settings → Timezone when its link carries `p_localdays=1`: from local
+midnight on the first day to one second before local midnight after the last, the comparison
+window included, through the same rule Audience growth and Score band changes use. The report then
+says above the table which dates it shows and that they are local days, and the CSV and pin keep
+the parameter while the range is custom (a preset range never carries it): pinning that view saves
+the flag, and the pin is "pinned here" for it. A pin saved without the flag reads UTC days, as before. No built-in may have a
+param named `localdays`. It is opt-in: without it a custom range means what it always meant (UTC days).
+Audience growth and Score band changes already read local days and ignore it. The Business
+review's report links carry it, so a linked report counts exactly what the finding counted.
 
 **Warnings.** When data a report reads has already been deleted for part of the range, the
 report says so in plain words above the table ("Signup keeps submissions for 30 days, so this
@@ -1063,3 +1075,133 @@ no headline number to be blank. Before the record has
 started the report has no rows and says so. Not compared, no contact list, no Save as contacts:
 access is the same as Audience growth (every signed-in user). The name keeps the issue's wording;
 the bands are the engagement tiers, not a named score's bands.
+
+## Business review (#862)
+
+**Reports → Business review** (`/reports/review`) reads the built-in reports for you. For the last
+30 days (or 7 or 90) against the same number of days just before, it lists short findings in plain
+words: what changed, why it matters and what to do, each with a link to the report that backs it
+and, where there is one, a link to the place to act. No AI model writes them: every finding is a
+fixed rule over a number a built-in report already computes, and the page changes nothing (it
+sends, schedules, activates and enrolls nothing).
+
+### The two periods
+
+Both periods are whole days in Settings → Timezone and end **yesterday**, so neither is still in
+progress: with the 30-day range on 15 June, this period is 16 May to 14 June and the previous one
+16 April to 15 May. The page states both date ranges next to the range picker. A day is a whole
+local day across a clock change too (the day the clocks move is 23 or 25 hours long).
+
+### How a finding gets its number
+
+Each finding runs the built-in report it links to, over the period's exact local days, through the
+same server function the report page uses, and reads its figure from the report's own rows (the
+email click and unsubscribe rates pool the rows' rates weighted by Sent, exactly as the report's
+summary line does, so the card equals that line; the bounce and complaint counts come from the
+per-contact counts behind the rows). Nothing
+is counted a second way. The report link opens that report on the same dates, read as the same
+local days: the link carries `p_localdays=1` (see Local days in a link, above), so the figure the
+finding shows is the figure the linked report shows, whatever Settings → Timezone is.
+
+**Email findings leave out the last 3 days.** Campaign performance credits a campaign with every
+click it ever got, so a campaign sent yesterday has had hours to collect clicks and one sent a month
+ago a month. Every email finding (click rate, best and weakest campaign, bounce, complaint and
+unsubscribe rates) therefore counts the campaigns sent in the period minus its last 3 days
+(`EMAIL_SETTLE_DAYS`), so each campaign counted has had at least 3 days. Their previous period is
+not the page's: it is as many days, ending the day before the email dates start, which is exactly
+the window Campaign performance compares with when its link is opened (comparison is on there by
+default). With the 30-day range on 15 June that is 16 May to 11 June, against 19 April to 15 May; a
+7-day range leaves 4 days, against the 4 before. Each email card states its own two date ranges,
+the page's date line says the email findings use their own dates, and the report link opens
+Campaign performance on those dates, showing the same previous figure and change. When no campaign was sent in them, the email findings show
+nothing and **Not shown, and why** says so.
+
+**The previous period needs the minimum too.** A finding shows the previous period's figure and
+the change, and lets the change decide a level, only when the previous period meets the same
+minimum as this one. Otherwise the card says there was too little in the period before to
+compare (or, for the email cards, that the period before had too many campaigns to add up here),
+and a level that depends on the change is `info`. "Up from none" is never `good`.
+
+**Load guards.** The email findings first count each period's sends with one cheap statement that
+reads no events (it counts recipient rows, so resends count twice); with more than 200,000 sends
+(`MAX_REVIEW_SENDS`) now, neither period is loaded and the email findings say so; with more before,
+the period before is not loaded and the cards say there were too many sends before. Campaign performance then runs with its own row limit of 100 campaigns per period
+(`REVIEW_CAMPAIGN_ROWS`); a period with more says "Too many campaigns in this period to add up
+here. Open Campaign performance." (the report shows no summary line then either). When only the
+period before has more than 100, the report's summary line shows only the row count, so the click
+rate and unsubscribe rate cards are left out with a line naming Campaign performance; the bounce and
+complaint cards stay, without a previous figure.
+
+**A report that can't be read.** When a report fails, its findings are left out, **Not shown, and
+why** says "This report could not be read: <report>." (the error itself goes to the server log),
+and the page says some reports could not be read instead of "not enough activity".
+
+### Levels, and the order of the page
+
+Findings are grouped, in this order, and an empty group is left out:
+
+- **Needs action** (`act`): something is over a limit, or broken now, and worth fixing.
+- **Worth watching** (`watch`): moving the wrong way, not over a limit.
+- **Going well** (`good`).
+- **For the record** (`info`): a figure worth knowing, no judgement.
+
+Each group has its heading and each card says its level in words, so colour is never the only
+signal. Within a group, findings keep the order of the table below. With no **Needs action**
+finding the page says so in one line at the top. With no finding at all it says what is needed
+before a review can be shown.
+
+### Not shown, and why
+
+Every rule has a minimum: below it the rule shows nothing and the folded **Not shown, and why**
+list says so, with the numbers ("Not enough form submissions to judge: 4 in this period, 10
+needed"). A figure that can't be known for a period (the tier record hasn't started, has a gap or
+hasn't recorded yesterday yet; a form's submissions were deleted by its retention; Zoho Books isn't
+connected) is never shown as 0: the rule shows nothing and the list says why. A reason shared by several
+findings is listed once: when one cause stops every email finding (no campaign in the dates, too
+many campaigns or sends, Campaign performance unreadable) the list has one line naming them ("Email
+findings (click rate, best and weakest campaign, hard bounces, complaints, unsubscribes): …"), and
+too few sends gives one line for the four email rates.
+
+### The findings
+
+Thresholds are named constants at the top of `src/lib/server/reports/review.ts`.
+
+| Finding | Figure, from which report | Minimum | Level | Links |
+| --- | --- | --- | --- | --- |
+| Audience | Added as subscribers and Lost (total) from **Audience growth** by day, the days of the period added up: the report's own total over the days it shows. The card calls Lost "removals" (unsubscribes, hard bounces, spam complaints and other suppressions) and says that, added up day by day, a person can be counted on more than one day. Net = added − removals | 10 additions and removals, counted day by day (`MIN_AUDIENCE_MOVES`), in each period for a comparison | a net loss is `watch`; it is `act` only when the net loss is at least 2% (`AUDIENCE_ACT_LOSS_PCT`) of the subscribers at the start of the period (today's subscribers minus the period's net change) and at least 10 people (`AUDIENCE_ACT_MIN_LOSS`); the card says "about 2% or more of your subscribers"; `good` when added exceeds removals, else `info` | Audience growth · Contacts |
+| Went quiet | Went quiet and Came back from **Audience growth** by day, added up: the card says "moves into cool or cold" and "moves back to hot or warm, added up day by day" (someone who went quiet, came back and went quiet again counts twice) | the tier record covers every day of both periods; 10 moves either way (`MIN_TIER_MOVES`), in each period for a comparison | `watch` when Went quiet exceeds Came back by 5 or more (`QUIET_GAP`), `good` when Came back exceeds Went quiet, else `info` | Audience growth · Contacts whose tier dropped into cool or cold in the last days of the range (the Contacts "going cold" filter, range + 1 days) |
+| Cool or cold today | Audience growth's today line (read once, by the same run): subscribed contacts cool or cold ÷ subscribed contacts. **Today's figure**, never compared | 50 subscribed contacts (`MIN_SUBSCRIBED`) | `info` | Audience growth · "See cold contacts only" (Contacts filters one tier at a time) |
+| Click rate | Campaign performance's summary line for click rate (the rows' click rates pooled by Sent) over the campaigns sent in the email dates (the period minus its last 3 days), against the report's own comparison window. Opens are not the headline: Apple Mail and other privacy features open mail by themselves | 200 sent (`MIN_PERIOD_SENDS`), in each period for a comparison | `watch` when down 0.5 points or more (`CLICK_RATE_MOVE_POINTS`), `good` when up as much, else `info` | Campaign performance (email dates) |
+| Best campaign, weakest campaign | Click rate of each **Campaign performance** row with at least 100 sent (`MIN_CAMPAIGN_SENDS`), email dates. A tie reads "tied for", naming the campaign sent to more people | two such campaigns, with different click rates | best `good`, weakest `info` | Campaign performance (email dates) · that campaign |
+| Campaign bounce rate | Hard bounces ÷ sent over the same campaigns, once per contact, by the Deliverability rule for a hard bounce (`hardBounceSql`). No page shows this rate, so the headline gives the counts ("6 hard bounces of 400 sent, 1.5%"), and a note on every level says Campaign performance's Bounce rate also counts soft bounces and Deliverability counts per message | 200 sent | the admin's saved Deliverability alert levels (Settings on Deliverability; defaults 2% and 5%): at or over the warning level `watch`, at or over the critical level `act`, else `good` | "Campaign performance, all bounces" · Deliverability |
+| Campaign complaint rate | The card's figure is the counts the report shows ("3 complaints of 4,200 sent"), with the previous count and its change as in the report's summary line; the rate (complaints ÷ sent) is supporting text in the headline and note, since the report doesn't show it | 200 sent | the saved Deliverability alert levels (defaults 0.05% and 0.1%): at or over the warning level `watch`; at or over the critical level `act`, but only with at least 2 complaints (`COMPLAINT_ACT_MIN`) and 1,000 sent (`COMPLAINT_ACT_MIN_SENDS`), else at most `watch`; else `good`. Google's 0.1% is measured in Postmaster Tools (Gmail complaints over Gmail inbox deliveries), not complaint events over every recipient | Campaign performance (email dates) · Deliverability |
+| Unsubscribe rate | Campaign performance's summary line for unsubscribe rate (pooled like click rate) | 200 sent | `watch` at or over 0.5% (`UNSUB_HIGH_PCT`) or up 0.2 points or more (`UNSUB_RISE_POINTS`), else `info` | Campaign performance (email dates) |
+| Top unsubscribe reason | The **Unsubscribe reasons** row (by reason) with the most email addresses, over the whole period; the headline says "given by N email addresses" | 5 email addresses with that reason (`MIN_REASON_UNSUBS`) | `info` | Unsubscribe reasons |
+| Form submissions | Submissions over every form of **Form results**; the top form named | 10 submissions (`MIN_FORM_SUBMISSIONS`), in each period for a comparison; no form's retention cuts either period | `watch` when down 25% or more (`FORM_MOVE_PCT`), `good` when up as much, else `info` | Form results · Forms |
+| Held submissions | Held now over every form of **Form results** for the period. **Today's figure** | 1 held | `act` | Form results · Forms |
+| Failed automation passes | Failed over every automation of **Automation results** | 1 failed pass (`MIN_FAILED_PASSES`) | `watch` | Automation results · Automations |
+| Needs attention | Exactly what the Dashboard's **Needs attention** notice lists, held campaigns included, with the same limit of 10 of each kind (`ATTENTION_LIMIT`): campaigns, automations and segments that use something deleted (a list, tag, score or stage) or a rule that can no longer be read (such as a rule-based segment inside a segment's rules). When a kind reaches the limit the card says "at least". **Today's figure** | 1 | `act` | Dashboard · the first campaign (else automation, else segment) it lists |
+| Deals won | Won and Win rate from **Win rate** (each deal once, by its outcome at the end of the period) | 5 deals closed (`MIN_CLOSED_DEALS`), in each period for a comparison | `watch` when the win rate is down 10 points or more (`WIN_RATE_MOVE_POINTS`), `good` when up as much, else `info` | Win rate · Pipeline |
+| Wins from email | Won deals credited to an email in **Wins by email** (every row but "No email click before the win") | 3 deals won (`MIN_WINS`), in each period for a comparison | `good` when at least one, else `info` | Wins by email · Pipeline |
+| Money owed (admins) | Overdue and Outstanding added up over **Money owed**, in the base currency, as of each company's last Zoho sync (the card says so; it is not today's figure) | Zoho Books connected; a company owing | `act` when anything is overdue, else `info` | Money owed · Companies |
+
+Levels are decided on the rate as the card shows it (rounded like the reports: one decimal, two
+below 1%), so a card can never read "2%, under 2%". A rate's change is in percentage points, a
+count's in percent. Failed or paused automations: only failed passes are counted (Automation
+results has no column for an automation paused in the period). Wins from email counts deals only,
+never their value. Money owed is admins only: a member gets neither that finding nor any line about
+it under **Not shown, and why**, nor anything about it in the page data, and the rule doesn't run
+for them.
+
+Wording rule: a headline or detail says what the numbers show, never a cause they can't show
+("It had the highest click rate. Look at what was different about it.", not "its subject worked").
+
+### Cost of one page load
+
+One load runs about 41 D1 statements for the 30-day range and about 37 for the 90-day range with a
+few campaigns (measured in `tests/business-review-862.test.ts`), plus 3 more per 80 campaigns in each
+email period (at most 100 campaigns per period) and a few per resent campaign. Campaign performance
+runs twice (the email dates and the window before, uncompared): the same work as one compared run of
+the Campaign performance report on those dates. Like that report, it loads every delivery, open,
+click, unsubscribe, bounce and complaint event of every campaign it reads into the Worker to count
+them per contact; the send count before it keeps a period over 200,000 sends from being loaded.

@@ -370,12 +370,15 @@ export type BrokenAttention = {
 	automations: ImpactAutomation[];
 };
 
+/** #836: the Dashboard's Needs attention notice lists at most this many of each kind (#862 reads the same). */
+export const ATTENTION_LIMIT = 10;
+
 /**
  * #836: what the owner must fix, derived at read time (no migration): broken segments, campaigns
  * held or about to be held for their audience, automations that use a dead reference. For the
  * Dashboard's Needs attention notice. At most `limit` of each.
  */
-export async function brokenAttention(db: D1Database, limit = 10, given?: RuleHealth): Promise<BrokenAttention> {
+export async function brokenAttention(db: D1Database, limit = ATTENTION_LIMIT, given?: RuleHealth): Promise<BrokenAttention> {
 	const health = given ?? (await loadRuleHealth(db));
 	const segments = [...health.brokenSegments]
 		.map((id) => health.segments.get(id))
