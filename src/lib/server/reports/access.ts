@@ -25,6 +25,7 @@ import {
 	builtInByKey,
 	builtInVisible,
 	resolveParams,
+	resolveParamsIn,
 	runBuiltIn,
 	type BuiltInParam
 } from '$lib/server/reports/builtins';
@@ -139,7 +140,7 @@ export async function runReportRef(
 			}
 			return null;
 		}
-		const result = await runBuiltIn(db, def, resolveParams(def, params, now), viewer, now, opts);
+		const result = await runBuiltIn(db, def, await resolveParamsIn(db, def, params, now), viewer, now, opts);
 		return { id: `builtin:${def.key}`, name: def.name, result };
 	}
 	const report = await getReport(db, ref.id);

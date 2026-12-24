@@ -66,6 +66,8 @@ export type ReportColumn = {
 	 */
 	windowed?: boolean;
 	notComparable?: string;
+	/** #843: in the CSV and the API only, not on the page (Engagement by signup month's counts). */
+	exportOnly?: boolean;
 };
 
 export type ChartSeries = {
@@ -255,6 +257,7 @@ export async function runCompared(
 		direction: opts.direction,
 		previousExact: previous.restricted === true,
 		override: opts.override,
+		...(opts.zone ? { zone: opts.zone } : {}),
 		notes
 	});
 }

@@ -1,13 +1,17 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { afterNavigate, goto } from '$app/navigation';
+	import { hasNoticeResult, revealNotice } from '$lib/page-notice';
 	import { deletedNoteAfter, withoutDeleted } from '$lib/deleted-note';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import type { SubmitFunction } from '$app/forms';
 	import Modal from '$lib/components/Modal.svelte';
 	import BulkBar from '$lib/components/BulkBar.svelte';
 	import SortCaret from '$lib/components/SortCaret.svelte';
+	import SegmentKindChip from '$lib/components/SegmentKindChip.svelte';
+	import SegmentKindLegend from '$lib/components/SegmentKindLegend.svelte';
+	import { segmentKind } from '$lib/segment-kind';
 	import { NOT_COUNTED } from '$lib/groups-rail';
 	import DeleteImpactList from '$lib/components/DeleteImpactList.svelte';
 	import { impactNeedsTyped, mergeImpacts } from '$lib/delete-impact';
@@ -28,6 +32,15 @@
 		const next = nav.shallow || !nav.to ? null : withoutDeleted(nav.to.url);
 		// Only the address bar changes; if it fails the note still shows and the parameter stays.
 		if (next) goto(next, { shallow: true, replace: true, state: {} }).catch(() => {});
+	});
+
+	// #846: the bulk bar sits at the bottom of the viewport and its result above the table, so a
+	// new result is scrolled into view when it is off screen. Focus stays on the bar.
+	let noticeArea = $state<HTMLElement | null>(null);
+	$effect(() => {
+		const f = form;
+		if (typeof window === 'undefined' || !hasNoticeResult(f, ['bulkMessage', 'bulkError'])) return;
+		void tick().then(() => revealNotice(noticeArea));
 	});
 
 	// Bulk selection (#215) — pruned to the rows on screen whenever the page reloads.
@@ -190,9 +203,11 @@
 	</Modal>
 {/if}
 
-{#if form?.bulkMessage}<p class="bulk-flash" role="status">{form.bulkMessage}</p>
-{:else if deletedNote && !form}<p class="bulk-flash" role="status">Deleted “{deletedNote}”. Contacts kept.</p>{/if}
-{#if form?.bulkError}<p class="bulk-flash err" role="alert">{form.bulkError}</p>{/if}
+<div class="page-notices" bind:this={noticeArea}>
+	{#if form?.bulkMessage}<p class="notice ok" role="status">{form.bulkMessage}</p>
+	{:else if deletedNote && !form}<p class="notice ok" role="status">Deleted “{deletedNote}”. Contacts kept.</p>{/if}
+	{#if form?.bulkError}<p class="notice err" role="alert">{form.bulkError}</p>{/if}
+</div>
 {#if data.kind === 'segment' && (data.brokenOnly || data.brokenCount > 0)}
 	<!-- #836: segments whose rules use a deleted list, tag or score. -->
 	<p class="broken-filter">
@@ -217,6 +232,7 @@
 			{/if}
 		</p>
 	{:else}
+		{#if data.kind === 'segment'}<SegmentKindLegend />{/if}
 		<div class="table-wrap">
 			<table>
 				<thead>
@@ -280,7 +296,7 @@
 									{#if form?.renameError && form?.renameId === g.id}<p class="err">{form.renameError}</p>{/if}
 								{/if}
 							</td>
-							<td><span class="badge">{g.dynamic ? 'dynamic segment' : kindWord}</span></td>
+							<td>{#if data.kind === 'segment'}<SegmentKindChip kind={segmentKind(g.dynamic)} />{:else}<span class="badge kind-chip">{kindWord}</span>{/if}</td>
 							<td title={g.count === null ? 'Not counted yet' : undefined}>{countText(g.count)}</td>
 							<td class="muted">
 								{g.created_at.slice(0, 10)}
@@ -506,6 +522,7 @@
 	.create-form label { display: flex; flex-direction: column; gap: var(--space-xxs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.create-form button { align-self: flex-start; }
 	.err { color: var(--danger); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin: var(--space-xs) 0 0; }
+	.kind-chip { white-space: nowrap; }
 	.desc { font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); max-width: 28rem; }
 	.small { padding: var(--space-xxs) var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
 	form { margin: 0; }
@@ -515,19 +532,10 @@
 	tr.sel td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 	.rename-form { display: flex; flex-wrap: wrap; gap: var(--space-xs); align-items: center; }
 	.rename-form input[name='name'] { width: 14rem; max-width: 100%; }
-	.bulk-flash {
-		margin: 0 0 var(--space-s);
-		padding: var(--space-xs) var(--space-s);
-		border: 0;
-		box-shadow: 0 0 0 var(--border-s) var(--border);
-		border-radius: var(--radius-s);
-		background: var(--surface);
-		font-size: var(--size-s);
-		line-height: var(--line-s);
-		letter-spacing: var(--letter-spacing-s);
-		overflow-wrap: anywhere;
-	}
-	.bulk-flash.err { color: var(--danger); box-shadow: 0 0 0 var(--border-s) color-mix(in srgb, var(--danger) 35%, var(--border)); }
+	/* #846: action results use the global boxed .notice (app.css, #427); the .err text rule above
+	   must not tint or squeeze it, and long names wrap. */
+	.notice.ok, .notice.err { color: var(--text); margin: 0 0 var(--space-s); overflow-wrap: anywhere; }
+	.page-notices { min-width: 0; scroll-margin-top: calc(var(--header-h, 0px) + var(--space-s)); }
 	.bulk-group { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); }
 	.modal-actions button { padding: var(--space-xs) var(--space-s); }
 	.button-link {

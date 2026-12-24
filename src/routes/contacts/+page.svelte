@@ -24,6 +24,9 @@
 	import type { SearchOption } from '$lib/search-select';
 	import { chipOverrides } from '$lib/contact-filter-chips';
 	import { tick, untrack } from 'svelte';
+	import { hasNoticeResult, revealNotice } from '$lib/page-notice';
+	/** #846: form results shown in the page notice area (see the markup under the heading). */
+	const PAGE_NOTICE_KEYS = ['success', 'groupCreated', 'manualSuccess', 'groupMessage', 'viewMessage', 'groupError'] as const;
 	import { MODE_CONFIG, contactColumnsStorageKey, parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
 
 	let { data, form } = $props();
@@ -406,6 +409,15 @@
 	let railDrawer = $state(false);
 	let groupsButton = $state<HTMLButtonElement | null>(null);
 
+	// #846: a new action result in the notice area (under the heading) is scrolled into view when
+	// it is off screen. Focus stays where it was. Bulk-bar results live in the table card instead.
+	let noticeArea = $state<HTMLElement | null>(null);
+	$effect(() => {
+		const f = form;
+		if (!browser || !hasNoticeResult(f, PAGE_NOTICE_KEYS)) return;
+		void tick().then(() => revealNotice(noticeArea));
+	});
+
 	// #835: saved views. `openedViewId` = the view the user opened (its link, or the one just saved
 	// or updated); it stays while filters change, so the rail can offer Update view / Save as new,
 	// and it wins over another view with the same filters for the highlight and the Update target
@@ -535,9 +547,62 @@
 	</span>
 </div>
 
+<!-- #846: one notice area for every page-level action result (import, add, group and saved-view
+     actions), right under the heading and above the first card, so a result is never missed. The
+     bulk-bar and filter messages stay in the table card, next to what they describe. -->
+<div class="page-notices" bind:this={noticeArea}>
+	{#if form?.success}
+		<p class="notice ok" role="status">
+			<!-- #822: the import always returns its target (and the also-segment or null). Svelte drops
+			     whitespace at block edges, so every joint below carries an explicit {' '}. -->
+			Imported <strong>{form.imported}</strong> into {form.target.kind} <a href="/lists/{form.target.id}">“{form.target.name}”</a>{#if form.also}{' '}and
+				added {form.also.joined} to segment <a href="/lists/{form.also.id}">“{form.also.name}”</a>{#if form.also.already}{' '}({form.also.already}
+					already there){/if}{/if}.{' '}<strong>{form.added}</strong> new, <strong>{form.updated}</strong> updated.{#if form.target.already}{' '}{form.target.already}
+				already in “{form.target.name}”.{/if}{#if form.duplicates}{' '}<span class="muted">{form.duplicates} in-file duplicate(s) skipped.</span>{/if}{#if form.invalid}{' '}<span
+					class="muted">{form.invalid} invalid email(s) skipped.</span>{/if}{#if form.hygiene}{' '}<span class="muted"
+					>{#if form.hygiene.fixed}{form.hygiene.fixed} typo fix(es) applied.{' '}{/if}{#if form.hygiene.skipped}{form.hygiene.skipped}
+						skipped by hygiene (no mail server / disposable).{' '}{:else if form.hygiene.invalid}{form.hygiene.invalid} tagged
+						<code>hygiene:invalid</code> (new ones unsubscribed).{' '}{/if}{#if form.hygiene.role}{form.hygiene.role} role address(es).{' '}{/if}</span
+				>{#if form.hygiene.invalid && !form.hygiene.skipped}<a href="/contacts?hygiene=invalid">Review invalid</a>{/if}{/if}
+		</p>
+	{/if}
+	{#if form?.groupCreated}
+		{@const g = form.groupCreated}
+		<p class="notice ok" role="status">
+			{g.kind === 'segment' ? 'Segment' : g.kind === 'list' ? 'List' : 'Tag'} “{g.name}” created.
+			<a href="/lists/{g.id}">Open</a>{#if g.kind !== 'tag'}{' '}·{' '}<button type="button" class="linkish" onclick={() => openImport({ id: g.id })}
+					>Import a CSV into it</button
+				>{/if}{' '}<span class="muted">
+				To add people already in the CRM, tick their rows in the table, choose Action, then Add to {g.kind === 'tag' ? 'tag' : g.kind}.
+			</span>
+		</p>
+	{/if}
+	{#if form?.manualSuccess}
+		<p class="notice ok" role="status">
+			Added <strong>{form.added}</strong> contact(s){#if form.listName} to “{form.listName}”{/if}.
+			{#if form.duplicates}<span class="muted"> {form.duplicates} duplicate(s) skipped.</span>{/if}
+			{#if form.invalid}<span class="muted"> {form.invalid} invalid skipped.</span>{/if}
+			{#if form.hygiene?.invalid}<span class="muted"> {form.hygiene.invalid} tagged <code>hygiene:invalid</code> (no mail server / disposable).</span>{/if}
+			{#if form.hygiene?.role}<span class="muted"> {form.hygiene.role} role address(es).</span>{/if}
+			{#each form.hygiene?.suggestions ?? [] as sg (sg.email)}
+				<span class="muted"> {sg.email}: did you mean {sg.suggestion}?</span>
+			{/each}
+		</p>
+	{/if}
+	{#if form?.groupMessage}<p class="notice ok" role="status">{form.groupMessage}</p>{/if}
+	<!-- #835: saved views: the result of a save / update / rename / share / delete, and a note for a
+	     filter (a view's or typed) that names something deleted or archived. It comes from the filter
+	     on screen, so it stays after the view= parameter is stripped. -->
+	{#if form?.viewMessage}<p class="notice ok" role="status">{form.viewMessage}</p>{/if}
+	{#each data.viewNotes as note (note)}<p class="notice warn" role="status">{note}</p>{/each}
+	{#if form?.groupError}
+		<p class="notice err" role="alert">{form.groupError}{#if 'groupHref' in form && typeof form.groupHref === 'string'}{' '}<a href={form.groupHref}>Open the Groups page</a>{/if}</p>
+	{/if}
+</div>
+
 <!-- #825: two columns at 1024px and up: the groups rail (sticky, its own scroll) beside everything
      else, starting level with the Overview; under 1024px the rail is a drawer opened by the header's
-     Groups button. The right column holds the banners, the Overview and the table card. -->
+     Groups button. The right column holds the Overview and the table card (results are above, #846). -->
 <div class="contacts-layout" class:rail-collapsed={railCollapsed}>
 <GroupsRail
 	groups={{ list: data.lists, segment: data.segments, tag: data.tags }}
@@ -550,6 +615,12 @@
 	onCreate={openCreate}
 	onImport={(id) => openImport({ id })}
 	onDrawerClosed={() => groupsButton?.focus()}
+	onNoticeDrawerClosed={() => {
+		// #846: the drawer closed so a rail action's result can be seen. Focus goes back to the
+		// Groups button without scrolling, then the notice is brought into view (focus stays put).
+		groupsButton?.focus({ preventScroll: true });
+		revealNotice(noticeArea);
+	}}
 	views={data.views}
 	{viewSave}
 	{openedView}
@@ -560,45 +631,6 @@
 	viewGroups={data.viewGroups}
 />
 <div class="contacts-col">
-
-{#if form?.success}
-	<p class="ok banner">
-		<!-- #822: the import always returns its target (and the also-segment or null). Svelte drops
-		     whitespace at block edges, so every joint below carries an explicit {' '}. -->
-		Imported <strong>{form.imported}</strong> into {form.target.kind} <a href="/lists/{form.target.id}">“{form.target.name}”</a>{#if form.also}{' '}and
-			added {form.also.joined} to segment <a href="/lists/{form.also.id}">“{form.also.name}”</a>{#if form.also.already}{' '}({form.also.already}
-				already there){/if}{/if}.{' '}<strong>{form.added}</strong> new, <strong>{form.updated}</strong> updated.{#if form.target.already}{' '}{form.target.already}
-			already in “{form.target.name}”.{/if}{#if form.duplicates}{' '}<span class="muted">{form.duplicates} in-file duplicate(s) skipped.</span>{/if}{#if form.invalid}{' '}<span
-				class="muted">{form.invalid} invalid email(s) skipped.</span>{/if}{#if form.hygiene}{' '}<span class="muted"
-				>{#if form.hygiene.fixed}{form.hygiene.fixed} typo fix(es) applied.{' '}{/if}{#if form.hygiene.skipped}{form.hygiene.skipped}
-					skipped by hygiene (no mail server / disposable).{' '}{:else if form.hygiene.invalid}{form.hygiene.invalid} tagged
-					<code>hygiene:invalid</code> (new ones unsubscribed).{' '}{/if}{#if form.hygiene.role}{form.hygiene.role} role address(es).{' '}{/if}</span
-			>{#if form.hygiene.invalid && !form.hygiene.skipped}<a href="/contacts?hygiene=invalid">Review invalid</a>{/if}{/if}
-	</p>
-{/if}
-{#if form?.groupCreated}
-	{@const g = form.groupCreated}
-	<p class="ok banner" role="status">
-		{g.kind === 'segment' ? 'Segment' : g.kind === 'list' ? 'List' : 'Tag'} “{g.name}” created.
-		<a href="/lists/{g.id}">Open</a>{#if g.kind !== 'tag'}{' '}·{' '}<button type="button" class="linkish" onclick={() => openImport({ id: g.id })}
-				>Import a CSV into it</button
-			>{/if}{' '}<span class="muted">
-			To add people already in the CRM, tick their rows in the table, choose Action, then Add to {g.kind === 'tag' ? 'tag' : g.kind}.
-		</span>
-	</p>
-{/if}
-{#if form?.manualSuccess}
-	<p class="ok banner">
-		Added <strong>{form.added}</strong> contact(s){#if form.listName} to “{form.listName}”{/if}.
-		{#if form.duplicates}<span class="muted"> {form.duplicates} duplicate(s) skipped.</span>{/if}
-		{#if form.invalid}<span class="muted"> {form.invalid} invalid skipped.</span>{/if}
-		{#if form.hygiene?.invalid}<span class="muted"> {form.hygiene.invalid} tagged <code>hygiene:invalid</code> (no mail server / disposable).</span>{/if}
-		{#if form.hygiene?.role}<span class="muted"> {form.hygiene.role} role address(es).</span>{/if}
-		{#each form.hygiene?.suggestions ?? [] as sg (sg.email)}
-			<span class="muted"> {sg.email}: did you mean {sg.suggestion}?</span>
-		{/each}
-	</p>
-{/if}
 
 <!-- #423: Overview (tiles, charts, needs attention, groups, the filter-aware feed) — same filter as the table. -->
 <ContactsOverview
@@ -907,16 +939,6 @@
 	{#if form?.groupError}<p class="err">{form.groupError}</p>{/if}
 </Modal>
 
-{#if form?.groupMessage}<p class="ok banner" role="status">{form.groupMessage}</p>{/if}
-<!-- #835: saved views: the result of a save / update / rename / share / delete, and a note for a
-     filter (a view's or typed) that names something deleted or archived. It comes from the filter
-     on screen, so it stays after the view= parameter is stripped. -->
-{#if form?.viewMessage}<p class="ok banner" role="status">{form.viewMessage}</p>{/if}
-{#each data.viewNotes as note (note)}<p class="notice warn banner" role="status">{note}</p>{/each}
-{#if form?.groupError}
-	<p class="err banner" role="alert">{form.groupError}{#if 'groupHref' in form && typeof form.groupHref === 'string'}{' '}<a href={form.groupHref}>Open the Groups page</a>{/if}</p>
-{/if}
-
 <section class="card contacts-main">
 	<!-- #283: title + count | view toggle; search · Filters · columns; chips (when any). -->
 	<div class="contacts-toolbar">
@@ -1011,10 +1033,10 @@
 		{/if}
 	</div>
 
-	{#if data.filterError}<p class="err flash" role="alert">{data.filterError}</p>{/if}
-	{#if form?.bulkError && !('viewSaved' in form)}<p class="err flash">{form.bulkError}</p>{/if}
+	{#if data.filterError}<p class="notice err" role="alert">{data.filterError}</p>{/if}
+	{#if form?.bulkError && !('viewSaved' in form)}<p class="notice err" role="alert">{form.bulkError}</p>{/if}
 	{#if form?.bulkSuccess && !('viewSaved' in form)}
-		<p class="ok flash" role="status">{form.bulkSuccess}.{#if form.bulkHref}{' '}<a href={form.bulkHref}>Open</a>{/if}</p>
+		<p class="notice ok" role="status">{form.bulkSuccess}.{#if form.bulkHref}{' '}<a href={form.bulkHref}>Open</a>{/if}</p>
 	{/if}
 
 	<!-- #705: the default view is the active audience; say how many it hides and how to see them. -->
@@ -1182,7 +1204,11 @@
 		.pagehead { flex-direction: column; align-items: flex-start; gap: var(--space-s); margin-bottom: var(--space-l); }
 		.head-actions button, .head-actions .export-btn { padding: var(--space-xxs) var(--space-s); }
 	}
-	.banner { margin: var(--space-s) 0 0; }
+	/* #846: results under the heading; scroll-margin keeps them clear of the sticky header when
+	   revealNotice scrolls them into view. */
+	.page-notices { min-width: 0; max-width: 100%; scroll-margin-top: calc(var(--header-h, 0px) + var(--space-s)); }
+	.page-notices .notice { margin: 0 0 var(--space-s); }
+	.page-notices .notice:last-child { margin-bottom: var(--space-m); }
 	.linkish { background: none; border: 0; padding: 0; min-height: 0; color: var(--text); font: inherit; text-decoration: underline; text-decoration-color: var(--link-underline); cursor: pointer; }
 	.create-group { display: flex; flex-direction: column; gap: var(--space-s); margin: 0; }
 	.create-group button { align-self: flex-start; }
@@ -1260,13 +1286,9 @@
 	.chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 	.contacts-chips .chip-x { display: inline-flex; align-items: center; flex: none; }
 	.clear-all { font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin-left: var(--space-xxs); }
-	/* Bulk result banner, aligned with the card's content edge. */
-	.flash {
-		margin: 0 0 var(--space-m); padding: var(--space-xs) var(--space-s); border-radius: var(--radius-s);
-		font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s);
-	}
-	.ok.flash { color: var(--text); background: color-mix(in srgb, var(--success) 12%, transparent); box-shadow: 0 0 0 var(--border-s) color-mix(in srgb, var(--success) 35%, var(--border)); }
-	.err.flash { color: var(--text); background: color-mix(in srgb, var(--danger) 10%, transparent); box-shadow: 0 0 0 var(--border-s) color-mix(in srgb, var(--danger) 35%, var(--border)); }
+	/* #846: every result is the global boxed .notice (app.css, #427). The page's own .ok / .err text
+	   colours must not tint a notice's text, and long names wrap instead of widening the page. */
+	.notice.ok, .notice.warn, .notice.err { color: var(--text); overflow-wrap: anywhere; }
 	.search { position: relative; flex: 1 1 240px; min-width: min(240px, 100%); }
 	.search input { width: 100%; padding-right: var(--space-xl); }
 	.search .clear {

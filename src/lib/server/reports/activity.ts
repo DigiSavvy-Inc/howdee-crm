@@ -483,6 +483,13 @@ const OTHER_SQL = `(${REASON} LIKE 'postmark:%' AND ${REASON} != 'postmark:manua
 const REMOVED_SQL = `(${BOUNCE_SQL} OR ${SPAM_SQL} OR ${OTHER_SQL})`;
 const PERSON_SQL = 'LOWER(TRIM(u.email))';
 
+/**
+ * #843: what an `unsubscribes` row aliased `u` records, by the rule above: 'bounce' (a hard
+ * bounce), 'spam' (a spam complaint), 'other' (another Postmark suppression) or 'unsub' (a choice
+ * to unsubscribe). Audience growth's Lost columns.
+ */
+export const UNSUBSCRIBE_CAUSE_SQL = `CASE WHEN ${BOUNCE_SQL} THEN 'bounce' WHEN ${SPAM_SQL} THEN 'spam' WHEN ${OTHER_SQL} THEN 'other' ELSE 'unsub' END`;
+
 export type UnsubscribeRow = {
 	key: string;
 	label: string;

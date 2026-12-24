@@ -5,6 +5,9 @@ table (`list_members`). A list, a tag, a company and a hand-picked segment have 
 A rule-based segment has rules (`lists.rules`) and no stored members: who is in it is worked out
 from the rules every time.
 
+Segment chips (#844): **Dynamic** = members are chosen by rules and update by themselves;
+**Standard** = members are added and removed by hand.
+
 ## Groups rail on the Contacts page
 
 Issue #825.

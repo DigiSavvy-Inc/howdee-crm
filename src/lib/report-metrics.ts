@@ -979,7 +979,13 @@ const LOWER_IS_BETTER: ReadonlySet<string> = new Set([
 	'failed',
 	'bounced_spam',
 	// #834: Win rate's average days from a deal's add to its win.
-	'avg_days_to_close'
+	'avg_days_to_close',
+	// #843: Audience growth's people lost in a period, by cause and in total.
+	'lost_total',
+	'lost_unsub',
+	'lost_bounce',
+	'lost_spam',
+	'lost_other'
 ]);
 
 /** #827: neither direction is good or bad (effort, open work, a snapshot of size). */

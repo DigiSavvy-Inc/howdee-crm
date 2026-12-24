@@ -349,6 +349,10 @@ describe('built-in library', () => {
 		// rows: with no company linked to a Zoho customer there is no history, so no month reads 0.
 		if (key === 'win-rate') return expect(rows, key).toEqual([{ scope: 'Closed in the range', won: 0, lost: 0, win_rate: null, avg_days_to_close: null }]);
 		if (key === 'stage-conversion') return expect(rows!.every((r) => r.entered === 0 && r.conversion_rate === null), key).toBe(true);
+		// #843: the funnel's six steps, twelve signup months and the range's weeks, all zero or blank.
+		if (key === 'email-to-won') return expect(rows!.map((r) => r.people), key).toEqual([0, 0, 0, 0, 0, 0]);
+		if (key === 'signup-cohorts') return expect(rows!.length === 12 && rows!.every((r) => r.added === 0 && r.m0 === null), key).toBe(true);
+		if (key === 'audience-growth') return expect(rows!.length > 0 && rows!.every((r) => r.added === 0 && r.lost_total === 0 && r.net === 0), key).toBe(true);
 		if (key !== 'best-send-times') return expect(rows, key).toEqual([]);
 		expect(rows, key).toHaveLength(168);
 		expect(rows!.every((r) => r.count === 0 && r.pct === null), key).toBe(true);

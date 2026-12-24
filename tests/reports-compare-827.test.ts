@@ -911,7 +911,11 @@ describe('built-ins', () => {
 				'win-rate',
 				'stage-conversion',
 				'lost-reasons',
-				'invoiced-paid-by-month'
+				'invoiced-paid-by-month',
+				// #843
+				'email-to-won',
+				'wins-by-email',
+				'audience-growth'
 			].sort()
 		);
 		for (const key of ['best-send-times', 'rate-trend', 'tier-mix', 'most-active-contacts', 'segment-health', 'list-growth']) {

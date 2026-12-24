@@ -65,7 +65,27 @@ import {
 	type FormSourceBy,
 	type UnsubscribeBy
 } from '$lib/server/reports/activity';
+import {
+	audienceGrowth,
+	COHORT_MONTHS,
+	CREDIT_DAYS,
+	DIRECT_LABEL,
+	emailToWon,
+	foldCreditRows,
+	type FunnelOpen,
+	FUNNEL_STEPS,
+	FUNNEL_WINDOW_DAYS,
+	funnelCompareNote,
+	funnelOpen,
+	funnelOpenText,
+	NO_CLICK_LABEL,
+	OTHER_SOURCES_LABEL,
+	quietToday,
+	signupCohorts,
+	winsByEmail
+} from '$lib/server/reports/outcomes';
 import { RESTART_PRUNE_DAYS } from '$lib/server/restart-prune';
+import { localDayOf, localMidnightMs } from '$lib/contacts-overview';
 import { compareOverrides, comparisonWindows, widensContacts, type CompareCell, type CompareWindows } from '$lib/report-compare';
 import { getTimezone } from '$lib/server/settings';
 import { resendPassBreakdown } from '$lib/server/resend-read';
@@ -118,7 +138,16 @@ export type CompareLimits = {
  * resolved on the current window's pass (the first) is reused by the previous window's pass.
  * `pass` (#833) = how this pass runs (a compared run's previous pass may be restricted to groups).
  */
-type RunContext = { db: D1Database; viewer: ReportViewer; params: ParamValues; now: Date; memo: Map<string, unknown>; pass?: PassOptions };
+type RunContext = {
+	db: D1Database;
+	viewer: ReportViewer;
+	params: ParamValues;
+	now: Date;
+	memo: Map<string, unknown>;
+	pass?: PassOptions;
+	/** #843: Settings → Timezone, read once by `runBuiltIn` for a built-in with `compareZone`. */
+	zone?: string;
+};
 
 export type BuiltInDef = {
 	key: string;
@@ -134,8 +163,11 @@ export type BuiltInDef = {
 	 * Unset = not offered (no time window, or a `run` that can't run per window).
 	 */
 	compare?: 'on' | 'off';
-	/** #827: the column rows are matched on when it isn't the spec's `groupBy` (pipeline movement's `stage`). */
-	compareKey?: string;
+	/**
+	 * #827: the column rows are matched on when it isn't the spec's `groupBy` (pipeline movement's `stage`).
+	 * #843: or a function of the params (Audience growth's period column is named after its bucket).
+	 */
+	compareKey?: string | ((params: ParamValues) => string);
 	/** #827: a row's own good direction for a number (pipeline movement: into a lost stage, fewer is better). */
 	compareDirection?: (row: Record<string, unknown>, key: string) => Better | undefined;
 	/** #827: count every contact that still exists, unsubscribed and archived included (New contacts). */
@@ -146,6 +178,16 @@ export type BuiltInDef = {
 	 * numbers read n/a (their previous value can't be known).
 	 */
 	compareLimits?: (ctx: { db: D1Database; params: ParamValues; now: Date; windows: CompareWindows }) => Promise<CompareLimits>;
+	/**
+	 * #843: comparison notes the current window's pass left in `memo` (it runs first), read after
+	 * both passes, so a note about the current period never needs the current window run twice.
+	 */
+	compareMemoNotes?: (memo: Map<string, unknown>) => string[];
+	/**
+	 * #843: the rows are periods in Settings → Timezone (not UTC): the comparison matches them and
+	 * decides which are partial by their local edges.
+	 */
+	compareZone?: boolean;
 	/** The report shows hours, billing or pipeline value through `run`, outside the spec. */
 	adminOnly?: boolean;
 	/**
@@ -207,7 +249,7 @@ export const MAX_CUSTOM_RANGE_DAYS = 730;
 const CUSTOM_RANGE_DEFAULT_DAYS = 30;
 
 /** The range select (presets + Custom) and its `from` / `to` dates, shown only for Custom. */
-function rangeParams(defaultValue: TimePreset, options: TimePreset[] = ['7d', '30d', '90d', '12m', 'all']): BuiltInParam[] {
+function rangeParams(defaultValue: TimePreset, options: TimePreset[] = ['7d', '30d', '90d', '12m', 'all'], opts: { local?: boolean } = {}): BuiltInParam[] {
 	const when = { key: 'range', value: 'custom' };
 	return [
 		{
@@ -218,7 +260,15 @@ function rangeParams(defaultValue: TimePreset, options: TimePreset[] = ['7d', '3
 			options: [...RANGE_OPTIONS.filter((option) => options.includes(option.value)), { value: 'custom', label: 'Custom range' }]
 		},
 		{ key: 'from', label: 'From', kind: 'date', default: '', when },
-		{ key: 'to', label: 'To', kind: 'date', default: '', when, help: 'UTC dates, at most 2 years apart.' }
+		{
+			key: 'to',
+			label: 'To',
+			kind: 'date',
+			default: '',
+			when,
+			// #843: a report of local periods (`compareZone`) reads the dates as local days.
+			help: opts.local ? 'Dates in Settings → Timezone, at most 2 years apart.' : 'UTC dates, at most 2 years apart.'
+		}
 	];
 }
 
@@ -965,6 +1015,144 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		}
 	},
 
+	{
+		key: 'signup-cohorts',
+		question: 'Do new contacts stay engaged?',
+		name: 'Engagement by signup month',
+		description: `One row per month contacts were added (the last ${COHORT_MONTHS}, Settings → Timezone), then the share of them who clicked an email, replied or submitted a form in each month since. Blank: a month not reached yet, or before the activity history starts. Counts contacts that still exist.`,
+		folder: 'Contacts',
+		chart: 'table',
+		duplicable: false,
+		audience: false,
+		spec: () => placeholderSpec('table'),
+		run: async ({ db, now }) => {
+			const tz = await getTimezone(db);
+			const cohorts = await signupCohorts(db, now, tz);
+			const months = Array.from({ length: COHORT_MONTHS }, (_, k) => k);
+			const activeText =
+				'A real click on any email (never a scanner), a reply (not one marked automatic), or a form submission that added or updated them, after the moment they were added.';
+			const monthText = (k: number) => (k === 0 ? 'in the month they were added' : `${k} calendar month${k === 1 ? '' : 's'} later`);
+			const columns: ReportColumn[] = [
+				col('cohort', 'Added in', 'text', 'The calendar month the contact was added (Settings → Timezone).'),
+				col('added', 'Contacts added', 'count', 'Contacts added that month that still exist, unsubscribed and archived included.'),
+				...months.map((k) =>
+					col(`m${k}`, `Month ${k}`, 'pct', `Share of the month's contacts active ${monthText(k)}, whole percent. ${activeText} Blank: not reached yet, or before the history starts.`)
+				),
+				col(
+					'still_subscribed',
+					'Still subscribed today',
+					'pct',
+					'Share of the month’s contacts subscribed today and not archived (not at the end of any month; pending opt-ins are not subscribed), whole percent.'
+				),
+				...months.map((k) => ({ ...col(`m${k}_people`, `Month ${k} (people)`, 'count', `People active in Month ${k}.`), exportOnly: true })),
+				{ ...col('still_subscribed_people', 'Still subscribed today (people)', 'count', 'People subscribed today and not archived.'), exportOnly: true }
+			];
+			const whole = (n: number, d: number) => (d ? Math.round((n / d) * 100) : null);
+			const rows = cohorts.rows.map((r) => {
+				const row: Record<string, unknown> = { cohort: r.cohort, added: r.added };
+				r.active.forEach((n, k) => {
+					row[`m${k}`] = n == null || !r.added ? null : whole(n, r.added);
+					row[`m${k}_people`] = n == null || !r.added ? null : n;
+				});
+				row.still_subscribed = whole(r.subscribed, r.added);
+				row.still_subscribed_people = r.added ? r.subscribed : null;
+				return row;
+			});
+			const result = makeResult(columns, rows, { chart: 'table' });
+			result.rowLabel = { one: 'month', many: 'months' };
+			const start = cohorts.historyDay;
+			result.notices = [
+				'Counts contacts that still exist: a deleted contact is in no month.',
+				start ? `Activity history starts on ${start}: months before it are blank, never 0.` : 'No click, reply or form submission is recorded yet, so every month is blank.'
+			];
+			const cut = formsCutBefore(await formRetentions(db, { from: cohorts.windowStart, to: sqliteTime(now) }, now), cohorts.windowStart);
+			return withWarnings(
+				result,
+				cut.map((form) => `${formCutText(form).replace(/, so this period is incomplete\.$/, '')}: its earlier submissions are missing from these months (clicks and replies still count).`)
+			);
+		}
+	},
+	{
+		key: 'audience-growth',
+		question: 'Is our audience growing, and who are we losing?',
+		compare: 'on',
+		compareKey: (p) => growthBucket(p),
+		compareZone: true,
+		name: 'Audience growth',
+		description:
+			'Per day, week or month (Settings → Timezone): contacts added as subscribers, people lost by unsubscribing, a hard bounce, a spam complaint or another suppression (each person once per period in the total), and net = added − lost. Also, as one line for today: how many subscribed contacts are cool or cold. Deleted contacts are in none of the columns.',
+		folder: 'Contacts',
+		chart: 'line',
+		duplicable: false,
+		audience: false,
+		params: [
+			{
+				key: 'by',
+				label: 'Per',
+				kind: 'select',
+				default: 'week',
+				options: [
+					{ value: 'day', label: 'Day' },
+					{ value: 'week', label: 'Week' },
+					{ value: 'month', label: 'Month' }
+				]
+			},
+			...rangeParams('90d', ['7d', '30d', '90d', '12m'], { local: true })
+		],
+		spec: (p) =>
+			parseReportSpec({
+				entity: 'pipeline',
+				filters: NO_FILTERS,
+				columns: ['cards'],
+				...(growthBucket(p) === 'day' ? {} : { groupBy: growthBucket(p) }),
+				timeRange: timeRangeFor(p),
+				limit: 100,
+				chart: 'line'
+			}),
+		run: async ({ db, params, now, memo, zone }, spec) => {
+			const bucket = growthBucket(params);
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const rows = await audienceGrowth(db, { from, to }, bucket, zone ?? (await getTimezone(db)));
+			// Today's level, read once per run (a compared run's previous pass reuses it).
+			if (!memo.has(QUIET_MEMO)) memo.set(QUIET_MEMO, await quietToday(db));
+			const quiet = memo.get(QUIET_MEMO) as Awaited<ReturnType<typeof quietToday>>;
+			const lost = (key: string, label: string, definition: string) =>
+				windowed(col(key, label, 'count', `${definition} Contacts that still exist, each once per period.`));
+			const result = makeResult(
+				[
+					col(bucket, bucket === 'day' ? 'Day' : bucket === 'week' ? 'Week (Monday)' : 'Month', 'text', 'The period, in Settings → Timezone.'),
+					windowed(
+						col(
+							'added',
+							'Added as subscribers',
+							'count',
+							'Contacts added in the period who were subscribed after being added: subscribed today, or with an unsubscribe, hard bounce or spam complaint recorded since. Whether a contact was subscribed at the moment it was added is not recorded.'
+						)
+					),
+					lost('lost_unsub', 'Unsubscribed', 'An unsubscribe that was their own choice (the Unsubscribe reasons rule).'),
+					lost('lost_bounce', 'Hard bounced', 'A hard bounce event, or the hard bounce row the webhook or the suppression sync wrote.'),
+					lost('lost_spam', 'Spam complaint', 'A spam complaint event, or its row.'),
+					lost('lost_other', 'Other suppression', 'Another Postmark suppression the sync recorded.'),
+					lost('lost_total', 'Lost (total)', 'Everyone lost in the period, once each: the causes can add up to more when one person has two.'),
+					{
+						...col('net', 'Net', 'count', 'Added as subscribers − Lost (total), people: can be below zero.'),
+						windowed: false,
+						notComparable: NET_NOT_COMPARED
+					}
+				],
+				rows.map((r) => ({ ...r, [bucket]: r.period })),
+				{ chart: 'line', xKey: bucket, yKeys: ['added', 'lost_total', 'net'] }
+			);
+			result.rowLabel = { one: bucket, many: `${bucket}s` };
+			result.notices = [
+				'Deleted contacts leave no record and are in none of the columns.',
+				'Whether a contact was still subscribed when a bounce, complaint or unsubscribe was recorded is not kept, so Lost can count someone who had already left, and a bounce whose event and suppression row fall on either side of a period edge counts in both periods.',
+				`Cool or cold today: ${quiet.quiet.toLocaleString('en-US')} of ${quiet.subscribed.toLocaleString('en-US')} subscribed contacts. Today only, never compared: who went quiet in each period is not recorded.`
+			];
+			return result;
+		}
+	},
+
 	// Site activity
 	{
 		key: 'top-pages',
@@ -1423,6 +1611,72 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		}
 	},
 
+	// #843: email to outcomes (rules: docs/reports.md → Funnel, wins by email, cohorts and audience growth).
+	{
+		key: 'email-to-won',
+		question: 'Does our email turn into deals?',
+		compare: 'on',
+		compareKey: 'step',
+		name: 'Email to won',
+		description: `People, not messages, at each step from a campaign or automation email sent in the range to a won deal: sent, delivered, opened (a human open or a click), clicked, a deal opened within ${FUNNEL_WINDOW_DAYS} days after their first click, and that deal won within the same ${FUNNEL_WINDOW_DAYS} days. Each step is counted among the people of the step before, with its share of them.`,
+		folder: 'Email',
+		chart: 'bar',
+		duplicable: false,
+		audience: false,
+		params: [
+			...rangeParams('90d', ['7d', '30d', '90d', '12m']),
+			{ key: 'campaign', label: 'Campaign', kind: 'campaign', default: '', help: 'Only this campaign’s sends in the range.' }
+		],
+		spec: (p) => activitySpec(p, 'bar'),
+		// The current window's pass runs first and leaves whether its period is still open.
+		compareMemoNotes: (memo) => {
+			const open = memo.get(FUNNEL_MEMO) as FunnelOpen | null | undefined;
+			return open ? [funnelCompareNote(open)] : [];
+		},
+		run: async ({ db, params, now, memo }, spec) => {
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const campaignId = Number(params.campaign) || null;
+			const [f, tz] = await Promise.all([emailToWon(db, { from, to }, { campaignId }), getTimezone(db)]);
+			const open = funnelOpen(f.windowEnd, to, now, tz);
+			if (!memo.has(FUNNEL_MEMO)) memo.set(FUNNEL_MEMO, open);
+			const result = makeResult(
+				[
+					col('step', 'Step', 'text', 'Each step counts people (contacts that still exist, archived left out) among the people of the step before.'),
+					windowed(
+						col(
+							'people',
+							'People',
+							'count',
+							`Sent: an accepted campaign or automation email sent in the range (not one-to-one or system mail; an old automation email with no send time of its own and no delivery or bounce event is left out). Delivered: a delivery event, or a human open or a click on one of those sends. Opened: a human open (not an automatic one) or a click. Clicked: a real click (never a scanner), up to now. Deal opened: their card added to the board after their first click and within ${FUNNEL_WINDOW_DAYS} days. Deal won: that card reached a won stage within the same ${FUNNEL_WINDOW_DAYS} days, even if the deal was lost later (Win rate counts each deal's final outcome instead).`
+						)
+					),
+					windowed(col('step_rate', 'Share of the step before', 'pct', 'People at this step ÷ people at the step before. Blank for Sent.'))
+				],
+				FUNNEL_STEPS.map((step, i) => ({
+					step: step.label,
+					people: f.people[step.key],
+					step_rate: i ? reportPct(f.people[step.key], f.people[FUNNEL_STEPS[i - 1]!.key]) : null
+				})),
+				{ chart: 'bar', xKey: 'step', yKey: 'people' }
+			);
+			result.rowKeys = FUNNEL_STEPS.map((step) => step.key);
+			result.rowLabel = { one: 'step', many: 'steps' };
+			result.notices = [
+				`A deal counts when the contact's card is added within ${FUNNEL_WINDOW_DAYS} days after their first click on an email sent in the range, and won within the same ${FUNNEL_WINDOW_DAYS} days.`,
+				'Deal won counts reaching a won stage within that window, even if the deal was lost later; Win rate counts each deal by its final outcome, so the two can differ for the same deal.'
+			];
+			if (campaignId) {
+				// System mail (account emails) is never in the funnel, and its subject is never shown.
+				const row = await db
+					.prepare('SELECT subject FROM campaigns WHERE id = ? AND system_kind IS NULL')
+					.bind(campaignId)
+					.first<{ subject: string }>();
+				result.notices.push(row ? `Only the sends of “${row.subject || `Campaign #${campaignId}`}”.` : `Campaign #${campaignId} not found: no sends.`);
+			}
+			return open ? withWarnings(result, [funnelOpenText(open)]) : result;
+		}
+	},
+
 	// Segments & lists
 	{
 		key: 'segment-health',
@@ -1739,6 +1993,76 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			);
 			result.rowKeys = ['all'];
 			result.rowLabel = { one: 'row', many: 'rows' };
+			return result;
+		}
+	},
+	{
+		key: 'wins-by-email',
+		question: 'Which campaign or automation do our won deals come from?',
+		compare: 'on',
+		compareKey: 'source',
+		name: 'Wins by email',
+		description: `Deals won in the range (each once, by its outcome at the end of the range: Win rate's Won), each credited to the campaign or automation of the contact's last email click before the win, no more than ${CREDIT_DAYS} days before it; one-to-one emails share one row. Opens never give credit: mail apps open mail by themselves. Past the row limit the smallest sources are added together, so the rows always add up. Admins also see the value of the wins that are still the contact's current deal.`,
+		folder: 'Pipeline',
+		chart: 'bar',
+		duplicable: false,
+		audience: false,
+		params: rangeParams('90d', ['30d', '90d', '12m']),
+		spec: (p) => pipelineSpec('bar', { range: timeRangeFor(p) }),
+		run: async ({ db, viewer, now, pass, memo }, spec) => {
+			const admin = viewer.role === 'admin';
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const credit = await winsByEmail(db, from, to);
+			// Within the row limit and still adding up to every win. A compared run's previous pass
+			// folds the same way: it keeps the sources the current pass kept (left in `memo`).
+			const keep = memo.get(WINS_KEPT_MEMO) as Set<string> | null | undefined;
+			const rows = foldCreditRows(credit.rows, spec.limit, keep ?? null);
+			if (!memo.has(WINS_KEPT_MEMO)) {
+				const folded = rows.some((r) => r.kind === 'other');
+				memo.set(WINS_KEPT_MEMO, folded ? new Set(rows.filter((r) => r.kind === 'campaign' || r.kind === 'automation').map((r) => r.key)) : null);
+			}
+			const columns: ReportColumn[] = [
+				col(
+					'source',
+					'Credited to',
+					'text',
+					`The campaign or automation of the contact's last real email click before the win, within ${CREDIT_DAYS} days (exactly ${CREDIT_DAYS} days still counts; a click in the same second as the win does not). "${DIRECT_LABEL}": an email with no list and no automation (one-to-one, a conversation reply). "${OTHER_SOURCES_LABEL}": the campaigns and automations past the row limit, added together. "${NO_CLICK_LABEL}" when there was none.`
+				),
+				windowed(col('won_deals', 'Won deals', 'count', 'Deals whose final outcome in the range is a win (the Win rate rule), credited here.')),
+				windowed(col('share', 'Share of all won', 'pct', 'Won deals here ÷ every deal won in the range.'))
+			];
+			if (admin) {
+				columns.push(
+					{
+						...col('value', 'Value (current deals)', 'currency', 'Sum of the card values of the wins that are still the contact’s current deal. A past deal’s value was never recorded.'),
+						windowed: false,
+						notComparable: 'The cards’ value today, not their value when they were won.'
+					},
+					{
+						...col('value_known', 'Deals with a value', 'count', 'How many of the wins are still the contact’s current deal, so their value is in Value.'),
+						windowed: false,
+						notComparable: 'Depends on which deals are still current today.'
+					}
+				);
+			}
+			const href = (r: (typeof credit.rows)[number]) => (r.kind === 'campaign' ? `/campaign/${r.id}` : r.kind === 'automation' ? `/automations/${r.id}` : null);
+			const result = keyedResult(
+				columns,
+				rows.map((r) => ({
+					key: r.key,
+					row: { source: r.label, won_deals: r.won, share: reportPct(r.won, credit.total), value: r.value, value_known: r.valueKnown },
+					links: { source: href(r) }
+				})),
+				{ ...spec, limit: Math.max(spec.limit, rows.length) },
+				pass,
+				{ chart: 'bar', xKey: 'source', yKey: 'won_deals', rowLabel: { one: 'source', many: 'sources' } }
+			);
+			result.notices = [
+				`Each win credits one row: the email of the contact’s last click before the win, no more than ${CREDIT_DAYS} days before it. The rows add up to Win rate’s Won for the same range.`
+			];
+			if (rows.some((r) => r.kind === 'other')) {
+				result.notices.push(`More campaigns and automations earned wins than fit in ${spec.limit} rows: the ones with the fewest are added together in “${OTHER_SOURCES_LABEL}”.`);
+			}
 			return result;
 		}
 	},
@@ -2382,14 +2706,22 @@ export function builtInByKey(key: string): BuiltInDef | null {
 }
 
 /** Each param from `source` (`p_<key>`), checked and clamped; anything unusable is the default. */
-export function resolveParams(def: BuiltInDef, source?: { get(name: string): unknown } | null, now: Date = new Date()): ParamValues {
+export function resolveParams(
+	def: BuiltInDef,
+	source?: { get(name: string): unknown } | null,
+	now: Date = new Date(),
+	/** #843: Settings → Timezone, for a report of local periods (`compareZone`): a missing "to" is the local today. */
+	zone?: string
+): ParamValues {
 	const out: ParamValues = {};
 	for (const param of def.params ?? []) {
 		const raw = source?.get(`p_${param.key}`);
 		out[param.key] = cleanParam(param, typeof raw === 'string' ? raw : null);
 	}
 	const kinds = new Map((def.params ?? []).map((param) => [param.key, param.kind]));
-	if (kinds.get('from') === 'date' && kinds.get('to') === 'date') Object.assign(out, customRange(out.from ?? '', out.to ?? '', now));
+	if (kinds.get('from') === 'date' && kinds.get('to') === 'date') {
+		Object.assign(out, customRange(out.from ?? '', out.to ?? '', now, def.compareZone ? zone : undefined));
+	}
 	// #827: `p_compare` = previous | off (also true / false / on / none); else the built-in's default.
 	// A built-in that offers no comparison keeps an asked-for `previous`, so the run can say why not.
 	const choice = compareParam(source?.get('p_compare'));
@@ -2427,8 +2759,23 @@ export function compareOn(def: BuiltInDef, params: ParamValues): boolean {
  * before it; reversed dates are swapped; a span over {@link MAX_CUSTOM_RANGE_DAYS} keeps
  * `to` and moves `from` up.
  */
-export function customRange(fromRaw: string, toRaw: string, now: Date = new Date()): { from: string; to: string } {
-	let to = dayMs(toRaw) ?? Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+/**
+ * #843: `resolveParams` with Settings → Timezone read when the built-in has local periods
+ * (`compareZone`), so a missing custom "to" is the local today there. Other built-ins: unchanged,
+ * and no extra read.
+ */
+export async function resolveParamsIn(
+	db: D1Database,
+	def: BuiltInDef,
+	source?: { get(name: string): unknown } | null,
+	now: Date = new Date()
+): Promise<ParamValues> {
+	return resolveParams(def, source, now, def.compareZone ? await getTimezone(db) : undefined);
+}
+
+export function customRange(fromRaw: string, toRaw: string, now: Date = new Date(), zone?: string): { from: string; to: string } {
+	const today = zone ? Date.parse(`${localDayOf(now.getTime(), zone)}T00:00:00Z`) : NaN;
+	let to = dayMs(toRaw) ?? (Number.isFinite(today) ? today : Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 	let from = dayMs(fromRaw) ?? to - CUSTOM_RANGE_DEFAULT_DAYS * 86_400_000;
 	if (from > to) [from, to] = [to, from];
 	if (to - from > MAX_CUSTOM_RANGE_DAYS * 86_400_000) from = to - MAX_CUSTOM_RANGE_DAYS * 86_400_000;
@@ -2572,8 +2919,11 @@ export async function runBuiltIn(
 	if (opts.limit != null && Number.isFinite(opts.limit) && opts.limit >= 1) {
 		spec = { ...spec, limit: Math.min(Math.floor(opts.limit), CAMPAIGN_FETCH_CAP) };
 	}
+	// #843: a report of local periods reads a custom range's dates as local days too.
+	const zone = def.compareZone ? await getTimezone(db) : undefined;
+	if (zone) spec = { ...spec, timeRange: localDayRange(spec.timeRange, zone) };
 	const base: PassOptions = def.allContacts ? { allContacts: true } : {};
-	const ctx: RunContext = { db, viewer, params, now, memo: new Map() };
+	const ctx: RunContext = { db, viewer, params, now, memo: new Map(), ...(zone ? { zone } : {}) };
 	const once = async (s: ReportSpec, pass: PassOptions = base): Promise<ReportResult> =>
 		(def.run ? await def.run({ ...ctx, pass }, s) : null) ?? (await runReportPass(db, s, viewer, pass));
 	if (!def.compare) {
@@ -2582,21 +2932,23 @@ export async function runBuiltIn(
 	}
 	if (!compareOn(def, params)) return await once(spec);
 	// #827: this window and the previous one, from one clock reading; the previous pass is the one extra.
-	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null });
+	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null, ...(zone ? { zone } : {}) });
 	if (!windows) return { ...(await once(spec)), compareUnavailable: noWindowReason(spec.timeRange) };
 	const blocked = def.compareBlocked ? await def.compareBlocked(ctx, windows) : null;
 	if (blocked) return { ...(await once(spec)), compareUnavailable: blocked };
 	const limits: CompareLimits = def.compareLimits ? await def.compareLimits({ db, params, now, windows }) : {};
 	const result = await runCompared(once, spec, windows, {
-		key: def.compareKey ?? spec.groupBy ?? null,
+		key: (typeof def.compareKey === 'function' ? def.compareKey(params) : def.compareKey) ?? spec.groupBy ?? null,
 		chart: def.chart,
 		entity: spec.entity,
 		pass: { ...base, ...comparePass(spec, windows, now) },
 		override: { ...compareOverrides(spec, windows, now), ...(limits.override ?? {}) },
 		direction: def.compareDirection,
+		...(zone ? { zone } : {}),
 		notes: async () => [
 			...(await comparisonNotes(db, { ...spec, timeRange: windows.current }, now, !!def.allContacts || widensContacts(spec, windows, now))),
-			...(limits.notes ?? [])
+			...(limits.notes ?? []),
+			...(def.compareMemoNotes ? def.compareMemoNotes(ctx.memo) : [])
 		]
 	});
 	return limits.rows ? unknownPrevious(result, limits.rows) : result;
@@ -2999,6 +3351,37 @@ const DROPOFF_GOTO_REASON =
 
 /** #833: why a restart automation's drop-off isn't compared past the prune's cut-off. */
 const DROPOFF_RESTART_REASON = `This automation restarts passes, and the passes a restart ended are deleted after ${RESTART_PRUNE_DAYS} days with their steps and paths, so the earlier period is incomplete.`;
+
+/**
+ * #843: a custom range of whole days ('YYYY-MM-DD 00:00:00' to '… 23:59:59', how the spec stores
+ * picked dates) read as local days in `zone`: from the first day's local midnight to one second
+ * before the local midnight after the last day. A preset, or a range with times, is unchanged.
+ */
+export function localDayRange(range: ReportSpec['timeRange'], zone: string): ReportSpec['timeRange'] {
+	if (!range || 'preset' in range) return range;
+	if (range.from.slice(11) !== '00:00:00' || range.to.slice(11) !== '23:59:59') return range;
+	return {
+		from: sqliteTime(new Date(localMidnightMs(range.from.slice(0, 10), zone))),
+		to: sqliteTime(new Date(localMidnightMs(addCalendarDays(range.to.slice(0, 10), 1), zone) - 1000))
+	};
+}
+
+/** #843: Audience growth's memo key for today's quiet line. */
+const QUIET_MEMO = 'audience-growth:quiet';
+
+/** #843: why Audience growth's Net gets no change. */
+export const NET_NOT_COMPARED = 'A signed difference (added − lost) that can be zero or below zero, so a percent change of it means nothing: compare Added and Lost (total).';
+
+/** #843: Wins by email's memo key for the sources the current period kept (null = nothing folded). */
+const WINS_KEPT_MEMO = 'wins-by-email:kept';
+
+/** #843: Email to won's memo key for whether the current period can still grow. */
+const FUNNEL_MEMO = 'email-to-won:open';
+
+/** #843: Audience growth's period ('day' | 'week' | 'month'). */
+function growthBucket(p: ParamValues): HistoryBucket {
+	return p.by === 'day' || p.by === 'month' ? p.by : 'week';
+}
 
 /** #833: a result with this period's own caveats (none = unchanged). */
 function withWarnings(result: ReportResult, warnings: string[]): ReportResult {

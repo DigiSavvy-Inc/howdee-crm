@@ -27,7 +27,7 @@ import {
 	pinAdminOnly,
 	isDuplicable,
 	paramQuery,
-	resolveParams,
+	resolveParamsIn,
 	runBuiltIn,
 	type BuiltInDef,
 	type BuiltInInfo,
@@ -140,10 +140,18 @@ async function runSafe(
 ): Promise<{ result: ReportResult | null; error: string | null }> {
 	try {
 		const result = builtIn ? await runBuiltIn(db, builtIn.def, builtIn.params, viewer) : await runReport(db, spec, viewer);
-		return { result, error: null };
+		return { result: pageColumns(result), error: null };
 	} catch (err) {
 		return { result: null, error: runErrorMessage(err) };
 	}
+}
+
+/** #843: the page leaves out columns meant for the export only (the CSV and the API keep them). */
+export function pageColumns(result: ReportResult): ReportResult {
+	if (!result.columns.some((column) => column.exportOnly)) return result;
+	const columns = result.columns.filter((column) => !column.exportOnly);
+	const keys = columns.map((column) => column.key);
+	return { ...result, columns, rows: result.rows.map((row) => Object.fromEntries(keys.map((key) => [key, row[key] ?? null]))) };
 }
 
 /**
@@ -281,7 +289,7 @@ export async function loadBuilder(event: ReportEvent, mode: BuilderLoad['mode'])
 	} else if (mode === 'builtin') {
 		const def = builtInByKey(event.params.key ?? '');
 		if (!def || !(await builtInVisible(db, def, viewer))) throw error(404, 'Report not found.');
-		const params = resolveParams(def, event.url.searchParams);
+		const params = await resolveParamsIn(db, def, event.url.searchParams);
 		builtIn = { ...builtInInfo(def, params), canPin: viewer.role === 'admin' || !pinAdminOnly(def) };
 		await keepChosenRecords(db, def, params, pickers);
 		if (def.params?.some((param) => param.kind === 'score')) {
@@ -289,7 +297,7 @@ export async function loadBuilder(event: ReportEvent, mode: BuilderLoad['mode'])
 			builtIn.readback = scoreReportReadback(def.key, params, score?.name ?? null);
 		}
 		const pin = (await listBuiltInPins(db)).find((item) => item.key === def.key);
-		if (pin) builtIn = { ...builtIn, pinned: true, pinnedHere: paramQuery(def, resolveParams(def, pinSource(pin.params))) === builtIn.query };
+		if (pin) builtIn = { ...builtIn, pinned: true, pinnedHere: paramQuery(def, await resolveParamsIn(db, def, pinSource(pin.params))) === builtIn.query };
 		const spec = builtInSpec(def, params, viewer);
 		const run = await runSafe(db, spec, viewer, { def, params });
 		return { ...base, mode, spec, saved, builtIn, unsaved: false, ...run };
@@ -399,7 +407,7 @@ export async function loadHome(
 		if (!def || !(await builtInVisible(db, def, viewer))) continue;
 		// #834: pins are shared. A member's copy of a pin an admin made with an admin-only setting
 		// (Pipeline value over time by value) runs with the member's params, link included.
-		const pinParams = resolveParams(def, pinSource(pin.params));
+		const pinParams = await resolveParamsIn(db, def, pinSource(pin.params));
 		const params = viewer.role !== 'admin' && def.memberParams ? def.memberParams(pinParams) : pinParams;
 		const spec = builtInSpec(def, params, viewer);
 		// #827: the card shows no comparison, so it runs this period only; the link keeps the pinned choice.
@@ -505,7 +513,7 @@ export async function duplicateBuiltInAction(event: RequestEvent) {
 	const builtIn = builtInByKey(String(event.params.key ?? ''));
 	const db = getDB(event);
 	if (!builtIn || !(await builtInVisible(db, builtIn, viewer))) throw error(404, 'Report not found.');
-	const params = resolveParams(builtIn, await event.request.formData());
+	const params = await resolveParamsIn(db, builtIn, await event.request.formData());
 	if (!isDuplicable(builtIn, params)) return fail(400, { error: "This report can't be duplicated: the builder can't express it." });
 	const spec = builtInSpec(builtIn, params, viewer);
 	try {
@@ -526,7 +534,7 @@ export async function pinBuiltInAction(event: RequestEvent) {
 	// #834: a shared pin of an admin report (or one a member runs with other params) is the admins' call.
 	if (viewer.role !== 'admin' && pinAdminOnly(def)) return fail(403, { error: 'Only an admin can pin, unpin or change the pin of this report.' });
 	const data = await event.request.formData();
-	const params = resolveParams(def, data);
+	const params = await resolveParamsIn(db, def, data);
 	const stored: Record<string, string> = {};
 	for (const param of def.params ?? []) {
 		if (param.when && params[param.when.key] !== param.when.value) continue;
@@ -608,7 +616,7 @@ export async function builtInCsvResponse(event: RequestEvent, key = String(event
 	const db = getDB(event);
 	const def = builtInByKey(key);
 	if (!def || !(await builtInVisible(db, def, viewer))) throw error(404, 'Report not found.');
-	const params = resolveParams(def, event.url.searchParams);
+	const params = await resolveParamsIn(db, def, event.url.searchParams);
 	try {
 		const result = await runBuiltIn(db, def, params, viewer, new Date(), { limit: csvLimit(event.url) });
 		return csvResponse(result, `report-${def.key}.csv`, await getTimezone(db));

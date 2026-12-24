@@ -590,6 +590,10 @@ active passes. No Contacts page filter can pick the others exactly (a form's new
 range, the people who clicked one link, or who left an automation early in a range), so those rows
 link to the form, automation, step or campaign instead, never to a list of different people.
 
+**Local and UTC periods.** Audience growth and Engagement by signup month use local days, weeks
+and months (Settings → Timezone, daylight saving included), while reports built in the builder
+group by UTC weeks and months, so the same contact can sit in a different week or month in each.
+
 ### Where the data comes from, and what differs from the issue
 
 - Step drop-off counts arrivals from the automation timeline, not `automation_step_runs`: that
@@ -698,3 +702,173 @@ Members and API keys never see value, billing or hours: not in rows, summaries, 
 values or the Not compared list. The money reports are admin only (a member gets "Admins only";
 an API key gets 403). Pipeline forecast, Lost reasons and Deals by owner leave their value columns
 out for them, and Pipeline value over time refuses its value measures.
+
+## Funnel, wins by email, cohorts and audience growth (#843)
+
+Four built-ins that connect email to outcomes. Each states its question, compares where the
+comparison is honest, and says what it can't know. None of them sends, schedules, enrolls or
+writes anything. Deleted contacts leave no record and are in none of them.
+
+| Report | Question | What it shows | Compared |
+| --- | --- | --- | --- |
+| Email to won (`email-to-won`, Email) | Does our email turn into deals? | People, not messages, at six steps: Sent, Delivered, Opened, Clicked, Deal opened, Deal won. Each step is a subset of the one before, with its share of the step before. No value column. Optional: one campaign. Ranges: 7 days to 12 months (no All time). | Yes, on by default: people per step and the step rates. |
+| Wins by email (`wins-by-email`, Pipeline) | Which campaign or automation do our won deals come from? | Deals won in the range (the Win rate rule) per campaign or automation that got the contact's last email click before the win, plus one "One-to-one email" row, "Other campaigns and automations" when more sources than the row limit earned wins, and "No email click before the win". Won deals and share of all won; admins also see value of the deals still current, and how many deals that value covers. Each campaign or automation row links to it. | Won deals and the share. Value and its count are not compared. |
+| Engagement by signup month (`signup-cohorts`, Contacts) | Do new contacts stay engaged? | One row per month a contact was added (the last 12, Settings → Timezone): Contacts added, then Month 0 to Month 11 = the share of that cohort who clicked an email, replied or submitted a form in that month, then Still subscribed today. Whole percent; the CSV also has the count per month. | No: each row is already compared with the others. |
+| Audience growth (`audience-growth`, Contacts) | Is our audience growing, and who are we losing? | Per day, week or month in the range: Added as subscribers, Lost (Unsubscribed, Hard bounced, Spam complaint, Other suppression, and a total), Net = added − lost total. One line above the table: "Cool or cold today: N of M subscribed contacts". Ranges: 7 days to 12 months (no All time). | Added, each Lost column and the total. Net is not compared (a signed value), nor the today line. |
+
+### Email to won: the counting rules
+
+- **Sent.** Contacts with an accepted send of a campaign or an automation email whose send time
+  is in the range. Send time = the recipient row's `sent_at`. A row from before that column existed
+  uses, for a broadcast, its best-time send slot (`send_after`, restamped to the moment the send was
+  claimed, so a send held up to a day for its best hour is dated when it went) else the
+  broadcast's sent time, and for an automation email its first delivery or bounce event.
+  An old automation email with neither is **left out**: the campaign row's times are when the step
+  first sent (or was created), not when this person got it, and a creation date is never used as a
+  send time. One-to-one emails (no list, no automation) and system mail (account emails) don't
+  count. Only contacts that still exist and are not archived count, as in Win rate.
+- **Delivered.** Of those, a delivery event on one of those sends, or a human open or a click on
+  one of them (a person who opened or clicked got the mail, even when the delivery event is
+  missing). So nobody who clicked drops out at Delivered.
+- **Opened.** Of the delivered, a human open (not an automatic open by Apple Mail or a prefetcher,
+  the app's usual rule) or a click on one of those sends. A click proves the open.
+- **Clicked.** Of the opened, a real click (never a security scanner's fetch) on one of those sends.
+  Events are counted up to now, so a click after the range ends still counts for a send in the
+  range. The contact's **first click** is the earliest such click.
+- **Deal opened.** Of the clicked, the contact's card was added to the board (a `pipeline_history`
+  add row: no stage before, a stage after) after their first click and no later than 30 days after
+  it. The same history Win rate and Stage conversion read.
+- **Deal won.** Of those, the card reached a won stage (a real move into a won stage, or the add
+  row itself into a won stage) at or after that add and no later than 30 days after the first
+  click. It counts **reaching** won within the window, even if the deal was lost later. Win rate
+  counts each deal by its final outcome instead, so the two can differ for the same deal; the
+  report says so.
+- **The 30-day window** is stated on the report. A deal won exactly 30 days after the first click
+  counts; one second later does not.
+- **A period that is still open.** Opens and clicks are counted up to now, and deals for 30 days
+  after a click, so a recent period has had less time than an older one. The report says so above
+  the table, and the comparison says so next to the change, when either holds: the range ends
+  less than 30 days before now ("some sends are less than 30 days old and can still be opened and
+  clicked"), or a clicker's window has not closed yet ("deals can still arrive until <date>",
+  Settings → Timezone). Then Opened, Clicked, Deal opened and Deal won can all still grow: an
+  earlier period whose sends have settled against a current one still open is not a fair fight.
+  The comparison's note comes from the current period's own run (it is not run twice).
+- **Share of the step before** = people ÷ the previous step's people, one decimal. Sent has none.
+- **Range.** A custom range's dates are UTC days, as in the builder: the funnel has no local
+  periods.
+- **One campaign.** The campaign picker (broadcasts) narrows every step to that campaign's sends in
+  the range. A system email's id (account mail) matches no sends and its subject is never shown:
+  the report says the campaign was not found. There is no automation picker: the automation picker has no "every automation"
+  choice, and no new filter shape was added for it.
+
+### Wins by email: the counting rules
+
+- **Which wins.** The deals Win rate counts as won for the same range: each deal once, by its
+  outcome at the end of the range (`closedDealsBetween`, the function behind Win rate). So the rows
+  add up to Win rate's Won for the same range (a test checks it). The window is exactly Win rate's:
+  a custom range's dates are UTC days, as there.
+- **Credit.** Each win credits one row: the email of the contact's **last real click before the
+  win**, no more than 90 days before it. The 90 days are inclusive: a click exactly 90 days before
+  the win gets the credit, one a second earlier does not. A click in the same second as the win is
+  not before it and gets none. A click on an automation's email credits the automation; a
+  broadcast credits its campaign; an email with no list and no automation (a one-to-one email, a
+  conversation reply, review mail) credits the single row **One-to-one email** (no link), never one
+  row per message. Security scanner fetches, clicks on the unsubscribe link and system mail never
+  credit, and never take the credit from an earlier real click. **Opens never give credit**,
+  because mail apps open mail by themselves. A win with no such click is "No email click before
+  the win".
+- **Row limit.** When more campaigns and automations earned wins than fit in the report's rows,
+  they are sorted by won deals and the ones with the fewest are added together in one row,
+  **Other campaigns and automations** (the report says so). One-to-one email and No email click
+  are never folded. So the rows always add up to every win. In a comparison, the previous period
+  folds the same way: it keeps the sources this period shows and adds the rest into its Other.
+- **Value (admins only).** The card value of the won deals that are still the contact's current
+  deal, and how many deals that is: a past deal's value was never recorded (the Lost reasons rule).
+  Members never see value: not on the page, in the CSV, the API or the assistant.
+- **Not in this report: Zoho invoices or payments.** A payment belongs to a company, not to the
+  contact who clicked, so any figure crediting an email with money would be a guess.
+
+### Engagement by signup month: the counting rules
+
+- **Cohort.** The calendar month a contact was added, in Settings → Timezone. Each month's start
+  and end are taken at the zone's offset at that moment, so across a daylight-saving change a
+  contact added at 00:30 on the 1st is in that month. The last 12 months, this month included.
+- **Contacts added** counts contacts that still exist, unsubscribed and archived included, so a
+  cohort doesn't shrink when people leave. The report says "counts contacts that still exist".
+- **Month N** = the calendar month N after the cohort month (local edges, as above). A contact is active in it when they
+  made a real click on any email (never a scanner fetch), sent a reply (not one marked automatic),
+  or submitted a hosted form that added or updated them. Activity at or before the moment they
+  were added (usually the sign-up form itself) doesn't count.
+- **Blank, never 0:** a month that has not started yet, and a month that ended before the history
+  starts. History starts at the earliest tracked event, reply or form submission the app holds;
+  the report states that date. No job prunes events or replies, but some are deleted: deleting a
+  contact deletes its events (the contact is then in no cohort anyway), and deleting a
+  conversation deletes its replies, so a deleted conversation's replies no longer count and can
+  move the history start later. Form submissions are pruned per form, so a form whose kept
+  submissions start inside the 12 months gets a warning (its earlier submissions are missing;
+  clicks and replies still count).
+- **The month in progress** counts so far.
+- **Still subscribed today** is today's state, labelled as today: subscribed and not archived (the
+  app's active-contact rule; a contact still waiting on double opt-in is not subscribed yet).
+- **No link** to a list of people: no Contacts filter picks exactly a cohort's active people.
+
+### Audience growth: the counting rules
+
+- **Periods.** Day, week (Monday) or month in Settings → Timezone. Each period's start and end are
+  taken at the zone's offset at that moment, so a daylight-saving change never moves anyone into
+  the wrong day, week or month. The comparison matches periods and marks a period that isn't whole
+  in its window as Partial by the same local edges. A custom range's dates are local days too: 1 to
+  30 April by month is the whole local April, from its local midnight to the last second before
+  1 May, and the previous period is shifted on the local calendar.
+- **Added as subscribers.** Contacts added in the period who were subscribed at some point after
+  being added: subscribed today, or with a recorded unsubscribe, hard bounce or spam complaint
+  dated after they were added (so they had been subscribed). The app doesn't record whether a
+  contact was subscribed at the moment it was added, so this is the closest knowable rule: a
+  contact imported as unsubscribed, or still waiting on double opt-in, is not added. Archived
+  contacts count (they still exist).
+- **Lost.** People who left in the period, by cause, each read from where it is recorded:
+  **Unsubscribed** (an `unsubscribes` row that is a choice to unsubscribe, the Unsubscribe reasons
+  rule), **Hard bounced** (a hard bounce event, or the `HardBounce` row the webhook and the
+  suppression sync write), **Spam complaint** (a spam event or its `Marked as spam` row),
+  **Other suppression** (any other Postmark suppression the sync recorded). **Total** counts a
+  person once per period; the causes can add up to more when one person has two.
+- **A known limit of Lost.** Whether a contact was still subscribed when a bounce, complaint or
+  unsubscribe was recorded is not kept. So Lost can count someone who had already left (a bounce
+  on mail to a contact who unsubscribed earlier), and a hard bounce whose event and suppression
+  row fall on either side of a period edge counts in both periods' totals. The report says so.
+- **Net** = Added − Lost total, in people. It can be 0 or below 0, so a percent change of it means
+  nothing: Net is listed under Not compared (compare Added and Lost instead).
+- **Gone quiet is left out.** Who moved into a quiet tier in each period is not kept:
+  `contact_engagement` holds only each contact's latest tier change, and the daily tier snapshot
+  (`engagement_tier_daily`) holds totals over every contact, unsubscribed and archived ones
+  included, so it would count people already in Lost again. A history of who went quiet per period
+  is not recorded yet, so there is no quiet column. Instead the report shows one clearly labelled
+  line, computed live: **"Cool or cold today: N of M subscribed contacts"**, where M = contacts
+  subscribed today and not archived (the active-contact rule; pending double opt-ins are not
+  subscribed yet) and N = those of them in the cool or cold tier now (the Dashboard's Going cold
+  tiers). It is today's figure, never a period figure, and never compared.
+- **The Dashboard's subscriber change** counts only contacts still subscribed today and
+  unsubscribes by address (deleted contacts included), so it can differ from Net.
+- **List and segment growth** (`list-growth`) stays as it is: it shows each group's member count
+  from the daily `list_size_daily` snapshot, a level per group. Audience growth counts joins and
+  leaves of the whole audience, not group levels, so it doesn't read that table and the two never
+  show the same figure.
+
+**Local and UTC periods.** Audience growth and Engagement by signup month use local days, weeks
+and months (Settings → Timezone, daylight saving included), while reports built in the builder
+group by UTC weeks and months, so the same contact can sit in a different week or month in each.
+
+### Where the data comes from, and what differs from the issue
+
+- **Gone quiet** is not shown per period: the issue's fallback level ("quiet at the end of the
+  period" from the daily tier snapshot) counts unsubscribed and archived contacts too, so it would
+  double-count people already in Lost. It is replaced by one live line for today, over subscribed
+  contacts only (above). "Quiet" is the cool and cold tiers, the Dashboard's Going cold definition.
+- **Net** is not compared: a percent change of a signed difference means nothing.
+- **All time** is not offered on Email to won or Audience growth: their windows are read from the
+  range presets, and All time had no bounds of its own.
+- **Gained** is "Added as subscribers", the rule above: whether a contact was subscribed when added
+  is not recorded.
+- **Email to won** has a campaign filter only (see above).
+- **Cohort counts in the CSV**: the page shows whole percent; the CSV adds a count column per month
+  (columns shown only in the export).

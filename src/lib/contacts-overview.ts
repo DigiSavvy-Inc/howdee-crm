@@ -46,25 +46,71 @@ export function periodSince(key: PeriodKey, now: Date): string {
 	return `${periodStartDate(key, now)} 00:00:00`;
 }
 
+/**
+ * #843: one formatter per zone (building one is the slow part of `tzOffsetMinutes`). Zones are
+ * few; the map is still capped. A zone that fails to build is never stored, so it keeps falling
+ * back to offset 0 on every call, as before.
+ */
+const ZONE_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+const ZONE_FORMATTER_CAP = 64;
+
+function zoneFormatter(tz: string): Intl.DateTimeFormat {
+	const cached = ZONE_FORMATTERS.get(tz);
+	if (cached) return cached;
+	const made = new Intl.DateTimeFormat('en-US', {
+		timeZone: tz,
+		hourCycle: 'h23',
+		year: 'numeric',
+		month: '2-digit',
+		day: '2-digit',
+		hour: '2-digit',
+		minute: '2-digit',
+		second: '2-digit'
+	});
+	if (ZONE_FORMATTERS.size >= ZONE_FORMATTER_CAP) ZONE_FORMATTERS.clear();
+	ZONE_FORMATTERS.set(tz, made);
+	return made;
+}
+
 /** Minutes `tz` is ahead of UTC at `at` (e.g. −420 for Los Angeles in summer). Bad zone → 0. */
 export function tzOffsetMinutes(tz: string, at: Date): number {
 	try {
-		const parts = new Intl.DateTimeFormat('en-US', {
-			timeZone: tz,
-			hourCycle: 'h23',
-			year: 'numeric',
-			month: '2-digit',
-			day: '2-digit',
-			hour: '2-digit',
-			minute: '2-digit',
-			second: '2-digit'
-		}).formatToParts(at);
+		const parts = zoneFormatter(tz).formatToParts(at);
 		const get = (t: string) => Number(parts.find((p) => p.type === t)?.value);
 		const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'));
 		return Math.round((asUtc - Math.floor(at.getTime() / 1000) * 1000) / 60_000);
 	} catch {
 		return 0;
 	}
+}
+
+/**
+ * #843: the UTC instant (ms) at which the local calendar day `day` ('YYYY-MM-DD') starts in `tz`,
+ * at the offset in force at that instant (so a day after a daylight-saving change gets its own).
+ * NaN when `day` is not a date.
+ */
+export function localMidnightMs(day: string, tz: string): number {
+	const wall = Date.parse(`${day}T00:00:00Z`);
+	if (!Number.isFinite(wall)) return NaN;
+	// Candidates from the offsets around that midnight. Where daylight saving starts at midnight
+	// (America/Santiago, Havana, Asuncion) local 00:00 doesn't exist and one candidate lands on
+	// 23:00 the day before; the day starts at the earliest candidate that is on `day` itself.
+	// When the first two agree (every ordinary day) that is the answer.
+	const first = wall - tzOffsetMinutes(tz, new Date(wall)) * 60_000;
+	const second = wall - tzOffsetMinutes(tz, new Date(first)) * 60_000;
+	if (first === second) return first;
+	const third = wall - tzOffsetMinutes(tz, new Date(second)) * 60_000;
+	const candidates = [first, second, third];
+	const onDay = candidates.filter((ms) => localDayOf(ms, tz) === day && localDayOf(ms - 1000, tz) !== day);
+	if (onDay.length) return Math.min(...onDay);
+	const any = candidates.filter((ms) => localDayOf(ms, tz) === day);
+	return any.length ? Math.min(...any) : third;
+}
+
+/** #843: the local calendar day ('YYYY-MM-DD') of a UTC instant in `tz`, at the offset in force then; '' for no instant. */
+export function localDayOf(ms: number, tz: string): string {
+	if (!Number.isFinite(ms)) return '';
+	return new Date(ms + tzOffsetMinutes(tz, new Date(ms)) * 60_000).toISOString().slice(0, 10);
 }
 
 /** SQLite date() modifier for an offset, e.g. '-420 minutes'. */

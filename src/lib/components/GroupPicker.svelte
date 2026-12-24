@@ -1,4 +1,5 @@
 <script lang="ts">
+	import SegmentKindChip from './SegmentKindChip.svelte';
 	import { tick } from 'svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { PICKER_KINDS, allGroupsHref, groupPageHref, pickedGroup, pickerSections, type PickerGroup, type PickerKind } from '$lib/group-picker';
@@ -109,7 +110,7 @@
 								<li class:cur={active === g.id}>
 									<a class="gp-pick" href={hrefFor(g.id)} aria-current={active === g.id ? 'true' : undefined} onclick={() => close(false)}>
 										<span class="gp-label">{g.name}</span>
-										{#if g.dynamic}<span class="gp-live" title="Rule-based segment: it fills itself from its rules">Rules</span>{/if}
+										{#if g.dynamic}<SegmentKindChip kind="dynamic" focusable={false} />{/if}
 										<span class="gp-count">{countLabel(g.count)}</span>
 									</a>
 									<a class="gp-open" href={groupPageHref(g.id)} aria-label="Open {g.name}" title="Open {s.title.toLowerCase().slice(0, -1)} page">
@@ -168,10 +169,6 @@
 	.gp-any { margin-bottom: var(--space-xxs); }
 	.gp-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
 	.gp-count { color: var(--muted); font-variant-numeric: tabular-nums; font-size: var(--size-xs); line-height: var(--line-xs); }
-	.gp-live {
-		font-size: var(--size-xs); line-height: var(--line-xs); padding: 0 var(--space-xs); border-radius: var(--radius-full);
-		background: var(--neutral-3); color: var(--text);
-	}
 	.gp-open { display: inline-flex; align-items: center; padding: var(--space-xxs) var(--space-xs); color: var(--muted); border-radius: var(--radius-s); }
 	.gp-open:hover { color: var(--text); }
 	.gp-empty { margin: 0; padding: 0 var(--space-xs); font-size: var(--size-s); line-height: var(--line-s); }

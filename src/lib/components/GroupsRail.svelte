@@ -5,6 +5,10 @@
 	// beside the table (foldable, remembered in localStorage); below that it is a drawer the page's
 	// "Groups" button opens (`drawerOpen`), closed by Escape / Close / the backdrop with focus back
 	// on that button (`onDrawerClosed`). While the drawer is open, Tab stays inside it (focus trap).
+	// #846: a group rename / archive / delete, or a saved view's save / update / rename / share /
+	// delete, whose result shows in the page's notice area closes the drawer too
+	// (`closeForNotice`), so the result is seen; wide screens keep the rail as it is.
+	import SegmentKindChip from './SegmentKindChip.svelte';
 	import { onMount, tick } from 'svelte';
 	import { enhance } from '$app/forms';
 	import Icon from '$lib/components/Icon.svelte';
@@ -35,6 +39,7 @@
 		onCreate,
 		onImport,
 		onDrawerClosed,
+		onNoticeDrawerClosed,
 		views = [],
 		viewSave = 'none',
 		openedView = null,
@@ -70,7 +75,11 @@
 		drawerOpen?: boolean;
 		onCreate: (kind: RailKind) => void;
 		onImport: (id: number) => void;
+		/** `notice`: closed because a group action's result is in the page's notice area (#846). */
 		onDrawerClosed?: () => void;
+		/** #846: the drawer closed so a group / view action's result in the page's notice area can be
+		 *  seen. The page puts focus back on its Groups button and reveals the notice. */
+		onNoticeDrawerClosed?: () => void;
 	} = $props();
 
 	let query = $state('');
@@ -114,6 +123,18 @@
 		if (!drawerOpen) return;
 		drawerOpen = false;
 		onDrawerClosed?.();
+	}
+	/**
+	 * #846: a group action's result is shown in the page's notice area (above the drawer). Below
+	 * 1024px close the drawer so it can be seen; the page puts focus back on its Groups button and
+	 * reveals the notice. Called after the action's own focus step, so on wide screens (the rail
+	 * sits beside the content and stays) that focus is kept.
+	 */
+	function closeForNotice() {
+		if (!narrow || !drawerOpen) return;
+		drawerOpen = false;
+		if (onNoticeDrawerClosed) onNoticeDrawerClosed();
+		else onDrawerClosed?.();
 	}
 
 	// Row menu: one open at a time.
@@ -209,8 +230,11 @@
 				if (opts.open && id !== null) onViewOpened?.(id);
 				await update({ navigate: false, reset: false });
 				await tick();
+				// #846: the success message (viewMessage) is in the page's notice area: on a phone
+				// the drawer closes so it is seen. A failure (viewError) stays inline, drawer open.
 				const sel = opts.focus?.(id);
 				if (sel) root?.querySelector<HTMLElement>(sel)?.focus();
+				if (result.type === 'success') closeForNotice();
 			};
 		};
 	}
@@ -483,11 +507,14 @@
 												saving = false;
 												if (result.type === 'success') {
 													// #835: refresh in place (the ?/action address has no filters);
-													// focus back on the row's menu button.
+													// focus back on the row's menu button. #846: on a phone the
+													// drawer closes so the result notice is seen. A failure stays
+													// inline (renameError) and keeps the drawer open.
 													renaming = null;
 													await update({ navigate: false });
 													await tick();
 													root?.querySelector<HTMLButtonElement>(`#rail-more-${g.id}`)?.focus();
+													closeForNotice();
 												} else if (result.type === 'failure') {
 													renameError = String(result.data?.groupError ?? 'Not renamed.');
 												} else {
@@ -518,7 +545,7 @@
 										}}
 									>
 										<span class="rail-name">{g.name}</span>
-										{#if g.dynamic}<span class="rail-rules" title="Rule-based segment: it fills itself from its rules">Rules</span>{/if}
+										{#if g.dynamic}<SegmentKindChip kind="dynamic" focusable={false} />{/if}
 										<span class="rail-count" title={g.count === null ? 'Not counted yet' : undefined}>{countLabel(g.count)}</span>
 									</a>
 									<button
@@ -590,13 +617,16 @@
 			action={confirm.op === 'archive' ? '?/archiveGroup' : '?/deleteGroup'}
 			class="rail-confirm"
 			use:enhance={() =>
-				async ({ update }) => {
+				async ({ result, update }) => {
 					// #835: refresh in place, keeping the filters (a filter on the group just deleted
 					// or archived then shows its note); focus goes to the rail's search box.
+					// #846: success and failure both land in the page's notice area; on a phone the
+					// drawer closes so it is seen (focus then goes to the page's Groups button).
 					confirmOpen = false;
 					await update({ navigate: false });
 					await tick();
 					searchInput?.focus();
+					if (result.type === 'success' || result.type === 'failure') closeForNotice();
 				}}
 		>
 			<input type="hidden" name="id" value={confirm.group.id} />
@@ -630,9 +660,11 @@
 					if (result.type === 'failure') viewError = String(result.data?.viewError ?? 'Not deleted.');
 					else {
 						// Stay on the filtered page; focus goes back to the rail's search box.
+						// #846: on a phone the drawer closes so the result notice is seen.
 						await update({ navigate: false });
 						await tick();
 						searchInput?.focus();
+						if (result.type === 'success') closeForNotice();
 					}
 				}}
 		>

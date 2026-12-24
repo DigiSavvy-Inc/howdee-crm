@@ -1,4 +1,5 @@
 <script lang="ts">
+	import SegmentKindChip from '$lib/components/SegmentKindChip.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import SortCaret from '$lib/components/SortCaret.svelte';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
@@ -499,7 +500,7 @@
 	<section class="card seg-rules">
 		<div class="sr-head">
 			<h2>
-				{#if data.dynamic}<span class="badge sent">Dynamic</span> Auto-updating segment{:else}Make this a dynamic segment{/if}
+				{#if data.dynamic}<SegmentKindChip kind="dynamic" tone="sent" /> Auto-updating segment{:else}Make this a dynamic segment{/if}
 			</h2>
 			<button type="button" class="secondary small" onclick={() => (rulesOpen = !rulesOpen)}>{rulesOpen ? 'Close' : data.dynamic ? 'Edit rules' : 'Add rules'}</button>
 		</div>
@@ -584,15 +585,15 @@
 			{/if}
 		{/if}
 		{#if form?.rulesCleared !== undefined}
-			<p class="ok" role="status">Now a hand-picked segment with {form.rulesCleared.toLocaleString('en-US')} member{form.rulesCleared === 1 ? '' : 's'}.</p>
+			<p class="notice ok" role="status">Now a hand-picked segment with {form.rulesCleared.toLocaleString('en-US')} member{form.rulesCleared === 1 ? '' : 's'}.</p>
 		{/if}
 	</section>
 {/if}
 
 <section class="card">
-	{#if form?.bulkError}<p class="err flash">{form.bulkError}</p>{/if}
+	{#if form?.bulkError}<p class="notice err" role="alert">{form.bulkError}</p>{/if}
 	{#if form?.bulkSuccess}
-		<p class="ok flash" role="status">{form.bulkSuccess}.{#if form.bulkHref}{' '}<a href={form.bulkHref}>Open</a>{/if}</p>
+		<p class="notice ok" role="status">{form.bulkSuccess}.{#if form.bulkHref}{' '}<a href={form.bulkHref}>Open</a>{/if}</p>
 	{/if}
 
 	{#if data.total === 0}
@@ -986,10 +987,9 @@
 	.meta-form button { align-self: flex-start; }
 	.err { color: var(--danger); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin: var(--space-xs) 0 0; }
 	.ok { color: var(--success); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin: var(--space-xs) 0 0; }
-	/* Bulk result banner, aligned with the card's content edge. */
-	.flash { margin: 0 0 var(--space-m); padding: var(--space-xs) var(--space-s); border-radius: var(--radius-s); color: var(--text); }
-	.ok.flash { background: color-mix(in srgb, var(--success) 12%, transparent); box-shadow: 0 0 0 var(--border-s) color-mix(in srgb, var(--success) 35%, var(--border)); }
-	.err.flash { background: color-mix(in srgb, var(--danger) 10%, transparent); box-shadow: 0 0 0 var(--border-s) color-mix(in srgb, var(--danger) 35%, var(--border)); }
+	/* #846: results use the global boxed .notice (app.css, #427); the .ok / .err text rules above
+	   must not tint or squeeze them, and long names wrap. */
+	.notice.ok, .notice.err { color: var(--text); margin: 0 0 var(--space-m); overflow-wrap: anywhere; }
 	.head {
 		display: flex;
 		align-items: center;

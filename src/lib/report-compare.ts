@@ -15,6 +15,7 @@
 // - Weeks and months are matched by position on aligned windows (whole weeks, calendar months),
 //   and a bucket that isn't whole in either window is "partial": no change is given for it.
 
+import { localDayOf, localMidnightMs, tzOffsetMinutes } from '$lib/contacts-overview';
 import { betterDirection, FINE_RATE_KEYS, metricComparability, type Better, type MetricFormat, type ReportEntity } from '$lib/report-metrics';
 import { fieldColumnKey, type ReportChart, type ReportSpec, type TimePreset, type TimeRange } from '$lib/report-spec';
 
@@ -33,6 +34,11 @@ export type CompareWindows = {
 	clamped: boolean;
 	/** The preset the windows came from (for the plain-words line), or null for a custom range. */
 	preset: Exclude<TimePreset, 'all'> | null;
+	/**
+	 * #843: the report's periods are local to this zone (Settings → Timezone): the previous window
+	 * was shifted by local weeks / months, and the plain-words line shows local dates.
+	 */
+	zone?: string;
 };
 
 /**
@@ -60,6 +66,8 @@ export type ReportComparison = {
 	clamped: boolean;
 	/** The preset the windows came from, or null for a custom range (display only). */
 	preset: Exclude<TimePreset, 'all'> | null;
+	/** #843: the windows' zone when the report's periods are local (display: local dates). */
+	zone?: string;
 	mode: CompareMode;
 	/** The column rows are matched on (keyed / position by time), else null. */
 	key: string | null;
@@ -319,7 +327,11 @@ function isMonthEnd(ms: number): boolean {
  *   least one), so months line up with months.
  * Null for no range, All time, or a range that starts after now.
  */
-export function comparisonWindows(range: TimeRange | undefined, now: Date, opts: { groupBy?: string | null } = {}): CompareWindows | null {
+export function comparisonWindows(
+	range: TimeRange | undefined,
+	now: Date,
+	opts: { groupBy?: string | null; zone?: string } = {}
+): CompareWindows | null {
 	if (!range) return null;
 	const nowMs = Math.floor(now.getTime() / 1000) * 1000;
 	let from: number;
@@ -340,17 +352,60 @@ export function comparisonWindows(range: TimeRange | undefined, now: Date, opts:
 			clamped = true;
 		}
 	}
-	const length = to - from;
 	const current = { from: sqliteTime(from), to: sqliteTime(to) };
-	if (opts.groupBy === 'week') {
+	const zone = opts.zone;
+	if (zone) {
+		// #843: shift on the local wall clock, then read the previous edges back as UTC instants.
+		const wall = (ms: number) => ms + tzOffsetMinutes(zone, new Date(ms)) * 60_000;
+		const shifted = previousWindow(wall(from), wall(to), opts.groupBy ?? null);
+		// The plain "just before" window always ends the second before this one starts, so the two
+		// touch whatever the offsets did in between. Its start, like every other edge, is read back
+		// from the wall clock, so it is as long in local time as this one (1 to 30 April against
+		// 2 to 31 March, each from local midnight, even across a daylight-saving change).
+		const prevTo = shifted.align === 'before' ? from - 1000 : fromWall(shifted.to, zone);
+		const prevFrom = fromWall(shifted.from, zone);
+		const previous = { from: sqliteTime(prevFrom), to: sqliteTime(prevTo) };
+		return { current, previous, align: shifted.align, shift: shifted.shift, clamped, preset, zone };
+	}
+	const shifted = previousWindow(from, to, opts.groupBy ?? null);
+	return { current, previous: { from: sqliteTime(shifted.from), to: sqliteTime(shifted.to) }, align: shifted.align, shift: shifted.shift, clamped, preset };
+}
+
+/**
+ * #843: a local wall-clock time (ms, read as if UTC) back to its UTC instant in `zone`. 00:00:00 is
+ * the day's local start (`localMidnightMs`) and 23:59:59 the second before the next day's, both
+ * exact on a 23- or 25-hour day. Any other time: the instant whose local time is that wall time,
+ * from the offsets found in two passes (and the offsets 14 hours either side, so both sides of a
+ * change are tried). A wall time that occurs twice (the repeated hour in autumn) is its EARLIER
+ * occurrence; one that never occurs (the skipped hour in spring) is the LATER candidate, the
+ * instant just after the gap.
+ */
+function fromWall(wallMs: number, zone: string): number {
+	const day = new Date(wallMs).toISOString().slice(0, 10);
+	const dayStart = Date.parse(`${day}T00:00:00Z`);
+	const t = wallMs - dayStart;
+	if (t === 0) return localMidnightMs(day, zone);
+	if (t === DAY - 1000) return localMidnightMs(new Date(dayStart + DAY).toISOString().slice(0, 10), zone) - 1000;
+	const off = (ms: number) => tzOffsetMinutes(zone, new Date(ms)) * 60_000;
+	const g1 = wallMs - off(wallMs);
+	const g2 = wallMs - off(g1);
+	const candidates = [...new Set([g1, g2, wallMs - off(wallMs - 14 * 3_600_000), wallMs - off(wallMs + 14 * 3_600_000)])];
+	const exact = candidates.filter((g) => g + off(g) === wallMs);
+	return exact.length ? Math.min(...exact) : Math.max(...candidates);
+}
+
+/** The previous window's [from, to] (ms, inclusive) for a window, by the rules above. */
+function previousWindow(from: number, to: number, groupBy: string | null): { from: number; to: number; align: CompareAlign; shift: number } {
+	const length = to - from;
+	if (groupBy === 'week') {
 		// The end second is inclusive: Monday 00:00 to Sunday 23:59:59 is one whole week.
 		const weeks = Math.max(1, Math.floor((length + 1000) / (7 * DAY)));
 		const shift = weeks * 7 * DAY;
 		// A whole number of weeks long: the shifted end would be this start, so end a second before.
 		const prevTo = to - shift === from ? from - 1000 : to - shift;
-		return { current, previous: { from: sqliteTime(from - shift), to: sqliteTime(prevTo) }, align: 'weeks', shift: weeks, clamped, preset };
+		return { from: from - shift, to: prevTo, align: 'weeks', shift: weeks };
 	}
-	if (opts.groupBy === 'month') {
+	if (groupBy === 'month') {
 		const months = Math.max(1, Math.round((length + 1000) / (30.4375 * DAY)));
 		const prevFrom = addMonths(from, -months);
 		// A window ending on a month's last second ends the previous one on its month's last second
@@ -358,10 +413,10 @@ export function comparisonWindows(range: TimeRange | undefined, now: Date, opts:
 		const wholeMonths = isMonthStart(from) && isMonthEnd(to);
 		const shifted = wholeMonths ? addMonths(to + 1000, -months) - 1000 : addMonths(to, -months);
 		const prevTo = shifted === from ? from - 1000 : shifted;
-		return { current, previous: { from: sqliteTime(prevFrom), to: sqliteTime(prevTo) }, align: 'months', shift: months, clamped, preset };
+		return { from: prevFrom, to: prevTo, align: 'months', shift: months };
 	}
 	const prevTo = from - 1000;
-	return { current, previous: { from: sqliteTime(prevTo - length), to: sqliteTime(prevTo) }, align: 'before', shift: 0, clamped, preset };
+	return { from: prevTo - length, to: prevTo, align: 'before', shift: 0 };
 }
 
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -396,17 +451,29 @@ export function windowDates(window: CompareWindow, time = false): string {
  * A custom range: dates only for whole days, a time with UTC otherwise. The API keeps the exact
  * `from` / `to`; this is display text.
  */
-export function comparisonLine(windows: Pick<CompareWindows, 'current' | 'previous' | 'preset'>): string {
+export function comparisonLine(windows: Pick<CompareWindows, 'current' | 'previous' | 'preset' | 'zone'>): string {
 	const whole = (w: CompareWindow) => w.from.slice(11) === '00:00:00' && w.to.slice(11) === '23:59:59';
-	const time = windows.preset == null && !(whole(windows.current) && whole(windows.previous));
-	const previous = windowDates(windows.previous, time);
-	const current = windowDates(windows.current, time);
+	// #843: a zoned comparison reads its windows as local dates and times (no "UTC").
+	const zone = windows.zone;
+	const shown = (w: CompareWindow): CompareWindow => (zone ? { from: wallText(w.from, zone), to: wallText(w.to, zone) } : w);
+	const cur = shown(windows.current);
+	const prev = shown(windows.previous);
+	const time = windows.preset == null && !(whole(cur) && whole(prev));
+	const strip = (text: string) => (zone ? text.replace(/ UTC$/, '') : text);
+	const previous = strip(windowDates(prev, time));
+	const current = strip(windowDates(cur, time));
 	if (windows.preset) {
 		const length = PRESET_LENGTH[windows.preset];
 		const adjacent = utcMs(windows.previous.to) + 1000 === utcMs(windows.current.from);
 		return `Compared with ${adjacent ? `the ${length} before` : `an earlier ${length}`}: ${previous}. This period: ${current}.`;
 	}
 	return `Compared with ${previous}. This period: ${current}.`;
+}
+
+/** #843: a stored UTC time as the local wall-clock time in `zone`, same format. */
+function wallText(value: string, zone: string): string {
+	const ms = utcMs(value);
+	return sqliteTime(ms + tzOffsetMinutes(zone, new Date(ms)) * 60_000);
 }
 
 /**
@@ -577,10 +644,14 @@ function unitOf(key: string, label: unknown): Unit {
 	return key === 'week' ? 'week' : 'day';
 }
 
-/** The first bucket index of a window (a Monday's day index, a month index, a day index). */
-function startIndex(unit: Unit, windowFrom: string): number | null {
-	if (unit === 'month') return monthIndex(windowFrom);
-	const day = dayIndex(windowFrom);
+/**
+ * The first bucket index of a window (a Monday's day index, a month index, a day index). With
+ * `zone` (#843) the window's start is read as a local day in that zone.
+ */
+function startIndex(unit: Unit, windowFrom: string, zone?: string): number | null {
+	const from = zone ? localDayOf(utcMs(windowFrom), zone) : windowFrom;
+	if (unit === 'month') return monthIndex(from);
+	const day = dayIndex(from);
 	if (day == null) return null;
 	return unit === 'week' ? mondayOf(day) : day;
 }
@@ -599,20 +670,33 @@ function offsetFrom(unit: Unit, index: number, start: number): number {
 	return unit === 'week' ? Math.round((index - start) / 7) : index - start;
 }
 
-/** UTC ms bounds [start, end] (end = last second) of a bucket index. */
-function bucketBounds(unit: Unit, index: number): { start: number; end: number } {
+/**
+ * UTC ms bounds [start, end] (end = last second) of a bucket index. With `zone` (#843) the bucket
+ * is a local day, week or month in that zone, each edge at the offset in force then.
+ */
+function bucketBounds(unit: Unit, index: number, zone?: string): { start: number; end: number } {
+	let start: number;
+	let next: number;
 	if (unit === 'month') {
 		const y = Math.floor(index / 12);
 		const m = index % 12;
-		return { start: Date.UTC(y, m, 1), end: Date.UTC(y, m + 1, 1) - 1000 };
+		start = Date.UTC(y, m, 1);
+		next = Date.UTC(y, m + 1, 1);
+	} else {
+		start = index * DAY;
+		next = start + (unit === 'week' ? 7 : 1) * DAY;
 	}
-	const start = index * DAY;
-	return { start, end: start + (unit === 'week' ? 7 : 1) * DAY - 1000 };
+	if (zone) {
+		const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+		start = localMidnightMs(day(start), zone);
+		next = localMidnightMs(day(next), zone);
+	}
+	return { start, end: next - 1000 };
 }
 
 /** Whether a bucket lies wholly inside the window. */
-function whole(unit: Unit, index: number, window: CompareWindow): boolean {
-	const { start, end } = bucketBounds(unit, index);
+function whole(unit: Unit, index: number, window: CompareWindow, zone?: string): boolean {
+	const { start, end } = bucketBounds(unit, index, zone);
 	return start >= utcMs(window.from) && end <= utcMs(window.to);
 }
 
@@ -637,6 +721,11 @@ export type AttachOptions = {
 	 * where people stand today, site data older than its retention). `__rows` covers the row count.
 	 */
 	override?: Record<string, string>;
+	/**
+	 * #843: the rows' days, weeks or months are local to this zone (Settings → Timezone), not UTC:
+	 * position matching and the Partial check use their local edges.
+	 */
+	zone?: string;
 };
 
 /** Whether a run with this key compares row by row against groups (and not by position or as a list). */
@@ -691,6 +780,7 @@ export function attachComparison<T extends ComparableResult>(current: T, previou
 		shift: opts.windows.shift,
 		clamped: opts.windows.clamped,
 		preset: opts.windows.preset,
+		...(opts.zone ?? opts.windows.zone ? { zone: opts.zone ?? opts.windows.zone } : {}),
 		mode,
 		key,
 		metrics: mode === 'summary' ? [] : metrics,
@@ -760,8 +850,9 @@ export function attachComparison<T extends ComparableResult>(current: T, previou
 		comparison.nothing = metrics.length === 0;
 	} else if (key) {
 		const unit = unitOf(key, current.rows[0]?.[key] ?? previous.rows[0]?.[key]);
-		const curStart = startIndex(unit, opts.windows.current.from);
-		const prevStart = startIndex(unit, opts.windows.previous.from);
+		const zone = opts.zone ?? opts.windows.zone;
+		const curStart = startIndex(unit, opts.windows.current.from, zone);
+		const prevStart = startIndex(unit, opts.windows.previous.from, zone);
 		const byOffset = new Map<number, Record<string, unknown>>();
 		if (prevStart != null) {
 			for (const row of previous.rows) {
@@ -777,7 +868,8 @@ export function attachComparison<T extends ComparableResult>(current: T, previou
 				return cellsFor(metrics, row, null, { previousHadData, unknown: true });
 			}
 			const at = offsetFrom(unit, index, curStart);
-			const partial = !whole(unit, index, opts.windows.current) || !whole(unit, indexAt(unit, prevStart, at), opts.windows.previous);
+			const partial =
+				!whole(unit, index, opts.windows.current, zone) || !whole(unit, indexAt(unit, prevStart, at), opts.windows.previous, zone);
 			const prev = byOffset.get(at) ?? null;
 			const unknown = !prev && previous.truncated;
 			if (unknown) comparison.incomplete = true;

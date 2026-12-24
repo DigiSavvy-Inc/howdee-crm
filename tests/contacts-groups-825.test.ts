@@ -424,7 +424,7 @@ describe('rail helpers + wiring (#825)', () => {
 		expect(railSrc).toContain('?/renameGroup');
 		expect(railSrc).toContain('?/archiveGroup');
 		expect(railSrc).toContain('?/deleteGroup');
-		expect(railSrc).toContain('Rules');
+		expect(railSrc).toContain('<SegmentKindChip kind="dynamic"');
 		expect(pickerSrc).not.toContain('Live segment: opens its page');
 	});
 });
