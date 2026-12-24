@@ -359,6 +359,7 @@
 {#if form?.archiveError}<p class="notice err" role="alert">{form.archiveError}</p>{/if}
 {#if form?.archiveOk}<p class="notice ok" role="status">{form.archiveOk}</p>{/if}
 {#if form?.renameOk}<p class="notice ok" role="status">Renamed to “{form.renameOk}”.</p>{/if}
+{#if form?.renameLeftover}<p class="notice warn" role="alert">{form.renameLeftover}</p>{/if}
 
 {#if g.description || g.origin}
 	<div class="meta-block">

@@ -268,6 +268,8 @@ export async function evaluateRules(
 	const stmts: { index: number; stmt: D1PreparedStatement }[] = [];
 	for (const [i, r] of set.rules.entries()) {
 		if (r.field !== 'form_answer') continue;
+		// #851: a marked rule counts as false, as every other marked rule does here (compileConditionRule).
+		if (r.invalid) continue;
 		try {
 			results[i] = await evaluateFormAnswer(db, contactId, r, opts.enrollmentId);
 		} catch (err) {

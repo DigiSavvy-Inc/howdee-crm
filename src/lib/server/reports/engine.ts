@@ -68,6 +68,8 @@ export type ReportColumn = {
 	notComparable?: string;
 	/** #843: in the CSV and the API only, not on the page (Engagement by signup month's counts). */
 	exportOnly?: boolean;
+	/** #850: a shorter header for the page (full `label` kept in the tooltip, for screen readers, the CSV and the API). */
+	short?: string;
 };
 
 export type ChartSeries = {
@@ -86,6 +88,17 @@ export type HeatmapMeta = {
 	truncated: boolean;
 	/** #457: distinct people over the whole grid (a person in two slots counts once). */
 	total?: number;
+};
+
+/**
+ * #849: a built-in's notes sorted by kind for the page. `status` = how to read a figure on screen
+ * right now (one short sentence each, one box above the table); `method` = how figures are counted
+ * (under How these are calculated); `today` = a figure of today, shown as a small stat line.
+ */
+export type NoticeLayout = {
+	status: string[];
+	method: string[];
+	today?: { value: string; note: string };
 };
 
 export type ReportResult = {
@@ -125,6 +138,11 @@ export type ReportResult = {
 	warnings?: string[];
 	/** #834: what the numbers hold and how fresh they are, stated on the report itself (one sentence each). */
 	notices?: string[];
+	/**
+	 * #849: how the page places those notes (page only: the API, the assistant and the CSV keep
+	 * `notices` as the one list). Without it the page shows `notices` as before.
+	 */
+	noticeLayout?: NoticeLayout;
 	/**
 	 * #834: the report needs an integration that isn't connected: no rows, and the page shows this
 	 * plain state instead of an error. Only ever set for a viewer allowed to see the report.

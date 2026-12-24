@@ -714,7 +714,7 @@ writes anything. Deleted contacts leave no record and are in none of them.
 | Email to won (`email-to-won`, Email) | Does our email turn into deals? | People, not messages, at six steps: Sent, Delivered, Opened, Clicked, Deal opened, Deal won. Each step is a subset of the one before, with its share of the step before. No value column. Optional: one campaign. Ranges: 7 days to 12 months (no All time). | Yes, on by default: people per step and the step rates. |
 | Wins by email (`wins-by-email`, Pipeline) | Which campaign or automation do our won deals come from? | Deals won in the range (the Win rate rule) per campaign or automation that got the contact's last email click before the win, plus one "One-to-one email" row, "Other campaigns and automations" when more sources than the row limit earned wins, and "No email click before the win". Won deals and share of all won; admins also see value of the deals still current, and how many deals that value covers. Each campaign or automation row links to it. | Won deals and the share. Value and its count are not compared. |
 | Engagement by signup month (`signup-cohorts`, Contacts) | Do new contacts stay engaged? | One row per month a contact was added (the last 12, Settings → Timezone): Contacts added, then Month 0 to Month 11 = the share of that cohort who clicked an email, replied or submitted a form in that month, then Still subscribed today. Whole percent; the CSV also has the count per month. | No: each row is already compared with the others. |
-| Audience growth (`audience-growth`, Contacts) | Is our audience growing, and who are we losing? | Per day, week or month in the range: Added as subscribers, Lost (Unsubscribed, Hard bounced, Spam complaint, Other suppression, and a total), Net = added − lost total. One line above the table: "Cool or cold today: N of M subscribed contacts". Ranges: 7 days to 12 months (no All time). | Added, each Lost column and the total. Net is not compared (a signed value), nor the today line. |
+| Audience growth (`audience-growth`, Contacts) | Is our audience growing, and who are we losing? | Per day, week or month in the range: Added as subscribers, Lost (Unsubscribed, Hard bounced, Spam complaint, Other suppression, and a total), Net = added − lost total, and (once the daily tier record has started, #854) Went quiet and Came back. A small stat line under the row count, labelled as today's figure: "Cool or cold today: N of M subscribed contacts". Ranges: 7 days to 12 months (no All time). | Added, each Lost column and the total, Went quiet and Came back. Net is not compared (a signed value), nor the today line. |
 
 ### Email to won: the counting rules
 
@@ -811,6 +811,42 @@ writes anything. Deleted contacts leave no record and are in none of them.
 - **Still subscribed today** is today's state, labelled as today: subscribed and not archived (the
   app's active-contact rule; a contact still waiting on double opt-in is not subscribed yet).
 - **No link** to a list of people: no Contacts filter picks exactly a cohort's active people.
+- **On the page** the headers are short so the 15 columns fit a normal screen: Added in, Added,
+  M0 to M11 (Month 0 to Month 11) and Subscribed today. Hover a header for its full name;
+  screen readers hear the full name. The CSV and the API keep the full names.
+
+### Wide report tables
+
+Every report table on the page fits its card when it can. A table with more than 8 columns uses
+tighter spacing. When it still doesn't fit (on a phone, say), the table scrolls sideways inside
+its own box, never the page: a line above it says "Scroll sideways to see all N columns.", the
+first column stays in view while you scroll, and the box can be focused and scrolled with the
+arrow keys.
+
+### Where the notes sit on the page (#849)
+
+Email to won, Wins by email, Engagement by signup month, Audience growth and Score band changes
+sort their notes in two kinds:
+
+- **Status notes** say how to read a figure on screen right now: the first day of the daily tier
+  record and from when a range of this length is complete, "Counted through" a day, a named gap and
+  its reason, a last nightly pass that ran late, a week the range cuts short, a period with no day
+  recorded yet, the activity history's first day, the one campaign picked, and the sources added
+  together in "Other campaigns and automations". They sit in **one box** above the table, one short
+  sentence each. With more than three, the box shows the first three and a **Show all** button (Show
+  fewer folds it again). With no status note there is no box.
+- **Method notes** say how figures are counted: deleted contacts are in none of the columns,
+  whether a contact was still subscribed when a bounce or unsubscribe was recorded is not kept, how a
+  tier move is dated, why a period before the record shows blank, the 30-day deal window, how a win
+  is credited. They sit under **How these are calculated**, as "About these numbers".
+
+Audience growth's **Cool or cold today: N of M subscribed contacts** is a figure, not a note: it is a
+small stat line under the row count, labelled as today's figure (not a period figure, never
+compared).
+
+The page only moves sentences; every fact is still on the page. The CSV, the API run and the
+assistant's report results keep all the sentences in one `notices` list, word for word as before.
+Every other report shows its notices as it did.
 
 ### Audience growth: the counting rules
 
@@ -838,15 +874,53 @@ writes anything. Deleted contacts leave no record and are in none of them.
   row fall on either side of a period edge counts in both periods' totals. The report says so.
 - **Net** = Added − Lost total, in people. It can be 0 or below 0, so a percent change of it means
   nothing: Net is listed under Not compared (compare Added and Lost instead).
-- **Gone quiet is left out.** Who moved into a quiet tier in each period is not kept:
-  `contact_engagement` holds only each contact's latest tier change, and the daily tier snapshot
-  (`engagement_tier_daily`) holds totals over every contact, unsubscribed and archived ones
-  included, so it would count people already in Lost again. A history of who went quiet per period
-  is not recorded yet, so there is no quiet column. Instead the report shows one clearly labelled
-  line, computed live: **"Cool or cold today: N of M subscribed contacts"**, where M = contacts
-  subscribed today and not archived (the active-contact rule; pending double opt-ins are not
-  subscribed yet) and N = those of them in the cool or cold tier now (the Dashboard's Going cold
-  tiers). It is today's figure, never a period figure, and never compared.
+- **Went quiet and Came back (#854).** Read from the daily tier record (see "Engagement tier
+  history" below), so they appear only once that record has started. **Went quiet** = contacts
+  whose net move in the period took them from hot or warm to cool or cold; **Came back** = the
+  reverse (cool or cold to hot or warm). The **net** move is from the tier before the first change
+  recorded in the period to the tier after the last one: hot, cool, warm, cool in one period is
+  Went quiet once; hot, cool, hot is neither, and so is a contact who went quiet and came back in
+  the same period. Each contact counts at most once per period.
+- **Unsubscribes are not moves here.** Unsubscribing makes a contact cold (#444) and resubscribing
+  gives the tier back, so each change row also keeps whether the contact was subscribed before and
+  after it. A net move where the contact was unsubscribed at either end is neither Went quiet nor
+  Came back (unsubscribes are counted in Lost). On top of that, only contacts still subscribed
+  today and not archived count (the active-contact rule). That second rule on its own would not
+  have been enough: it leaves out people who are unsubscribed now, but not someone who unsubscribed
+  and later resubscribed. Because of it, a past period's Went quiet or Came back can drop later
+  when one of its contacts unsubscribes or is archived after the period.
+- **Every tier move counts**, whatever caused it: engagement arriving or fading, a tier override
+  (set by hand, by an automation, by the assistant or over the API, and the override ending), or a
+  change to Settings → Engagement scoring that moves many tiers at once.
+- **Whole local days.** A period counts the days of the range it covers, by the day the change
+  was recorded. The record is kept by whole local days, so when the range starts part way through
+  a day (the 7, 30 and 90 day and 12 month ranges start at the current time of day, and so do their
+  comparison periods), the first period's Went quiet and Came back count that whole local day,
+  while Added and Lost start at the range's time. That row is a part period for every column
+  anyway; Added and Lost keep their bounds. A custom range starts and ends at local midnight, so a
+  period it cuts is counted over the same days as Added and Lost.
+- **Still in progress: a count so far.** A period that includes today, or days the record has not
+  reached yet, is counted through the last recorded day, the way Added and Lost show the current
+  period so far. The report says "Went quiet and Came back are counted through <day>; today is
+  added after tonight's pass" (or that the pass fell behind, when it did). A period none of whose
+  days is recorded yet (the day row for today, a week on its Monday, a month on its 1st) has
+  nothing to count so far and is blank until the next nightly pass.
+- **Blank, never 0, otherwise only** for a period that starts before the first recorded day (the
+  report names that day, and says from which day a range of this length is counted in full) or
+  that touches a gap the report names (see "Missed passes" below).
+- **Comparison.** A comparison period follows the same rules. A period that is cut or still in
+  progress in either window already gets no change (#843 marks it Partial, as for Added). A period
+  that is over but counted short because the pass fell behind (for example last week, recorded
+  only through Saturday) reads n/a for Went quiet and Came back, and the comparison says why. When
+  the two windows meet on one local day (the 7, 30 and 90 day ranges compared with the stretch
+  just before), that day counts in the current window only. A blank earlier period reads "No
+  earlier data".
+- **Cool or cold today** stays as one clearly labelled line, computed live: **"Cool or cold today:
+  N of M subscribed contacts"**, where M = contacts subscribed today and not archived (the
+  active-contact rule; pending double opt-ins are not subscribed yet) and N = those of them in the
+  cool or cold tier now (the Dashboard's Going cold tiers). It is today's figure, never a period
+  figure, and never compared. Before the tier record starts the line also says who went quiet in
+  each period is not recorded, and there are no Went quiet or Came back columns.
 - **The Dashboard's subscriber change** counts only contacts still subscribed today and
   unsubscribes by address (deleted contacts included), so it can differ from Net.
 - **List and segment growth** (`list-growth`) stays as it is: it shows each group's member count
@@ -860,10 +934,10 @@ group by UTC weeks and months, so the same contact can sit in a different week o
 
 ### Where the data comes from, and what differs from the issue
 
-- **Gone quiet** is not shown per period: the issue's fallback level ("quiet at the end of the
-  period" from the daily tier snapshot) counts unsubscribed and archived contacts too, so it would
-  double-count people already in Lost. It is replaced by one live line for today, over subscribed
-  contacts only (above). "Quiet" is the cool and cold tiers, the Dashboard's Going cold definition.
+- **Gone quiet** was not shown per period in #843: the daily tier snapshot holds totals only and
+  counts unsubscribed and archived contacts too. Since #854 it comes from the daily tier record
+  (Went quiet, Came back), over subscribed contacts only. "Quiet" is the cool and cold tiers, the
+  Dashboard's Going cold definition.
 - **Net** is not compared: a percent change of a signed difference means nothing.
 - **All time** is not offered on Email to won or Audience growth: their windows are read from the
   range presets, and All time had no bounds of its own.
@@ -872,3 +946,120 @@ group by UTC weeks and months, so the same contact can sit in a different week o
 - **Email to won** has a campaign filter only (see above).
 - **Cohort counts in the CSV**: the page shows whole percent; the CSV adds a count column per month
   (columns shown only in the export).
+
+## Engagement tier history (#854)
+
+The app keeps each contact's engagement tier (hot, warm, cool, cold, never, new) and, since #854, a
+daily record of who moved from one tier to another. History exists only from the day this record
+started; the reports that read it say so and never show a partial count as a whole one.
+
+### How it is recorded
+
+- **Once per local day** (Settings → Timezone), in the heartbeat's engagement job, after the
+  engagement backlog is drained (the same moment the daily tier totals are written). The tier
+  compared is the effective tier every reader uses (a tier override included). The pass has its
+  own error handling: if it fails, the error is logged and the engagement job, the daily tier
+  totals, sending and automations carry on; the next tick tries again.
+- **One row per change**: contact, day, from tier, to tier, and whether the contact was subscribed
+  before and after. The pass compares each contact's tier now with the tier it had at the last
+  pass; only a real change writes a row. A contact seen for the first time is only remembered, not
+  recorded. Running the pass twice on one day, a retried tick or two overlapping ticks write
+  nothing new. A contact who moved twice between two passes (warm, then cool, then cold) is one
+  row, warm to cold.
+- **A move is dated by the day the nightly pass recorded it.** The pass normally runs minutes
+  after local midnight, so its rows are dated with the day before the pass: the last whole day it
+  covers. A move in the hours after midnight before the pass ran carries the day before. That is
+  allowed until 03:00 on the local clock: a pass whose clock time is after 03:00 is **late** (on a
+  daylight-saving day too, judged by the clock, not by hours since midnight), its rows also hold
+  that morning's moves, and the next pass's rows miss them, so the days involved are stored as a
+  gap (below). The pass keeps its time and the timezone in its state.
+- **If the nightly pass regularly finishes after 3:00** (a very large list, or a long send running
+  overnight that keeps the engagement backlog from draining), those days are blank in Went quiet,
+  Came back and Score band changes. The report's notice names them, says when the last pass ran
+  and that the figures stay blank until a pass runs by 3:00.
+- **The timezone setting can't be read**: the pass is skipped for that tick and runs on a later
+  one. It never records with the default zone after a failed read (that would look like a
+  timezone change). A timezone that was never set is the default zone, and the pass runs.
+- **The first pass records nothing**: it only remembers every contact's tier and subscription as
+  the starting point. The day it ran is covered only from that moment, so the **first recorded
+  day** is the day after the first pass.
+- **Gaps: days whose moves cannot be placed on an exact day.** A pass stores a gap when:
+  - days were never recorded (the heartbeat was down, or the engagement backlog did not drain for
+    a whole day): every move since the last pass lands on one day, so the gap runs from the first
+    day without its own pass to the day the rows carry;
+  - the pass is late (above): the gap runs from the day after the last recorded day (the day its
+    rows carry, when nothing was skipped) through the pass's own day;
+  - the timezone changed since the last pass: the days no longer line up, so the gap runs the same
+    way, through the pass's own day. Days recorded before the change were cut at the old zone's
+    midnight and are read as days in the new zone; only the change itself is blanked.
+
+  Each gap keeps why it was stored (the pass did not run, ran after 3:00 with the time it ran, or
+  the timezone was changed), and the report's notice says so in those words. A gap that touches
+  the one before is merged with it, keeping every reason. At most 20 are kept; past that the oldest
+  goes and the first recorded day moves after it. Any period that touches a gap, a comparison
+  period or a cut week included, shows the tier figures blank, and the report names the gap:
+  "Moves from 6 June to 8 June cannot be placed on an exact day because the nightly pass did not
+  run". The next pass after a late one is
+  on time and continues normally.
+- **A resubscribe not yet recomputed.** A contact whose engagement row is still marked for
+  recompute when the pass reads it keeps its remembered subscription until it is computed, so a
+  resubscribe next to the old cold tier is not mistaken for coming back the next day. One window
+  stays open: a resubscribe whose recompute runs in the same request, landing in the moment
+  between its subscription write and its recompute, can still pair the new subscription with the
+  old tier.
+- **Kept 400 days**, pruned in the same pass. Pruning moves the first recorded day forward and
+  drops gaps that end before it.
+- **Deleting a contact deletes its rows.** Nothing here sends, schedules, enrolls or changes a
+  contact.
+- **Cost.** Per day: two small reads (the record's state and the timezone), then one batch of four
+  set-based writes, no per-contact loop: insert the changes (over `contact_engagement`), upsert the
+  remembered tiers and subscriptions (writing only new or changed rows), delete rows past 400 days,
+  and save the state. For 10,000 contacts expect roughly 100 to 300 change rows a day (1 to 3% of
+  contacts crossing a tier line as scores decay and engagement arrives) and about as many
+  remembered-tier updates, so about 40,000 to 120,000 change rows over 400 days. A scoring change
+  in Settings can move many contacts at once and write that many rows on one day.
+
+### Score band changes (`score-band-changes`, Contacts)
+
+Question: **How are contacts moving between engagement tiers?** One row per week (Monday, Settings →
+Timezone) in the range (30 days, 90 days, 12 months or custom local dates), counts only:
+
+- **Moves**: tier changes recorded that week (a contact at most once a day), every contact that
+  still exists. A move where the contact was unsubscribed before or after it (an unsubscribe or a
+  resubscribe) is left out; unsubscribes are counted on Audience growth. Tier overrides and
+  scoring changes count, as on Audience growth.
+- **Contacts**: distinct contacts with a move counted in Moves that week.
+- **Moved up / Moved down**: moves up or down the Hot > Warm > Cool > Cold ladder, with the same
+  unsubscribe rule. A move into or out of New or Never is in neither.
+- **Went quiet / Came back**: the Audience growth rule above (net move of the week, subscribed at
+  both ends, still subscribed today and not archived, so a past week can drop later).
+- Below the table, **Moves by tier**: from tier, to tier and moves, over the weeks that have
+  numbers, with the same unsubscribe rule.
+
+A week the range cuts short (the first week of a 30 or 90 day range, or a custom range that starts
+or ends mid-week) counts the days inside the range, and a notice names them: "The week of
+2026-06-01 is partial: it counts 2026-06-03 to 2026-06-07, the days inside the range." A week in
+progress counts through the last recorded day, as on Audience growth, and a week none of whose days
+is recorded yet (on its Monday) is blank until the next nightly pass. A week that starts before the
+first recorded day or touches a gap is blank; the report names the first recorded day and any
+gap.
+
+### What the default views show after the record starts
+
+Both reports default to 90 days by week. Say the first pass runs on a Wednesday, so the first
+recorded day is the Thursday:
+
+- **The next day:** every row is blank. The current week started before the first recorded day,
+  and so did every earlier one. The notice names the first recorded day and the day, 90 days after
+  it, from which every period of the default range has numbers.
+- **A week later:** one row has numbers, the current week, counted so far (from its Monday, which
+  is after the first recorded day, through yesterday). Every earlier row is still blank.
+- **60 days later:** every week from the first Monday after the first recorded day has numbers,
+  the current one so far; the weeks before it are blank. The whole default range has numbers once
+  it no longer reaches back before the first recorded day, 90 days after it.
+
+Neither report shows a figure for the whole range (no total or card for these columns), so there is
+no headline number to be blank. Before the record has
+started the report has no rows and says so. Not compared, no contact list, no Save as contacts:
+access is the same as Audience growth (every signed-in user). The name keeps the issue's wording;
+the bands are the engagement tiers, not a named score's bands.

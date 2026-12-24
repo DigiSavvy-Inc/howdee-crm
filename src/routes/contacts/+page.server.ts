@@ -39,6 +39,7 @@ import {
 	groupRuleRefs,
 	planGroupDelete,
 	isManageableKind,
+	leftoverMessage,
 	renameGroup
 } from '$lib/server/groups-bulk';
 import { loadContactGroups } from '$lib/server/contact-groups';
@@ -1090,7 +1091,7 @@ export const actions: Actions = {
 		if (!Number.isInteger(id) || id <= 0) return fail(400, { groupError: 'Missing group.', groupId: 0 });
 		const r = await renameGroup(db, id, String(data.get('name') ?? ''));
 		if (!r.ok) return fail(400, { groupError: r.error, groupId: id });
-		return { groupMessage: `Renamed to “${r.name}”.`, groupId: id };
+		return { groupMessage: `Renamed to “${r.name}”.`, groupLeftover: leftoverMessage(r.leftover), groupId: id };
 	},
 
 	// Archive: admins only, lists and segments only, with the Groups pages' checks (archiveProblem).

@@ -122,7 +122,7 @@
 		triggerLabel,
 		visibleMetrics
 	} from '$lib/company-metrics';
-	import { DEFAULT_COOLDOWN_HOURS, SITE_VISIT_PATH_OPS, decodeVisited, siteTriggerLabel, siteVisitRealPeople, visitedLabel } from '$lib/site-trigger';
+	import { ANY_SITE_HINT, ANY_SITE_LABEL, DEFAULT_COOLDOWN_HOURS, SITE_ANY_VALUE, SITE_VISIT_PATH_OPS, decodeVisited, initialSiteChoice, siteTriggerLabel, siteVisitRealPeople, visitedLabel } from '$lib/site-trigger';
 	import {
 		ACTIVITY_LANE_LABELS,
 		FIELD_DATE_LANE_LABELS,
@@ -441,6 +441,8 @@
 	let triggerType = $state('manual');
 	// #808: the site visit trigger's path match (any page hides the path) and its real-people option.
 	let sitePathOp = $state('contains');
+	// #853: the site select's value: a site id, SITE_ANY_VALUE, or '' (not picked yet).
+	let siteChoice = $state('');
 	let siteRealPeople = $state(true);
 	let triggerMetric = $state<string>(TRIGGER_METRICS[0].key);
 	// #445: the trigger's metric picker, grouped by source; Billing only with billing access.
@@ -531,6 +533,8 @@
 		// #808: a list_added trigger on a tag shows as the "Tag is added" card.
 		triggerType = t ? pickerChoice(t.trigger_type, data.lists.find((l) => l.id === t.trigger_list_id)?.kind) : data.triggers.length ? 'list_added' : 'manual';
 		sitePathOp = t?.trigger_path_op ?? 'contains';
+		// #853: stored choice, else the only site, else nothing (pick one or Any tracked site).
+		siteChoice = initialSiteChoice(t, data.trackingSites);
 		// Kept as stored (a trigger from before #808 reads as off); a new one starts on.
 		siteRealPeople = t?.trigger_type === 'site_visit' ? siteVisitRealPeople(t.trigger_config) : true;
 		triggerMetric = t?.trigger_metric ?? TRIGGER_METRICS[0].key;
@@ -2290,7 +2294,11 @@
 				{#if i > 0}<li class="or muted" aria-hidden="true">or</li>{/if}
 				<li class="start">
 					<Icon name={triggerIcon(t.trigger_type, data.lists.find((l) => l.id === t.trigger_list_id)?.kind)} size={16} />
-					<span class="start-text" title={triggerText(t, triggerCtx)}>{#if i > 0}<span class="sr-only">or </span>{/if}{triggerText(t, triggerCtx)}</span>
+					<span class="start-body">
+						<span class="start-text" title={triggerText(t, triggerCtx)}>{#if i > 0}<span class="sr-only">or </span>{/if}{triggerText(t, triggerCtx)}</span>
+						<!-- #853: a page visit trigger with no site matches every tracked site; say so here too. -->
+						{#if t.trigger_type === 'site_visit' && t.trigger_site_id === null}<span class="start-hint muted">{ANY_SITE_HINT}</span>{/if}
+					</span>
 					<span class="start-actions">
 						<button type="button" class="secondary sm" onclick={(e) => openTrigger(t, e.currentTarget)} aria-haspopup="dialog" aria-label="Edit start: {triggerText(t, triggerCtx)}">
 							<Icon name="edit" size={16} /> Edit
@@ -2311,7 +2319,7 @@
 				</li>
 			{:else}
 				<li class="start">
-					<span class="start-text">{MANUAL_ONLY_TEXT}</span>
+					<span class="start-body"><span class="start-text">{MANUAL_ONLY_TEXT}</span></span>
 					<span class="start-actions">
 						<button type="button" class="secondary sm" onclick={(e) => openTrigger(null, e.currentTarget)} aria-haspopup="dialog" aria-label="Edit how it starts">
 							<Icon name="edit" size={16} /> Edit
@@ -3325,11 +3333,16 @@
 				</p>
 			{:else if triggerType === 'site_visit'}
 				<div class="metric-trigger">
-					<select name="trigger_site_id" aria-label="Tracking site">
-						<option value="" selected={et.trigger_site_id === null}>on any site</option>
+					<!-- #853: a named site, or Any tracked site chosen on purpose; never a silent default. -->
+					<select name="trigger_site_id" aria-label="Tracking site" bind:value={siteChoice} required={data.trackingSites.length > 1}>
+						{#if siteChoice === ''}<option value="" disabled>Choose a site…</option>{/if}
 						{#each data.trackingSites as ts (ts.id)}
-							<option value={ts.id} selected={ts.id === et.trigger_site_id}>on {ts.name}{ts.enabled ? '' : ' (disabled)'}</option>
+							<option value={String(ts.id)}>on {ts.name}{ts.enabled ? '' : ' (disabled)'}</option>
 						{/each}
+						{#if siteChoice !== SITE_ANY_VALUE && siteChoice !== '' && !data.trackingSites.some((ts) => String(ts.id) === siteChoice)}
+							<option value={siteChoice}>on (deleted site)</option>
+						{/if}
+						<option value={SITE_ANY_VALUE}>on {ANY_SITE_LABEL.toLowerCase()}</option>
 					</select>
 					<select name="trigger_path_op" aria-label="Path match" bind:value={sitePathOp}>
 						{#each SITE_VISIT_PATH_OPS as o (o.op)}
@@ -3351,13 +3364,15 @@
 				</label>
 				<input type="hidden" name="trigger_real_people_present" value="1" />
 				<p class="hint muted">
+					{#if siteChoice === SITE_ANY_VALUE}{ANY_SITE_HINT}{/if}
+					Enter the path only, such as <code>/pricing</code>, with no host.
 					“Count only real people” leaves out a page view that comes right after a security scanner fetched the contact's email links.
 					Checked as each page view arrives from the tracking snippet (known contacts only). After the trigger
 					enrolls a contact it waits out the cooldown before it can fire for them again, so a refresh doesn't
 					re-trigger; the re-entry setting below still applies. <code>*</code> matches anything, e.g.
 					<code>/blog/*</code>. {START_LIMITS_TEXT}
 					{#if !data.trackingSites.length}No tracking sites yet — add one in Settings → Tracking.{/if}
-					{#if et.trigger_type === 'site_visit'}Now: {siteTriggerLabel(et.trigger_path_op, et.trigger_path, data.trackingSites.find((ts) => ts.id === et.trigger_site_id)?.name ?? (et.trigger_site_id ? '(deleted site)' : null), et.trigger_cooldown_hours)}.{/if}
+					{#if et.trigger_type === 'site_visit'}Now: {siteTriggerLabel(et.trigger_path_op, et.trigger_path, data.trackingSites.find((ts) => ts.id === et.trigger_site_id)?.name ?? (et.trigger_site_id ? '(deleted site)' : ANY_SITE_LABEL.toLowerCase()), et.trigger_cooldown_hours)}.{/if}
 				</p>
 			{:else if triggerType === 'pipeline_stage_entered'}
 				<label class="field">
@@ -4945,8 +4960,18 @@
 		font-size: var(--size-s);
 		line-height: var(--line-s);
 	}
-	.starts .start-text {
+	.starts .start-body {
 		flex: 1;
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+	}
+	.starts .start-hint {
+		font-size: var(--size-xs);
+		line-height: var(--line-xs);
+		overflow-wrap: anywhere;
+	}
+	.starts .start-text {
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -4989,8 +5014,10 @@
 		.starts .start {
 			flex-wrap: wrap;
 		}
-		.starts .start-text {
+		.starts .start-body {
 			flex-basis: 100%;
+		}
+		.starts .start-text {
 			white-space: normal;
 		}
 	}

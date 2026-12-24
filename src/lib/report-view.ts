@@ -789,3 +789,37 @@ export function heatmapGrid(rows: Record<string, unknown>[]): { grid: number[][]
 	}
 	return seen ? { grid, total } : null;
 }
+
+/**
+ * #850: a report table with more than this many columns on the page uses tighter spacing, so a
+ * wide built-in (Engagement by signup month: 15 columns) fits a normal screen.
+ */
+export const COMPACT_TABLE_COLUMNS = 8;
+
+/** #850: how a report table is laid out for its column count. */
+export function tableLayout(columnCount: number): { compact: boolean } {
+	return { compact: columnCount > COMPACT_TABLE_COLUMNS };
+}
+
+/** #850: the line shown above a table that doesn't fit and scrolls sideways in its own box. */
+export function scrollHint(columnCount: number): string {
+	return `Scroll sideways to see all ${columnCount} columns.`;
+}
+
+/** #849: how many status lines the box above a report table shows before Show all. */
+export const STATUS_LINES_SHOWN = 3;
+
+/**
+ * #849: the status lines shown in the box: every one when there are no more than
+ * {@link STATUS_LINES_SHOWN} or the box is expanded, else the first ones; `toggle` = offer Show all.
+ */
+export function statusBox(lines: string[], expanded: boolean): { shown: string[]; toggle: boolean; hidden: number } {
+	const toggle = lines.length > STATUS_LINES_SHOWN;
+	const shown = toggle && !expanded ? lines.slice(0, STATUS_LINES_SHOWN) : lines;
+	return { shown, toggle, hidden: lines.length - Math.min(lines.length, STATUS_LINES_SHOWN) };
+}
+
+/** #850: the header text on the page: a column's short header when it has one, else its label. */
+export function headerText(column: { label: string; short?: string }): string {
+	return column.short?.trim() || column.label;
+}

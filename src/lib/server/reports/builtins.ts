@@ -42,6 +42,7 @@ import {
 	runReport,
 	runReportPass,
 	type HeatmapMeta,
+	type NoticeLayout,
 	type PassOptions,
 	type ReportColumn,
 	type ReportResult,
@@ -78,12 +79,27 @@ import {
 	funnelCompareNote,
 	funnelOpen,
 	funnelOpenText,
+	growthPeriods,
 	NO_CLICK_LABEL,
 	OTHER_SOURCES_LABEL,
 	quietToday,
 	signupCohorts,
 	winsByEmail
 } from '$lib/server/reports/outcomes';
+import {
+	tierCountsForWindow,
+	tierHistoryLayout,
+	tierHistoryNotices,
+	tierHistoryState,
+	addDays,
+	tierMovesByPair,
+	tierPeriods,
+	tierShortPeriods,
+	TIER_DATING,
+	windowSpan,
+	type TierHistoryState,
+	type TierWindowCounts
+} from '$lib/server/tier-history';
 import { RESTART_PRUNE_DAYS } from '$lib/server/restart-prune';
 import { localDayOf, localMidnightMs } from '$lib/contacts-overview';
 import { compareOverrides, comparisonWindows, widensContacts, type CompareCell, type CompareWindows } from '$lib/report-compare';
@@ -1034,16 +1050,19 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			const monthText = (k: number) => (k === 0 ? 'in the month they were added' : `${k} calendar month${k === 1 ? '' : 's'} later`);
 			const columns: ReportColumn[] = [
 				col('cohort', 'Added in', 'text', 'The calendar month the contact was added (Settings → Timezone).'),
-				col('added', 'Contacts added', 'count', 'Contacts added that month that still exist, unsubscribed and archived included.'),
+				{ ...col('added', 'Contacts added', 'count', 'Contacts added that month that still exist, unsubscribed and archived included.'), short: 'Added' },
 				...months.map((k) =>
-					col(`m${k}`, `Month ${k}`, 'pct', `Share of the month's contacts active ${monthText(k)}, whole percent. ${activeText} Blank: not reached yet, or before the history starts.`)
+					({ ...col(`m${k}`, `Month ${k}`, 'pct', `Share of the month's contacts active ${monthText(k)}, whole percent. ${activeText} Blank: not reached yet, or before the history starts.`), short: `M${k}` })
 				),
-				col(
-					'still_subscribed',
-					'Still subscribed today',
-					'pct',
-					'Share of the month’s contacts subscribed today and not archived (not at the end of any month; pending opt-ins are not subscribed), whole percent.'
-				),
+				{
+					...col(
+						'still_subscribed',
+						'Still subscribed today',
+						'pct',
+						'Share of the month’s contacts subscribed today and not archived (not at the end of any month; pending opt-ins are not subscribed), whole percent.'
+					),
+					short: 'Subscribed today'
+				},
 				...months.map((k) => ({ ...col(`m${k}_people`, `Month ${k} (people)`, 'count', `People active in Month ${k}.`), exportOnly: true })),
 				{ ...col('still_subscribed_people', 'Still subscribed today (people)', 'count', 'People subscribed today and not archived.'), exportOnly: true }
 			];
@@ -1061,10 +1080,10 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			const result = makeResult(columns, rows, { chart: 'table' });
 			result.rowLabel = { one: 'month', many: 'months' };
 			const start = cohorts.historyDay;
-			result.notices = [
-				'Counts contacts that still exist: a deleted contact is in no month.',
-				start ? `Activity history starts on ${start}: months before it are blank, never 0.` : 'No click, reply or form submission is recorded yet, so every month is blank.'
-			];
+			const method = 'Counts contacts that still exist: a deleted contact is in no month.';
+			const status = start ? `Activity history starts on ${start}: months before it are blank, never 0.` : 'No click, reply or form submission is recorded yet, so every month is blank.';
+			result.notices = [method, status];
+			result.noticeLayout = { status: [status], method: [method] };
 			const cut = formsCutBefore(await formRetentions(db, { from: cohorts.windowStart, to: sqliteTime(now) }, now), cohorts.windowStart);
 			return withWarnings(
 				result,
@@ -1078,9 +1097,28 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		compare: 'on',
 		compareKey: (p) => growthBucket(p),
 		compareZone: true,
+		// #854: #843 already marks a period still in progress (or cut) as partial, with no change. A
+		// period that is over but counted short because the tier pass fell behind gets n/a for its
+		// two tier cells (matched by `rowKeys` = the period) and a note.
+		compareLimits: async ({ db, params, now, windows }) => {
+			const state = await tierHistoryState(db);
+			if (!state) return {};
+			const tz = windows.zone ?? (await getTimezone(db));
+			const bucket = growthBucket(params);
+			const span = windowSpan(windows.current, tz);
+			const plans = tierPeriods(growthPeriods(span.fromDay, span.toDay, bucket), bucket, span, state);
+			const short = tierShortPeriods(plans, localDayOf(now.getTime(), tz));
+			if (!short.length) return {};
+			return {
+				notes: [
+					`Went quiet and Came back are counted only through ${state.day} (the daily tier pass fell behind), so for a period with a later day they read n/a: a count so far is not like for like with the whole period before`
+				],
+				rows: { keys: short, columns: ['went_quiet', 'came_back'] }
+			};
+		},
 		name: 'Audience growth',
 		description:
-			'Per day, week or month (Settings → Timezone): contacts added as subscribers, people lost by unsubscribing, a hard bounce, a spam complaint or another suppression (each person once per period in the total), and net = added − lost. Also, as one line for today: how many subscribed contacts are cool or cold. Deleted contacts are in none of the columns.',
+			'Per day, week or month (Settings → Timezone): contacts added as subscribers, people lost by unsubscribing, a hard bounce, a spam complaint or another suppression (each person once per period in the total), and net = added − lost. Once the daily tier record has started, also who went quiet (hot or warm to cool or cold) and who came back. Also, as one line for today: how many subscribed contacts are cool or cold. Deleted contacts are in none of the columns.',
 		folder: 'Contacts',
 		chart: 'line',
 		duplicable: false,
@@ -1112,10 +1150,43 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		run: async ({ db, params, now, memo, zone }, spec) => {
 			const bucket = growthBucket(params);
 			const { from, to } = boundsOf(spec.timeRange, now);
-			const rows = await audienceGrowth(db, { from, to }, bucket, zone ?? (await getTimezone(db)));
+			const tz = zone ?? (await getTimezone(db));
+			const rows = await audienceGrowth(db, { from, to }, bucket, tz);
 			// Today's level, read once per run (a compared run's previous pass reuses it).
 			if (!memo.has(QUIET_MEMO)) memo.set(QUIET_MEMO, await quietToday(db));
 			const quiet = memo.get(QUIET_MEMO) as Awaited<ReturnType<typeof quietToday>>;
+			// #854: Went quiet / Came back from the daily tier record, only once it has started.
+			if (!memo.has(TIER_STATE_MEMO)) memo.set(TIER_STATE_MEMO, await tierHistoryState(db));
+			const tierState = memo.get(TIER_STATE_MEMO) as TierHistoryState | null;
+			// Whole local days: a period the range cuts part way through a day counts that whole day, and a
+			// period still in progress counts through the last recorded day. The current window's pass
+			// runs first and leaves its first day; the previous window stops the day before it, so the
+			// day where the two windows meet counts in the current one only.
+			const firstDay = windowSpan({ from, to }, tz).fromDay;
+			const currentFirst = memo.get(TIER_FIRST_DAY_MEMO) as string | undefined;
+			if (currentFirst === undefined) memo.set(TIER_FIRST_DAY_MEMO, firstDay);
+			const toDayMax = currentFirst !== undefined && firstDay < currentFirst ? addDays(currentFirst, -1) : undefined;
+			const tiers = tierState ? await tierCountsForWindow(db, rows.map((r) => r.period), bucket, { from, to }, now, tz, tierState, toDayMax) : null;
+			const tierColumns: ReportColumn[] = tiers
+				? [
+						windowed(
+							col(
+								'went_quiet',
+								'Went quiet',
+								'count',
+								`Contacts whose net move in the period took them from hot or warm (before their first change recorded in the period) to cool or cold (after their last one), subscribed at both ends: an unsubscribe or a resubscribe is not a move here (unsubscribes are in Lost). Contacts still subscribed today and not archived only, so a past period's count can drop later when someone unsubscribes or is archived. Someone who went quiet and came back in the period is in neither. A tier override (by hand, an automation, the assistant or the API) and a change to the scoring settings move tiers too, and count. ${TIER_DATING} ${TIER_BLANK_DEFINITION}`
+							)
+						),
+						windowed(
+							col(
+								'came_back',
+								'Came back',
+								'count',
+								`The reverse of Went quiet: a net move from cool or cold (before the first change recorded in the period) to hot or warm (after the last one), subscribed at both ends, so resubscribing is not coming back. Contacts still subscribed today and not archived only, so a past period's count can drop later when someone unsubscribes or is archived. Tier overrides and scoring changes count as moves. ${TIER_BLANK_DEFINITION}`
+							)
+						)
+					]
+				: [];
 			const lost = (key: string, label: string, definition: string) =>
 				windowed(col(key, label, 'count', `${definition} Contacts that still exist, each once per period.`));
 			const result = makeResult(
@@ -1138,17 +1209,126 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 						...col('net', 'Net', 'count', 'Added as subscribers − Lost (total), people: can be below zero.'),
 						windowed: false,
 						notComparable: NET_NOT_COMPARED
-					}
+					},
+					...tierColumns
 				],
-				rows.map((r) => ({ ...r, [bucket]: r.period })),
+				rows.map((r) => {
+					const row: Record<string, unknown> = { ...r, [bucket]: r.period };
+					if (tiers) {
+						const counts = tiers.counts.get(r.period) ?? null;
+						row.went_quiet = counts ? counts.went_quiet : null;
+						row.came_back = counts ? counts.came_back : null;
+					}
+					return row;
+				}),
 				{ chart: 'line', xKey: bucket, yKeys: ['added', 'lost_total', 'net'] }
 			);
 			result.rowLabel = { one: bucket, many: `${bucket}s` };
-			result.notices = [
+			// #854: rows matched by period, for the n/a cells of a period counted short (compareLimits).
+			result.rowKeys = rows.map((r) => r.period);
+			const todayValue = `Cool or cold today: ${quiet.quiet.toLocaleString('en-US')} of ${quiet.subscribed.toLocaleString('en-US')} subscribed contacts`;
+			const today = `${todayValue}.`;
+			const todayNote = tierState ? "Today's figure, not a period figure, never compared." : 'Today only, never compared: who went quiet in each period is not recorded.';
+			const method = [
 				'Deleted contacts leave no record and are in none of the columns.',
-				'Whether a contact was still subscribed when a bounce, complaint or unsubscribe was recorded is not kept, so Lost can count someone who had already left, and a bounce whose event and suppression row fall on either side of a period edge counts in both periods.',
-				`Cool or cold today: ${quiet.quiet.toLocaleString('en-US')} of ${quiet.subscribed.toLocaleString('en-US')} subscribed contacts. Today only, never compared: who went quiet in each period is not recorded.`
+				'Whether a contact was still subscribed when a bounce, complaint or unsubscribe was recorded is not kept, so Lost can count someone who had already left, and a bounce whose event and suppression row fall on either side of a period edge counts in both periods.'
 			];
+			const notStarted = 'Went quiet and Came back appear once the daily tier record has started (the first daily engagement pass records the starting point).';
+			result.notices = [
+				...method,
+				`${today} ${todayNote}`,
+				...(tierState && tiers ? tierHistoryNotices(tierState, 'Went quiet and Came back', tiers) : [notStarted])
+			];
+			// #849: the page shows status lines in one box, method notes under How these are calculated,
+			// and today's count as a stat line.
+			const tierLayout = tierState && tiers ? tierHistoryLayout(tierState, 'Went quiet and Came back', tiers) : { status: [notStarted], method: [] };
+			result.noticeLayout = {
+				status: tierLayout.status,
+				method: [...method, ...tierLayout.method],
+				today: { value: todayValue, note: todayNote }
+			};
+			return result;
+		}
+	},
+	{
+		key: 'score-band-changes',
+		question: 'How are contacts moving between engagement tiers?',
+		name: 'Score band changes',
+		description:
+			'Per week (Monday, Settings → Timezone), from the daily tier record: tier changes, contacts who changed, moves up and down the Hot > Warm > Cool > Cold ladder, who went quiet and who came back, plus moves from each tier to each other. Unsubscribes and resubscribes are left out (Audience growth counts unsubscribes). Counts only. Weeks before the first recorded day or touching a gap are blank; a week the range cuts short or still in progress shows a count so far.',
+		folder: 'Contacts',
+		chart: 'table',
+		// The weeks are local (custom dates read as local days); there is no comparison.
+		compareZone: true,
+		duplicable: false,
+		audience: false,
+		params: rangeParams('90d', ['30d', '90d', '12m'], { local: true }),
+		spec: (p) =>
+			parseReportSpec({
+				entity: 'pipeline',
+				filters: NO_FILTERS,
+				columns: ['cards'],
+				groupBy: 'week',
+				timeRange: timeRangeFor(p),
+				limit: 100,
+				chart: 'table'
+			}),
+		run: async ({ db, now, zone }, spec) => {
+			const tz = zone ?? (await getTimezone(db));
+			const w = boundsOf(spec.timeRange, now);
+			const state = await tierHistoryState(db);
+			const blank =
+				'Blank, never 0, only when the week starts before the first recorded day, includes a day in a gap the report names, or has no day recorded yet (it starts today). A week the range cuts short counts the days inside the range, and a week in progress counts through the last recorded day; the notices name both.';
+			const unsub = 'A move where the contact was unsubscribed before or after it (an unsubscribe or a resubscribe) is left out; unsubscribes are counted on Audience growth.';
+			const overrides = 'A tier override (by hand, an automation, the assistant or the API) and a change to the scoring settings move tiers too, and count.';
+			const columns: ReportColumn[] = [
+				col('week', 'Week (Monday)', 'text', `The week, in Settings → Timezone. ${TIER_DATING}`),
+				col('moves', 'Moves', 'count', `Tier changes recorded that week (a contact at most once a day), every contact that still exists. ${unsub} ${overrides} ${blank}`),
+				col('contacts', 'Contacts', 'count', `Distinct contacts with a move counted in Moves that week. ${blank}`),
+				col('moved_up', 'Moved up', 'count', `Moves up the Hot > Warm > Cool > Cold ladder. A move into or out of New or Never is in neither Moved up nor Moved down. ${unsub} ${blank}`),
+				col('moved_down', 'Moved down', 'count', `Moves down the Hot > Warm > Cool > Cold ladder. ${unsub} ${blank}`),
+				col('went_quiet', 'Went quiet', 'count', `The net move of the week: hot or warm before its first change, cool or cold after its last one, subscribed at both ends; contacts still subscribed today and not archived, so a past week's count can drop later when someone unsubscribes or is archived. ${blank}`),
+				col('came_back', 'Came back', 'count', `The net move of the week: cool or cold before its first change, hot or warm after its last one, subscribed at both ends; contacts still subscribed today and not archived, so a past week's count can drop later. ${blank}`)
+			];
+			if (!state) {
+				const empty = makeResult(columns, [], { chart: 'table' });
+				empty.rowLabel = { one: 'week', many: 'weeks' };
+				empty.notices = ['The daily tier record has not started yet: the first daily engagement pass records the starting point, and changes are recorded from the next day.'];
+				empty.noticeLayout = { status: [...empty.notices], method: [] };
+				return empty;
+			}
+			const { fromDay, toDay } = windowSpan(w, tz);
+			const keys = growthPeriods(fromDay, toDay, 'week');
+			// A week the range cuts short counts the days inside the range, and the notices say so.
+			const tiers = await tierCountsForWindow(db, keys, 'week', w, now, tz, state);
+			const rows = keys.map((week) => {
+				const c = tiers.counts.get(week) ?? null;
+				const row: Record<string, unknown> = { week };
+				for (const key of BAND_COUNT_KEYS) row[key] = c ? c[key] : null;
+				return row;
+			});
+			const result = makeResult(columns, rows, { chart: 'table' });
+			result.rowLabel = { one: 'week', many: 'weeks' };
+			result.notices = [...tierHistoryNotices(state, 'These numbers', tiers, 'these numbers'), ...partialWeekNotices(tiers)];
+			// #849: one short box of status lines above the table; the counting rules under How these are calculated.
+			const tierLayout = tierHistoryLayout(state, 'These numbers', tiers, 'these numbers');
+			result.noticeLayout = { status: [...tierLayout.status, ...partialWeekNotices(tiers)], method: tierLayout.method };
+			const pairs = await tierMovesByPair(
+				db,
+				tiers.plans.filter((p) => p.blank === null).map((p) => p.period)
+			);
+			if (pairs.length) {
+				const label = (tier: string) => (isTier(tier) ? TIER_LABELS[tier] : tier);
+				result.secondary = {
+					title: 'Moves by tier',
+					columns: [
+						col('from_tier', 'From', 'text', 'The tier at the pass before.'),
+						col('to_tier', 'To', 'text', 'The tier at the pass that recorded the change.'),
+						col('moves', 'Moves', 'count', 'Tier changes recorded in the weeks above that have numbers, unsubscribes and resubscribes left out.')
+					],
+					rows: pairs.map((p) => ({ from_tier: label(p.from_tier), to_tier: label(p.to_tier), moves: p.moves }))
+				};
+			}
 			return result;
 		}
 	},
@@ -1661,18 +1841,21 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			);
 			result.rowKeys = FUNNEL_STEPS.map((step) => step.key);
 			result.rowLabel = { one: 'step', many: 'steps' };
-			result.notices = [
+			const method = [
 				`A deal counts when the contact's card is added within ${FUNNEL_WINDOW_DAYS} days after their first click on an email sent in the range, and won within the same ${FUNNEL_WINDOW_DAYS} days.`,
 				'Deal won counts reaching a won stage within that window, even if the deal was lost later; Win rate counts each deal by its final outcome, so the two can differ for the same deal.'
 			];
+			const status: string[] = [];
 			if (campaignId) {
 				// System mail (account emails) is never in the funnel, and its subject is never shown.
 				const row = await db
 					.prepare('SELECT subject FROM campaigns WHERE id = ? AND system_kind IS NULL')
 					.bind(campaignId)
 					.first<{ subject: string }>();
-				result.notices.push(row ? `Only the sends of “${row.subject || `Campaign #${campaignId}`}”.` : `Campaign #${campaignId} not found: no sends.`);
+				status.push(row ? `Only the sends of “${row.subject || `Campaign #${campaignId}`}”.` : `Campaign #${campaignId} not found: no sends.`);
 			}
+			result.notices = [...method, ...status];
+			result.noticeLayout = { status, method } satisfies NoticeLayout;
 			return open ? withWarnings(result, [funnelOpenText(open)]) : result;
 		}
 	},
@@ -2057,12 +2240,14 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				pass,
 				{ chart: 'bar', xKey: 'source', yKey: 'won_deals', rowLabel: { one: 'source', many: 'sources' } }
 			);
-			result.notices = [
+			const method = [
 				`Each win credits one row: the email of the contact’s last click before the win, no more than ${CREDIT_DAYS} days before it. The rows add up to Win rate’s Won for the same range.`
 			];
-			if (rows.some((r) => r.kind === 'other')) {
-				result.notices.push(`More campaigns and automations earned wins than fit in ${spec.limit} rows: the ones with the fewest are added together in “${OTHER_SOURCES_LABEL}”.`);
-			}
+			const status = rows.some((r) => r.kind === 'other')
+				? [`More campaigns and automations earned wins than fit in ${spec.limit} rows: the ones with the fewest are added together in “${OTHER_SOURCES_LABEL}”.`]
+				: [];
+			result.notices = [...method, ...status];
+			result.noticeLayout = { status, method } satisfies NoticeLayout;
 			return result;
 		}
 	},
@@ -3368,6 +3553,34 @@ export function localDayRange(range: ReportSpec['timeRange'], zone: string): Rep
 
 /** #843: Audience growth's memo key for today's quiet line. */
 const QUIET_MEMO = 'audience-growth:quiet';
+
+/** #854: Audience growth's memo key for the tier record's state (read once, both passes). */
+const TIER_STATE_MEMO = 'audience-growth:tier-state';
+
+/** #854: the blank and so-far rules, in Audience growth's Went quiet / Came back definitions. */
+const TIER_BLANK_DEFINITION =
+	"Blank, never 0, only when the period starts before the first recorded day, includes a day in a gap the report names, or has no day recorded yet (it starts today). A period still in progress is counted through the last recorded day (a day is recorded by the next night's pass). When the range starts part way through a day, the first period counts that whole local day, while Added and Lost start at the range's time. In a comparison, the day where the two periods meet counts in this period only.";
+
+/** #854: Audience growth's memo key: the current window's first local day (the previous window stops before it). */
+const TIER_FIRST_DAY_MEMO = 'audience-growth:tier-first-day';
+
+/** #854: one notice per week of Score band changes that the range cuts short, naming the days counted. */
+function partialWeekNotices(c: TierWindowCounts): string[] {
+	const out: string[] = [];
+	for (const p of c.plans) {
+		if (p.blank !== null || !(p.cutStart || (p.cutEnd && p.lastDay < c.today))) continue;
+		const counted = addDays(p.period.e, -1);
+		out.push(
+			counted >= p.lastDay
+				? `The week of ${p.period.key} is partial: it counts ${p.period.s} to ${p.lastDay}, the days inside the range.`
+				: `The week of ${p.period.key} is partial: it counts ${p.period.s} to ${counted}, the days inside the range recorded so far (the range runs to ${p.lastDay}).`
+		);
+	}
+	return out;
+}
+
+/** #854: Score band changes' columns, in order. */
+const BAND_COUNT_KEYS = ['moves', 'contacts', 'moved_up', 'moved_down', 'went_quiet', 'came_back'] as const;
 
 /** #843: why Audience growth's Net gets no change. */
 export const NET_NOT_COMPARED = 'A signed difference (added − lost) that can be zero or below zero, so a percent change of it means nothing: compare Added and Lost (total).';

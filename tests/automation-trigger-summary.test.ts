@@ -31,7 +31,7 @@ describe('triggerSummary (#220)', () => {
 		);
 		expect(
 			triggerSummary({ ...base, trigger_type: 'site_visit', trigger_path_op: 'contains', trigger_path: '/pricing' }, ctx)
-		).toBe('Visits a page containing “/pricing” on any site · 24h cooldown · once only');
+		).toBe('Visits a page containing “/pricing” on any tracked site · 24h cooldown · once only');
 		expect(triggerSummary({ ...base, trigger_type: 'pipeline_stage_entered', trigger_stage_id: 9 }, ctx)).toBe(
 			'Enters pipeline stage “Proposal” · once only'
 		);

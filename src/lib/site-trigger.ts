@@ -33,6 +33,73 @@ export function siteVisitRealPeople(json: string | null | undefined): boolean {
 /** #808: "Visits a page" also takes `any` (every page, no path). */
 export const SITE_VISIT_PATH_OPS: { op: PathOp | 'any'; label: string }[] = [{ op: 'any', label: 'any page' }, ...PATH_OPS];
 
+// ---- #853: the site is explicit, the pattern is a path ------------------------------------
+
+/** The editor's site select value for "Any tracked site" (stored as NULL `trigger_site_id`). */
+export const SITE_ANY_VALUE = 'any';
+export const ANY_SITE_LABEL = 'Any tracked site';
+export const ANY_SITE_HINT = 'Any tracked site matches a visit on every tracked site.';
+export const SITE_CHOICE_REQUIRED = 'Pick the site this trigger watches, or choose Any tracked site.';
+export const SITE_PATH_HOST_ERROR = 'Enter the path only, such as /pricing. Pick the site in the site list.';
+
+/**
+ * A first path segment ending in one of these is a file name (`index.php/checkout`), not a host.
+ * Trade-off: a few entries (pl, py, md, do, zip and similar) are also domain endings, so a
+ * pattern such as `shop.pl/pricing` is accepted as a path. The check leans toward accepting a
+ * path over refusing a real one.
+ */
+const FILE_EXTENSIONS = new Set([
+	'php', 'php3', 'php4', 'php5', 'phtml', 'html', 'htm', 'xhtml', 'shtml', 'xml', 'json', 'txt', 'csv',
+	'aspx', 'asp', 'ashx', 'asmx', 'axd', 'jsp', 'jspx', 'do', 'action', 'cgi', 'pl', 'py', 'rb', 'cfm',
+	'pdf', 'rss', 'atom', 'js', 'mjs', 'css', 'md', 'svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico',
+	'zip', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'mp3', 'mp4', 'webm', 'woff', 'woff2', 'map'
+]);
+
+/**
+ * Why a page pattern isn't a path, or null. Only a clear scheme or host is refused: a scheme
+ * followed by `//` (`https://…`), `http:` / `https:` / `ftp:` (no real path starts with one), a
+ * leading `//`, `www.`, `localhost`, or a dotted host at the start, alone or before a port,
+ * `/`, `?` or `#` (`shop.example/pricing`, `example.com`, `example.com:443`). Leading `*` and
+ * dots of a wildcard are skipped first, so `*.shop.example/pricing` is a host too. A visit's
+ * stored path never holds a host, so such a pattern almost never matches what the owner meant.
+ * Everything else is a path, on purpose refusing too little rather than a real path: a pattern
+ * starting with `/`, a first segment ending in a file extension (`pricing.html`,
+ * `index.php/checkout`, `feed.xml/`), a colon after any other word (`step:2`, `page:3/`), a
+ * last label with a digit (`v1.2/docs`, `2026.12/post`), a star then a slash, `*.pdf`.
+ */
+export function sitePathProblem(pattern: string | null | undefined): string | null {
+	const p = String(pattern ?? '').trim();
+	if (!p) return null;
+	if (p.startsWith('//')) return SITE_PATH_HOST_ERROR;
+	const h = p.replace(/^[*.]+/, '');
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(h) || /^(https?|ftp):/i.test(h) || /^www\./i.test(h)) return SITE_PATH_HOST_ERROR;
+	if (/^localhost(?::\d+)?(?:[/?#]|$)/i.test(h)) return SITE_PATH_HOST_ERROR;
+	const host = /^((?:[a-z0-9-]+\.)+([a-z][a-z0-9-]*[a-z]))(?::\d+)?(?:[/?#]|$)/i.exec(h);
+	if (host && !FILE_EXTENSIONS.has(host[2].toLowerCase())) return SITE_PATH_HOST_ERROR;
+	return null;
+}
+
+/**
+ * The site select's starting value: a stored site_visit trigger keeps its choice (NULL = Any
+ * tracked site); a new one gets the only tracking site, else nothing, so with two or more sites
+ * the person must pick one (or Any tracked site) on purpose.
+ */
+export function initialSiteChoice(
+	stored: { trigger_type: string | null; trigger_site_id: number | null } | null,
+	sites: { id: number }[]
+): string {
+	if (stored?.trigger_type === 'site_visit') return stored.trigger_site_id === null ? SITE_ANY_VALUE : String(stored.trigger_site_id);
+	return sites.length === 1 ? String(sites[0].id) : '';
+}
+
+/** The posted site select value → site id, null (any tracked site), or 'missing' (nothing picked). */
+export function parseSiteChoice(raw: string): number | null | 'missing' {
+	const v = raw.trim();
+	if (v === SITE_ANY_VALUE) return null;
+	if (!v) return 'missing';
+	return Number(v);
+}
+
 /** `/pricing/` and `/pricing` are the same page for `equals`/`wildcard`; root stays `/`. */
 function trimSlash(p: string): string {
 	return p.length > 1 ? p.replace(/\/+$/, '') || '/' : p;

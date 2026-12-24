@@ -35,7 +35,7 @@ import { sqliteUtc } from './businessdays';
 import { fromAllowed, getSettings } from './settings';
 import { MAX_LABELS_PER_AUTOMATION, addLabel as insertLabel, copyLabels, listLabels, normalizeLabel, removeLabel as deleteLabel } from './automation-labels';
 import { TRIGGER_METRICS, decodeCondition, normalizeCondition } from '$lib/company-metrics';
-import { DEFAULT_COOLDOWN_HOURS, MAX_COOLDOWN_HOURS, PATTERN_MAX, decodeVisited, isPathOp, normalizeVisited, siteVisitRealPeople } from '$lib/site-trigger';
+import { DEFAULT_COOLDOWN_HOURS, MAX_COOLDOWN_HOURS, PATTERN_MAX, decodeVisited, isPathOp, normalizeVisited, sitePathProblem, siteVisitRealPeople } from '$lib/site-trigger';
 import { normalizeRuleSet, parseGateRules, type ConditionRuleSet } from '$lib/condition-rules';
 import { conditionRulesProblem } from './condition-eval';
 import { bodyBlocksColumn, bodyIsEmpty, composeBodyFrom, renderBody, storedBlocks } from './compose-body';
@@ -212,6 +212,32 @@ function heldPatternProblem(current: { id: number; cols: TriggerCols }[], incomi
 	return null;
 }
 
+/** An automation's stored trigger row as columns, with its id (triggerCols). */
+type StoredTriggerCols = { id: number; cols: TriggerCols };
+
+/**
+ * #853: does this incoming site_visit trigger write back one of the stored rows (by id, the
+ * write's own id rule) with the same `trigger_path`? Then its path is not re-checked for a
+ * host: a row saved before #853 (e.g. `shop.example/pricing`) keeps working, and a spec read
+ * and written back unchanged is not refused for it. A changed path is checked as usual.
+ */
+function keepsStoredPath(current: StoredTriggerCols[] | undefined, t: TriggerSpec, path: string | null): boolean {
+	if (!current?.length || path === null) return false;
+	const id = storedTriggerId((t as { id?: unknown }).id);
+	if (id === undefined) return false;
+	const stored = current.find((c) => c.id === id);
+	return !!stored && stored.cols.trigger_type === 'site_visit' && stored.cols.trigger_path === path;
+}
+
+/** #853: `opts` with `current` kept only for the first trigger of a list naming a given id. */
+function firstUseOpts<O extends { current?: StoredTriggerCols[] }>(opts: O, t: TriggerSpec, seen: Set<number>): O {
+	const id = storedTriggerId((t as { id?: unknown } | null)?.id);
+	if (id === undefined) return opts;
+	if (seen.has(id)) return { ...opts, current: undefined };
+	seen.add(id);
+	return opts;
+}
+
 export type WriteFailure = {
 	ok: false;
 	error: string;
@@ -368,7 +394,7 @@ function remapConfigSteps(
 async function triggerColumns(
 	db: D1Database,
 	t: TriggerSpec,
-	opts: { refs?: Map<string, StepType> } = {}
+	opts: { refs?: Map<string, StepType>; stored?: boolean; current?: StoredTriggerCols[] } = {}
 ): Promise<{ ok: true; cols: TriggerCols } | WriteFailure> {
 	const type = String(t?.type ?? 'manual');
 	if (!(TRIGGER_TYPES as readonly string[]).includes(type)) return fail('Invalid trigger type.');
@@ -513,6 +539,13 @@ async function triggerColumns(
 		cols.trigger_path_op = pathOp;
 		cols.trigger_path = pathOp === 'any' ? null : String(t.path ?? '').trim().slice(0, PATTERN_MAX);
 		if (pathOp !== 'any' && !cols.trigger_path) return fail('Set the page path for the “visits a page” trigger, or choose any page.');
+		// #853: the pattern is a path; the site is picked in its own field. A stored row is only
+		// re-read here (activation checks), never refused for it, and neither is a write that
+		// brings back a stored row (by id) with its path unchanged (like heldPatternProblem, #833).
+		if (pathOp !== 'any' && !opts.stored && !keepsStoredPath(opts.current, t, cols.trigger_path)) {
+			const hostProblem = sitePathProblem(cols.trigger_path);
+			if (hostProblem) return fail(hostProblem);
+		}
 		// #808 "Count only real people": always stored (a stored trigger without it reads as off);
 		// a new trigger that leaves it out gets it on.
 		cols.trigger_config = JSON.stringify({ real_people: t.real_people === undefined || t.real_people === null ? true : t.real_people !== false });
@@ -581,14 +614,17 @@ export async function createAutomation(
 async function triggerListColumns(
 	db: D1Database,
 	list: TriggerSpec[],
-	opts: { refs?: Map<string, StepType> } = {}
+	opts: { refs?: Map<string, StepType>; current?: StoredTriggerCols[] } = {}
 ): Promise<{ ok: true; cols: { id?: number; cols: TriggerCols; omitsRealPeople?: boolean }[] } | WriteFailure> {
 	if (!Array.isArray(list)) return fail('Triggers must be a list.');
 	const real = list.filter((t) => !(t && typeof t === 'object' && t.type === 'manual'));
 	if (real.length > MAX_TRIGGERS) return fail(`An automation can have at most ${MAX_TRIGGERS} start triggers.`);
 	const out: { id?: number; cols: TriggerCols; omitsRealPeople?: boolean }[] = [];
+	// #853: only the first entry naming a stored id may skip the host check (keepsStoredPath);
+	// a repeat of that id is written as a new row, so it is checked like one.
+	const seen = new Set<number>();
 	for (const [i, t] of real.entries()) {
-		const r = await triggerColumns(db, t, opts);
+		const r = await triggerColumns(db, t, firstUseOpts(opts, t, seen));
 		if (!r.ok) return real.length > 1 ? fail(`Trigger ${i + 1}: ${r.error}`, r.status) : r;
 		const id = storedTriggerId((t as { id?: unknown }).id);
 		const omits = omitsRealPeople(t); // #808
@@ -785,12 +821,13 @@ export async function setTriggers(
 	opts: WriteOpts = {}
 ): Promise<WriteResult<{ trigger_ids: number[] }>> {
 	void actor;
-	const t = await triggerListColumns(db, input.triggers);
+	// #853: the stored rows first, so a row written back with its path unchanged isn't re-checked.
+	const current = await triggerCols(db, automationId);
+	const t = await triggerListColumns(db, input.triggers, { current });
 	if (!t.ok) return t;
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
 	// Paired with the stored rows by id, then by being the same trigger (matchTriggerRows).
-	const current = await triggerCols(db, automationId);
 	const held = heldPatternProblem(current, input.triggers, opts);
 	if (held) return fail(held);
 	return { ok: true, data: { trigger_ids: await writeTriggerRows(db, automationId, matchTriggerRows(current, t.cols)) } };
@@ -826,11 +863,12 @@ export async function updateTrigger(
 ): Promise<WriteResult> {
 	if (input.trigger?.type === 'manual') return removeTrigger(db, automationId, { trigger_id: input.trigger_id }, actor, opts);
 	void actor;
-	const t = await triggerColumns(db, input.trigger);
+	// #853: this row, written back with its path unchanged, isn't re-checked for a host.
+	const current = await triggerCols(db, automationId);
+	const t = await triggerColumns(db, { ...input.trigger, id: input.trigger_id }, { current });
 	if (!t.ok) return t;
 	const g = await guard(db, automationId, opts);
 	if (!g.ok) return g;
-	const current = await triggerCols(db, automationId);
 	const at = current.findIndex((c) => c.id === input.trigger_id);
 	if (at < 0) return fail('That trigger no longer exists.', 404);
 	const held = heldPatternProblem(current, [{ ...input.trigger, id: input.trigger_id }], opts);
@@ -857,7 +895,7 @@ export async function removeTrigger(
 }
 
 /** #805: an automation's stored triggers as columns (in order), with their ids. */
-async function triggerCols(db: D1Database, automationId: number): Promise<{ id: number; cols: TriggerCols }[]> {
+async function triggerCols(db: D1Database, automationId: number): Promise<StoredTriggerCols[]> {
 	return (await triggersOf(db, automationId)).map((r) => ({
 		id: r.id,
 		cols: Object.fromEntries(TRIGGER_COLUMNS.map((c) => [c, r[c] ?? null])) as TriggerCols
@@ -2680,9 +2718,12 @@ export async function validateSpec(db: D1Database, spec: AutomationSpec, opts: S
 	if (both) problems.unshift({ path: 'trigger', message: both });
 	// #805: every start trigger (`triggers[i]`, or the old single `trigger`).
 	const settledTriggers = new Set(problems.map((p) => p.path));
+	// #853: a replace's stored rows, so a trigger written back with its path unchanged passes.
+	const current = opts.replaceOf ? await triggerCols(db, opts.replaceOf) : [];
+	const seen = new Set<number>();
 	for (const { trigger, path } of specTriggers(spec)) {
 		if (!trigger || typeof trigger !== 'object' || settledTriggers.has(path)) continue;
-		const t = await triggerColumns(db, trigger, { refs: specRefs(spec) });
+		const t = await triggerColumns(db, trigger, firstUseOpts({ refs: specRefs(spec), current }, trigger, seen));
 		if (!t.ok) problems.push({ path, message: t.error });
 		else if (t.cols.trigger_list_id) {
 			const l = await db.prepare('SELECT id FROM lists WHERE id = ?').bind(t.cols.trigger_list_id).first();
@@ -2955,7 +2996,7 @@ export async function replaceSpec(
 
 	// #805: every start trigger, paired with the stored ones by id, then by being the same
 	// trigger (validated above).
-	const t = await triggerListColumns(db, specTriggers(spec).map((x) => x.trigger), { refs: specRefs(spec) });
+	const t = await triggerListColumns(db, specTriggers(spec).map((x) => x.trigger), { refs: specRefs(spec), current });
 	if (!t.ok) return t;
 	await writeTriggerRows(db, automationId, matchTriggerRows(current, t.cols));
 	await resolveTriggerRefs(db, automationId, inserted.ids);
@@ -3322,7 +3363,7 @@ export type StoredStep = SpecRow;
 export async function storedTriggerProblem(db: D1Database, a: TriggerCols): Promise<string | null> {
 	// #833: a stored link condition that, without one recipient's value, is only a site's address.
 	if (a.trigger_type === 'email_clicked' && linkNeedsReview(parseEngagementConfig('email_clicked', a.trigger_config ?? null))) return PATTERN_REVIEW_PROBLEM;
-	const t = await triggerColumns(db, triggerSpec(a));
+	const t = await triggerColumns(db, triggerSpec(a), { stored: true });
 	if (!t.ok) return t.error;
 	if (t.cols.trigger_list_id) {
 		const l = await db.prepare('SELECT id FROM lists WHERE id = ?').bind(t.cols.trigger_list_id).first();

@@ -350,6 +350,26 @@ Tags pages do, with the same code:
   capital letters. The rename and every rewrite happen in one step: if anything fails, nothing is
   renamed. If someone saves one of those items at the same moment, the rename starts again from what
   was saved; if that happens twice in a row, nothing is renamed and the message names the item.
+  A condition created while the rename runs, still naming the old tag or list, is caught right
+  after: the rename looks once more and rewrites it the same way. If a new tag or list took the old
+  name in that moment, rules naming that name are left for the new one, and the message says so.
+  If something still names the old one after that (it was saved again at that very moment), the
+  rename is kept and the message names where, split by what happened to it:
+  - Segment rules, scoring conditions, Condition steps, an automation's contact conditions and
+    "until conditions are met" waits (older single tag and list conditions too) are **marked** as
+    using a deleted tag or list, so they match nobody. Of those, segments and automation rules that
+    say "does not have" or "is not in" show under **Needs attention** on the Dashboard (such an
+    automation pauses at that rule); a marked "has" rule in an automation, and a scoring condition,
+    simply match nobody and are not listed there.
+  - Forms, saved reports, saved contact views, webhook keys, exit goals, start triggers, steps that
+    change several tags and campaigns are **not marked** and do not show under Needs attention: the
+    message names them, and they need fixing by hand.
+  - If the marking itself fails, the message says those items were not marked.
+  - If the check itself can't finish, the rename is still kept and the message says the check did
+    not finish.
+  An exit goal on the renamed tag still works (goals go by the tag itself, not its name) and is not
+  reported; nor is, on a rename that only changes capital letters, anything whose reader ignores
+  capital letters (it still works). Open what the message names and pick the tag or list again.
 - A tag or list can't be renamed to a name that rules, steps, forms, webhook keys or the Luma setting
   already use for a group that doesn't exist (matched the way each one reads names, as above):
   "has tag Customer" with no Customer tag matches nobody, and would start matching once a tag is
@@ -364,7 +384,39 @@ Tags pages do, with the same code:
   by name (the same places as a rename), forms' list conditions and Add to list actions, saved
   reports' audience filters, saved contact views' In group, Not in group and topic filters,
   "Opens an email" triggers limited to a group, topic triggers and exit goals. A contact already in
-  the kept group is kept once. An item saved at the same moment is handled as for a rename. A condition on a merged group now means the kept group: "has VIP"
+  the kept group is kept once.
+- **Merge and the newsletter archive's Auto-publish lists.** A campaign sent to an Auto-publish list
+  is published on the public newsletter archive, and only an admin picks those lists, so a merge never
+  adds one:
+  - Merged into a group you already had that is **not** picked: the merged lists are taken out of
+    Auto-publish and the kept one is **not** added. The message says so, for example "“A” was set to
+    auto-publish to the public newsletter archive. “B” was not added. To publish campaigns sent to
+    “B”, tick it in Settings, Newsletter archive."
+  - Merged into a group that is already picked: the merged lists are taken out, the kept one stays
+    (once). Nothing more is said.
+  - Merged into a **new name** (a new group made by the merge): the new group takes the merged
+    lists' place, because it has no earlier use of its own. The message says "Campaigns sent to
+    “New” are published to the public newsletter archive, as “A” was."
+  - No merged list picked: the setting is not touched.
+  Other picked lists stay, in their order. Campaigns already sent are never published by a merge.
+  The Merge window says what will happen before you confirm when a selected list is picked.
+  Rename, delete and archive do not change the setting.
+- An item saved at the same moment as a merge is handled as for a rename, and so is anything
+  created while the merge runs: looked for once more after the merge (the conditions, and the start
+  triggers, older list conditions, campaigns, audiences, topics, opt-outs and Auto-publish lists
+  above; a merged list put back in Auto-publish meanwhile is taken out again, or replaced by the new
+  group after a merge into a new name, under the same rules),
+  rewritten or repointed, and anything still left is named in the message and marked or not exactly
+  as for a rename. A set of conditions saved in that moment that names two of the merged groups
+  (including the one you keep, such as "has VIP or does not have Gold" when VIP is merged into Gold)
+  is never rewritten: the merge changed what it means. In a segment, a scoring condition, a Condition
+  step, an automation's contact conditions or a rules wait, every condition in that set is marked as
+  using a deleted tag or list, so it matches nobody, or its automation pauses at it. Segments, and
+  automation sets with a "does not have" or "is not in" condition, then show under **Needs
+  attention**; a scoring condition, or an automation set with only "has" or "is in" conditions, is
+  marked but not listed there, and the message says so. In a form, a saved report, a saved view or
+  exit goals such a set is not marked and does not show under Needs attention: the message names it
+  as changed in meaning, to fix by hand. A condition on a merged group now means the kept group: "has VIP"
   merged into Gold matches everyone with Gold, including people who had Gold before.
 - A merge is refused while one set of conditions (a segment's rules, a scoring condition, an
   automation's contact conditions, a Condition step, a wait, an automation's exit goals, a report
@@ -375,7 +427,11 @@ Tags pages do, with the same code:
   excludes another (a canceled campaign can be reopened as a draft and a sent one duplicated with its
   audience, and either would then mail the people it excluded), directly or through the rules of a segment it
   sends to or excludes; and when a list that is a topic on the preference page would be merged into
-  a list that is not a topic (its opt-outs and its place on that page would be lost).
+  a list that is not a topic (its opt-outs and its place on that page would be lost). The campaign
+  check is made again inside the merge itself: a campaign saved like that while the merge runs stops
+  it with the same message, and nothing is merged: every group stays as it was, and no new group is
+  made. If that campaign was changed back before it can be named, the message says a campaign saved
+  at the same moment stopped the merge; nothing was merged, and you can try again.
 - **Delete**: removes the group and its memberships, never the contacts. A group a campaign was
   sent to can't be deleted. The dialog lists everything that depends on it (see "Deleting a list,
   segment, tag or score" below). You must type `delete` to confirm when it has more than 100

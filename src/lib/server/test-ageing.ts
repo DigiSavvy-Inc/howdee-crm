@@ -108,6 +108,9 @@ export const AGE_EXCLUDED: Record<string, string> = {
 	mail_accounts: 'a team member’s connected mailbox',
 	luma_events: 'an inbound delivery log, read by nothing that measures time',
 	conversation_hidden_sends: 'an operator hid a send in Conversations; not something the contact did',
+	// #854: dated by the daily tier pass and read against the record's own first day (app_state),
+	// which ageing doesn't move; nothing an automation waits on reads it.
+	engagement_tier_changes: 'the daily tier record, dated by the pass that wrote it, not something the contact did',
 	// An optional feature's own tables, named by the feature itself (an empty list in builds
 	// without it): see snapshot-feature.ts.
 	...snapshot.ageingExclusions

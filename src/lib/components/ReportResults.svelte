@@ -18,7 +18,8 @@
 		type CompareMetric
 	} from '$lib/report-compare';
 	import type { MetricFormat } from '$lib/report-metrics';
-	import { chartView, formatCell, heatmapGrid, recordHref } from '$lib/report-view';
+	import { chartView, formatCell, headerText, heatmapGrid, recordHref, scrollHint, statusBox, tableLayout } from '$lib/report-view';
+	import { overflowWatch } from '$lib/overflow-watch';
 	import type { ReportSpec } from '$lib/report-spec';
 	import type { ReportResult } from '$lib/server/reports/engine';
 
@@ -54,13 +55,13 @@
 	const cmp = $derived(result?.compare ?? null);
 	const perRow = $derived(cmp && cmp.mode !== 'summary' ? cmp : null);
 	type Cell =
-		| { kind: 'value'; key: string; format: MetricFormat; label: string; sortable: boolean }
+		| { kind: 'value'; key: string; format: MetricFormat; label: string; short?: string; sortable: boolean }
 		| { kind: 'previous' | 'change'; key: string; metric: CompareMetric; label: string; sortable: false };
 	const cells = $derived.by((): Cell[] => {
 		if (!result) return [];
 		const out: Cell[] = [];
 		for (const column of result.columns) {
-			out.push({ kind: 'value', key: column.key, format: column.format, label: column.label, sortable: true });
+			out.push({ kind: 'value', key: column.key, format: column.format, label: column.label, short: column.short, sortable: true });
 			const metric = perRow?.metrics.find((item) => item.key === column.key);
 			if (metric) {
 				out.push({ kind: 'previous', key: `${column.key}:previous`, metric, label: compareLabel(metric, 'previous'), sortable: false });
@@ -69,6 +70,15 @@
 		}
 		return out;
 	});
+	// #850: a wide table gets tighter spacing; one that still doesn't fit scrolls in its own box
+	// with a line saying so, a sticky first column and a focusable, labelled region.
+	const layout = $derived(tableLayout(cells.length));
+	// #849: a built-in's notes sorted by kind (status box above the table, method notes in the glossary).
+	const notes = $derived(result?.noticeLayout ?? null);
+	let statusOpen = $state(false);
+	const secondaryLayout = $derived(tableLayout(result?.secondary?.columns.length ?? 0));
+	let mainScrolls = $state(false);
+	let secondaryScrolls = $state(false);
 	const numeric = (cell: Cell) => (cell.kind === 'value' ? cell.format !== 'text' && cell.format !== 'date' : true);
 
 	function dirOf(key: string): 'asc' | 'desc' | null {
@@ -81,6 +91,11 @@
 		return recordHref(spec.entity, id);
 	}
 </script>
+
+{#snippet heading(cell: { label: string; short?: string })}
+	{@const text = headerText(cell)}
+	{#if text !== cell.label}<span aria-hidden="true" title={cell.label}>{text}</span><span class="sr-only">{cell.label}</span>{:else}{text}{/if}
+{/snippet}
 
 {#snippet compareCell(kind: 'previous' | 'change', metric: CompareMetric, value: CompareCell | null)}
 	{#if kind === 'previous'}
@@ -98,11 +113,31 @@
 {:else if result?.setup}
 	<p class="setup">{result.setup.text} <a href={result.setup.href}>{result.setup.link}</a></p>
 {:else if result}
-	{#each result.notices ?? [] as notice (notice)}<p class="notice">{notice}</p>{/each}
+	{#if notes}
+		<!-- #849: status notes in one short box; method notes are under How these are calculated. -->
+		{#if notes.status.length}
+			{@const box = statusBox(notes.status, statusOpen)}
+			<div class="notice report-status">
+				<ul id="report-status-lines">
+					{#each box.shown as line, i (i)}<li>{line}</li>{/each}
+				</ul>
+				{#if box.toggle}
+					<button type="button" class="status-toggle" aria-expanded={statusOpen} aria-controls="report-status-lines" onclick={() => (statusOpen = !statusOpen)}>
+						{statusOpen ? 'Show fewer' : `Show all (${box.hidden} more)`}
+					</button>
+				{/if}
+			</div>
+		{/if}
+	{:else}
+		{#each result.notices ?? [] as notice (notice)}<p class="notice">{notice}</p>{/each}
+	{/if}
 	<p class="count">
 		{result.total} {result.total === 1 ? (result.rowLabel?.one ?? 'row') : (result.rowLabel?.many ?? 'rows')}
 		{#if result.note}· {result.note}{:else if result.truncated}· showing first {result.rows.length}{/if}
 	</p>
+	{#if notes?.today}
+		<p class="count today-stat"><strong>{notes.today.value}</strong> · {notes.today.note}</p>
+	{/if}
 	{#each result.warnings ?? [] as warning, i (i)}<p class="count warning" role="note">{warning}</p>{/each}
 
 	{#if cmp}
@@ -155,18 +190,28 @@
 		<ReportChart kind={chart === 'line' ? 'line' : 'bar'} {view} />
 	{/if}
 
-	<div class="table-wrap">
-		<table>
+	{#if mainScrolls}<p class="scroll-hint" id="report-table-hint">{scrollHint(cells.length)}</p>{/if}
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex (focusable region only while the table overflows, so keyboard users can scroll it, WCAG 2.1.1) -->
+	<div
+		class="table-wrap"
+		class:scrolls={mainScrolls}
+		use:overflowWatch={(value) => (mainScrolls = value)}
+		role={mainScrolls ? 'region' : undefined}
+		aria-label={mainScrolls ? 'Report table' : undefined}
+		aria-describedby={mainScrolls ? 'report-table-hint' : undefined}
+		tabindex={mainScrolls ? 0 : undefined}
+	>
+		<table class:compact={layout.compact}>
 			<thead>
 				<tr>
 					{#each cells as cell (cell.key)}
 						<th class:num={numeric(cell)} class:prev-col={cell.kind !== 'value'}>
 							{#if onSort && cell.sortable}
 								<button type="button" class="sort" onclick={() => onSort(cell.key)}>
-									{cell.label}<SortCaret dir={dirOf(cell.key)} />
+									{@render heading(cell)}<SortCaret dir={dirOf(cell.key)} />
 								</button>
 							{:else}
-								{cell.label}
+								{@render heading(cell)}
 							{/if}
 						</th>
 					{/each}
@@ -212,12 +257,21 @@
 
 	{#if result.secondary}
 		<h3 class="secondary-title">{result.secondary.title}</h3>
-		<div class="table-wrap">
-			<table>
+		{#if secondaryScrolls}<p class="scroll-hint">{scrollHint(result.secondary.columns.length)}</p>{/if}
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex (focusable region only while the table overflows, so keyboard users can scroll it, WCAG 2.1.1) -->
+		<div
+			class="table-wrap"
+			class:scrolls={secondaryScrolls}
+			use:overflowWatch={(value) => (secondaryScrolls = value)}
+			role={secondaryScrolls ? 'region' : undefined}
+			aria-label={secondaryScrolls ? result.secondary.title : undefined}
+			tabindex={secondaryScrolls ? 0 : undefined}
+		>
+			<table class:compact={secondaryLayout.compact}>
 				<thead>
 					<tr>
 						{#each result.secondary.columns as column (column.key)}
-							<th class:num={column.format !== 'text' && column.format !== 'date'}>{column.label}</th>
+							<th class:num={column.format !== 'text' && column.format !== 'date'}>{@render heading(column)}</th>
 						{/each}
 					</tr>
 				</thead>
@@ -245,6 +299,12 @@
 					<dd>{column.definition}</dd>
 				</div>
 			{/each}
+			{#if notes?.method.length}
+				<div class="about-notes">
+					<dt>About these numbers</dt>
+					{#each notes.method as line, i (i)}<dd>{line}</dd>{/each}
+				</div>
+			{/if}
 			{#if cmp}
 				<div>
 					<dt>Previous period and change</dt>
@@ -271,6 +331,40 @@
 		line-height: var(--line-s);
 		letter-spacing: var(--letter-spacing-s);
 	}
+	/* #849: one box of short status lines; wraps at any width (never widens the page). */
+	.report-status {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+	.report-status ul {
+		margin: 0;
+		padding-left: var(--space-m);
+	}
+	.report-status li + li {
+		margin-top: var(--space-xxs);
+	}
+	.status-toggle {
+		margin-top: var(--space-xxs);
+		padding: 0;
+		background: none;
+		border: none;
+		box-shadow: none;
+		font: inherit;
+		color: var(--text);
+		text-decoration: underline;
+		text-decoration-color: var(--accent);
+		cursor: pointer;
+	}
+	.today-stat {
+		overflow-wrap: anywhere;
+	}
+	.today-stat strong {
+		color: var(--text);
+		font-weight: var(--weight-ui-medium);
+	}
+	.about-notes dd + dd {
+		margin-top: var(--space-xxs);
+	}
 	.count {
 		margin: 0 0 var(--space-s);
 		color: var(--muted);
@@ -279,7 +373,56 @@
 		letter-spacing: var(--letter-spacing-s);
 	}
 	.table-wrap {
+		/* Containing block for the .sr-only header text, so it stays inside the scroll box
+		   instead of widening the page. Set here, not on th: the sticky first column keeps sticky. */
+		position: relative;
 		max-width: 100%;
+		overflow-x: auto;
+	}
+	/* #850: a table that doesn't fit scrolls inside its own box (never the page). */
+	.scroll-hint {
+		margin: 0 0 var(--space-xxs);
+		color: var(--muted);
+		font-size: var(--size-xs);
+		line-height: var(--line-xs);
+		letter-spacing: var(--letter-spacing-xs);
+	}
+	.table-wrap.scrolls {
+		/* Edge shadows that show there is more to the side (they move with the scroll). */
+		background:
+			linear-gradient(to left, var(--surface) 30%, transparent) right center / 2rem 100% no-repeat local,
+			radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--text) 18%, transparent), transparent) right center / 0.75rem 100% no-repeat scroll;
+	}
+	.table-wrap.scrolls:focus-visible {
+		outline: 2px solid var(--color-1);
+		outline-offset: 2px;
+	}
+	.table-wrap.scrolls th:first-child,
+	.table-wrap.scrolls td:first-child:not([colspan]) {
+		position: sticky;
+		left: 0;
+		z-index: 1;
+		box-shadow:
+			inset 0 calc(-1 * var(--border-s)) 0 var(--border),
+			inset calc(-1 * var(--border-s)) 0 0 var(--border);
+	}
+	.table-wrap.scrolls td:first-child:not([colspan]) {
+		background: var(--surface);
+	}
+	table.compact th,
+	table.compact td {
+		padding: var(--space-xxs) var(--space-xs);
+	}
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
 	}
 	.secondary-title {
 		margin: var(--space-m) 0 var(--space-s);

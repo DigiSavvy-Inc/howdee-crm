@@ -39,6 +39,7 @@
 // optimization. This phase only stores the inputs.)
 
 import { CLICK_LINK_SQL } from './event-detail';
+import { recordTierChanges, type TierHistoryRun } from './tier-history';
 
 export type EngagementConfig = {
 	wOpen: number;
@@ -871,7 +872,7 @@ export async function computeEngagement(
 	return { computed, remaining: remainingRow?.n ?? 0 };
 }
 
-export type EngagementJobResult = { computed: number; remaining: number; full: boolean; snapshot: boolean };
+export type EngagementJobResult = { computed: number; remaining: number; full: boolean; snapshot: boolean; tierHistory: TierHistoryRun | null };
 
 const FULL_RECOMPUTE_KEY = 'engagement_full_at';
 const FULL_RECOMPUTE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -915,7 +916,18 @@ export async function runEngagementJob(db: D1Database, now: Date = new Date()): 
 
 	const { computed, remaining } = await computeEngagement(db, { limit: TICK_BATCH, now });
 	const snapshot = remaining === 0 ? await snapshotTierCounts(db, now) : false;
-	return { computed, remaining, full, snapshot };
+	// #854: the daily tier record, in the same pass and on the same condition (tiers current). Its
+	// own try: a failure here (the table missing, say) is logged and never fails the engagement
+	// job, the snapshot above or anything after it in the tick. The next tick tries again.
+	let tierHistory: TierHistoryRun | null = null;
+	if (remaining === 0) {
+		try {
+			tierHistory = await recordTierChanges(db, now);
+		} catch (err) {
+			console.error('engagement: tier history pass failed', err);
+		}
+	}
+	return { computed, remaining, full, snapshot, tierHistory };
 }
 
 const SNAPSHOT_KEEP_DAYS = 400;

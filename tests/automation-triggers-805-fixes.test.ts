@@ -299,7 +299,7 @@ describe('started by', () => {
 		const aid = await flow([{ type: 'site_visit', site_id: null, path_op: 'contains', path: '/pricing', cooldown_hours: 24 }]);
 		const c = await contact('visit@ourco.example');
 		await fireSiteVisitTriggers(db, { siteId: 1, contactId: c, path: '/pricing' }, NOW);
-		expect((await passOf(aid, c)).started_by).toBe('visits a page containing “/pricing” on any site');
+		expect((await passOf(aid, c)).started_by).toBe('visits a page containing “/pricing” on any tracked site');
 	});
 });
 

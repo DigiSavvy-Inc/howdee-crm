@@ -2,6 +2,7 @@ import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltej
 import { triggerConfigForOutput } from '$lib/engagement-trigger';
 import { isValidKey } from '$lib/server/crypto-box';
 import { WEBHOOK_CLEARED_NOTE } from '$lib/automation-actions';
+import { SITE_CHOICE_REQUIRED, parseSiteChoice } from '$lib/site-trigger';
 import { appHosts, notifyOutsideWarnings, notifyUnverifiedWarnings, withActionTitles } from '$lib/server/automation-action-config';
 import type { PageServerLoad } from './$types';
 import { getDB, env, FINISH_SETUP_SENDING, mailToken, sendingUnconfigured } from '$lib/server/db';
@@ -386,6 +387,12 @@ export const actions: Actions = {
 		const triggerId = Number(data.get('trigger_id')) || 0;
 		const adding = String(data.get('add') ?? '') === '1';
 		const spec = triggerFromForm(data);
+		// #853: with two or more tracking sites a "Visits a page" trigger names its site or Any
+		// tracked site on purpose; an empty choice never falls back to every site. Before any write.
+		if (spec.type === 'site_visit' && parseSiteChoice(String(data.get('trigger_site_id') ?? '')) === 'missing') {
+			const sites = await db.prepare('SELECT COUNT(*) AS n FROM tracking_sites').first<{ n: number }>();
+			if ((sites?.n ?? 0) > 1) return fail(400, { error: SITE_CHOICE_REQUIRED });
+		}
 		// #833: the drawer's "Match every click to <site>" box, the only way to keep a link held for
 		// review as the site's address. Its own field, never read from the posted config.
 		const confirmed = String(data.get('confirm_site_link') ?? '').trim();
@@ -1305,7 +1312,11 @@ function triggerFromForm(data: FormData): TriggerSpec {
 		metric: String(data.get('trigger_metric') ?? ''),
 		direction: String(data.get('trigger_direction') ?? '') === 'below' ? 'below' : 'above',
 		threshold: rawThreshold === '' ? null : Number(rawThreshold),
-		site_id: rawSite ? Number(rawSite) : null,
+		// #853: `any` = Any tracked site (NULL); nothing picked is checked in ?/setTrigger.
+		site_id: (() => {
+			const c = parseSiteChoice(rawSite);
+			return c === 'missing' ? null : c;
+		})(),
 		path_op: String(data.get('trigger_path_op') ?? 'contains'),
 		path: String(data.get('trigger_path') ?? ''),
 		cooldown_hours: rawCd === '' ? null : Number(rawCd),

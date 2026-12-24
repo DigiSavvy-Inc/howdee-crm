@@ -135,6 +135,29 @@ says so: when that date comes, the contact can be started.
 
 **Visits a page** can now match **any page**: leave the path out and pick "any page".
 
+### Visits a page: which site (#853)
+
+A **Visits a page** trigger names the site it watches, or **Any tracked site**, chosen on purpose.
+
+- **More than one tracked site:** a new trigger starts with no site picked. Saving asks you to pick
+  a site or **Any tracked site**; it never falls back to every site by itself.
+- **One tracked site:** it is picked for you. You can still choose **Any tracked site**.
+- **Triggers saved before this** without a site keep working exactly as before: they show as
+  **Any tracked site**, with a hint that they match a visit on every tracked site.
+- **Path only.** The pattern is the page path, such as `/pricing`. A pattern with a scheme or a
+  host (`https://example.com/pricing`, `example.com/pricing`, `//example.com/pricing`,
+  `www.example.com`) is refused: "Enter the path only, such as /pricing. Pick the site in the
+  site list." A path such as `index.php/checkout`, `feed.xml` or `step:2` is a path and is
+  kept. A trigger already stored with a host in its pattern keeps working. Saving the
+  automation or its other triggers leaves it as it is when the save writes that trigger back
+  with its id (the editor and a spec read and written back do; through the API, keep its `id`).
+  On purpose, its site, match type and cooldown can still be changed while its path text stays
+  the same. Changing the path text needs a path only.
+- **Matching** compares the visit's site with the trigger's site exactly (the same tracking site).
+  There is no host, substring or subdomain match. **Any tracked site** matches every site.
+- The API, the MCP tools and the assistant are unchanged: leaving `site_id` (or `site`) out still
+  means any tracked site, and a host in the path is refused there too.
+
 ### When a start trigger keeps failing
 
 If the heartbeat's work for "Contact is added", "Date arrives" or the waiting "Field changes"

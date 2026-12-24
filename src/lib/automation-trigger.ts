@@ -192,7 +192,7 @@ export function triggerText(a: TriggerRowFields, ctx: TriggerContext): string {
 			const verb = PATH_VERB[a.trigger_path_op ?? 'contains'] ?? 'containing';
 			const site =
 				a.trigger_site_id === null
-					? 'any site'
+					? 'any tracked site' // #853: NULL = every tracked site, named as such
 					: (ctx.sites.find((s) => s.id === a.trigger_site_id)?.name ?? '(deleted site)');
 			const cd = a.trigger_cooldown_hours ?? DEFAULT_COOLDOWN_HOURS;
 			const people = siteVisitRealPeople(a.trigger_config) ? ' · real people only' : ''; // #808, like clicks

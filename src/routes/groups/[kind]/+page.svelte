@@ -15,6 +15,7 @@
 	import { NOT_COUNTED } from '$lib/groups-rail';
 	import DeleteImpactList from '$lib/components/DeleteImpactList.svelte';
 	import { impactNeedsTyped, mergeImpacts } from '$lib/delete-impact';
+	import { mergeAutoPublishLine } from '$lib/merge-auto-publish';
 	import { viewGroupNote, viewsNaming } from '$lib/contact-views';
 	let { data, form } = $props();
 	const canCreate = $derived(data.kind !== 'company'); // companies derive from contacts.company
@@ -89,6 +90,16 @@
 	let mergeInto = $state('');
 	let mergeNewName = $state('');
 	let emptyOpen = $state(false);
+	// #852: what the merge does to the newsletter archive's Auto-publish lists, said before confirming.
+	const mergeAutoNote = $derived(
+		mergeAutoPublishLine({
+			rows: selectedRows,
+			listedIds: data.autoPublishIds,
+			intoId: mergeInto ? Number(mergeInto) : null,
+			newName: mergeNewName,
+			kindWord
+		})
+	);
 
 	let renamingId = $state<number | null>(null);
 	let renameValue = $state('');
@@ -206,6 +217,7 @@
 <div class="page-notices" bind:this={noticeArea}>
 	{#if form?.bulkMessage}<p class="notice ok" role="status">{form.bulkMessage}</p>
 	{:else if deletedNote && !form}<p class="notice ok" role="status">Deleted “{deletedNote}”. Contacts kept.</p>{/if}
+	{#if form?.bulkLeftover}<p class="notice warn" role="alert">{form.bulkLeftover}</p>{/if}
 	{#if form?.bulkError}<p class="notice err" role="alert">{form.bulkError}</p>{/if}
 </div>
 {#if data.kind === 'segment' && (data.brokenOnly || data.brokenCount > 0)}
@@ -425,6 +437,7 @@
 				that point at them are repointed, then the others are deleted. Contacts moved by a merge don't start
 				automations again.
 			</p>
+			{#if mergeAutoNote}<p class="notice warn" role="note">{mergeAutoNote}</p>{/if}
 			{#if form?.mergeError}<p class="err">{form.mergeError}</p>{/if}
 			<div class="modal-actions">
 				<button type="button" class="secondary" onclick={() => (mergeOpen = false)}>Cancel</button>

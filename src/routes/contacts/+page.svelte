@@ -590,6 +590,7 @@
 		</p>
 	{/if}
 	{#if form?.groupMessage}<p class="notice ok" role="status">{form.groupMessage}</p>{/if}
+	{#if form?.groupLeftover}<p class="notice warn" role="alert">{form.groupLeftover}</p>{/if}
 	<!-- #835: saved views: the result of a save / update / rename / share / delete, and a note for a
 	     filter (a view's or typed) that names something deleted or archived. It comes from the filter
 	     on screen, so it stays after the view= parameter is stripped. -->

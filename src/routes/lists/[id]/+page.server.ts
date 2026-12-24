@@ -42,6 +42,7 @@ import {
 	isManageableKind,
 	loadArchiveChecks,
 	planGroupDelete,
+	leftoverMessage,
 	renameGroup,
 	restoreGroups,
 	rulesToHandPicked,
@@ -191,7 +192,15 @@ export const load: PageServerLoad = async (event) => {
 	// #228: a `list` rule whose group is gone is marked invalid (and then ignored).
 	// #836: the same for a score rule whose score is gone (counts as false, shows "Deleted score").
 	// Both heals read the rules as loaded and write to the database, so both always run.
-	const healedLists = segRules ? await healDanglingListRules(db, segRules) : false;
+	// #851: a heal that fails (a rule saved at that moment) never stops the page; it runs again next load.
+	let healedLists = false;
+	if (segRules) {
+		try {
+			healedLists = await healDanglingListRules(db, segRules);
+		} catch (e) {
+			console.error('segment rule heal failed:', e instanceof Error ? e.message : String(e));
+		}
+	}
 	const healedScores = segRules ? await healDanglingScoreRules(db, segRules) : false;
 	if (healedLists || healedScores) {
 		const row = await db.prepare('SELECT rules FROM lists WHERE id = ?').bind(id).first<{ rules: string | null }>();
@@ -547,7 +556,7 @@ export const actions: Actions = {
 		const data = await event.request.formData();
 		const r = await renameGroup(db, id, String(data.get('name') ?? ''));
 		if (!r.ok) return fail(400, { renameError: r.error });
-		return { renameOk: r.name };
+		return { renameOk: r.name, renameLeftover: leftoverMessage(r.leftover) };
 	},
 	deleteGroup: async (event) => {
 		const db = getDB(event);

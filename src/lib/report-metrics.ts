@@ -985,7 +985,9 @@ const LOWER_IS_BETTER: ReadonlySet<string> = new Set([
 	'lost_unsub',
 	'lost_bounce',
 	'lost_spam',
-	'lost_other'
+	'lost_other',
+	// #854: contacts who went from hot or warm to cool or cold in a period.
+	'went_quiet'
 ]);
 
 /** #827: neither direction is good or bad (effort, open work, a snapshot of size). */

@@ -14,6 +14,7 @@ import {
 	groupRuleRefs,
 	isManageableKind,
 	loadArchiveChecks,
+	leftoverMessage,
 	mergeGroups,
 	renameGroup,
 	restoreGroups
@@ -28,6 +29,8 @@ import { brokenCauseSummary } from '$lib/broken-segment';
 import { deleteImpacts } from '$lib/server/delete-impact';
 import { impactIsEmpty, type DeleteImpact } from '$lib/delete-impact';
 import { loadContactViews, viewGroupIds } from '$lib/server/contact-views';
+import { parseArchiveSettings } from '$lib/newsletter-archive';
+import { mergeAutoPublishMessage } from '$lib/merge-auto-publish';
 
 const KINDS: Record<string, { label: string; plural: string }> = {
 	list: { label: 'List', plural: 'Lists' },
@@ -184,11 +187,19 @@ export const load: PageServerLoad = async (event) => {
 		isAdmin: isAdmin(event),
 		manageable: isManageableKind(kind),
 		mergeable: MERGEABLE_KINDS.includes(kind),
+		// #852: the newsletter archive's Auto-publish ids (one app_state read), for the merge modal's line.
+		autoPublishIds: MERGEABLE_KINDS.includes(kind) ? await autoPublishIds(db) : [],
 		confirmMembers: CONFIRM_MEMBERS,
 		// #826: a group deleted from its own page lands here with its name.
 		deleted: deletedParam(event.url)
 	};
 };
+
+/** #852: the newsletter archive's Auto-publish ids, read as the archive reads them (one row). */
+async function autoPublishIds(db: D1Database): Promise<number[]> {
+	const row = await db.prepare("SELECT value FROM app_state WHERE key = 'archive_auto_groups'").first<{ value: string | null }>();
+	return parseArchiveSettings(new Map([['archive_auto_groups', row?.value ?? null]])).autoGroups;
+}
 
 function plural(n: number, word: string): string {
 	return `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -302,7 +313,7 @@ export const actions: Actions = {
 		if (!Number.isInteger(id) || id <= 0) return fail(400, { renameError: 'Missing group.', renameId: 0 });
 		const r = await renameGroup(db, id, String(data.get('name') ?? ''), kind);
 		if (!r.ok) return fail(400, { renameError: r.error, renameId: id });
-		return { bulkMessage: `Renamed to “${r.name}”.` };
+		return { bulkMessage: `Renamed to “${r.name}”.`, bulkLeftover: leftoverMessage(r.leftover) };
 	},
 
 	// #215: merge tags (or lists) into a kept one or a new name.
@@ -320,7 +331,9 @@ export const actions: Actions = {
 			bulkMessage:
 				`Merged ${r.merged.map((m) => m.name).join(', ')} into “${r.into.name}”${r.into.created ? ' (new)' : ''}: ` +
 				`${plural(r.membersAdded, 'contact')} added, ${plural(r.duplicates, 'duplicate')} dropped, ` +
-				`${plural(repointed, 'reference')} repointed.`
+				`${plural(repointed, 'reference')} repointed.` +
+				(mergeAutoPublishMessage(r.into.name, r.autoPublish) ? ` ${mergeAutoPublishMessage(r.into.name, r.autoPublish)}` : ''),
+			bulkLeftover: leftoverMessage(r.leftover)
 		};
 	}
 };
