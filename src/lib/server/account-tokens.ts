@@ -320,16 +320,46 @@ export async function sendAccountEmail(
 	input: { kind: TokenKind; to: string; token: string; inviter?: string | null; role?: UserRole | null },
 	opts: SendOpts = {}
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+	return deliverAccountMail(
+		db,
+		env,
+		{
+			to: input.to,
+			build: async (baseUrl) => {
+				const url = `${baseUrl}${TOKEN_PATH[input.kind]}/${input.token}`;
+				const redacted = `${baseUrl}${TOKEN_PATH[input.kind]}/…`;
+				const { appName } = await getBranding(db);
+				const msg = accountEmail(input.kind, { appName, url, inviter: input.inviter, role: input.role });
+				return { ...msg, hide: (s: string) => s.split(url).join(redacted).split(escapeHtml(url)).join(redacted) };
+			}
+		},
+		opts
+	);
+}
+
+/** A built account message; `hide` redacts what must never be stored or returned (a live link). */
+export type AccountMessage = { subject: string; html: string; text: string; hide?: (s: string) => string };
+
+/**
+ * #866: the account-mail send itself, shared by invitations, resets, verification and the weekly
+ * business review: the active sending provider, Default From (else POSTMARK_FROM), the transactional
+ * stream, no open / link tracking, no unsubscribe footer, and a campaign row marked as account mail
+ * (`ACCOUNT_MAIL_KIND`, #668) with no contact (`recipients.contact_id` NULL). `build` gets the public
+ * base URL; what it returns is stored through `hide`.
+ */
+export async function deliverAccountMail(
+	db: D1Database,
+	env: AccountEnv,
+	input: { to: string; build: (baseUrl: string) => Promise<AccountMessage> | AccountMessage },
+	opts: SendOpts = {}
+): Promise<{ ok: true } | { ok: false; error: string }> {
 	const { provider: mail, creds } = await mailSetup(db, env);
 	if (!mail) return { ok: false, error: credentialError(creds) ?? 'Email isn’t set up (POSTMARK_TOKEN).' };
 	const from = (await getSettings(db)).default_from?.trim() || env.POSTMARK_FROM || '';
 	if (!from) return { ok: false, error: 'No From address (Settings → Default From or POSTMARK_FROM).' };
 	const baseUrl = opts.baseUrl ?? (await publicBaseUrl(db, env));
-	const url = `${baseUrl}${TOKEN_PATH[input.kind]}/${input.token}`;
-	const redacted = `${baseUrl}${TOKEN_PATH[input.kind]}/…`;
-	const { appName } = await getBranding(db);
-	const msg = accountEmail(input.kind, { appName, url, inviter: input.inviter, role: input.role });
-	const hide = (s: string) => s.split(url).join(redacted).split(escapeHtml(url)).join(redacted);
+	const msg = await input.build(baseUrl);
+	const hide = msg.hide ?? ((s: string) => s);
 	// #668: marked as account mail, so it stays out of Conversations, the send log, the dashboard,
 	// reports, search and the API (`VISIBLE_CAMPAIGN_SQL`).
 	const campaign = await db

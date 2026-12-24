@@ -12,7 +12,7 @@
 		snapshots = false,
 		children
 	}: {
-		current: 'general' | 'setup' | 'users' | 'api' | 'webhooks' | 'integrations' | 'mail' | 'tracking' | 'snapshots' | 'assistant' | 'domain' | 'deliverability' | 'unsubscribe' | 'double-optin' | 'signature' | 'backups' | 'automations' | 'scoring' | 'newsletter' | 'brand-kit' | 'custom-fields' | 'sending' | 'suggestions';
+		current: 'general' | 'setup' | 'users' | 'api' | 'webhooks' | 'integrations' | 'mail' | 'tracking' | 'snapshots' | 'assistant' | 'domain' | 'deliverability' | 'unsubscribe' | 'double-optin' | 'signature' | 'backups' | 'automations' | 'scoring' | 'newsletter' | 'brand-kit' | 'custom-fields' | 'sending' | 'suggestions' | 'reports';
 		isAdmin: boolean;
 		/** #604: the Snapshots tab shows only while SNAPSHOT_MODE is qa / live. */
 		snapshots?: boolean;
@@ -41,6 +41,7 @@
 		{ id: 'custom-fields', label: 'Custom fields', href: '/settings/custom-fields', icon: 'forms', admin: true }, // #619
 		{ id: 'automations', label: 'Automations', href: '/settings/automations', icon: 'automations', admin: true },
 		{ id: 'scoring', label: 'Scoring', href: '/settings/scoring', icon: 'reports', admin: true },
+		{ id: 'reports', label: 'Reports', href: '/settings/reports', icon: 'reports', admin: true }, // #866
 		{ id: 'suggestions', label: 'Suggestions', href: '/settings/suggestions', icon: 'sparkle', admin: true }, // #715
 		{ id: 'backups', label: 'Backups', href: '/settings/backups', icon: 'export', admin: true }
 	];

@@ -1205,3 +1205,77 @@ runs twice (the email dates and the window before, uncompared): the same work as
 the Campaign performance report on those dates. Like that report, it loads every delivery, open,
 click, unsubscribe, bounce and complaint event of every campaign it reads into the Worker to count
 them per contact; the send count before it keeps a period over 200,000 sends from being loaded.
+
+### Weekly email (#866)
+
+An admin can have the Business review emailed once a week, so the owner reads it without opening the
+app. **It is off until an admin turns it on.**
+
+**Where:** Settings → Reports → **Weekly business review** (admins only).
+
+**Controls**
+
+- **Send the weekly business review by email**: on or off. Off by default; a fresh install never sends it.
+- **Day** and **Hour**: the weekday and the local hour it is sent, in Settings → Timezone.
+- **Who receives it**: a list of admins. When an admin turns the email on and nobody is listed, that
+  admin is listed. Any admin can add **themselves** (Add me) and remove themselves; an admin may remove
+  anyone. Nobody can add another person.
+- **Send me a test now**: sends this week's review to the admin who clicks it, and nobody else. It does
+  not count as this week's email: the weekly one still goes out at its time. One test per admin per
+  minute; a second click within the minute sends nothing and says so.
+- Save, Add me and Remove each change the stored setting only if it is still what the page showed. If
+  someone else changed it since the page was loaded (for example switched the email off), nothing is
+  changed and the page says it was changed by someone else; reload and try again.
+
+**What is sent, to whom, when**
+
+- The review of the **last 7 days** against the 7 days before, exactly as Reports → Business review
+  shows it with the 7-day range, for that recipient: the same findings, figures, previous figures and
+  changes, the same "Not shown, and why" lines. Because every recipient is an admin, it includes the
+  admin-only findings, such as deal value and money owed from Zoho Books.
+- Only to people who are **users of this app, admins, not disabled, with a verified email address**.
+  Just before **each** message is sent, the setting and that recipient are read again: if the email
+  was switched off, nothing more is sent; anyone removed from the list, or who no longer passes (made a
+  member, disabled, address changed and not yet verified, or whose role changed since the review was
+  built), is skipped and the skip is logged. It never goes to a
+  contact. At most **20** recipients per week (`REVIEW_EMAIL_MAX_RECIPIENTS`); the rest are skipped and logged.
+- On the chosen weekday, at the first heartbeat tick at or after the chosen hour, in
+  Settings → Timezone. If the heartbeat was down at that hour, it goes at the next tick **the same
+  local day**; it is never sent on a later day, so a week can be missed but never doubled. Across a clock
+  change the hour is the local hour of that day (a skipped hour sends at the next local hour that exists).
+- "Once a week" means: on the chosen day, and never less than 6 days after the last weekly run.
+- Before anything is sent, the week is claimed with one compare-and-set on the stored "last sent"
+  record, so two heartbeats at the same moment send it once. A week is also never sent less than 6 days
+  after the last one, so changing the time zone or the day can't send a second one in the same week.
+- When the review has no findings at all, nothing is sent that week and the reason is recorded (shown
+  under the setting as the last run).
+- A failure for one recipient (the provider refused it, or the review could not be built) is logged
+  and recorded; the others are still sent, and the week stays claimed, so nobody gets it twice.
+- While a run is going, the setting shows it as in progress. If it stops part way (the Worker died),
+  after 10 minutes the setting shows that the last run did not finish. Nothing more is sent that week;
+  the next week sends as usual.
+- If no sending provider is set up, the job doesn't run (the week isn't claimed).
+
+**The message**
+
+- From the Default From address (else `POSTMARK_FROM`), on the transactional stream of the sending
+  provider in use, exactly like invitations and password resets: stored as account mail
+  (`campaigns.system_kind = 'account'`), so it never appears in the send log, campaign lists,
+  Conversations, reports, search, the API or the review's own email figures.
+- A bounce or a spam report on this email is treated like any other for that address. So if an admin's
+  address is also a contact, a bounce or a spam report on the weekly email unsubscribes that contact from
+  marketing mail.
+- The links use the app's configured address only: Settings → Domain, else `PUBLIC_BASE_URL`, else the
+  address saved at first-run setup. Never the address a request came in on (the heartbeat reaches the
+  app at an internal address). Only the address's origin is used, and it must be http(s) with a dotted
+  host name: no user name or password, not `localhost`, not a single-word host. With no such address,
+  nothing is sent: the week is used up and the reason is recorded. The test button follows the same
+  rule and says to set the site address first.
+- Subject: "Your week in <app name>: N things need action" (or "1 thing needs action", or "nothing
+  needs action"). The app name is Settings → Branding's.
+- Body: the two date ranges; the findings grouped as on the page (Needs action, Worth watching, Going
+  well, For the record), each with its sentence, figure, previous figure and change, detail and note,
+  and its two links as full addresses on the app's public address (Settings → Domain, else
+  `PUBLIC_BASE_URL`); then "Not shown, and why"; then a line with a link to the setting, to change or
+  stop the email.
+- HTML and plain text. No tracking pixel, no click tracking, no remote images.

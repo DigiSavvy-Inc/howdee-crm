@@ -11,6 +11,8 @@ import { fieldStepHooks, pruneTriggerFires, runPolledContactTriggers } from '$li
 import { processSettledClicks } from '$lib/server/mail-event-ingest';
 import { runTriggerCatchup } from '$lib/server/automation-trigger-catchup';
 import { processScheduledCampaigns, processScheduledResends } from '$lib/server/scheduled';
+import { runReviewEmail } from '$lib/server/review-email';
+import type { AccountEnv } from '$lib/server/account-tokens';
 import { snapshot } from '$lib/server/snapshot';
 import { runEngagementJob } from '$lib/server/engagement';
 import { runScoringJob } from '$lib/server/scoring/engine';
@@ -430,5 +432,19 @@ export const POST: RequestHandler = async (event) => {
 		sendsOff ? db.prepare(upsert).bind(SENDS_SKIPPED_KEY, TICK_SKIPPED_NO_SENDING) : db.prepare(`DELETE FROM app_state WHERE key = ?`).bind(SENDS_SKIPPED_KEY)
 	]);
 
-	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, contactTriggers, settledClicks, triggerFiresPruned, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, stepRuns, restartedPasses, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions });
+	// #866: the weekly Business review email to admins. Off by default; runs after every send,
+	// automation and housekeeping job and after the heartbeat is recorded, in its own guard, so a
+	// slow or failing build never costs the heartbeat stamp or anything before it. The week is
+	// claimed (compare-and-set) before any send. With no sending provider it doesn't run.
+	// Links use the configured address only: no `baseUrl` from this request, whose origin can be the
+	// heartbeat's internal address (runReviewEmail resolves Settings → Domain, PUBLIC_BASE_URL or the
+	// address saved at setup, and sends nothing without one).
+	// A failure here is console.error'ed by `guard` and is in this response's `errors`, but not in the
+	// stored `last_tick` summary: that batch runs first on purpose, so the heartbeat stamp never waits
+	// on this job.
+	const reviewEmail = sendsOff
+		? skippedSend
+		: await guard('business review email', () => runReviewEmail(db, (event.platform?.env ?? {}) as AccountEnv));
+
+	return json({ ok: true, ...sendsNote, errors: jobErrors, ...summary, triggerCatchup, enrollQueue, segmentTriggers, contactTriggers, settledClicks, triggerFiresPruned, scheduled, bestTime, resends, snapshots, engagement, scoring, scoreTriggers, siteEvents, loginAttempts, stepRuns, restartedPasses, formSubmissions, doubleOptin, integrations, mail, suppressions, suppressionsAfterSend, aiJobs, aiPrune, accountBriefs, domainAuth, hygiene, backup, deliverability, reportHistory, suggestions, reviewEmail });
 };
