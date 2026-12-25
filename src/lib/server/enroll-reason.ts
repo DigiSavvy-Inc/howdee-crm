@@ -3,7 +3,7 @@
 // checks mirror enroll()'s SQL in the same order the contact page reports them.
 
 import { reentersAfterFinish } from '$lib/automation-reentry';
-import { parseGateRules } from '$lib/condition-rules';
+import { parseGateRules, UNREADABLE_RULE } from '$lib/condition-rules';
 import { contactsMatchingRules } from './condition-eval';
 
 export type EnrollSkipReason = 'archived' | 'unsubscribed' | 'active' | 'once' | 'conditions';
@@ -49,6 +49,8 @@ export async function enrollSkipReason(
 	if (!opts.ignoreEntryRules) {
 		const entry = parseGateRules(auto.entry_rules, { keepUnreadable: true }); // #867: as enroll() reads them
 		if (entry) {
+			// #870: an entry that is not a condition makes enroll() take nobody (it pauses the automation).
+			if (entry.rules.some((r) => r.field === UNREADABLE_RULE)) return 'conditions';
 			const keep = await contactsMatchingRules(db, entry, [contactId]);
 			if (!keep.includes(contactId)) return 'conditions';
 		}

@@ -10,7 +10,8 @@ import { reentersAfterFinish } from '$lib/automation-reentry';
 import { enroll } from './automations';
 import { memberIds } from './segments';
 import { contactsMatchingRules } from './condition-eval';
-import { parseGateRules } from '$lib/condition-rules';
+import { parseGateRules, UNREADABLE_RULE } from '$lib/condition-rules';
+import { ENROLL_GROUP_BROKEN_MESSAGE, loadRuleHealth, type RuleHealth } from './rule-health';
 
 export const ENROLL_REQUEST_CAP = 2000;
 const QUEUE_KEY = 'automation_enroll_queue';
@@ -46,6 +47,19 @@ async function loadList(db: D1Database, listId: number): Promise<ListRow | null>
 	return db.prepare('SELECT id, name, kind, rules FROM lists WHERE id = ?').bind(listId).first<ListRow>();
 }
 
+/** #870: a segment that is broken (#836, #864, #867) is refused here, the check that holds a
+ *  campaign to it. Its members are what its rules match, and a broken rule can't say who they are. */
+function ruleSegment(list: ListRow): boolean {
+	return list.kind === 'segment' && !!list.rules;
+}
+
+async function brokenList(db: D1Database, list: ListRow): Promise<boolean> {
+	if (!ruleSegment(list)) return false;
+	return (await loadRuleHealth(db)).brokenGroup(list.id);
+}
+
+const BROKEN_LIST: EnrollProblem = { ok: false, status: 400, error: ENROLL_GROUP_BROKEN_MESSAGE };
+
 /** Subscribed, non-archived members, ascending id (the queue cursor needs a stable order). */
 async function eligibleIds(db: D1Database, list: ListRow): Promise<number[]> {
 	return (await memberIds(db, list, true)).filter((id) => Number.isInteger(id)).sort((a, b) => a - b);
@@ -77,6 +91,7 @@ export async function listEnrollPreview(db: D1Database, automationId: number, li
 	if (!a.ok) return a;
 	const list = await loadList(db, listId);
 	if (!list) return { ok: false, status: 400, error: 'Choose a list or segment to enroll.' };
+	if (await brokenList(db, list)) return BROKEN_LIST;
 	const members = (await memberIds(db, list)).length;
 	const ids = await eligibleIds(db, list);
 	const blocked = new Set<number>();
@@ -116,6 +131,8 @@ export async function entryBlockedCount(db: D1Database, automationId: number, co
 	const row = await db.prepare('SELECT entry_rules FROM automations WHERE id = ?').bind(automationId).first<{ entry_rules: string | null }>();
 	const set = parseGateRules(row?.entry_rules, { keepUnreadable: true }); // #867: as enroll() reads them
 	if (!set) return 0;
+	// #870: an entry that is not a condition makes enroll() take nobody (it pauses the automation).
+	if (set.rules.some((r) => r.field === UNREADABLE_RULE)) return contactIds.length;
 	return contactIds.length - (await contactsMatchingRules(db, set, contactIds)).length;
 }
 
@@ -135,6 +152,7 @@ export async function enrollFromList(
 	if (!a.ok) return a;
 	const list = await loadList(db, listId);
 	if (!list) return { ok: false, status: 400, error: 'Choose a list or segment to enroll.' };
+	if (await brokenList(db, list)) return BROKEN_LIST;
 	const ids = await eligibleIds(db, list);
 	const batch = ids.slice(0, ENROLL_REQUEST_CAP);
 	const { enrolled, skipped } = await enroll(db, automationId, batch, {
@@ -161,6 +179,10 @@ export async function processEnrollQueue(db: D1Database): Promise<EnrollQueueSum
 	if (jobs.length === 0) return summary;
 	let budget = ENROLL_REQUEST_CAP;
 	const keep: QueueJob[] = [];
+	// #870: one rule-health snapshot per pass, loaded the first time a job needs it. `null` = the
+	// load failed: rule-segment jobs are kept as they are for the next tick (nobody enrolled from
+	// them), every other job runs as before, so a failed load never stalls the queue.
+	let health: RuleHealth | null | undefined;
 	for (const job of jobs) {
 		if (budget <= 0) {
 			keep.push(job);
@@ -169,6 +191,21 @@ export async function processEnrollQueue(db: D1Database): Promise<EnrollQueueSum
 		const a = await readyAutomation(db, job.automation_id);
 		const list = a.ok ? await loadList(db, job.list_id) : null;
 		if (!a.ok || !list) continue; // paused / deleted automation or list — drop the job
+		if (ruleSegment(list)) {
+			if (health === undefined) {
+				try {
+					health = await loadRuleHealth(db);
+				} catch (e) {
+					console.error('enroll queue: rule health failed', e);
+					health = null;
+				}
+			}
+			if (health === null) {
+				keep.push(job);
+				continue;
+			}
+			if (health.brokenGroup(list.id)) continue; // #870: a broken segment — drop the job, enroll nobody
+		}
 		const ids = (await eligibleIds(db, list)).filter((id) => id > job.after_id);
 		const batch = ids.slice(0, budget);
 		if (batch.length) {

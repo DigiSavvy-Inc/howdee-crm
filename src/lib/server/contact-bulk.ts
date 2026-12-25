@@ -27,6 +27,7 @@ import { refreshSegmentCount } from './segment-counts';
 import { setTierOverride } from './tier-override';
 import { TIER_LABELS, type TierName } from '$lib/engagement-view';
 import { normalizeTierOverride } from '$lib/tier-override';
+import { ENROLL_GROUP_BROKEN_MESSAGE, loadRuleHealth } from './rule-health';
 
 export const BULK_CHUNK = 500;
 export const BULK_CAP = 20_000;
@@ -734,19 +735,50 @@ export async function runBulk(db: D1Database, sel: Selection & { ok: true }, op:
 export type BulkFormAction = BulkOp['action'];
 
 /**
+ * #870: true when one of `groupIds` is a segment with rules that is broken (`brokenGroup`, the
+ * check that holds a campaign to it). An "all matching" enroll resolved through such a segment's
+ * rules is refused, as a hand enroll from it is (`automation-enroll.ts`). A plain list, a
+ * hand-picked segment or a missing id is not checked here (they resolve as on main).
+ */
+export async function brokenRuleSegmentIn(db: D1Database, groupIds: (number | null | undefined)[]): Promise<boolean> {
+	const ids = [...new Set(groupIds.filter((n): n is number => Number.isInteger(n) && (n as number) > 0))];
+	if (!ids.length) return false;
+	const rows = await db
+		.prepare(`SELECT id, kind, rules FROM lists WHERE id IN ${IDS}`)
+		.bind(JSON.stringify(ids))
+		.all<{ id: number; kind: string; rules: string | null }>();
+	const ruled = rows.results.filter((r) => r.kind === 'segment' && !!r.rules);
+	if (!ruled.length) return false;
+	const health = await loadRuleHealth(db);
+	return ruled.some((r) => health.brokenGroup(r.id));
+}
+
+/**
  * The bulk-bar form contract shared by /contacts and /lists/[id]: the selection
  * (`contact_ids`, or `all=1` + the page's filter params) plus the action's own fields
  * (`list_id`/`new_list`, `segment_id`/`new_segment`, `tag`, `automation_id`, `confirm`;
  * `exclude_segment` takes the page's own group).
  * `currentGroup` is the /lists/[id] page's own group: the default "remove from" target.
+ * `ruleGroups` (#870): the groups whose rules an "all matching" selection is resolved through;
+ * an enroll over one that is broken is refused before anything is read or written. Checked
+ * rows (`contact_ids`) are never refused by it.
  */
 export async function runBulkForm(
 	db: D1Database,
 	data: FormData,
 	action: BulkFormAction,
-	opts: { query: () => IdQuery | Promise<IdQuery>; currentGroup?: number; postmark?: SuppressionSource; actor?: string }
+	opts: {
+		query: () => IdQuery | Promise<IdQuery>;
+		currentGroup?: number;
+		postmark?: SuppressionSource;
+		actor?: string;
+		ruleGroups?: () => (number | null | undefined)[];
+	}
 ): Promise<BulkOutcome> {
 	let query: IdQuery | null = null;
+	if (action === 'enroll' && wantsAll(data) && opts.ruleGroups) {
+		if (await brokenRuleSegmentIn(db, opts.ruleGroups())) return { ok: false, status: 400, error: ENROLL_GROUP_BROKEN_MESSAGE };
+	}
 	if (wantsAll(data)) {
 		try {
 			query = await opts.query();

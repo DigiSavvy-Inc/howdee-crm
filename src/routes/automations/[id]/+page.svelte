@@ -2476,6 +2476,14 @@
 			· <strong>{fmt(form.queued)}</strong> more queued <span class="muted">(enrolled in batches over the next few minutes)</span>
 		{/if}
 	</p>
+	{#if 'groupSkips' in form && Array.isArray(form.groupSkips) && form.groupSkips.length}
+		<!-- #870: a ticked group that was skipped at Activate, and why. -->
+		<div class="notice warn enroll-banner" role="status">
+			{#each form.groupSkips as g, i (i)}
+				<p>Skipped “{g.name}”. {g.reason}</p>
+			{/each}
+		</div>
+	{/if}
 {/if}
 
 {#if form?.retried !== undefined}

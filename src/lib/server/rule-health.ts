@@ -40,6 +40,11 @@ export const AUDIENCE_DEAD_MESSAGE = 'Not sent: the audience uses a deleted list
  *  the owner fixes the audience and schedules it again. */
 export const AUDIENCE_HELD_MESSAGE = 'Held, not sent. Fix the audience, then open the campaign and schedule it again.';
 
+/** #870: refusal when a list or segment picked for a hand enroll is missing or broken (the check
+ *  that holds a campaign to it, `brokenGroup`). */
+export const ENROLL_GROUP_BROKEN_MESSAGE =
+	'Not enrolled: this segment uses a deleted list, tag or score, or a condition that could not be read or is not finished. Fix the segment, then enroll again.';
+
 /** `last_error` on a pass whose automation was paused at a Condition or rules wait step that
  *  can't be decided (a "not" rule on something deleted, or a broken segment). */
 export const CONDITION_DEAD_REF = 'Paused: a condition uses a deleted list, tag, score, stage or email step, or a segment that does. Fix it, then resume the automation.';
@@ -87,6 +92,14 @@ export type RuleCtx = 'segment' | 'condition';
 
 /** What a delete is about to remove: used to see what WOULD break, before anything is written. */
 export type Gone = { groupIds?: number[]; scoreIds?: number[]; tagNames?: string[]; stageIds?: number[] };
+
+/** #870: a stored rule carrying a deleted mark (`invalid`) that is not text. Every compiler reads any
+ *  truthy mark as "matches nobody", but `deadRule` only knows text marks. */
+export function invalidNotText(r: unknown): boolean {
+	if (!r || typeof r !== 'object') return false;
+	const inv = (r as { invalid?: unknown }).invalid;
+	return !!inv && typeof inv !== 'string';
+}
 
 function positiveId(v: unknown): number | null {
 	const n = Number(String(v ?? '').trim());
@@ -239,7 +252,8 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 	for (const s of segments.values()) {
 		// #864: so is one whose value is not text (compiling it used to throw).
 		// #867: and one whose rule compiles to nothing (it used to be left out, widening the segment).
-		if (s.rules.some((r) => deadRule(r, 'segment') || ruleValueUnreadable(r as SegmentRule) || ruleUncompilable(r as SegmentRule))) broken.add(s.id);
+		// #870: and one carrying a deleted mark that is not text (it compiles to nobody, never read as dead).
+		if (s.rules.some((r) => deadRule(r, 'segment') || invalidNotText(r) || ruleValueUnreadable(r as SegmentRule) || ruleUncompilable(r as SegmentRule))) broken.add(s.id);
 		for (const r of s.rules) {
 			const g = r && r.field === 'list' ? positiveId(r.value) : null;
 			if (g === null) continue;
@@ -319,6 +333,10 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 		if (r === null) unreadable = true; // #864: a null entry matches nobody
 		if (r !== null && r !== undefined && typeof r !== 'object') uncompilable = true; // #867: a string or number entry
 		if (!r || typeof r !== 'object') continue;
+		if (invalidNotText(r)) {
+			unreadable = true; // #870: a deleted mark that is not text matches nobody
+			continue;
+		}
 		// #839: names a segment built from rules (wrong inside a segment). One that is itself broken is
 		// worded as before (`via`, below), so the owner fixes that one first.
 		const named = !r.invalid ? health.namedRuleSegment(r) : null;

@@ -31,7 +31,7 @@
 import { MAX_LABELS_PER_AUTOMATION, normalizeLabel } from './automation-labels';
 import { legacyMirror } from './automation-triggers';
 import { DELETED_LIST, DELETED_SCORE, DELETED_STAGE, DELETED_TAG, parseGateRules, ruleScoreId } from '$lib/condition-rules';
-import { compileSegment, parseRules, type SegmentRules } from './segment-query';
+import { compileSegment, parseRules, ruleUncompilable, ruleValueUnreadable, type SegmentRule, type SegmentRules } from './segment-query';
 import { segmentAudienceSql } from './active-audience';
 import { markDependentCountsStale, segmentRulesCount } from './segment-counts';
 import { snapshot } from './snapshot';
@@ -39,7 +39,7 @@ import { cleanTagNames, legacyTagColumns, stepTagChanges } from '$lib/automation
 import { parseExitRules } from '$lib/automation-flow';
 import { deleteImpact } from './delete-impact';
 import { emptyImpact, impactNeedsTyped, TYPED_DELETE_ERROR, type DeleteImpact } from '$lib/delete-impact';
-import { DEAD_REF_LABEL, loadRuleHealth, ruleIsNegative, type Gone, type RuleRef } from './rule-health';
+import { DEAD_REF_LABEL, invalidNotText, loadRuleHealth, ruleIsNegative, type Gone, type RuleRef } from './rule-health';
 
 /** The snapshot feature's release tag (#608: via the feature seam; null when not installed). */
 const APPROVED_TAG = snapshot.protectedTag;
@@ -1323,6 +1323,11 @@ export const positiveIdOf = (v: unknown): number | null => {
 	return Number.isInteger(n) && n > 0 ? n : null;
 };
 
+/** #870: the id a stored rule value names, read only from text or a finite number (a list, an
+ *  object or a yes / no names nothing, as every run-time reader reads it). */
+export const storedIdOf = (v: unknown): number | null =>
+	typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)) ? positiveIdOf(v) : null;
+
 /**
  * #839: every write a tag / list rename or merge needs, built but not run, so the caller sends them
  * with the rename (or the merge's moves and deletes) in ONE batch: all or nothing. A rule's tag name
@@ -1374,7 +1379,9 @@ export async function groupRewriteStatements(db: D1Database, spec: GroupRewrite)
 						if (seen.ctx === 'segment' ? checkExact.has(v) : checkLower.has(v.toLowerCase())) keys.add(`n:${seen.ctx === 'segment' ? v : v.toLowerCase()}`);
 					}
 					if (r.field === 'list' || r.field === 'topic') {
-						const id = positiveIdOf(r.value);
+						// #870: read as the rewrite reads it (`storedIdOf`): a list of ids names nothing, so a set
+						// left naming one gone group that way is not "two of the groups" after the merge.
+						const id = storedIdOf(r.value);
 						if (id !== null && checkIds.has(id)) keys.add(`i:${id}`);
 					}
 				}
@@ -1393,7 +1400,9 @@ export async function groupRewriteStatements(db: D1Database, spec: GroupRewrite)
 				return null;
 			}
 			if (tags && r.field === 'tag' && r.value !== tags.toName && tagHit(r.value, ctx)) return { ...r, value: tags.toName };
-			if (ids && (r.field === 'list' || r.field === 'topic') && idFrom.has(positiveIdOf(r.value) ?? 0)) return { ...r, value: toId };
+			// #870: only an id stored as text or a number. A list of ids (`[12]`) names nothing when the rule
+			// runs; turned into the survivor's id it would suddenly name a real list.
+			if (ids && (r.field === 'list' || r.field === 'topic') && idFrom.has(storedIdOf(r.value) ?? 0)) return { ...r, value: toId };
 			return null;
 		},
 		{
@@ -2693,12 +2702,19 @@ export async function handPickedProblem(db: D1Database, id: number): Promise<str
 	const n = parsed.rules.findIndex((r) => health.deadRule(r as RuleRef));
 	// #839: a condition naming a segment built from rules is broken too, for another reason.
 	const named = n >= 0 && !(parsed.rules[n] as RuleRef).invalid ? health.namedRuleSegment(parsed.rules[n] as RuleRef) : null;
+	// #870: a condition that could not be read (#864) or is not finished (#867) is worded as such.
+	const odd = n >= 0 ? -1 : parsed.rules.findIndex((r) => invalidNotText(r) || ruleValueUnreadable(r as SegmentRule));
+	const unfinished = n >= 0 || odd >= 0 ? -1 : parsed.rules.findIndex((r) => ruleUncompilable(r as SegmentRule));
 	const which =
 		named !== null
 			? `condition ${n + 1} names a segment built from rules`
 			: n >= 0
 				? `condition ${n + 1} uses something that was deleted`
-				: 'one of its conditions names a segment that uses something that was deleted';
+				: odd >= 0
+					? `condition ${odd + 1} could not be read`
+					: unfinished >= 0
+						? `condition ${unfinished + 1} is not finished`
+						: 'one of its conditions names a segment that uses something that was deleted';
 	return `This segment can't be turned into a hand-picked one yet: ${which}. Remove or fix that condition first, then try again.`;
 }
 

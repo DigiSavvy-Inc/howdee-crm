@@ -159,6 +159,10 @@
 							Held while the contact matches; re-checked daily and when saved.
 						{/if}
 					</p>
+					{#if data.frozenUnreadable.includes(r.id)}
+						<!-- #870: a standing note; when points move is unchanged (frozen, #867). -->
+						<p class="notice warn">Frozen: a condition here could not be read. It awards and takes back no points until you open it with Edit, check its conditions and save.</p>
+					{/if}
 					<div class="actions">
 						<button type="button" class="secondary sm" onclick={() => (editing = editing === r.id ? null : r.id)}>{editing === r.id ? 'Close' : 'Edit'}</button>
 						<form method="POST" action="?/moveRule" use:enhance class="inline">

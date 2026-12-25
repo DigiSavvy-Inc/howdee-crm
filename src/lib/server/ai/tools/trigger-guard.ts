@@ -62,7 +62,8 @@ export type TouchedAttrs = {
 };
 
 function ruleReads(r: SegmentRule, t: TouchedAttrs): boolean {
-	if (r.invalid) return false;
+	// #870: an entry that is not a condition (a null, a word, a number) reads nothing; it matches nobody.
+	if (!r || typeof r !== 'object' || r.invalid) return false;
 	const v = String(r.value ?? '').trim();
 	switch (r.field) {
 		case 'tag':
@@ -262,7 +263,8 @@ function newContactMisses(r: SegmentRule, a: NewContactAttrs): boolean {
 export async function newContactTriggerNotes(db: D1Database, given: NewContactAttrs): Promise<string[]> {
 	const notes: string[] = [];
 	for (const t of await triggerSegments(db)) {
-		const live = t.rules.rules.filter((r) => !r.invalid && compileRule(r));
+		// #870: an entry that is not a condition is skipped (it matches nobody).
+		const live = t.rules.rules.filter((r) => !!r && typeof r === 'object' && !r.invalid && compileRule(r));
 		const misses = live.filter((r) => newContactMisses(r, given)).length;
 		const ruledOut = live.length > 0 && (t.rules.match === 'any' ? misses === live.length : misses > 0);
 		if (ruledOut) continue;

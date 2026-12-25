@@ -809,6 +809,20 @@ export function conditionSql(rulesJson: string | null): { sql: string; binds: un
 	return { sql: `SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND (${where}) AND c.id > ? AND c.id <= ?`, binds };
 }
 
+/** #870: the #867 part of `conditionFrozen` alone (no snapshot): the stored set holds an entry that is
+ *  not a readable rule beside readable ones. For the standing note on the rule in Settings, Scoring. */
+export function conditionUnreadableFrozen(rulesJson: string | null): boolean {
+	let raw: unknown = null;
+	try {
+		raw = rulesJson ? JSON.parse(rulesJson) : null;
+	} catch {
+		return false;
+	}
+	const rules = raw && typeof raw === 'object' ? (raw as { rules?: unknown }).rules : null;
+	if (!Array.isArray(rules)) return false;
+	return ruleSetHasUnreadable(raw) && normalizeRuleSet(raw) !== null;
+}
+
 /** #836: true when a stored condition rule set names something deleted (or a broken segment).
  *  #867: also when it holds an entry that is not a readable rule beside readable ones (main
  *  dropped that entry and scored the rest; reading it as false would take every holder's points

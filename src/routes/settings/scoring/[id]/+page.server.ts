@@ -1,5 +1,5 @@
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
-import { conditionFrozen, conditionReconcileCount } from '$lib/server/scoring/engine';
+import { conditionFrozen, conditionReconcileCount, conditionUnreadableFrozen } from '$lib/server/scoring/engine';
 import { loadRuleHealth } from '$lib/server/rule-health';
 import { ruleSegmentProblem } from '$lib/server/segment-query';
 import type { PageServerLoad } from './$types';
@@ -91,6 +91,8 @@ export const load: PageServerLoad = async (event) => {
 			forms
 		},
 		backlog,
+		// #870: condition rules frozen because an entry could not be read (display only).
+		frozenUnreadable: rules.filter((r) => r.kind === 'condition' && conditionUnreadableFrozen(r.rules ?? null)).map((r) => r.id),
 		// #621: /settings/scoring/<id>?add_form=<form id> opens a new CRM form rule for that form.
 		addForm: forms.some((f) => f.id === addForm) ? addForm : null
 	};

@@ -451,7 +451,9 @@ export const SEGMENT_RULES_MAX_CHARS = 8000;
 /** #826: the longest posted rules text `checkSegmentRules` reads at all (before cleaning). */
 export const SEGMENT_RULES_MAX_RAW = SEGMENT_RULES_MAX_CHARS * 4;
 
-export type SegmentRulesCheck = { ok: true; rules: SegmentRules; json: string } | { ok: false; error: string };
+/** `unreadable` (#870): the refusal is for a condition that could not be read (the live count says it
+ *  can't count yet instead of failing). */
+export type SegmentRulesCheck = { ok: true; rules: SegmentRules; json: string } | { ok: false; error: string; unreadable?: true };
 
 /** #867: a condition's kind in words, for a refusal that names it. */
 function ruleKindLabel(field: string): string {
@@ -627,11 +629,13 @@ export function checkSegmentRules(raw: string, opts: { ruleSegments?: ReadonlyMa
 		const r = obj.rules[i] as Record<string, unknown> | null;
 		const n = i + 1;
 		if (!r || typeof r !== 'object' || typeof r.field !== 'string' || typeof r.op !== 'string') {
-			return { ok: false, error: `Condition ${n} could not be read.` };
+			return { ok: false, error: `Condition ${n} could not be read.`, unreadable: true };
 		}
 		const value = ruleText(r.value);
 		const value2 = ruleText(r.value2);
-		if (value === null || value2 === null) return { ok: false, error: `Condition ${n} could not be read.` };
+		if (value === null || value2 === null) return { ok: false, error: `Condition ${n} could not be read.`, unreadable: true };
+		// #870: a deleted mark that is not text (stored, it matches nobody); never saved as a live rule.
+		if (r.invalid && typeof r.invalid !== 'string') return { ok: false, error: `Condition ${n} could not be read.`, unreadable: true };
 		const rule: SegmentRule = { field: r.field, op: r.op };
 		if (value !== undefined) rule.value = value;
 		if (value2 !== undefined) rule.value2 = value2;

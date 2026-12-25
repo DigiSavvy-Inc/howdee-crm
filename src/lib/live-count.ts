@@ -12,14 +12,22 @@ export const COUNT_FAILED = "Couldn't count right now.";
 
 export const IDLE_COUNT: LiveCountState = { count: null, error: '', counting: false };
 
+/** #870: the line while a condition can't be read ("Condition 2 could not be read." in, the full
+ *  sentence out). The count route answers 200 `{ count: null, cannotCount }` for it. */
+export function cannotCountText(reason: string): string {
+	const what = reason.replace(/\.$/, '');
+	return `Can't count yet: ${what.charAt(0).toLowerCase()}${what.slice(1)}. Remove it or set it again to see who matches.`;
+}
+
 /** The fetcher the page uses: POST the rules (form field `rules`) to `url()`, read `{ count }` or `{ error }`. */
 export function postRulesCount(url: () => string, doFetch: typeof fetch = (...a) => fetch(...a)): CountFetcher {
 	return async (body, signal) => {
 		const fd = new FormData();
 		fd.set('rules', body);
 		const res = await doFetch(url(), { method: 'POST', body: fd, signal });
-		const out = (await res.json().catch(() => null)) as { count?: unknown; error?: unknown } | null;
+		const out = (await res.json().catch(() => null)) as { count?: unknown; error?: unknown; cannotCount?: unknown } | null;
 		if (res.ok && typeof out?.count === 'number') return { count: out.count };
+		if (res.ok && typeof out?.cannotCount === 'string' && out.cannotCount) return { error: out.cannotCount }; // #870
 		return { error: typeof out?.error === 'string' && out.error ? out.error : COUNT_FAILED };
 	};
 }

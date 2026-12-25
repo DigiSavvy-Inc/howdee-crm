@@ -36,7 +36,7 @@ import { fromAllowed, getSettings } from './settings';
 import { MAX_LABELS_PER_AUTOMATION, addLabel as insertLabel, copyLabels, listLabels, normalizeLabel, removeLabel as deleteLabel } from './automation-labels';
 import { TRIGGER_METRICS, decodeCondition, normalizeCondition } from '$lib/company-metrics';
 import { DEFAULT_COOLDOWN_HOURS, MAX_COOLDOWN_HOURS, PATTERN_MAX, decodeVisited, isPathOp, normalizeVisited, sitePathProblem, siteVisitRealPeople } from '$lib/site-trigger';
-import { normalizeRuleSet, parseGateRules, type ConditionRuleSet } from '$lib/condition-rules';
+import { normalizeRuleSet, parseGateRules, ruleSetHasUnreadable, type ConditionRuleSet } from '$lib/condition-rules';
 import { conditionRulesProblem } from './condition-eval';
 import { bodyBlocksColumn, bodyIsEmpty, composeBodyFrom, renderBody, storedBlocks } from './compose-body';
 import { getSignature } from './email-signature';
@@ -3372,6 +3372,18 @@ export async function storedTriggerProblem(db: D1Database, a: TriggerCols): Prom
 	return null;
 }
 
+/** #870: activation refuses a Condition step or rules wait whose stored rules hold an entry that is
+ *  not a condition (so resuming a paused automation needs the step saved again first). */
+export const UNREADABLE_STEP_PROBLEM = 'A condition here could not be read. Open the step, check its conditions and save.';
+
+function jsonOrNull(raw: string): unknown {
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return null;
+	}
+}
+
 /** Why one stored step isn't complete, or null. Real ids, not spec refs. */
 export async function storedStepProblem(db: D1Database, automationId: number, s: StoredStep): Promise<string | null> {
 	// #812: starter copy with an instruction to the author still in it (the templates' marker).
@@ -3398,6 +3410,8 @@ export async function storedStepProblem(db: D1Database, automationId: number, s:
 		fields.tag_add = c.add;
 		fields.tag_remove = c.remove;
 	} else if (s.type === 'branch') {
+		// #870: a stored entry that is not a condition (the editor drops it, the engine pauses on it).
+		if (s.gate_rules && ruleSetHasUnreadable(jsonOrNull(s.gate_rules))) return UNREADABLE_STEP_PROBLEM;
 		// Email-step refs stay real ids (the "ref" is the id itself).
 		const c = conditionSpec(s, (id) => (id ? String(id) : null));
 		fields.condition = c.kind === 'opened' || c.kind === 'clicked' ? { kind: c.kind, step_id: s.gate_ref_id } : c;
@@ -3425,6 +3439,9 @@ export async function storedStepProblem(db: D1Database, automationId: number, s:
 		} catch {
 			fields.wait = undefined;
 		}
+		// #870: the same for an "until conditions are met" wait.
+		const w = fields.wait as { mode?: unknown; rules?: unknown } | undefined;
+		if (w && typeof w === 'object' && w.mode === 'rules' && ruleSetHasUnreadable(w.rules)) return UNREADABLE_STEP_PROBLEM;
 	} else {
 		return 'Unknown step type.';
 	}

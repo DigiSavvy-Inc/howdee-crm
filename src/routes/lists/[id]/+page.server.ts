@@ -509,6 +509,12 @@ async function bulk(event: RequestEvent, action: BulkFormAction) {
 	if (!group) return fail(404, { bulkError: 'List not found.' });
 	const out = await runBulkForm(db, data, action, {
 		query: () => memberIdQuery(db, id, group, data),
+		// #870: "all matching" here resolves through this segment's rules and, on a rules page, an
+		// `in` filter's; an enroll through a broken one is refused (checked rows are not).
+		ruleGroups: () =>
+			group.kind === 'segment' && group.rules
+				? [id, parseRules(group.rules) ? parseContactsFilter(data).inGroup : null]
+				: [],
 		currentGroup: id,
 		postmark: await getMailProvider(db, event.platform?.env),
 		actor: event.locals?.user?.github_login

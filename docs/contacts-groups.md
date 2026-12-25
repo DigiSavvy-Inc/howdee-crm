@@ -626,6 +626,46 @@ A segment with **no conditions at all** (an empty list, which no save path write
 it matches every contact that isn't archived, as it always has. It isn't broken, because nothing in
 it failed to compile; saving one is refused ("Add at least one condition").
 
+### Closing the remaining gaps (#870)
+
+Each of these only makes a broken rule do less, or stop. Nothing healthy changes.
+
+- **Enrolling from a segment by hand.** The automation's **Enroll contacts** dialog, its count and the
+  queued rest refuse a segment that is broken (the same check that holds a campaign to it): "Not
+  enrolled: this segment uses a deleted list, tag or score, or a condition that could not be read
+  or is not finished. Fix the segment, then enroll again." A queued enroll from such a segment is
+  dropped; nobody is enrolled.
+- **Enrolling from the bulk bar.** **Add to automation** with "Select all matching" is refused the
+  same way, with the same message, when the selection comes from a broken segment's rules: on that
+  segment's own page, or on Contacts filtered to it ("In group"), including a Contacts link opened
+  from a report. Contacts you tick one by one are still enrolled, as before. A healthy segment, a
+  list and every other bulk action work as before.
+- **Enrolling at Activate.** When a segment you ticked in the Activate confirm can't be used any
+  more by the time contacts are enrolled, nobody is enrolled from it and the page says so: "Skipped
+  “Name”." followed by the reason. The automation is still turned on.
+- **A deleted-thing mark that isn't text.** A stored condition carrying a deleted mark that is not
+  text already matched nobody. Its segment is now **Broken rule** ("A rule here has a value that
+  could not be read"), so a campaign that sends to it or excludes it is held.
+- **A list stored as a list of ids.** A condition whose list is stored as a list (`[12]`) instead of
+  one id names nothing when it runs. A merge used to turn it into the survivor's id, so it suddenly
+  named a real list. A merge now leaves it as stored, naming nothing, in every place rules are kept.
+- **The assistant's trigger notes** skip an entry in a trigger segment's conditions that isn't a
+  condition, instead of failing every contact change the assistant makes.
+- **The live count** in the rule editor says "Can't count yet: condition N could not be read.
+  Remove it or set it again to see who matches." while an entry can't be read, instead of failing.
+- **Turning such a segment into a hand-picked one** is refused with "condition N could not be
+  read" (or "is not finished"), no longer "uses something that was deleted".
+- **Resuming an automation.** Activating (or resuming) an automation whose Condition step, or
+  "until conditions are met" wait, holds an entry that isn't a condition is refused for that step:
+  "A condition here could not be read. Open the step, check its conditions and save."
+- **The enroll counts** (the list preview's "don't match the contact conditions", and the reason a
+  contact page gives) now say nobody gets in when the contact conditions hold such an entry,
+  matching what an enroll does (nobody gets in and the automation pauses).
+- **Needs attention** on the Dashboard is headed "something uses a deleted list, tag or score, a
+  condition that could not be read, or one that is not finished".
+- **A frozen scoring rule** shows "Frozen: a condition here could not be read." on its row in
+  Settings, Scoring. It awards and takes back nothing until it is saved again (unchanged).
+
 ### A segment inside another segment's rules
 
 Inside a segment's rules (and a scoring condition's), **is in / is not in** reads the named group's

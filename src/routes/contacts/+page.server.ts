@@ -577,6 +577,9 @@ async function bulkForm(event: RequestEvent, data: FormData, action: BulkFormAct
 	const db = getDB(event);
 	const out = await runBulkForm(db, data, action, {
 		query: () => contactsFilterQuery(db, data),
+		// #870: "all matching" with `in` naming a segment resolves through its rules; an enroll
+		// through a broken one is refused (checked rows are not).
+		ruleGroups: () => [parseContactsFilter(data).inGroup],
 		postmark: await getMailProvider(db, event.platform?.env),
 		actor: event.locals?.user?.github_login
 	});

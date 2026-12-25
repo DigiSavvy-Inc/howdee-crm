@@ -126,10 +126,11 @@
 	{/if}
 
 	{#if data.brokenAttention && (data.brokenAttention.segments.length || data.brokenAttention.campaigns.length || data.brokenAttention.automations.length)}
-		<!-- #836: things that use a deleted list, tag or score. Each links to where it is fixed. -->
+		<!-- #836: things that use a deleted list, tag or score. #870: or a condition that could not be
+		     read, or one that is not finished (#864, #867). Each links to where it is fixed. -->
 		{@const ba = data.brokenAttention}
 		<div class="notice err" role="alert">
-			<strong>Needs attention: something uses a deleted list, tag or score.</strong> A rule like that matches nobody, so
+			<strong>Needs attention: something uses a deleted list, tag or score, a condition that could not be read, or one that is not finished.</strong> A rule like that matches nobody, so
 			these are held or paused until fixed. Nothing was sent to the people it left out.
 			<ul class="held-list">
 				{#each ba.campaigns as c (c.id)}

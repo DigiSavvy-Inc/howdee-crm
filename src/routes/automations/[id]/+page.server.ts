@@ -566,14 +566,20 @@ export const actions: Actions = {
 			let enrolled = 0;
 			let skipped = 0;
 			let queued = 0;
+			// #870: a ticked group that could not be enrolled (a broken segment) is named with the
+			// reason; the automation stays active.
+			const groupSkips: { name: string; reason: string }[] = [];
 			for (const sg of take) {
 				const r = await enrollFromList(db, id, sg.list_id, { activation: true });
-				if (!r.ok) continue;
+				if (!r.ok) {
+					groupSkips.push({ name: sg.name, reason: r.error });
+					continue;
+				}
 				enrolled += r.enrolled;
 				skipped += r.skipped;
 				queued += r.queued;
 			}
-			return { ok: true, enrolled, skipped, queued, enrollDone: true };
+			return { ok: true, enrolled, skipped, queued, enrollDone: true, ...(groupSkips.length ? { groupSkips } : {}) };
 		}
 		return { ok: true };
 	},
