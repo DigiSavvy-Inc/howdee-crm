@@ -159,8 +159,10 @@ export function parseLocalDateTime(s: string | undefined | null): { y: number; m
 	return out;
 }
 
-/** Validate + canonicalise a wait config (only the mode's own fields are kept). */
-export function normalizeWait(raw: unknown): { ok: true; wait: WaitSpec } | { ok: false; error: string } {
+/** Validate + canonicalise a wait config (only the mode's own fields are kept). `keepUnreadable`
+ *  (#867, the engine's and Simulate's read only): see `normalizeRuleSet`. Every other reader (save,
+ *  export, builder, bulk) reads as before. */
+export function normalizeWait(raw: unknown, opts: { keepUnreadable?: boolean } = {}): { ok: true; wait: WaitSpec } | { ok: false; error: string } {
 	const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
 	const mode = String(r.mode ?? '');
 	if (!(WAIT_MODES as readonly string[]).includes(mode)) return { ok: false, error: 'Choose what this wait waits for.' };
@@ -175,7 +177,9 @@ export function normalizeWait(raw: unknown): { ok: true; wait: WaitSpec } | { ok
 		return { ok: true, wait };
 	}
 	if (mode === 'rules') {
-		const set = normalizeRuleSet(r.rules);
+		// #867: at run time an entry that is not a readable rule stays as a stand-in (undecidable: the
+		// engine pauses the automation); dropped, the wait lost a condition and could be met by more.
+		const set = normalizeRuleSet(r.rules, { keepUnreadable: opts.keepUnreadable === true });
 		if (!set) return { ok: false, error: 'Add at least one condition to wait for.' };
 		if (set.rules.some((x) => x.field === 'step_opened' || x.field === 'step_clicked')) return { ok: false, error: WAIT_RULES_NO_STEP };
 		const wait: WaitSpec = { mode, rules: set };
@@ -265,11 +269,12 @@ export function normalizeWait(raw: unknown): { ok: true; wait: WaitSpec } | { ok
 	return { ok: true, wait: { mode: 'window', start, end, days: r.days === 'every' ? 'every' : 'weekdays' } };
 }
 
-/** The stored JSON → a config, or null when missing / unreadable. */
-export function parseWait(raw: string | null | undefined): WaitSpec | null {
+/** The stored JSON → a config, or null when missing / unreadable. `keepUnreadable`: run-time
+ *  readers only (see `normalizeWait`). */
+export function parseWait(raw: string | null | undefined, opts: { keepUnreadable?: boolean } = {}): WaitSpec | null {
 	if (!raw) return null;
 	try {
-		const r = normalizeWait(JSON.parse(raw));
+		const r = normalizeWait(JSON.parse(raw), opts);
 		return r.ok ? r.wait : null;
 	} catch {
 		return null;

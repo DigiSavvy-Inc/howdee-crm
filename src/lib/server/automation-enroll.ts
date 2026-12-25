@@ -114,7 +114,7 @@ export async function listEnrollPreview(db: D1Database, automationId: number, li
 export async function entryBlockedCount(db: D1Database, automationId: number, contactIds: number[]): Promise<number> {
 	if (contactIds.length === 0) return 0;
 	const row = await db.prepare('SELECT entry_rules FROM automations WHERE id = ?').bind(automationId).first<{ entry_rules: string | null }>();
-	const set = parseGateRules(row?.entry_rules);
+	const set = parseGateRules(row?.entry_rules, { keepUnreadable: true }); // #867: as enroll() reads them
 	if (!set) return 0;
 	return contactIds.length - (await contactsMatchingRules(db, set, contactIds)).length;
 }

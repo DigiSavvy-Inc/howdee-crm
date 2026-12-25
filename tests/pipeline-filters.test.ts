@@ -180,9 +180,9 @@ describe('pipeline_stage segment rule', () => {
 		expect(await members(anyOf)).toEqual(['lead', 'off']);
 	});
 
-	it('skips a misconfigured rule (no stage / bad op) like every other rule kind', () => {
-		expect(compileSegment(rule('is', '')).sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND (1=1)');
-		expect(compileSegment(rule('not', 'abc')).sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND (1=1)');
-		expect(compileSegment(rule('bogus', '1')).sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND (1=1)');
+	it('a misconfigured rule (no stage / bad op) matches nobody like every other rule kind (#867, it was skipped)', () => {
+		expect(compileSegment(rule('is', '')).sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND ((0=1))');
+		expect(compileSegment(rule('not', 'abc')).sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND ((0=1))');
+		expect(compileSegment(rule('bogus', '1')).sql).toBe('SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND ((0=1))');
 	});
 });

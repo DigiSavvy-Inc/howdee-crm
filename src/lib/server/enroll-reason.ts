@@ -47,7 +47,7 @@ export async function enrollSkipReason(
 	if (!opts.ignoreReentry && !reentersAfterFinish(auto.reentry) && (passes?.total ?? 0) > 0) return 'once';
 
 	if (!opts.ignoreEntryRules) {
-		const entry = parseGateRules(auto.entry_rules);
+		const entry = parseGateRules(auto.entry_rules, { keepUnreadable: true }); // #867: as enroll() reads them
 		if (entry) {
 			const keep = await contactsMatchingRules(db, entry, [contactId]);
 			if (!keep.includes(contactId)) return 'conditions';

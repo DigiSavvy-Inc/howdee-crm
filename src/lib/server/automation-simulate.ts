@@ -6,7 +6,10 @@
 // no pass yet uses a stand-in, and a branch that tests an email the contact hasn't received
 // yet reads today's data (usually NO).
 
-import { ENTRY_DEAD_REF, GOAL_DEAD_REF, loadRuleHealth } from './rule-health';
+import { ENTRY_DEAD_REF, ENTRY_UNREADABLE, GOAL_DEAD_REF, loadRuleHealth, rulesHaveUnreadable } from './rule-health';
+
+/** #867: the preview's words for a step holding a stored entry that is not a condition. */
+const UNREADABLE_PREVIEW = 'Paused: a condition here could not be read';
 import { parseGateRules } from '$lib/condition-rules';
 import { notifyRecipients } from './automation-actions';
 import { actionTitles, notifyPeople } from './automation-action-config';
@@ -177,8 +180,8 @@ export async function simulateContact(
 	// #836: where the engine would pause the automation (an undecidable rule), the preview stops and
 	// says so: contact conditions, exit goals on a broken segment, Condition steps and rules waits.
 	const health = await loadRuleHealth(db);
-	const entry = parseGateRules(auto.entry_rules);
-	if (entry && health.ruleSetUnknown(entry.rules)) return result([], `${ENTRY_DEAD_REF} Nobody is enrolled meanwhile.`);
+	const entry = parseGateRules(auto.entry_rules, { keepUnreadable: true }); // #867: as enroll() reads them
+	if (entry && health.ruleSetUnknown(entry.rules)) return result([], `${rulesHaveUnreadable(entry.rules) ? ENTRY_UNREADABLE : ENTRY_DEAD_REF} Nobody is enrolled meanwhile.`);
 	// Exit goals that are already met (tag / segment — reply and stage only count after enrolling).
 	const rules = parseExitRules(auto.exit_rules);
 	if (rules.some((g) => g.kind === 'segment' && !health.missingGroup(g.list_id) && health.brokenGroup(g.list_id))) return result([], GOAL_DEAD_REF);
@@ -240,7 +243,9 @@ export async function simulateContact(
 			const lane = label === 'yes' ? 'yes' : 'no';
 			row.decision =
 				label === 'unknown'
-					? 'Paused: the condition uses a deleted list, tag, score or stage, or a segment that does'
+					? rulesHaveUnreadable(parseGateRules(s.gate_rules ?? null, { keepUnreadable: true })?.rules ?? [])
+						? UNREADABLE_PREVIEW
+						: 'Paused: the condition uses a deleted list, tag, score or stage, or a segment that does'
 					: label === 'misconfigured'
 						? 'NO — the condition isn’t configured'
 						: lane.toUpperCase();
@@ -249,7 +254,7 @@ export async function simulateContact(
 			next = label === 'unknown' ? null : firstLane(s.id, lane);
 			decided = !!next;
 		} else if (s.type === 'wait') {
-			const w = parseWait(s.wait_config ?? null);
+			const w = parseWait(s.wait_config ?? null, { keepUnreadable: true }); // #867: as the engine reads it
 			if (w?.mode === 'delay') {
 				// #625: a set period (weekdays_only moves a weekend end to Monday).
 				const start = new Date(now.getTime() + elapsed * 1000);
@@ -268,7 +273,7 @@ export async function simulateContact(
 				const unknown = !!w.rules && health.ruleSetUnknown(w.rules.rules);
 				const { pass } = w.rules && !unknown ? await evaluateRules(db, contactId, w.rules, { stepId: s.id, enrollmentId: passId || null, since, health }) : { pass: false };
 				if (unknown) {
-					row.decision = 'Paused: the wait uses a deleted list, tag, score or stage, or a segment that does';
+					row.decision = w.rules && rulesHaveUnreadable(w.rules.rules) ? UNREADABLE_PREVIEW : 'Paused: the wait uses a deleted list, tag, score or stage, or a segment that does';
 					next = null;
 				} else if (pass) {
 					row.decision = `${WAIT_LANE_LABELS.yes} — matches the conditions today`;

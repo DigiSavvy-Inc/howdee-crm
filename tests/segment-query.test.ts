@@ -71,9 +71,9 @@ describe('compileSegment (#66)', () => {
 		expect(await ids(any)).toEqual(['alice@x.example.net', 'bob@x.example.net']);
 	});
 
-	it('empty rules select everyone; unknown rules are skipped', async () => {
+	it('empty rules select everyone; an unknown rule matches nobody (#867, it was skipped)', async () => {
 		expect(await ids({ match: 'all', rules: [] })).toEqual(['alice@x.example.net', 'bob@x.example.net', 'carol@x.example.net']);
-		expect(await ids({ match: 'all', rules: [{ field: 'bogus', op: 'x' }] })).toEqual(['alice@x.example.net', 'bob@x.example.net', 'carol@x.example.net']);
+		expect(await ids({ match: 'all', rules: [{ field: 'bogus', op: 'x' }] })).toEqual([]);
 	});
 
 	it('values are bound — injection attempt finds nothing, table intact', async () => {

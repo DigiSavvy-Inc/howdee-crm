@@ -7,13 +7,13 @@
 // trigger, contact conditions, a Condition step, a rules wait or an exit goal names X or such a
 // segment; draft and scheduled campaigns when an included or excluded group is X or such a segment.
 
-import { ruleScoreId, parseGateRules } from '$lib/condition-rules';
+import { ruleScoreId, parseGateRules, ruleSetHasUnreadable, UNREADABLE_RULE } from '$lib/condition-rules';
 import { parseExitRules } from '$lib/automation-flow';
 import { pausesOnImpact, type DeleteImpact, type ImpactAutomation, type ImpactCampaign, type ImpactPart } from '$lib/delete-impact';
 import { parseRules } from './segment-query';
 import { listBuiltInPins } from './reports/store';
 import { builtInByKey } from './reports/builtins';
-import { brokenCause, loadRuleHealth, ruleGroupId, ruleStageId, ruleTagName, type Gone, type RuleRef, type RuleHealth } from './rule-health';
+import { brokenCause, loadRuleHealth, ruleGroupId, rulesHaveUnreadable, ruleStageId, ruleTagName, type Gone, type RuleRef, type RuleHealth } from './rule-health';
 import { brokenCauseSummary } from '$lib/broken-segment';
 
 function parseJson(raw: string | null | undefined): unknown {
@@ -33,6 +33,14 @@ function positiveInt(v: unknown): number | null {
 function rulesOf(raw: unknown): RuleRef[] | null {
 	const rules = raw && typeof raw === 'object' ? (raw as { rules?: unknown }).rules : null;
 	return Array.isArray(rules) ? (rules.filter((r) => r && typeof r === 'object' && typeof (r as RuleRef).field === 'string') as RuleRef[]) : null;
+}
+
+/** #867: the engine reads contact conditions, Condition rule sets and rules waits with
+ *  `keepUnreadable`, so an entry that is not a condition is undecidable there (it pauses). These
+ *  reads add the same stand-in, so Needs attention lists that part. No delete ever hits it. */
+function withUnreadable(rules: RuleRef[] | null, raw: unknown): RuleRef[] | null {
+	if (!ruleSetHasUnreadable(raw)) return rules;
+	return [...(rules ?? []), { field: UNREADABLE_RULE, op: '' }];
 }
 
 /** #864: contact conditions, rules waits and scoring conditions are read at run time through
@@ -67,7 +75,8 @@ async function automationUses(db: D1Database, onlyId?: number): Promise<AutoUses
 	const byId = new Map<number, AutoUses>();
 	for (const a of autos.results) {
 		const uses: Use[] = [];
-		const entry = numbersAsText(rulesOf(parseJson(a.entry_rules)));
+		const entryRaw = parseJson(a.entry_rules);
+		const entry = withUnreadable(numbersAsText(rulesOf(entryRaw)), entryRaw);
 		if (entry?.length) uses.push({ part: 'conditions', rules: entry });
 		for (const g of parseExitRules(a.exit_rules)) {
 			if (g.kind === 'segment') uses.push({ part: 'goal', groupId: g.list_id });
@@ -107,8 +116,10 @@ async function automationUses(db: D1Database, onlyId?: number): Promise<AutoUses
 	for (const st of steps.results) {
 		const a = byId.get(st.automation_id);
 		if (!a) continue;
+		const gateRaw = st.gate_rules ? parseJson(st.gate_rules) : null;
 		const gate = parseGateRules(st.gate_rules);
-		if (gate) a.uses.push({ part: 'condition_step', rules: gate.rules as RuleRef[] });
+		const gateRules = withUnreadable((gate?.rules as RuleRef[] | undefined) ?? null, gateRaw);
+		if (gateRules) a.uses.push({ part: 'condition_step', rules: gateRules });
 		else if (st.gate_kind === 'list-member' && st.gate_ref_id) a.uses.push({ part: 'condition_step', groupId: st.gate_ref_id });
 		else if (st.gate_kind === 'pipeline-stage' && st.gate_ref_id) a.uses.push({ part: 'condition_step', stageId: st.gate_ref_id });
 		else if ((st.gate_kind === 'opened' || st.gate_kind === 'clicked') && st.gate_ref_id) a.uses.push({ part: 'condition_step', stepId: st.gate_ref_id });
@@ -117,7 +128,8 @@ async function automationUses(db: D1Database, onlyId?: number): Promise<AutoUses
 			a.uses.push({ part: 'condition_step', tagGate: st.gate_name.trim(), negative: st.gate_kind === 'no-tag' });
 		}
 		const waitCfg = parseJson(st.wait_config);
-		const wait = waitCfg && typeof waitCfg === 'object' ? numbersAsText(rulesOf((waitCfg as { rules?: unknown }).rules)) : null;
+		const waitRaw = waitCfg && typeof waitCfg === 'object' && (waitCfg as { mode?: unknown }).mode === 'rules' ? (waitCfg as { rules?: unknown }).rules : null;
+		const wait = waitCfg && typeof waitCfg === 'object' ? withUnreadable(numbersAsText(rulesOf((waitCfg as { rules?: unknown }).rules)), waitRaw) : null;
 		if (wait?.length) a.uses.push({ part: 'wait', rules: wait });
 		if (st.action_kind === 'adjust_score') {
 			const cfg = parseJson(st.action_config);
@@ -307,7 +319,11 @@ export async function automationDeadRefProblems(db: D1Database, automationId: nu
 	if (!a) return [];
 	const h = health ?? (await loadRuleHealth(db));
 	const own: AutoUses = { ...a, uses: a.uses.filter((u) => u.part !== 'condition_step' && u.part !== 'wait') };
-	const out = unknownParts(h, own).map((p) => DEAD_PART_TEXT[p]);
+	// #867: contact conditions holding an entry that is not a condition are named as such.
+	const unreadable = own.uses.some((u) => u.part === 'conditions' && 'rules' in u && rulesHaveUnreadable(u.rules));
+	const strip = (u: Use): Use => ('rules' in u ? { ...u, rules: u.rules.filter((r) => r.field !== UNREADABLE_RULE) } : u);
+	const out = unknownParts(h, { ...own, uses: own.uses.map(strip) }).map((p) => DEAD_PART_TEXT[p]);
+	if (unreadable) out.push(ENTRY_UNREADABLE_PART);
 	// An exit goal whose target no longer exists can never be met: that removes the automation's
 	// stop condition, so it blocks activation (a deleted goal TAG is named by deletedGoalTags).
 	const goalText = missingGoalText(h, a);
@@ -337,6 +353,8 @@ const DEAD_PART_TEXT: Record<ImpactPart, string> = {
 	goal: 'An exit goal is a segment that uses a deleted list, tag or score. Fix the segment or remove the goal.',
 	adjust: ''
 };
+
+const ENTRY_UNREADABLE_PART = 'Its contact conditions hold a condition that could not be read. Open them, check them and save.';
 
 /** Where an automation's rules can't be decided (see rule-health.ts `ruleUnknown`). */
 function unknownParts(health: RuleHealth, a: AutoUses): ImpactPart[] {

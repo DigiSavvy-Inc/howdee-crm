@@ -176,6 +176,10 @@ export function ruleKindGroups(opts: { automation: boolean; noStepRules?: boolea
 	return RULE_KIND_GROUPS.map((group) => ({ group, kinds: kinds.filter((k) => k.group === group) })).filter((g) => g.kinds.length);
 }
 
+/** #867: the field of the stand-in for a stored entry that is not a readable rule (run-time readers
+ *  only, `keepUnreadable`). No compiler knows it, so it is false wherever it is read. */
+export const UNREADABLE_RULE = 'unreadable_entry';
+
 function str(v: unknown): string | undefined {
 	if (v === undefined || v === null) return undefined;
 	if (typeof v !== 'string' && typeof v !== 'number') return undefined;
@@ -184,17 +188,29 @@ function str(v: unknown): string | undefined {
 
 /** Untrusted input (form JSON, stored column) → a clean rule set, or null when it isn't
  *  one (not an object, no rules array, or zero rules). Extra keys are dropped. */
-export function normalizeRuleSet(raw: unknown): ConditionRuleSet | null {
+export function normalizeRuleSet(raw: unknown, opts: { keepUnreadable?: boolean } = {}): ConditionRuleSet | null {
 	if (!raw || typeof raw !== 'object') return null;
 	const v = raw as { match?: unknown; rules?: unknown };
 	if (!Array.isArray(v.rules) || v.rules.length === 0) return null;
 	const rules: ConditionRule[] = [];
+	// #867: the run-time readers keep an entry that is not a readable rule as one that never compiles
+	// (so it is false), instead of dropping it: dropped, an `all` set lost a condition, and a set of
+	// only such entries had none left (contact conditions then let everyone in).
+	const unreadable = () => {
+		if (opts.keepUnreadable) rules.push({ field: UNREADABLE_RULE, op: '' });
+	};
 	for (const r of v.rules.slice(0, MAX_CONDITION_RULES)) {
-		if (!r || typeof r !== 'object') continue;
+		if (!r || typeof r !== 'object') {
+			unreadable();
+			continue;
+		}
 		const o = r as Record<string, unknown>;
 		const field = str(o.field);
 		const op = str(o.op);
-		if (!field || op === undefined) continue;
+		if (!field || op === undefined) {
+			unreadable();
+			continue;
+		}
 		const rule: ConditionRule = { field, op };
 		const value = str(o.value);
 		const value2 = str(o.value2);
@@ -210,11 +226,18 @@ export function normalizeRuleSet(raw: unknown): ConditionRuleSet | null {
 	return { match: v.match === 'any' ? 'any' : 'all', rules };
 }
 
-/** `automation_steps.gate_rules` → rule set, or null (legacy single gate / malformed). */
-export function parseGateRules(json: string | null | undefined): ConditionRuleSet | null {
+/** #867: true when a stored rule set holds an entry that is not a readable rule (the default
+ *  `normalizeRuleSet` drops it; `keepUnreadable` keeps it as the `UNREADABLE_RULE` stand-in). */
+export function ruleSetHasUnreadable(raw: unknown): boolean {
+	return !!normalizeRuleSet(raw, { keepUnreadable: true })?.rules.some((r) => r.field === UNREADABLE_RULE);
+}
+
+/** `automation_steps.gate_rules` → rule set, or null (legacy single gate / malformed).
+ *  `keepUnreadable` (#867): the run-time readers' option, see `normalizeRuleSet`. */
+export function parseGateRules(json: string | null | undefined, opts: { keepUnreadable?: boolean } = {}): ConditionRuleSet | null {
 	if (!json) return null;
 	try {
-		return normalizeRuleSet(JSON.parse(json));
+		return normalizeRuleSet(JSON.parse(json), opts);
 	} catch {
 		return null;
 	}

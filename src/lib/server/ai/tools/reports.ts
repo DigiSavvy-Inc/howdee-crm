@@ -52,37 +52,102 @@ export const LIST_REPORTS_MAX_CHARS = 22_000;
 /** Description lengths tried, longest first, when the whole catalog doesn't fit. */
 const DESCRIPTION_STEPS = [240, 160, 100, 0];
 
+/** #875: a report name longer than this is shortened in a fitted listing (the id stays exact). */
+export const LIST_REPORTS_NAME_MAX = 120;
+/** Ends a shortened name, so the model never takes it for the report's real name. */
+export const NAME_SHORTENED_MARKER = ' [name shortened]';
+
 function shortDescription(text: unknown, max: number): string | undefined {
 	const t = typeof text === 'string' ? text : '';
 	if (!max || !t) return undefined;
 	return t.length <= max ? t : `${t.slice(0, max - 1).trimEnd()}…`;
 }
 
+function shortName(name: unknown): unknown {
+	if (typeof name !== 'string' || name.length <= LIST_REPORTS_NAME_MAX) return name;
+	return `${name.slice(0, LIST_REPORTS_NAME_MAX - NAME_SHORTENED_MARKER.length - 1).trimEnd()}…${NAME_SHORTENED_MARKER}`;
+}
+
 /**
- * #871: the catalog as valid JSON within {@link LIST_REPORTS_MAX_CHARS}: in full when it fits, else with
- * descriptions shortened step by step (a note says so), else as many reports as fit (a note gives the
- * total and asks for a folder). Never cut mid-JSON.
+ * #871 / #875: the catalog as valid JSON within {@link LIST_REPORTS_MAX_CHARS}, never cut mid-JSON. Each
+ * step gives up less useful detail before any report is left out, so the model never takes a saved report
+ * for one that doesn't exist: (1) descriptions shortened, (2) params and links left out, descriptions
+ * shortened further and then left out, (3) only each report's id, name and kind, (4) only when even that
+ * doesn't fit, as many as fit, saved reports first (a note gives the total). From step 1 on, a name over
+ * {@link LIST_REPORTS_NAME_MAX} characters is shortened and ends with {@link NAME_SHORTENED_MARKER}; the id
+ * is never changed. The notes ask for a folder only when no folder was given.
  */
 export function fitCatalog<T extends { description?: string | null }>(reports: T[], folder: string | null): Record<string, unknown> {
+	const fits = (o: unknown) => JSON.stringify(o).length <= LIST_REPORTS_MAX_CHARS;
 	const full = { total: reports.length, reports };
-	if (JSON.stringify(full).length <= LIST_REPORTS_MAX_CHARS) return full;
-	let shortened: Record<string, unknown>[] = [];
-	for (const max of DESCRIPTION_STEPS) {
-		shortened = reports.map((r) => {
-			const { description, ...rest } = r;
-			const d = shortDescription(description, max);
-			return d == null ? rest : { ...rest, description: d };
-		});
-		const out = { total: reports.length, reports: shortened, note: folder ? 'Descriptions shortened to fit.' : 'Descriptions shortened to fit; pass "folder" for full descriptions.' };
-		if (JSON.stringify(out).length <= LIST_REPORTS_MAX_CHARS) return out;
+	if (fits(full)) return full;
+	const withDescription = (r: Record<string, unknown>, max: number) => {
+		const { description, ...rest } = r;
+		const d = shortDescription(description, max);
+		return d == null ? rest : { ...rest, description: d };
+	};
+	let namesShortened = false;
+	const rows = (reports as unknown as Record<string, unknown>[]).map((r) => {
+		const name = shortName(r.name);
+		if (name === r.name) return r;
+		namesShortened = true;
+		return { ...r, name };
+	});
+	const nameNote = namesShortened ? ` Names over ${LIST_REPORTS_NAME_MAX} characters are shortened and end with "${NAME_SHORTENED_MARKER.trim()}"; the id is exact.` : '';
+	// 1. Descriptions shortened; params and links kept.
+	for (const max of DESCRIPTION_STEPS.filter((m) => m > 0)) {
+		const out = {
+			total: reports.length,
+			reports: rows.map((r) => withDescription(r, max)),
+			note: (folder ? 'Descriptions shortened to fit.' : 'Descriptions shortened to fit; pass "folder" for full descriptions.') + nameNote
+		};
+		if (fits(out)) return out;
 	}
+	// 2. Params and links left out as well; every report still listed.
+	const bare = rows.map((r) => {
+		const rest = { ...r };
+		delete rest.params;
+		delete rest.url;
+		return rest;
+	});
+	const lean = (max: number) => {
+		const what = max > 0 ? 'params and links left out and descriptions shortened to fit' : 'params, links and descriptions left out to fit';
+		return folder
+			? `Every report is listed; ${what}. Run one with get_report_results by its id.${nameNote}`
+			: `Every report is listed; ${what}. Run one with get_report_results by its id, or pass "folder" to see ${max > 0 ? 'params and links' : 'params, links and descriptions'}.${nameNote}`;
+	};
+	for (const max of DESCRIPTION_STEPS) {
+		const out = { total: reports.length, reports: bare.map((r) => withDescription(r, max)), note: lean(max) };
+		if (fits(out)) return out;
+	}
+	// 3. Only the id, name and kind of every report.
+	const minimal = rows.map((r) => {
+		const m: Record<string, unknown> = { id: r.id };
+		if (r.name != null) m.name = r.name;
+		if (r.kind != null) m.kind = r.kind;
+		return m;
+	});
+	const idsOnly = folder
+		? `Every report is listed by id and name only, to fit. Run one with get_report_results by its id.${nameNote}`
+		: `Every report is listed by id and name only, to fit. Run one with get_report_results by its id, or pass "folder" for details.${nameNote}`;
+	const ids = { total: reports.length, reports: minimal, note: idsOnly };
+	if (fits(ids)) return ids;
+	// 4. Even that is too long: as many as fit, saved reports first (the built-in library is the same everywhere).
+	const ordered = [...minimal.filter((m) => m.kind === 'saved'), ...minimal.filter((m) => m.kind !== 'saved')];
 	const kept: Record<string, unknown>[] = [];
-	for (const r of shortened) {
-		const next = { total: reports.length, reports: [...kept, r], note: '' };
-		if (JSON.stringify(next).length > LIST_REPORTS_MAX_CHARS - 200) break;
+	for (const r of ordered) {
+		if (JSON.stringify({ total: reports.length, reports: [...kept, r] }).length > LIST_REPORTS_MAX_CHARS - 600) break;
 		kept.push(r);
 	}
-	return { total: reports.length, reports: kept, note: `Showing ${kept.length} of ${reports.length} reports without descriptions; pass "folder" to list the rest.` };
+	const rest = reports.length - kept.length;
+	return {
+		total: reports.length,
+		reports: kept,
+		note:
+			(folder
+				? `Showing ${kept.length} of ${reports.length} reports in this folder by id and name only; ${rest} more did not fit. A report not listed here may still exist: ask the user for its name or id.`
+				: `Showing ${kept.length} of ${reports.length} reports by id and name only; ${rest} more did not fit; pass "folder" to list the rest. A report not listed here may still exist.`) + nameNote
+	};
 }
 
 const suggestReport: ReadTool = {

@@ -78,12 +78,27 @@ delete) happen in place.
 - **Save as segment** keeps you on the filtered list: after a refusal (for example a name that is
   taken) the filter, the count, the typed name and the live or snapshot choice stay as they were;
   after a save the list stays filtered and the box closes.
+- **A segment name is always a name** (#875). A name of digits only (such as `42`) is refused for
+  every Save as segment, with "Use a name with letters in it, not only digits.", and a name typed
+  into Save as segment or into the bulk bar's new list / new segment box is only ever looked up as
+  a name, never as a group's id: it can't add people to the group whose id is that number or start
+  its automations.
+- **A tag name is always a name** (#875). Remove tag in the bulk bar, the Data API's `remove_tag`
+  and a report's Remove tag look the tag up by its name only (ignoring case), never as a tag's id.
+  Removing the tag named `2025` takes off only that tag, even when another tag's id is 2025, and
+  only the removed tag's "Tag is removed" automations start. A name that matches no tag changes
+  nothing and says no tag has that name. Add tag works the same way: a tag named `2025` is used,
+  or created when there is none, never the tag whose id is 2025.
+- **Every form on the Contacts page keeps the filter** (#875): the bulk bar's actions, Import a
+  CSV, Add contacts, the Activity size picker, Save as segment and the groups rail. After a refusal
+  or a success the list, the count and the filter stay as they were; nothing jumps back to every
+  contact, so the next "all matching" action still covers only the filtered people.
 - **Save as segment**, snapshot, with a name an existing list, segment or tag already has (ignoring
   case): the people are added to that existing group, and any automation that starts when someone
   is added to it starts for the new members. **Except from a Business review next step** (#872):
   when the box was opened from the review, a name any existing group has is refused with "A group
   named … already exists. Pick a different name", even if you edited the name, and nothing is
-  created and nobody is added or enrolled. A name of digits only is refused there too. A save from
+  created and nobody is added or enrolled. A save from
   the review only ever creates a new segment under that exact name. The review fills in a name with
   the period's dates, so it is new each period.
 - **Add to segment** in the bulk bar still takes hand-picked segments only. A rule-based segment
@@ -557,6 +572,59 @@ restored from an old backup, no longer causes an error.
   text would: a number naming a list in a segment's conditions is still rewritten by a merge, and a
   number in a scoring condition or an "until conditions are met" wait is treated as its text.
 - A number in an automation's conditions was always read as its text.
+
+### A condition that isn't finished
+
+A condition is **not finished** when it can't be turned into a question about a contact: "does not
+have tag" with no tag picked, "is in list" with no list, a custom field condition with no field
+name, a kind or operator the app doesn't know, or an entry in the list of conditions that isn't a
+condition at all (a bare word or number). Saving refuses one everywhere segment rules are stored
+("Condition 2 is not finished (Tag). Fill in every box, or remove it."), but one can still be
+stored by hand, restored from an old backup, or written by an older version.
+
+Before, such a condition was left out of its segment. A segment that matches **all** of its
+conditions then lost one of them, and a segment whose only conditions were unfinished had none left
+and matched **every contact**: a campaign to it would have mailed everybody. Now:
+
+- **In a segment** an unfinished condition matches nobody. It is never left out. A segment that
+  matches **all** conditions then matches nobody, whatever its other conditions say. A segment
+  that matches **any** keeps its other conditions: it still matches the people they match, and only
+  the unfinished condition adds nobody. Either way the segment shows **Broken rule** ("A
+  condition here is not finished"), it is listed under the Dashboard's **Needs attention**, its
+  count is taken the way a broken segment's is (above), and it gets every protection a broken
+  segment has: campaigns that send to it
+  or exclude it are held or refused, automations that use it are paused, and scoring conditions
+  that name it are frozen. Open the segment, finish the condition or remove it, and save.
+- **In an automation** (contact conditions, Condition steps, "until conditions are met" waits) an
+  unfinished condition was already counted as false, and still is. An entry that isn't a
+  condition at all used to be dropped before the check. Now it can't be decided, the same way a
+  "not" rule on a deleted list can't (above): the automation is **paused** at that point and
+  labelled **condition not readable**. A Condition step takes neither lane and a wait is neither
+  met nor timed out: the pass stays at that step. Contact conditions let nobody in, and a start
+  that came from a trigger, a form or another automation is kept as a pending start, decided on
+  resume like every start while paused. The pass says "Paused: a condition could not be read",
+  the automation is listed under **Needs attention** with the part (Condition step, wait step or
+  contact conditions), Simulate stops at that step, and the enroll count shows nobody as
+  eligible. The editor doesn't show the entry; open the step (or the contact conditions), check
+  them, save, and resume the automation. Saving writes only the conditions you see.
+- **In a scoring condition** an unfinished condition already made the whole rule match nobody, and
+  still does. An entry that isn't a condition at all, beside real conditions, now **freezes** the
+  rule, the way a condition on a deleted list does: it awards no new points and takes none back,
+  so nobody's score moves because of it. Save the rule again in Settings, Scoring to unfreeze it.
+  A rule made only of such entries matched nobody before and still does.
+- **In a report** the filters are read the same way as a segment's. A filter the report builder
+  accepts but that doesn't compile (a "field contains" filter with no field name, "last opened
+  within N days" with 0 or a value that isn't a number, "opens in the last 90 days" with a
+  negative number or one that isn't a number) used to be left out, so the report showed everyone. It now shows nobody. A report is
+  never sent to, so nothing is held.
+
+How an owner finds out: the segment's page and the Segments page show **Broken rule**, the
+Dashboard lists it under **Needs attention**, and a campaign held for it says "Held, not sent. Fix
+the audience, then open the campaign and schedule it again."
+
+A segment with **no conditions at all** (an empty list, which no save path writes) is unchanged:
+it matches every contact that isn't archived, as it always has. It isn't broken, because nothing in
+it failed to compile; saving one is refused ("Add at least one condition").
 
 ### A segment inside another segment's rules
 

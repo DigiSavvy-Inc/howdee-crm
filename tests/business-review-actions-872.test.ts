@@ -610,10 +610,14 @@ describe('Save as segment from a review never joins an existing group', () => {
 		expect(plain.bulkSuccess).toBeTruthy();
 	});
 
-	it('an ordinary save (no marker) still reads a digits-only name as a group id, as on main', async () => {
-		const { list } = await existingSegment(`${PREFIX}Group 42`, 42);
+	it('an ordinary save (no marker) with a digits-only name is refused too (#875): the group with that id is untouched', async () => {
+		const { list, auto } = await existingSegment(`${PREFIX}Group 42`, 42);
+		const lists = await count(`SELECT COUNT(*) AS n FROM lists`);
 		const r = await save({ new_segment: '42' });
-		expect(r.bulkSuccess).toBe(`Added 2 to “${PREFIX}Group 42” · 1 already there`);
-		expect(await count(`SELECT COUNT(*) AS n FROM list_members WHERE list_id = ?`, list)).toBe(3);
+		expect(r.status).toBe(400);
+		expect(r.data.bulkError).toBe('Use a name with letters in it, not only digits.');
+		expect(await count(`SELECT COUNT(*) AS n FROM lists`)).toBe(lists);
+		expect(await count(`SELECT COUNT(*) AS n FROM list_members WHERE list_id = ?`, list)).toBe(1);
+		expect(await count(`SELECT COUNT(*) AS n FROM automation_enrollments WHERE automation_id = ?`, auto)).toBe(0);
 	});
 });

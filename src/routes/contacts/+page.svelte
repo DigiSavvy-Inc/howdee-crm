@@ -654,7 +654,8 @@
 		use:enhance={() => {
 			submitting = true;
 			return async ({ update, result }) => {
-				await update();
+				// #875: refresh in place so the filter, list and count stay (the ?/action address has none).
+				await update({ navigate: false });
 				submitting = false;
 				if (result.type === 'success') {
 					importOpen = false; // counts show in the page banner
@@ -832,7 +833,7 @@
 		action="?/addManual"
 		use:enhance={() =>
 			async ({ update, result }) => {
-				await update();
+				await update({ navigate: false }); // #875: keep the filter (see the import form)
 				if (result.type === 'success') addOpen = false; // counts show in the page banner
 			}}
 	>

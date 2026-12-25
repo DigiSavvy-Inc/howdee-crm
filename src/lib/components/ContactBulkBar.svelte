@@ -172,9 +172,12 @@
 		update
 	}: {
 		result: ActionResult;
-		update: (o?: { reset?: boolean }) => Promise<void>;
+		update: (o?: { reset?: boolean; navigate?: boolean }) => Promise<void>;
 	}) {
-		await update({ reset: false });
+		// #875: stay on this page's address. Without `navigate: false` SvelteKit goes to the action's
+		// own address (`?/action`, no filter) after the post, and the list, count and the next
+		// "all matching" action would cover every contact instead of this filter.
+		await update({ reset: false, navigate: false });
 		if (result.type === 'success') {
 			reset();
 			onDone();

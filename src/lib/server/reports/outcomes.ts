@@ -302,7 +302,9 @@ export async function winsByEmail(db: D1Database, from: string, to: string): Pro
 		else row = { key: `c:${campaignId}`, kind: 'campaign', id: campaignId, label: campaign?.subject || `Campaign #${campaignId}` };
 		const out = rows.get(row.key) ?? { ...row, won: 0, value: 0, valueKnown: 0 };
 		out.won++;
-		if (win.deal.value_known) {
+		// #875: only a win whose current card has a value counts under Deals with a value (an empty
+		// card value is never added as 0), as Revenue by first / last touch do (#871).
+		if (win.deal.value_known && win.deal.value != null) {
 			out.valueKnown++;
 			out.value += win.deal.value ?? 0;
 		}

@@ -237,6 +237,14 @@ comparison either.
   comparison: both windows, how they line up, the notes (who is counted, recent sends) and each
   number not compared with its reason. This is in every mode, list summaries included. The same
   formula guard applies as for every cell.
+- **The assistant's report list** (`list_reports`, #875): when the whole library does not fit one
+  answer, it first shortens descriptions, then leaves out params and links (shortening descriptions
+  further, then leaving them out; the note says which), then lists only each report's id, name and
+  kind. A report name over 120 characters is shortened and ends with "[name shortened]"; its id is
+  never changed. So every report, saved ones included, is still listed. Only if even
+  that is too long are some left out (saved reports are kept first), and the note says how many and
+  that a report not listed may still exist. The note suggests passing a folder only when none was
+  given.
 - **API** (`/api/v1`, read scope):
   - `POST /reports/run`: put `"compare": "previous"` in the spec.
   - `GET /reports/{id}/run` (a saved report): `?compare=previous` (or `true`) turns it on,
@@ -636,7 +644,7 @@ before it.
 | Pipeline forecast | What is likely to close, and when? | Open deals by expected close date: This month (an overdue date included), Next month, Later, No date. Deals per bucket; admins also see value, weighted value (value × stage probability) and how many deals have no weighted value. Dates in Settings → Timezone. | No: as of today. |
 | Win rate | How many deals do we win, and how long does it take? | Deals closed in the range, each counted once by its outcome at the end of the range (the Dashboard's Win rate rule): won, lost, win rate (won ÷ won and lost, whole percent), average days from the deal's latest add to the board to the win (a card added straight into a won stage is left out). | Yes, on by default. Fewer lost deals and fewer days to close are better. |
 | Stage conversion | Where do deals stall? | Per open stage: contacts whose card entered it in the range; of those, how many moved forward (to a later open stage or a won stage) and how many were lost without moving forward first, both counted up to the end of the range, and how many are **still there today**; conversion rate = moved forward ÷ entered. "Still there today" is today, not the end of the range: for a past range, a card that entered in March and moved forward in May is in none of the three for a March range. | Entered, moved forward, lost and the rate. "Still there today" is today's state and is not compared. |
-| Lost reasons | Why do we lose deals? | Deals lost in the range (final outcome, as in Win rate) by reason: the picker's reason (Price, Timing, Chose a competitor, No response, Not a fit, Other), a reason typed without one as "Written in", none as "No reason given". Admins also see the value of the deals that are still the contact's current deal, and how many deals that is. | Deals. Value and that count are not compared (they depend on the cards today). |
+| Lost reasons | Why do we lose deals? | Deals lost in the range (final outcome, as in Win rate) by reason: the picker's reason (Price, Timing, Chose a competitor, No response, Not a fit, Other), a reason typed without one as "Written in", none as "No reason given". Admins also see the value of the deals that are still the contact's current deal and have a value, and how many deals that is (Deals with a value). A deal whose card value is empty is left out of both, never counted as 0 (#875). | Deals. Value and that count are not compared (they depend on the cards today). |
 | Deals by owner | Who is carrying what? | Per owner on the contact's card today: open deals today, and deals won and lost in the range. A close whose contact has no card today is under "No card today". Admins also see open value today. | No: owners are read as they are today. |
 | Next steps due | What needs a follow-up? | Open deals whose next step is due before today or within the next 7 days (Settings → Timezone): contact, step, due date, Overdue / Today / Upcoming, owner, stage. | No: as of today. |
 | Pipeline value over time | Is the pipeline growing? | From the daily snapshot: open deals, value or weighted value per open stage and in total. Each day, week or month is read from its newest snapshot day only: every stage and the total come from that one day, so a stage deleted midweek whose cards moved to another stage is not counted twice. A day, week or month with no snapshot, from the first one up to the current period, is a blank row and a break in the line, never 0 (so snapshots that stopped don't look current). The report says the date its history starts. Members see deal counts only; a pin an admin made with a value measure shows members the deal counts. | No: each point is a value as it stood that day. |
@@ -796,7 +804,11 @@ writes anything. Deleted contacts leave no record and are in none of them.
   are never folded. So the rows always add up to every win. In a comparison, the previous period
   folds the same way: it keeps the sources this period shows and adds the rest into its Other.
 - **Value (admins only).** The card value of the won deals that are still the contact's current
-  deal, and how many deals that is: a past deal's value was never recorded (the Lost reasons rule).
+  deal and have a value, and how many deals that is (Deals with a value): a past deal's value was
+  never recorded (the Lost reasons rule). A win whose card value is empty is left out of both,
+  never counted as 0 (#875; the Revenue attribution rule): wins valued 1,000 and empty show Value
+  1,000 and Deals with a value 1. The Business review's wins finding reads only won deals, never
+  these two.
   Members never see value: not on the page, in the CSV, the API or the assistant.
 - **Not in this report: Zoho invoices or payments.** A payment belongs to a company, not to the
   contact who clicked, so any figure crediting an email with money would be a guess.

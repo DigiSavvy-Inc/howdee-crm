@@ -39,7 +39,7 @@ import {
 	type RuleFilter,
 	type SourceTable
 } from '$lib/scoring';
-import { normalizeRuleSet } from '$lib/condition-rules';
+import { normalizeRuleSet, ruleSetHasUnreadable } from '$lib/condition-rules';
 import { evaluateRuleSet } from '$lib/form-logic';
 import type { AnswerValue } from '$lib/forms';
 
@@ -795,7 +795,7 @@ export function conditionSql(rulesJson: string | null): { sql: string; binds: un
 	} catch {
 		return null;
 	}
-	const set = normalizeRuleSet(raw);
+	const set = normalizeRuleSet(raw, { keepUnreadable: true }); // #867: an unreadable entry matches nobody, never dropped
 	if (!set) return null;
 	const parts: string[] = [];
 	const binds: unknown[] = [];
@@ -809,7 +809,10 @@ export function conditionSql(rulesJson: string | null): { sql: string; binds: un
 	return { sql: `SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND (${where}) AND c.id > ? AND c.id <= ?`, binds };
 }
 
-/** #836: true when a stored condition rule set names something deleted (or a broken segment). */
+/** #836: true when a stored condition rule set names something deleted (or a broken segment).
+ *  #867: also when it holds an entry that is not a readable rule beside readable ones (main
+ *  dropped that entry and scored the rest; reading it as false would take every holder's points
+ *  back). Frozen = no adds, no removals, until the owner saves the condition again. */
 export function conditionFrozen(rulesJson: string | null, health: RuleHealth): boolean {
 	let raw: unknown = null;
 	try {
@@ -819,6 +822,9 @@ export function conditionFrozen(rulesJson: string | null, health: RuleHealth): b
 	}
 	const rules = raw && typeof raw === 'object' ? (raw as { rules?: unknown }).rules : null;
 	if (!Array.isArray(rules)) return false;
+	// (A set of only such entries was already read as nothing on main: no match, points taken back.
+	// conditionSql still gives null for it, exactly as on main, so it is not frozen.)
+	if (ruleSetHasUnreadable(raw) && normalizeRuleSet(raw) !== null) return true;
 	return health.ruleSetDead(rules.filter((r) => r && typeof r === 'object') as RuleRef[]);
 }
 

@@ -129,8 +129,8 @@ describe('segment rules', () => {
 	it('engagement_tier is / is not', async () => {
 		expect(await ruleEmails({ field: 'engagement_tier', op: 'is', value: 'never' })).toEqual(['bob@x.example.net']);
 		expect(await ruleEmails({ field: 'engagement_tier', op: 'not', value: 'never' })).toEqual(['ann@x.example.net', 'carol@x.example.net']);
-		// An unknown tier is skipped (matches everyone, like any empty rule).
-		expect((await ruleEmails({ field: 'engagement_tier', op: 'is', value: 'bogus' })).length).toBe(3);
+		// #867: an unknown tier matches nobody (it was skipped, matching everyone).
+		expect((await ruleEmails({ field: 'engagement_tier', op: 'is', value: 'bogus' })).length).toBe(0);
 	});
 
 	it('last_open_within_days', async () => {
@@ -141,7 +141,8 @@ describe('segment rules', () => {
 	it('opens_last_90d compares a count', async () => {
 		expect(await ruleEmails({ field: 'opens_last_90d', op: 'gte', value: '2' })).toEqual(['ann@x.example.net']);
 		expect(await ruleEmails({ field: 'opens_last_90d', op: 'lt', value: '1' })).toEqual(['bob@x.example.net', 'carol@x.example.net']);
-		expect((await ruleEmails({ field: 'opens_last_90d', op: 'drop', value: '1' })).length).toBe(3);
+		// #867: an unknown operator matches nobody (it was skipped, matching everyone).
+		expect((await ruleEmails({ field: 'opens_last_90d', op: 'drop', value: '1' })).length).toBe(0);
 	});
 
 	it('never_opened yes / no', async () => {

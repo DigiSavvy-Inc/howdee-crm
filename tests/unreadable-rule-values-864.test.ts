@@ -61,10 +61,30 @@ describe('#864: every rule reader, every value class', () => {
 			const here = BRANCH.rules[c.id];
 			// Did compiling this rule throw on main? Then the stored segment could not be counted or sent.
 			const compileThrew = threw(main.compileRule);
+			// #867: did it compile to nothing on main (an unfinished rule, not a marked one)? Then main
+			// left it out of its segment, widening it (`all` alone = everybody). Now it matches nobody
+			// and the segment is broken, as for a value that threw; every other reader is as on main.
+			const uncompilable = !compileThrew && okOf(main.compileRule) === null && !c.rule.invalid;
 			for (const reader of Object.keys(main)) {
 				const m = main[reader];
 				const h = here[reader];
 				expect(threw(h), `${reader} must not throw: ${JSON.stringify(h)}`).toBe(false);
+				if (uncompilable && reader === 'segmentAll') {
+					expect(okOf(h)).toEqual(asMarked([MARKED]));
+					continue;
+				}
+				if (uncompilable && reader === 'segmentAny') {
+					expect(okOf(h)).toEqual(asMarked([VIP, MARKED]));
+					continue;
+				}
+				if (uncompilable && reader === 'health') {
+					expect(okOf(h)).toEqual({ ...(okOf(m) as object), broken: true });
+					continue;
+				}
+				if (uncompilable && reader === 'cause') {
+					expect(okOf(h)).toEqual(okOf(m) ?? { own: [], via: [], ruleBased: [], matchAll: true });
+					continue;
+				}
 				if (reader === 'health' && compileThrew) {
 					// The segment is reported broken through the #836 machinery; everything else as on main.
 					expect(okOf(h)).toEqual({ ...(okOf(m) as object), broken: true });
@@ -116,6 +136,21 @@ describe('#864: rule lists holding an entry that is not a rule', () => {
 				const m = main[reader];
 				const h = here[reader];
 				expect(threw(h), `${reader} must not throw`).toBe(false);
+				// #867: an entry that is not a rule is never left out. In a segment it matches nobody and
+				// the segment is broken; a scoring condition holding one beside readable rules is FROZEN
+				// (points neither added nor taken back) and has no SQL.
+				if (reader === 'segmentAll') {
+					expect(okOf(h)).toEqual(compileSegment({ match: 'all', rules: [MARKED, { field: 'subscribed', op: 'yes' }] }));
+					continue;
+				}
+				if (reader === 'health') {
+					expect(okOf(h)).toEqual({ ...(okOf(m) as object), broken: true, frozen: true });
+					continue;
+				}
+				if (reader === 'scoringSql') {
+					expect(okOf(h)).toBeNull();
+					continue;
+				}
 				if (reader === 'health' && compileThrew) {
 					// Never "matches everybody": the segment is broken, so its sends are held.
 					expect(okOf(h)).toEqual({ ...(okOf(m) as object), broken: true });
@@ -312,8 +347,14 @@ describe('#864: review scenarios', () => {
 		}
 	});
 
-	it('3: a string entry in a segment is skipped as on main', () => {
-		expect(BRANCH.entries['review 3: string entry']).toEqual(MAIN.entries['review 3: string entry']);
+	it('3: a string entry in a segment is no longer skipped (#867): it matches nobody, the rest as on main', () => {
+		const here = BRANCH.entries['review 3: string entry'];
+		const main = MAIN.entries['review 3: string entry'];
+		expect(okOf(here.segmentAll)).toEqual(compileSegment({ match: 'all', rules: [MARKED, { field: 'subscribed', op: 'yes' }] }));
+		expect(okOf(here.health)).toEqual({ ...(okOf(main.health) as object), broken: true, frozen: true });
+		expect(okOf(here.scoringSql)).toBeNull();
+		expect(here.gate).toEqual(main.gate);
+		expect(here.heal).toEqual(main.heal);
 	});
 
 	it('4: a rule with an unknown invalid marker is renamed and marked as on main', () => {

@@ -1051,13 +1051,14 @@ export const actions: Actions = {
 		const name = String(data.get('new_segment') ?? '').trim();
 		if (!name) return fail(400, { bulkError: 'Name the segment.', viewSaved: true });
 		if (name.length > 60) return fail(400, { bulkError: 'Name is too long (60 chars max).', viewSaved: true });
+		// #872 / #875: a name of digits only is refused for every save, so it can never be read as a
+		// group id (the snapshot path also looks the typed name up as a name only, `byName`).
+		if (/^\d+$/.test(name)) return fail(400, { bulkError: 'Use a name with letters in it, not only digits.', viewSaved: true });
 		// #872: a save opened from a Business review next step never joins an existing group (which
 		// would add people to it and start its automations): any list, segment or tag with this name,
 		// ignoring case, refuses it before anything is read or written. Other saves are unchanged.
 		const fromReview = data.get(FROM_REVIEW_FIELD) === '1';
 		if (fromReview) {
-			// A name of digits only could be read as a group id further down: never allowed here.
-			if (/^\d+$/.test(name)) return fail(400, { bulkError: 'Use a name with letters in it, not only digits.', viewSaved: true });
 			const clash = await db.prepare(`SELECT id FROM lists WHERE name = ? COLLATE NOCASE LIMIT 1`).bind(name).first();
 			if (clash) return fail(400, { bulkError: reviewNameTaken(name), viewSaved: true });
 		}

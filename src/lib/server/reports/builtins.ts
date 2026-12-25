@@ -2235,12 +2235,12 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			if (admin) {
 				columns.push(
 					{
-						...col('value', 'Value (current deals)', 'currency', 'Sum of the card values of the wins that are still the contact’s current deal. A past deal’s value was never recorded.'),
+						...col('value', 'Value (current deals)', 'currency', 'Sum of the card values of the wins that are still the contact’s current deal and have a value. A past deal’s value was never recorded; an empty value adds nothing.'),
 						windowed: false,
 						notComparable: 'The cards’ value today, not their value when they were won.'
 					},
 					{
-						...col('value_known', 'Deals with a value', 'count', 'How many of the wins are still the contact’s current deal, so their value is in Value.'),
+						...col('value_known', 'Deals with a value', 'count', 'How many of the wins are still the contact’s current deal and have a value on the card, so their value is in Value. A win whose card value is empty is not counted here.'),
 						windowed: false,
 						notComparable: 'Depends on which deals are still current today.'
 					}
@@ -2387,9 +2387,11 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				const key = lostReasonGroup(c.deal.lost_reason);
 				const g = groups.get(key) ?? { deals: 0, value: 0, known: 0 };
 				g.deals++;
-				if (c.deal.value_known) {
+				// #875: only a card that has a value counts under Deals with a value (an empty card
+				// value is never added as 0), as Wins by email and the attribution reports do.
+				if (c.deal.value_known && c.deal.value != null) {
 					g.known++;
-					g.value += c.deal.value ?? 0;
+					g.value += c.deal.value;
 				}
 				groups.set(key, g);
 			}
@@ -2402,12 +2404,12 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			if (admin) {
 				columns.push(
 					{
-						...col('value', 'Value (current deals)', 'currency', 'Sum of the card values of the deals that are still the contact’s current deal. A past deal’s value was never recorded, so it isn’t in this sum.'),
+						...col('value', 'Value (current deals)', 'currency', 'Sum of the card values of the deals that are still the contact’s current deal and have a value. A past deal’s value was never recorded, so it isn’t in this sum; an empty value adds nothing.'),
 						windowed: false,
 						notComparable: 'The cards’ value today, not their value when they were lost.'
 					},
 					{
-						...col('value_known', 'Deals with a value', 'count', 'How many of the deals are still the contact’s current deal, so their value is in Value.'),
+						...col('value_known', 'Deals with a value', 'count', 'How many of the deals are still the contact’s current deal and have a value on the card, so their value is in Value. A deal whose card value is empty is not counted here.'),
 						windowed: false,
 						notComparable: 'Depends on which deals are still current today.'
 					}

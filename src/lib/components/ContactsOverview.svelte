@@ -291,7 +291,8 @@
 					action="?/feedSize"
 					use:enhance={() =>
 						async ({ update }) => {
-							await update({ reset: false });
+							// #875: stay on this filtered page (the ?/feedSize address has no filter).
+							await update({ reset: false, navigate: false });
 						}}
 				>
 					<label class="muted size">

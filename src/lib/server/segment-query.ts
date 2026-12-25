@@ -12,6 +12,7 @@ import { proxyOpenSql } from './engagement';
 import { scoreBandClause, scoreValueClause } from './scoring/query';
 import { formSubmittedClause } from './form-reads';
 import { containsSql, notContainsSql } from './sql-match';
+import { RULE_KINDS } from '$lib/condition-rules';
 
 export type SegmentRule = {
 	field: string; // 'tag' | 'field' | 'subscribed' | 'source' | 'company' | 'opened' | 'clicked' | 'created' | 'visited' | 'event'
@@ -148,6 +149,23 @@ export function ruleValueUnreadable(r: SegmentRule): boolean {
 		return false;
 	} catch (e) {
 		if (e instanceof UnreadableValue) return true;
+		throw e;
+	}
+}
+
+/** #867: true when this stored rule is readable but compiles to nothing: an unfinished rule ("does
+ *  not have tag" with no tag), an unknown kind or operator, or an entry that is not a rule object (a
+ *  string, number or array). Such a rule matches nobody (compileSegment) and its segment is broken
+ *  (rule-health.ts). Not for a null entry or a value that is not text (`ruleValueUnreadable`), nor
+ *  for a rule carrying a marker (a dead reference). */
+export function ruleUncompilable(r: SegmentRule): boolean {
+	if (r === null || r === undefined) return false;
+	if (typeof r !== 'object') return true;
+	if (r.invalid) return false;
+	try {
+		return compileOne(r) === null;
+	} catch (e) {
+		if (e instanceof UnreadableValue) return false;
 		throw e;
 	}
 }
@@ -374,6 +392,8 @@ export function balancedJoin(parts: string[], joiner: string): string {
  * embed `c.id IN (sql)`. #836: a rule marked as naming a deleted list or score (`invalid`) is
  * never left out: it counts as false (`0=1`), so an `all` group holding one matches nobody and an
  * `any` group keeps its other rules. (Before #836 a deleted list rule was left out of its group.)
+ * #867: the same for a rule that compiles to nothing (`ruleUncompilable`). Only a group with no
+ * rules at all selects everyone (`1=1`), as before.
  */
 export function compileSegment(rules: SegmentRules | null | undefined, opts: { includeArchived?: boolean } = {}): CompiledSegment {
 	const parts: string[] = [];
@@ -396,6 +416,11 @@ export function compileSegment(rules: SegmentRules | null | undefined, opts: { i
 		if (c) {
 			parts.push(`(${c.clause})`);
 			binds.push(...c.binds);
+		} else {
+			// #867: a rule that does not compile (an unfinished one, an unknown kind, an entry that is
+			// not a rule) used to be left out, so an `all` group of only such rules became `1=1` and
+			// matched everybody. It matches nobody, like a marked rule, and its segment is broken.
+			parts.push('(0=1)');
 		}
 	}
 	const joiner = rules?.match === 'any' ? ' OR ' : ' AND ';
@@ -427,6 +452,11 @@ export const SEGMENT_RULES_MAX_CHARS = 8000;
 export const SEGMENT_RULES_MAX_RAW = SEGMENT_RULES_MAX_CHARS * 4;
 
 export type SegmentRulesCheck = { ok: true; rules: SegmentRules; json: string } | { ok: false; error: string };
+
+/** #867: a condition's kind in words, for a refusal that names it. */
+function ruleKindLabel(field: string): string {
+	return RULE_KINDS.find((k) => k.field === field)?.label ?? (field ? `unknown kind “${field.slice(0, 40)}”` : 'no kind chosen');
+}
 
 const UNREADABLE_RULES = 'The rules could not be read. Reload the page and try again.';
 
@@ -609,7 +639,8 @@ export function checkSegmentRules(raw: string, opts: { ruleSegments?: ReadonlyMa
 			// #228: kept as it is (ignored when compiled) until another list is picked.
 			rule.invalid = r.invalid;
 		} else if (!compileRule(rule)) {
-			return { ok: false, error: `Condition ${n} is not finished. Fill in every box, or remove it.` };
+			// #867: name the rule, so the owner can find it.
+			return { ok: false, error: `Condition ${n} is not finished (${ruleKindLabel(rule.field)}). Fill in every box, or remove it.` };
 		} else {
 			working++;
 		}

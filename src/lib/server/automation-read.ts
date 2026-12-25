@@ -8,7 +8,7 @@ import { labelsByAutomation } from './automation-labels';
 import { triggersByAutomation } from './automation-triggers';
 import { classifyProxyOpen } from './engagement';
 import { contactsMatchingRules } from './condition-eval';
-import { parseGateRules } from '$lib/condition-rules';
+import { parseGateRules, UNREADABLE_RULE } from '$lib/condition-rules';
 import { containsSql } from './sql-match';
 
 export type AutomationListRow = {
@@ -385,8 +385,10 @@ export async function enrollPreviewCount(
 		open.push(...rows.results.map((r) => r.id));
 	}
 	// #412: `eligible` already leaves out who the entry conditions turn away (`entry_blocked`).
-	const set = parseGateRules(auto?.entry_rules);
-	const entryBlocked = set ? open.length - (await contactsMatchingRules(db, set, open)).length : 0;
+	// #867: read as enroll() reads them. An entry that is not a condition makes enroll() take
+	// nobody (it pauses the automation), so nobody is eligible.
+	const set = parseGateRules(auto?.entry_rules, { keepUnreadable: true });
+	const entryBlocked = !set ? 0 : set.rules.some((r) => r.field === UNREADABLE_RULE) ? open.length : open.length - (await contactsMatchingRules(db, set, open)).length;
 	return { total: ids.length, eligible: open.length - entryBlocked, entry_blocked: entryBlocked };
 }
 

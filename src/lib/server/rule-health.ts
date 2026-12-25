@@ -7,7 +7,8 @@
 // #839: an "opened / clicked step X" rule is dead once no email step X exists ("did not" is the
 // negative use), and inside a segment's rules a `list` rule naming a segment built from rules is
 // dead too (it reads stored members, and such a segment has none; automation rules follow it).
-// A segment is BROKEN when one of its rules is dead, or one of its `list` rules names a broken
+// A segment is BROKEN when one of its rules is dead, cannot be read (#864) or compiles to nothing
+// (#867: an unfinished rule, an unknown kind, an entry that is not a rule), or one of its `list` rules names a broken
 // segment (followed through any number of segments; a cycle is not by itself broken and never
 // loops: brokenness spreads from the directly broken segments to the segments that name them).
 //
@@ -28,9 +29,9 @@
 // A snapshot (`loadRuleHealth`, 4 reads) is complete: callers load one per request or tick and
 // pass it down. Reads only. Nothing here sends, schedules, activates or enrolls.
 
-import { ruleScoreId } from '$lib/condition-rules';
+import { ruleScoreId, UNREADABLE_RULE } from '$lib/condition-rules';
 import type { BrokenCause, DeadKind } from '$lib/broken-segment';
-import { parseRules, ruleValueUnreadable, type SegmentRule } from './segment-query';
+import { parseRules, ruleUncompilable, ruleValueUnreadable, type SegmentRule } from './segment-query';
 
 /** The owner-facing message on a campaign held or refused for its audience. */
 export const AUDIENCE_DEAD_MESSAGE = 'Not sent: the audience uses a deleted list or score. Fix the audience and send again.';
@@ -51,6 +52,21 @@ export const ENTRY_DEAD_REF = 'Paused: the contact conditions use a deleted list
 
 /** Label put on an automation paused because something it uses was deleted (also by a delete). */
 export const DEAD_REF_LABEL = 'uses deleted list';
+
+/** #867: `last_error` on a pass whose automation was paused at a Condition or rules wait step
+ *  holding a stored entry that is not a condition (see `ruleUnknown`). */
+export const CONDITION_UNREADABLE = 'Paused: a condition could not be read. Open the step, check its conditions and save it, then resume the automation.';
+
+/** #867: same, for contact conditions checked at a start. */
+export const ENTRY_UNREADABLE = 'Paused: the contact conditions hold a condition that could not be read. Open them, check them and save, then resume the automation.';
+
+/** #867: label put on an automation paused for that reason. */
+export const UNREADABLE_LABEL = 'condition not readable';
+
+/** #867: true when a run-time rule list holds the stand-in for an entry that is not a condition. */
+export function rulesHaveUnreadable(rules: readonly RuleRef[]): boolean {
+	return rules.some((r) => !!r && typeof r === 'object' && r.field === UNREADABLE_RULE);
+}
 
 /** `held_reason` of a campaign held for a dead or broken audience. */
 export const AUDIENCE_HOLD_REASON = 'audience';
@@ -106,7 +122,8 @@ function scoreIdOf(r: RuleRef): number | null {
 
 /** True when a rule names something by reference (so its health needs the database). */
 export function ruleHasRef(r: RuleRef): boolean {
-	return !!r.invalid || ruleGroupId(r) !== null || ruleStageId(r) !== null || scoreIdOf(r) !== null || ruleStepId(r) !== null;
+	// #867: the run-time stand-in for a stored entry that is not a rule is undecidable (see ruleUnknown).
+	return r.field === UNREADABLE_RULE || !!r.invalid || ruleGroupId(r) !== null || ruleStageId(r) !== null || scoreIdOf(r) !== null || ruleStepId(r) !== null;
 }
 
 /** A NEGATIVE use: true for people OUTSIDE the thing it names ("not in", "does not have", "not in
@@ -221,7 +238,8 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 	const namedBy = new Map<number, number[]>();
 	for (const s of segments.values()) {
 		// #864: so is one whose value is not text (compiling it used to throw).
-		if (s.rules.some((r) => deadRule(r, 'segment') || ruleValueUnreadable(r as SegmentRule))) broken.add(s.id);
+		// #867: and one whose rule compiles to nothing (it used to be left out, widening the segment).
+		if (s.rules.some((r) => deadRule(r, 'segment') || ruleValueUnreadable(r as SegmentRule) || ruleUncompilable(r as SegmentRule))) broken.add(s.id);
 		for (const r of s.rules) {
 			const g = r && r.field === 'list' ? positiveId(r.value) : null;
 			if (g === null) continue;
@@ -245,7 +263,10 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 		return g !== null && broken.has(g);
 	};
 	// Automation rules: a rule-based segment named there follows its own rules ('condition').
-	const ruleUnknown = (r: RuleRef) => !!r && typeof r === 'object' && ((deadRule(r, 'condition') && ruleIsNegative(r)) || namesBroken(r));
+	// #867: so is the stand-in for a stored entry that is not a rule (`keepUnreadable` reads only):
+	// main dropped it, so neither lane, nor "met", nor "let in" can be trusted. The engine pauses.
+	const ruleUnknown = (r: RuleRef) =>
+		!!r && typeof r === 'object' && (r.field === UNREADABLE_RULE || (deadRule(r, 'condition') && ruleIsNegative(r)) || namesBroken(r));
 	return {
 		deadRule,
 		namedRuleSegment,
@@ -293,8 +314,10 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 	const via = new Map<number, { id: number; name: string }>();
 	const ruleBased = new Map<number, { id: number; name: string }>();
 	let unreadable = false;
+	let uncompilable = false;
 	for (const r of seg.rules) {
 		if (r === null) unreadable = true; // #864: a null entry matches nobody
+		if (r !== null && r !== undefined && typeof r !== 'object') uncompilable = true; // #867: a string or number entry
 		if (!r || typeof r !== 'object') continue;
 		// #839: names a segment built from rules (wrong inside a segment). One that is itself broken is
 		// worded as before (`via`, below), so the owner fixes that one first.
@@ -313,9 +336,13 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 			unreadable = true; // #864
 			continue;
 		}
+		if (ruleUncompilable(r as SegmentRule)) {
+			uncompilable = true; // #867
+			continue;
+		}
 		const g = r.field === 'list' ? positiveId(r.value) : null;
 		if (g !== null && health.brokenSegments.has(g)) via.set(g, { id: g, name: health.segments.get(g)?.name ?? `segment #${g}` });
 	}
 	const order: DeadKind[] = ['list', 'tag', 'score', 'stage'];
-	return { own: order.filter((k) => own.has(k)), via: [...via.values()], ruleBased: [...ruleBased.values()], ...(unreadable ? { unreadable } : {}), matchAll: seg.match !== 'any' };
+	return { own: order.filter((k) => own.has(k)), via: [...via.values()], ruleBased: [...ruleBased.values()], ...(unreadable ? { unreadable } : {}), ...(uncompilable ? { uncompilable } : {}), matchAll: seg.match !== 'any' };
 }

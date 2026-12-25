@@ -14,6 +14,8 @@ export type BrokenCause = {
 	ruleBased?: { id: number; name: string }[];
 	/** #864: one of its own rules holds a value that is not text (it matches nobody). */
 	unreadable?: boolean;
+	/** #867: one of its own rules is not finished, or isn't a rule at all (it matches nobody). */
+	uncompilable?: boolean;
 	/** The segment matches all its conditions (then an own dead rule empties it). */
 	matchAll: boolean;
 };
@@ -32,9 +34,12 @@ export function ownCauseText(c: BrokenCause): string | null {
 	const effect = c.matchAll ? 'so this segment matches nobody' : 'so that rule matches nobody';
 	// #864
 	const odd = c.unreadable ? `A rule here has a value that could not be read, ${effect}. ${HELD}, until you set that rule again or remove it.` : '';
-	if (!c.own.length) return odd || null;
+	// #867
+	const unfinished = c.uncompilable ? `A condition here is not finished, ${effect}. ${HELD}, until you finish that condition or remove it.` : '';
+	const extra = [odd, unfinished].filter(Boolean).join(' ');
+	if (!c.own.length) return extra || null;
 	const what = orList(c.own.map((k) => KIND_WORD[k]));
-	return [`A rule here uses a deleted ${what}, ${effect}. ${HELD}, until you pick another or remove the rule.`, odd].filter(Boolean).join(' ');
+	return [`A rule here uses a deleted ${what}, ${effect}. ${HELD}, until you pick another or remove the rule.`, extra].filter(Boolean).join(' ');
 }
 
 /** The other-segment sentence, split around the segment's name so the page can link it. */
@@ -68,6 +73,7 @@ export function brokenCauseSummary(c: BrokenCause): string {
 		parts.push(`A rule here uses a deleted ${orList(c.own.map((k) => KIND_WORD[k]))}${c.matchAll ? ', so it matches nobody' : ''}.`);
 	}
 	if (c.unreadable) parts.push(`A rule here has a value that could not be read${c.matchAll ? ', so it matches nobody' : ''}.`); // #864
+	if (c.uncompilable) parts.push(`A condition here is not finished${c.matchAll ? ', so it matches nobody' : ''}.`); // #867
 	if (c.via.length) parts.push(`It uses ${orList(c.via.map((s) => `«${s.name}»`))}, which ${c.via.length === 1 ? 'has' : 'have'} a broken rule.`);
 	return parts.join(' ');
 }

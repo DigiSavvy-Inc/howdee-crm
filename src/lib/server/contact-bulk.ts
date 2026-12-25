@@ -326,9 +326,15 @@ export async function bulkAddTag(
 	};
 }
 
+/**
+ * Take a tag off contacts. #875: a string is always a tag NAME (the bulk bar, the Data API
+ * `remove_tag`, a report's Remove tag all send the name), never read as a tag id, so removing
+ * the tag named "2025" never touches the tag whose id is 2025. Only a number is an id. A name
+ * that matches no tag changes nothing.
+ */
 export async function bulkRemoveTag(db: D1Database, sel: Selection & { ok: true }, ref: string | number): Promise<BulkOutcome> {
 	if (typeof ref === 'string' && !ref.trim()) return { ok: false, status: 400, error: 'Choose a tag to remove.' };
-	const tag = await findGroup(db, ref, ['tag']);
+	const tag = typeof ref === 'number' ? await findGroup(db, ref, ['tag']) : await groupByName(db, ref, ['tag']);
 	if (!tag) return { ok: false, status: 404, error: `No tag named “${String(ref).trim()}”.` };
 	return bulkRemoveFromGroup(db, sel, tag);
 }
@@ -652,11 +658,14 @@ export async function groupsOfIds(db: D1Database, ids: number[]): Promise<Record
 }
 
 export type BulkOp =
-	| { action: 'add_list'; list: string | number; create?: boolean }
-	| { action: 'add_segment'; group: string | number; create?: boolean }
+	// `byName` (#875): `list` / `group` is a name someone typed, never read as a group id (a name
+	// such as "42" must not land on the group whose id is 42).
+	| { action: 'add_list'; list: string | number; create?: boolean; byName?: boolean }
+	| { action: 'add_segment'; group: string | number; create?: boolean; byName?: boolean }
 	| { action: 'remove_list'; list: string | number; kinds?: string[] }
 	| { action: 'exclude_segment'; segment: string | number }
 	| { action: 'add_tag'; tag: string }
+	// #875: a string `tag` is a name (never read as an id); a number is a tag id.
 	| { action: 'remove_tag'; tag: string | number }
 	| { action: 'enroll'; automationId: number }
 	| { action: 'delete'; confirm?: string | null }
@@ -671,8 +680,8 @@ export type BulkOp =
 export async function runBulk(db: D1Database, sel: Selection & { ok: true }, op: BulkOp): Promise<BulkOutcome> {
 	switch (op.action) {
 		case 'add_list': {
-			let list = await findGroup(db, op.list, ['list']);
-			if (!list && op.create && typeof op.list === 'string' && !/^\d+$/.test(op.list.trim())) {
+			let list = op.byName ? await groupByName(db, String(op.list), ['list']) : await findGroup(db, op.list, ['list']);
+			if (!list && op.create && typeof op.list === 'string' && (op.byName || !/^\d+$/.test(op.list.trim()))) {
 				list = await ensureGroup(db, op.list, 'list');
 			}
 			if (!list) return { ok: false, status: 404, error: 'List not found.' };
@@ -680,7 +689,9 @@ export async function runBulk(db: D1Database, sel: Selection & { ok: true }, op:
 		}
 		case 'add_segment': {
 			// Existing target may be a list or a segment; a typed new name is always a segment.
-			let group = await findGroup(db, op.group, ['list', 'segment']);
+			let group = op.byName
+				? await groupByName(db, String(op.group), ['list', 'segment'])
+				: await findGroup(db, op.group, ['list', 'segment']);
 			if (!group && op.create && typeof op.group === 'string' && op.group.trim()) {
 				group = await ensureGroup(db, op.group, 'segment');
 			}
@@ -754,7 +765,7 @@ export async function runBulkForm(
 			if (id) return runBulk(db, sel, { action, list: id });
 			const name = field('new_list');
 			if (!name) return { ok: false, status: 400, error: 'Choose a list or enter a new list name.' };
-			return runBulk(db, sel, { action, list: name, create: true });
+			return runBulk(db, sel, { action, list: name, create: true, byName: true });
 		}
 		case 'add_segment': {
 			// `target_id` / `new_name` are the /lists/[id] "Add to" form's older field names.
@@ -765,7 +776,7 @@ export async function runBulkForm(
 			if (id) return runBulk(db, sel, { action, group: id });
 			const name = field('new_segment') || field('new_name');
 			if (!name) return { ok: false, status: 400, error: 'Choose a list/segment or enter a new segment name.' };
-			return runBulk(db, sel, { action, group: name, create: true });
+			return runBulk(db, sel, { action, group: name, create: true, byName: true });
 		}
 		case 'remove_list': {
 			const id = Number(field('list_id')) || opts.currentGroup;

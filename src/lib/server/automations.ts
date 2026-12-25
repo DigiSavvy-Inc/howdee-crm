@@ -75,7 +75,7 @@ import {
 import { compileSegment, parseRules } from './segment-query';
 import { parseGateRules } from '$lib/condition-rules';
 import { contactsMatchingRules, evaluateRules } from './condition-eval';
-import { CONDITION_DEAD_REF, DEAD_REF_LABEL, ENTRY_DEAD_REF, GOAL_DEAD_REF, loadRuleHealth, ruleHasRef, ruleSetUnknownRef, type RuleHealth } from './rule-health';
+import { CONDITION_DEAD_REF, CONDITION_UNREADABLE, DEAD_REF_LABEL, ENTRY_DEAD_REF, ENTRY_UNREADABLE, GOAL_DEAD_REF, loadRuleHealth, ruleHasRef, rulesHaveUnreadable, ruleSetUnknownRef, UNREADABLE_LABEL, type RuleHealth } from './rule-health';
 import { addLabel } from './automation-labels';
 import { addToPipeline, moveCard, removeFromPipeline } from './pipeline';
 import { setTierOverride } from './tier-override';
@@ -432,7 +432,7 @@ export async function enroll(
 	// them) only takes the contacts that match.
 	let ids = [...new Set(contactIds)];
 	let entryBlocked = 0;
-	const entry = opts.ignoreEntryRules ? null : parseGateRules(auto?.entry_rules);
+	const entry = opts.ignoreEntryRules ? null : parseGateRules(auto?.entry_rules, { keepUnreadable: true }); // #867: an unreadable entry is false
 	if (entry) {
 		// #836: one snapshot for the check and the rules (read only when a rule names something).
 		const health = entry.rules.some((r) => ruleHasRef(r)) ? await loadRuleHealth(db) : undefined;
@@ -441,7 +441,10 @@ export async function enroll(
 		// kept as a pending start, like every start while paused, so the owner decides for everyone
 		// alike on resume; nobody is enrolled without that choice.
 		if (health && health.ruleSetUnknown(entry.rules)) {
-			if (await pauseAutomationForUnknownRef(db, automationId)) console.warn(`automation ${automationId}: ${ENTRY_DEAD_REF}`);
+			// #867: an entry that is not a condition (main dropped it) is undecidable too: same pause.
+			const unreadable = rulesHaveUnreadable(entry.rules);
+			if (await pauseAutomationForUnknownRef(db, automationId, unreadable ? UNREADABLE_LABEL : DEAD_REF_LABEL))
+				console.warn(`automation ${automationId}: ${unreadable ? ENTRY_UNREADABLE : ENTRY_DEAD_REF}`);
 			if (isAutomaticStart(opts) && ids.length) {
 				// The same source string and restart rules the live start path records, so Enroll
 				// pending treats these exactly as starts that came in while paused.
@@ -1515,7 +1518,7 @@ async function processEnrollment(
 		const health = await tickHealth(db, ctx);
 		// A goal on a deleted list never fires (false, as before); on a broken segment it is unknown.
 		if (rules.some((g) => g.kind === 'segment' && !health.missingGroup(g.list_id) && health.brokenGroup(g.list_id))) {
-			return pauseForUnknownRef(db, e, step.id, GOAL_DEAD_REF, ctx);
+			return pauseForUnknownRef(db, e, step.id, GOAL_DEAD_REF, DEAD_REF_LABEL, ctx);
 		}
 	}
 	if (rules.length && e.enrolled_at) {
@@ -1590,7 +1593,7 @@ async function processEnrollment(
 		const decided = await branchLabel(db, step, e, contact, await tickHealth(db, ctx));
 		// #836: a "not" rule on something deleted, or a broken segment: neither lane can be trusted.
 		// The automation is paused (this pass stays at the step); it goes on once fixed and resumed.
-		if (decided === 'unknown') return pauseForUnknownRef(db, e, step.id, CONDITION_DEAD_REF, ctx);
+		if (decided === 'unknown') return pauseForUnknownRef(db, e, step.id, ...unknownReason(parseGateRules(step.gate_rules, { keepUnreadable: true })?.rules), ctx);
 		// #395: a misconfigured legacy condition goes NO (like a rule that can't compile) and
 		// says so on the enrollment, so it shows in the inspector.
 		const label = decided === 'misconfigured' ? 'no' : decided;
@@ -2001,7 +2004,7 @@ function sqlMs(s: string): number {
  * A config that can't be read continues (activation refuses an unconfigured wait).
  */
 async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCtx): Promise<{ outcome: Outcome; sent: boolean }> {
-	const w = parseWait(step.wait_config ?? null);
+	const w = parseWait(step.wait_config ?? null, { keepUnreadable: true }); // #867: an entry that is not a condition pauses, never dropped
 	if (!w) {
 		await logEvent(db, e, step.id, 'wait', 'not configured — continued');
 		return { outcome: await advance(db, e, step), sent: false };
@@ -2064,7 +2067,7 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		let decision: { lane: 'yes' | 'no'; why: string } | { lane: 'continue'; why: string } | { lane: 'exit'; why: string } | null = null;
 		if (w.mode === 'rules') {
 			// #836: undecidable rules (see rule-health.ts): the automation is paused, no lane taken.
-			if (w.rules && (await ruleSetUnknownRef(db, w.rules.rules, await tickHealth(db, ctx)))) return pauseForUnknownRef(db, e, step.id, CONDITION_DEAD_REF, ctx);
+			if (w.rules && (await ruleSetUnknownRef(db, w.rules.rules, await tickHealth(db, ctx)))) return pauseForUnknownRef(db, e, step.id, ...unknownReason(w.rules.rules), ctx);
 			const since = w.since_start === true ? started : undefined;
 			const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id, since, health: await tickHealth(db, ctx) }) : { pass: false };
 			decision = pass ? { lane: 'yes', why: 'conditions met' } : { lane: 'no', why: 'conditions not met' };
@@ -2146,7 +2149,7 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		// did only see activity after `started`.
 		// #836: undecidable rules (a "not" rule on something deleted, or a broken segment): the
 		// automation is paused, so neither "conditions met" nor a time-out sends it down a lane.
-		if (w.rules && (await ruleSetUnknownRef(db, w.rules.rules, await tickHealth(db, ctx)))) return pauseForUnknownRef(db, e, step.id, CONDITION_DEAD_REF, ctx);
+		if (w.rules && (await ruleSetUnknownRef(db, w.rules.rules, await tickHealth(db, ctx)))) return pauseForUnknownRef(db, e, step.id, ...unknownReason(w.rules.rules), ctx);
 		const since = w.since_start === true ? started : undefined;
 		const { pass } = w.rules ? await evaluateRules(db, e.contact_id, w.rules, { stepId: step.id, enrollmentId: e.id, since, health: await tickHealth(db, ctx) }) : { pass: false };
 		if (pass) {
@@ -2855,14 +2858,20 @@ async function runGotoStep(
  * pass of a paused automation is due, so nothing is re-checked pass by pass. Resuming needs the
  * activation check, which names the rule.
  */
-export async function pauseAutomationForUnknownRef(db: D1Database, automationId: number): Promise<boolean> {
+export async function pauseAutomationForUnknownRef(db: D1Database, automationId: number, label: string = DEAD_REF_LABEL): Promise<boolean> {
 	const res = await db.prepare("UPDATE automations SET status = 'paused' WHERE id = ? AND status = 'active'").bind(automationId).run();
-	await addLabel(db, automationId, DEAD_REF_LABEL); // best effort (label cap)
+	await addLabel(db, automationId, label); // best effort (label cap)
 	return (res.meta?.changes ?? 0) > 0;
 }
 
-async function pauseForUnknownRef(db: D1Database, e: DueRow, stepId: number, reason: string, ctx: TickCtx): Promise<{ outcome: Outcome; sent: boolean }> {
-	await pauseAutomationForUnknownRef(db, e.automation_id);
+/** #867: the pass message and label for a Condition / rules wait that can't be decided: an entry
+ *  that is not a condition, else (#836) a deleted reference or a broken segment. */
+function unknownReason(rules: readonly { field: string }[] | undefined): [string, string] {
+	return rules && rulesHaveUnreadable(rules) ? [CONDITION_UNREADABLE, UNREADABLE_LABEL] : [CONDITION_DEAD_REF, DEAD_REF_LABEL];
+}
+
+async function pauseForUnknownRef(db: D1Database, e: DueRow, stepId: number, reason: string, label: string, ctx: TickCtx): Promise<{ outcome: Outcome; sent: boolean }> {
+	await pauseAutomationForUnknownRef(db, e.automation_id, label);
 	ctx.paused.add(e.automation_id);
 	// next_run_at back to now (the claim had moved it by the lease), so it runs as soon as the
 	// owner fixes the rule and resumes.
@@ -2917,7 +2926,7 @@ async function branchLabel(
 	}
 
 	// #221: a rule set (match all/any) replaces the single gate. NULL = legacy columns below.
-	const ruleSet = parseGateRules(step.gate_rules);
+	const ruleSet = parseGateRules(step.gate_rules, { keepUnreadable: true }); // #867: an unreadable entry is false, never dropped
 	if (ruleSet) {
 		// #836: a "not" rule on something deleted, or a broken segment: neither lane can be trusted
 		// (NO may email the people YES was meant to hold back). A positive rule on something
