@@ -148,6 +148,8 @@ export type ReportResult = {
 	 * plain state instead of an error. Only ever set for a viewer allowed to see the report.
 	 */
 	setup?: { text: string; href: string; link: string };
+	/** #871: with no rows, the page shows this sentence instead of an empty table. */
+	emptyText?: string;
 };
 
 /**

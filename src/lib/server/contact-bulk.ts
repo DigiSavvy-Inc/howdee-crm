@@ -275,7 +275,7 @@ export async function bulkExcludeFromSegment(db: D1Database, sel: Selection & { 
 	const tag = await ensureGroup(db, exclusionTagName(group.name), 'tag');
 	if (!tag) return { ok: false, status: 400, error: 'Could not create the exclusion tag.' };
 	const hasRule = rules.rules.some(
-		(r) => r.field === 'tag' && r.op === 'not' && !r.invalid && (r.value ?? '').toLowerCase() === tag.name.toLowerCase()
+		(r) => r && r.field === 'tag' && r.op === 'not' && !r.invalid && typeof (r.value ?? '') === 'string' && (r.value ?? '').toLowerCase() === tag.name.toLowerCase() // #864: these used to throw
 	);
 	if (!hasRule) {
 		const next = appendRule(rules, { field: 'tag', op: 'not', value: tag.name });

@@ -30,7 +30,7 @@
 
 import { ruleScoreId } from '$lib/condition-rules';
 import type { BrokenCause, DeadKind } from '$lib/broken-segment';
-import { parseRules } from './segment-query';
+import { parseRules, ruleValueUnreadable, type SegmentRule } from './segment-query';
 
 /** The owner-facing message on a campaign held or refused for its audience. */
 export const AUDIENCE_DEAD_MESSAGE = 'Not sent: the audience uses a deleted list or score. Fix the audience and send again.';
@@ -85,7 +85,7 @@ export function ruleGroupId(r: RuleRef): number | null {
 /** The tag name a rule names, or null. */
 export function ruleTagName(r: RuleRef): string | null {
 	if (r.field !== 'tag') return null;
-	const v = (r.value ?? '').trim();
+	const v = typeof r.value === 'string' ? r.value.trim() : ''; // #864: a value that is not text used to throw
 	return v || null;
 }
 
@@ -220,7 +220,8 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 	const broken = new Set<number>();
 	const namedBy = new Map<number, number[]>();
 	for (const s of segments.values()) {
-		if (s.rules.some((r) => deadRule(r, 'segment'))) broken.add(s.id);
+		// #864: so is one whose value is not text (compiling it used to throw).
+		if (s.rules.some((r) => deadRule(r, 'segment') || ruleValueUnreadable(r as SegmentRule))) broken.add(s.id);
 		for (const r of s.rules) {
 			const g = r && r.field === 'list' ? positiveId(r.value) : null;
 			if (g === null) continue;
@@ -291,7 +292,9 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 	const own = new Set<DeadKind>();
 	const via = new Map<number, { id: number; name: string }>();
 	const ruleBased = new Map<number, { id: number; name: string }>();
+	let unreadable = false;
 	for (const r of seg.rules) {
+		if (r === null) unreadable = true; // #864: a null entry matches nobody
 		if (!r || typeof r !== 'object') continue;
 		// #839: names a segment built from rules (wrong inside a segment). One that is itself broken is
 		// worded as before (`via`, below), so the owner fixes that one first.
@@ -306,9 +309,13 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 			own.add(r.field === 'tag' ? 'tag' : r.field === 'pipeline_stage' ? 'stage' : r.field === 'score_value' || r.field === 'score_band' ? 'score' : 'list');
 			continue;
 		}
+		if (ruleValueUnreadable(r as SegmentRule)) {
+			unreadable = true; // #864
+			continue;
+		}
 		const g = r.field === 'list' ? positiveId(r.value) : null;
 		if (g !== null && health.brokenSegments.has(g)) via.set(g, { id: g, name: health.segments.get(g)?.name ?? `segment #${g}` });
 	}
 	const order: DeadKind[] = ['list', 'tag', 'score', 'stage'];
-	return { own: order.filter((k) => own.has(k)), via: [...via.values()], ruleBased: [...ruleBased.values()], matchAll: seg.match !== 'any' };
+	return { own: order.filter((k) => own.has(k)), via: [...via.values()], ruleBased: [...ruleBased.values()], ...(unreadable ? { unreadable } : {}), matchAll: seg.match !== 'any' };
 }

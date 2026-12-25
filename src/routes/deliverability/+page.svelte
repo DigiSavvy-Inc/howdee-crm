@@ -290,7 +290,7 @@
 	{/if}
 </section>
 
-<section class="card">
+<section class="card" id="suppressed">
 	<h2>Suppressed contacts <span class="muted">({data.suppressedTotal})</span></h2>
 	<!-- #285: unsubscribe contacts Postmark already suppresses (also runs daily). -->
 	<form

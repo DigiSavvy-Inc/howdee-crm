@@ -6,7 +6,7 @@
 	// /contacts filter.
 	import { enhance } from '$app/forms';
 	import { browser } from '$app/env';
-	import { goto } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import StatGroup from '$lib/components/StatGroup.svelte';
 	import StatCell from '$lib/components/StatCell.svelte';
@@ -14,6 +14,7 @@
 	import GrowthChart from '$lib/components/GrowthChart.svelte';
 	import ActivityFeed from '$lib/components/ActivityFeed.svelte';
 	import { PERIODS } from '$lib/contacts-overview';
+	import { FROM_REVIEW_FIELD, SAVE_SEGMENT_PARAM } from '$lib/business-review-view';
 	import { MODE_CONFIG, orderByKeys, parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
 	import type { ContactsOverview } from '$lib/server/contacts-overview';
 	import type { ActivityExtra, ActivityGroup, ActivityItem } from '$lib/server/activity';
@@ -91,6 +92,31 @@
 	});
 	const periodLabel = $derived(PERIODS.find((p) => p.key === overview.period)?.label ?? overview.period);
 	let saveMode = $state('0'); // '1' = live (rules), '0' = hand-picked snapshot
+	// #872: a Business review next step opens the Save as segment box with a name filled in
+	// (`?save_segment=`). It only fills the box: nothing is saved until the person clicks Save segment.
+	let saveOpen = $state(false);
+	let segmentName = $state('');
+	// Set once the box is opened from a review link, and kept even if the name is edited: the save
+	// then refuses any existing group name (checked on the server), so it never adds to one.
+	let fromReview = $state(false);
+	// #872: the form posts to this page's own filter (`?<filter>&/saveView`), so even a plain
+	// (no-JS) post lands back on the filtered list rather than on every contact.
+	const saveAction = $derived.by(() => {
+		const qs = new URLSearchParams(filterParams).toString();
+		return qs ? `?${qs}&/saveView` : '?/saveView';
+	});
+	afterNavigate((nav) => {
+		const url = nav.to?.url;
+		const name = url?.searchParams.get(SAVE_SEGMENT_PARAM);
+		if (!url || name == null) return;
+		segmentName = name.trim().slice(0, 60);
+		saveOpen = true;
+		fromReview = true;
+		const next = new URL(url.href);
+		next.searchParams.delete(SAVE_SEGMENT_PARAM);
+		// Only the address bar changes; if it fails the parameter just stays.
+		goto(next, { shallow: true, replace: true, state: {} }).catch(() => {});
+	});
 	$effect(() => {
 		saveMode = actions.live ? '1' : '0';
 	});
@@ -116,19 +142,29 @@
 			{/each}
 		</nav>
 		<span class="ov-actions">
-			<details class="pop">
+			<details class="pop" bind:open={saveOpen}>
 				<summary>Save as segment</summary>
 				<form
 					method="POST"
-					action="?/saveView"
+					action={saveAction}
 					class="pop-body"
 					use:enhance={() =>
-						async ({ update }) => {
-							await update({ reset: false });
+						async ({ result, update }) => {
+							// #872: stay on this filtered page. Without `navigate: false` SvelteKit goes to
+							// the action's own address (`/contacts`, no filter) after a refusal or a save, and
+							// the next Save would take every contact. A refusal keeps the typed name and the
+							// live / snapshot choice; a save refreshes this page's data and closes the box.
+							await update({ reset: false, navigate: false });
+							if (result.type === 'success') {
+								saveOpen = false;
+								fromReview = false;
+								segmentName = '';
+							}
 						}}
 				>
 					{#each Object.entries(filterParams) as [k, v] (k)}<input type="hidden" name={k} value={v} />{/each}
-					<label>Segment name <input name="new_segment" required maxlength="60" placeholder="e.g. Hot leads, no deal" /></label>
+					<label>Segment name <input name="new_segment" required maxlength="60" placeholder="e.g. Hot leads, no deal" bind:value={segmentName} /></label>
+					{#if fromReview}<input type="hidden" name={FROM_REVIEW_FIELD} value="1" />{/if}
 					{#if actions.live}
 						<label class="radio"><input type="radio" name="live" value="1" bind:group={saveMode} /> Live segment: keeps matching as contacts change</label>
 						<label class="radio"><input type="radio" name="live" value="0" bind:group={saveMode} /> Snapshot of today's {fmt(overview.scopeCount)}</label>

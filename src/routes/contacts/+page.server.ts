@@ -24,9 +24,11 @@ import { pruneEmptyCompanies, syncCompanyMembership } from '$lib/server/companie
 import { conditionLabel, encodeCondition } from '$lib/company-metrics';
 import { canSeeBilling } from '$lib/server/integrations/zoho';
 import {
+	bulkAddToGroup,
 	contactsFilterQuery,
 	groupsOfIds,
 	groupsOfQuery,
+	resolveSelection,
 	runBulkForm,
 	BULK_CAP,
 	type BulkFormAction
@@ -68,7 +70,8 @@ import {
 	isNarrowed,
 	parseContactsFilter,
 	resolveContactsFilter,
-	guardContactsFilter
+	guardContactsFilter,
+	FilterTooBigError
 } from '$lib/server/contacts-query';
 import { activeContactSql } from '$lib/server/active-audience';
 import { RULES_IN_GROUP, RULES_NOT_IN_GROUP, filterToRules, loadContactsOverview } from '$lib/server/contacts-overview';
@@ -95,6 +98,7 @@ import { topicPicker } from '$lib/server/topics';
 import { scorePicker, scoresForContacts } from '$lib/server/scoring/query';
 import { CAMPAIGN_WHO_LABELS } from '$lib/server/bounce-filter';
 import { DELIVERY_CHIP_KINDS, contactFilterChips, pipelineChipLabel } from '$lib/contact-filter-chips';
+import { FROM_REVIEW_FIELD } from '$lib/business-review-view';
 
 const PER_OPTIONS = [25, 50, 100, 200];
 
@@ -522,6 +526,42 @@ function overviewActions(filter: ReturnType<typeof parseContactsFilter>, period:
 	// Live only when the rules pass the editor's check (`saveView` runs it again).
 	const live = rules.length > 0 && unmapped.length === 0 && checkSegmentRules(JSON.stringify({ match: 'all', rules })).ok;
 	return { live, unmapped, reportHref, reportBlocked: null };
+}
+
+/** #872: the refusal when a review's save names an existing group. */
+function reviewNameTaken(name: string): string {
+	return `A group named “${name}” already exists. Pick a different name: this save only creates a new segment.`;
+}
+
+/**
+ * #872: a snapshot saved from a Business review next step. Create-only: the new segment row is
+ * inserted under exactly `name` (one statement, refused if any group has the name, ignoring case,
+ * so a race can't join one), then the table's contacts are added to that row by its id. It is the
+ * same bare row an ordinary new snapshot segment gets (`ensureGroup`), and members are added the
+ * same way (`bulkAddToGroup`); a brand new segment has no automations yet.
+ */
+async function reviewSnapshot(db: D1Database, data: FormData, name: string) {
+	let query;
+	try {
+		query = await contactsFilterQuery(db, data);
+	} catch (e) {
+		if (e instanceof FilterTooBigError) return fail(400, { bulkError: e.message, viewSaved: true });
+		throw e;
+	}
+	const sel = await resolveSelection(db, { query });
+	if (!sel.ok) return fail(400, { bulkError: sel.error, viewSaved: true });
+	const group = await db
+		.prepare(
+			`INSERT INTO lists (name, kind) SELECT ?1, 'segment'
+			 WHERE NOT EXISTS (SELECT 1 FROM lists WHERE name = ?1 COLLATE NOCASE)
+			 RETURNING id, name, kind, rules`
+		)
+		.bind(name)
+		.first<{ id: number; name: string; kind: string; rules: string | null }>();
+	if (!group) return fail(400, { bulkError: reviewNameTaken(name), viewSaved: true });
+	const out = await bulkAddToGroup(db, sel, group);
+	if (!out.ok) return fail(out.status, { bulkError: out.error, viewSaved: true });
+	return { bulkSuccess: out.message, affected: out.affected, skipped: out.skipped, bulkHref: null, viewSaved: true };
 }
 
 /** #835: a saved-view action's result as the page's form data. */
@@ -1011,6 +1051,16 @@ export const actions: Actions = {
 		const name = String(data.get('new_segment') ?? '').trim();
 		if (!name) return fail(400, { bulkError: 'Name the segment.', viewSaved: true });
 		if (name.length > 60) return fail(400, { bulkError: 'Name is too long (60 chars max).', viewSaved: true });
+		// #872: a save opened from a Business review next step never joins an existing group (which
+		// would add people to it and start its automations): any list, segment or tag with this name,
+		// ignoring case, refuses it before anything is read or written. Other saves are unchanged.
+		const fromReview = data.get(FROM_REVIEW_FIELD) === '1';
+		if (fromReview) {
+			// A name of digits only could be read as a group id further down: never allowed here.
+			if (/^\d+$/.test(name)) return fail(400, { bulkError: 'Use a name with letters in it, not only digits.', viewSaved: true });
+			const clash = await db.prepare(`SELECT id FROM lists WHERE name = ? COLLATE NOCASE LIMIT 1`).bind(name).first();
+			if (clash) return fail(400, { bulkError: reviewNameTaken(name), viewSaved: true });
+		}
 		// #825: resolved first, so a rule-based segment in `in` / `notin` is seen as one (unmapped:
 		// saved as a snapshot of the table's own query, never as a `list` rule that misses it).
 		const filter = await resolveContactsFilter(db, parseContactsFilter(data));
@@ -1040,6 +1090,14 @@ export const actions: Actions = {
 			};
 		}
 		data.set('all', '1');
+		// #872: from the review, the snapshot only ever creates a new segment (never the bulk path's
+		// name-or-id lookup, which could land on an existing group and start its automations).
+		if (fromReview) {
+			// The review's link always carries a filter: a marked save with none would take every
+			// contact, so it is refused rather than saved.
+			if (!isNarrowed(filter)) return fail(400, { bulkError: 'This save has lost its filter, so it would take every contact. Go back to the Business review and open the link again.', viewSaved: true });
+			return reviewSnapshot(db, data, name);
+		}
 		const out = await bulkForm(event, data, 'add_segment');
 		return isActionFailure(out) ? fail(out.status, { bulkError: (out.data as unknown as { bulkError: string }).bulkError, viewSaved: true }) : { ...out, viewSaved: true };
 	},

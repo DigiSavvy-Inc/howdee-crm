@@ -12,6 +12,8 @@ export type BrokenCause = {
 	/** #839: segments built from rules that this one's "is in / is not in" names (empty = none).
 	 *  Inside a segment that reads stored members, and such a segment has none. */
 	ruleBased?: { id: number; name: string }[];
+	/** #864: one of its own rules holds a value that is not text (it matches nobody). */
+	unreadable?: boolean;
 	/** The segment matches all its conditions (then an own dead rule empties it). */
 	matchAll: boolean;
 };
@@ -27,10 +29,12 @@ const HELD = 'Campaigns that send to it or exclude it are held, and automations 
 
 /** The own-rule sentence: "A rule here uses a deleted list, so this segment matches nobody. …". */
 export function ownCauseText(c: BrokenCause): string | null {
-	if (!c.own.length) return null;
-	const what = orList(c.own.map((k) => KIND_WORD[k]));
 	const effect = c.matchAll ? 'so this segment matches nobody' : 'so that rule matches nobody';
-	return `A rule here uses a deleted ${what}, ${effect}. ${HELD}, until you pick another or remove the rule.`;
+	// #864
+	const odd = c.unreadable ? `A rule here has a value that could not be read, ${effect}. ${HELD}, until you set that rule again or remove it.` : '';
+	if (!c.own.length) return odd || null;
+	const what = orList(c.own.map((k) => KIND_WORD[k]));
+	return [`A rule here uses a deleted ${what}, ${effect}. ${HELD}, until you pick another or remove the rule.`, odd].filter(Boolean).join(' ');
 }
 
 /** The other-segment sentence, split around the segment's name so the page can link it. */
@@ -63,6 +67,7 @@ export function brokenCauseSummary(c: BrokenCause): string {
 	if (c.own.length) {
 		parts.push(`A rule here uses a deleted ${orList(c.own.map((k) => KIND_WORD[k]))}${c.matchAll ? ', so it matches nobody' : ''}.`);
 	}
+	if (c.unreadable) parts.push(`A rule here has a value that could not be read${c.matchAll ? ', so it matches nobody' : ''}.`); // #864
 	if (c.via.length) parts.push(`It uses ${orList(c.via.map((s) => `«${s.name}»`))}, which ${c.via.length === 1 ? 'has' : 'have'} a broken rule.`);
 	return parts.join(' ');
 }

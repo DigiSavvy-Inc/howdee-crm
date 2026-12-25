@@ -180,6 +180,10 @@
 		</StatGroup>
 	{/if}
 
+	{#if result.emptyText && result.rows.length === 0 && !perRow?.onlyPrevious.length}
+		<!-- #871: nothing in this period: a sentence, not an empty table. -->
+		<p class="setup">{result.emptyText}</p>
+	{:else}
 	{#if chart === 'stat'}
 		<ReportStat columns={result.columns} row={result.rows[0] ?? null} compare={perRow ? { metrics: perRow.metrics, cells: perRow.rows[0] ?? null } : null} />
 	{:else if heat}
@@ -254,6 +258,7 @@
 			</tbody>
 		</table>
 	</div>
+	{/if}
 
 	{#if result.secondary}
 		<h3 class="secondary-title">{result.secondary.title}</h3>

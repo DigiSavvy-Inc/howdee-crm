@@ -15,7 +15,7 @@
 //  - Nothing here sends, schedules, activates or enrolls. No AI model.
 // The user guide (docs/reports.md → Business review) lists every rule; keep them in step.
 
-import { periodText } from '$lib/business-review-view';
+import { periodText, SAVE_SEGMENT_PARAM, shortPeriodText } from '$lib/business-review-view';
 import { localDayOf, localMidnightMs } from '$lib/contacts-overview';
 import { pooled, changeBetween } from '$lib/report-compare';
 import { reportPct } from '$lib/report-metrics';
@@ -200,9 +200,22 @@ export type ReviewFinding = {
 	/** The currency code of a money figure. */
 	currency?: string | null;
 	report: { href: string; label: string };
+	/** The one link the weekly email (#866) shows next to the report link. Unchanged by #872. */
 	action?: { href: string; label: string };
+	/**
+	 * #872: the page's next steps, at most two (`main` first, then `quiet`). Every one only opens a
+	 * page (a filtered list, a prefilled Save as segment box, a draft in Compose): never a send,
+	 * schedule, activation or enrollment, never a write.
+	 */
+	actions?: ReviewAction[];
 	adminOnly: boolean;
 };
+
+/**
+ * #872: a next step on a finding. `note` = one short line the card shows under its next steps when
+ * the page it opens is not exactly the counted set (say what differs, never hide it).
+ */
+export type ReviewAction = { href: string; label: string; kind: 'main' | 'quiet'; note?: string };
 
 export type ReviewSkip = { key: string; text: string };
 
@@ -463,14 +476,180 @@ export async function buildBusinessReview(db: D1Database, input: ReviewInput): P
 	// Money owed (admins only).
 	if (admin && owed) moneyRule(findings, skip, failed, owed);
 
+	// #872: each finding's next steps, from the same reads (no extra query).
+	const actx: ActionContext = {
+		admin,
+		cur,
+		emailCur,
+		range,
+		heldForm: formsCur.ok ? topRow(formsCur.result, 'held', 'form') : null,
+		topForm: formsCur.ok ? topRow(formsCur.result, 'submissions', 'form', true) : null,
+		failedAutomation: autoCur.ok ? topRow(autoCur.result, 'failed', 'automation') : null
+	};
+	const visible = admin ? findings : findings.filter((f) => !f.adminOnly);
+	for (const f of visible) f.actions = findingActions(f, actx);
+
 	return {
 		range: { ...cur, key: range },
 		previous: prev,
-		findings: sortFindings(admin ? findings : findings.filter((f) => !f.adminOnly)),
+		findings: sortFindings(visible),
 		// A reason shared by several findings is listed once (first seen order).
 		skipped: skipped.filter((item, i) => skipped.findIndex((other) => other.text === item.text) === i),
 		unreadable
 	};
+}
+
+// --- next steps (#872) ----------------------------------------------------------------------
+
+export { SAVE_SEGMENT_PARAM };
+/** The subject idea Compose fills for `?reengage=1` (the suggestions panel's Re-engage, #714). */
+export const WIN_BACK_HREF = '/compose?reengage=1';
+
+/** A row of a keyed report (`rowKeys` = record ids) picked by the rules' own rule: the first strict maximum. */
+export type TopRow = { id: string; name: string };
+
+/** What the next steps need besides the finding: the periods, the role, the rows the rules named. */
+export type ActionContext = {
+	admin: boolean;
+	cur: ReviewPeriod;
+	emailCur: ReviewPeriod;
+	range: ReviewRange;
+	/** The form with the most held submissions (Form results). */
+	heldForm: TopRow | null;
+	/** The form with the most submissions: the one the Form submissions card names. */
+	topForm: TopRow | null;
+	/** The automation with the most failed passes: the one the Failed passes card names. */
+	failedAutomation: TopRow | null;
+};
+
+/**
+ * The row with the largest `col` and its key, chosen as the rules choose it (the first strict
+ * maximum in row order); a row with 0 counts only with `zero`. Null without row keys.
+ */
+export function topRow(result: ReportResult, col: string, nameCol: string, zero = false): TopRow | null {
+	let best = -1;
+	let bestN = 0;
+	for (let i = 0; i < result.rows.length; i++) {
+		const n = num(result.rows[i]![col]);
+		if ((zero || n > 0) && (best < 0 || n > bestN)) {
+			best = i;
+			bestN = n;
+		}
+	}
+	if (best < 0) return null;
+	const id = result.rowKeys?.[best];
+	if (id == null || id === '') return null;
+	return { id: String(id), name: String(result.rows[best]![nameCol] ?? '') };
+}
+
+/** A Contacts address with these filters, plus the Save as segment box opened with `segment` filled in. */
+function contactsHref(filters: Record<string, string>, segment?: string): string {
+	const q = new URLSearchParams(filters);
+	if (segment) q.set(SAVE_SEGMENT_PARAM, segment);
+	const qs = q.toString();
+	return `/contacts${qs ? `?${qs}` : ''}`;
+}
+
+/** #872: the card's line when Contacts added in the period is not exactly the counted subscribers. */
+export const ADDED_LIST_NOTE = 'The list shows contacts added on these days (UTC days) with their status today, so it can differ from the count.';
+/** #872: the card's line when the quiet-now list is not the counted moves. */
+export const QUIET_LIST_NOTE = 'The list shows who is quiet today, so it can differ from the count.';
+
+/** A record's name in a label, or `fallback` ("this form") when it has none. */
+function named(name: string, fallback: string): string {
+	const clean = name.trim();
+	return clean ? `“${clean}”` : fallback;
+}
+
+/** A segment name of at most 60 characters (the Save as segment box's limit). */
+function segmentName(name: string): string {
+	return name.length > 60 ? name.slice(0, 60).trimEnd() : name;
+}
+
+/**
+ * #872: a finding's next steps, at most two (the main one first, then a quiet one). Each only opens
+ * a page: a filtered Contacts list, the same list with its Save as segment box opened and named, a
+ * new campaign in Compose with a subject idea and no audience, a form, an automation's inspector, a
+ * settings page (admins only). Never a send, schedule, activation, enrollment or write.
+ */
+export function findingActions(f: ReviewFinding, ctx: ActionContext): ReviewAction[] {
+	const main = (href: string, label: string): ReviewAction => ({ href, label, kind: 'main' });
+	const quiet = (href: string, label: string): ReviewAction => ({ href, label, kind: 'quiet' });
+	const out: (ReviewAction | null)[] = [];
+	// The unsubscribe filter has no end date and counts every unsubscribe: it runs to today.
+	const recentUnsubscribes = (day: string) => main(contactsHref({ status: 'all', unsub_from: day }), 'See recent unsubscribes');
+	const suppressed = main('/deliverability#suppressed', 'Open the suppressed list');
+	const alertSettings = ctx.admin ? quiet('/settings/deliverability', 'Alert settings') : null;
+	// Every prefilled name carries the review's own (local) period days, so each period's save is a
+	// new name; the save from a review also refuses an existing name (FROM_REVIEW_FIELD).
+	const period = shortPeriodText(ctx.cur);
+	switch (f.key) {
+		case 'audience':
+			if (f.level === 'watch' || f.level === 'act') out.push(recentUnsubscribes(ctx.cur.fromDay));
+			else {
+				const filters = { added_from: ctx.cur.fromDay, added_to: ctx.cur.toDay };
+				out.push({ ...main(contactsHref(filters), 'See contacts added in this period'), note: ADDED_LIST_NOTE });
+				out.push(quiet(contactsHref(filters, segmentName(`Contacts added ${period}`)), 'Save them as a segment'));
+			}
+			break;
+		case 'went_quiet': {
+			const filters = { cooled_days: String(REVIEW_RANGE_DAYS[ctx.range] + 1) };
+			out.push({
+				...main(contactsHref(filters, segmentName(`Quiet now (review of ${period})`)), 'Save contacts who are quiet now as a segment'),
+				note: QUIET_LIST_NOTE
+			});
+			if (f.level === 'act' || f.level === 'watch') out.push(quiet(WIN_BACK_HREF, 'Draft a win-back email'));
+			break;
+		}
+		case 'quiet_today':
+			out.push(main(contactsHref({ tier: 'cold' }), 'See cold contacts only'));
+			out.push(quiet(contactsHref({ tier: 'cold' }, segmentName(`Cold contacts (review of ${period})`)), 'Save cold contacts as a segment'));
+			break;
+		case 'bounce_rate':
+		case 'complaint_rate':
+			out.push(suppressed, alertSettings);
+			break;
+		case 'unsub_rate':
+			out.push(recentUnsubscribes(ctx.emailCur.fromDay));
+			break;
+		case 'unsub_reason':
+			out.push(recentUnsubscribes(ctx.cur.fromDay));
+			out.push(ctx.admin ? quiet('/settings/unsubscribe', 'Unsubscribe page settings') : null);
+			break;
+		case 'form_held':
+			out.push(
+				ctx.heldForm
+					? main(`/forms/${encodeURIComponent(ctx.heldForm.id)}?tab=submissions`, ctx.heldForm.name.trim() ? `Open ${named(ctx.heldForm.name, 'this form')} submissions` : 'Open this form’s submissions')
+					: main('/forms', 'Open Forms')
+			);
+			if (ctx.heldForm) out.push(quiet('/forms', 'Open Forms'));
+			break;
+		case 'form_submissions':
+			out.push(ctx.topForm ? main(`/forms/${encodeURIComponent(ctx.topForm.id)}`, `Open ${named(ctx.topForm.name, 'this form')}`) : main('/forms', 'Open Forms'));
+			if (ctx.topForm) out.push(quiet('/forms', 'Open Forms'));
+			break;
+		case 'automation_failed':
+			// The inspector's failed filter lists every failed pass, not only this period's.
+			out.push(
+				ctx.failedAutomation
+					? main(
+							`/automations/${encodeURIComponent(ctx.failedAutomation.id)}?insp_status=failed#inspector`,
+							`See all failed passes in ${named(ctx.failedAutomation.name, 'this automation')}`
+						)
+					: main('/automations', 'Open Automations')
+			);
+			if (ctx.failedAutomation) out.push(quiet('/automations', 'Open Automations'));
+			break;
+		case 'money_owed':
+			out.push(f.level === 'act' ? main('/companies?filter=overdue', 'See overdue companies') : main('/companies', 'Open Companies'));
+			break;
+		case 'click_rate':
+			break;
+		default:
+			// Best and weakest campaign, Needs attention, Deals won, Wins from email: their one link.
+			if (f.action) out.push(main(f.action.href, f.action.label));
+	}
+	return out.filter((a): a is ReviewAction => a != null).slice(0, 2);
 }
 
 type Skip = (key: string, text: string) => void;

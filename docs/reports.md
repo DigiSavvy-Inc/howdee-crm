@@ -193,6 +193,7 @@ Comparison is **on by default** for these, whose numbers belong to the period:
 - Automation results and Automation step drop-off (#833; In it now is not compared, and a restart
   automation's starts, restarts and path counts are not compared past the 30-day prune)
 - Unsubscribe reasons (#833; more unsubscribes, bounces and spam complaints is worse)
+- Revenue by first touch and Revenue by last touch (#871; the value columns are not compared)
 
 New contacts by week and by source count every contact created in the range that still exists,
 including those who unsubscribed or were archived since; otherwise the older period would lose
@@ -1076,6 +1077,128 @@ started the report has no rows and says so. Not compared, no contact list, no Sa
 access is the same as Audience growth (every signed-in user). The name keeps the issue's wording;
 the bands are the engagement tiers, not a named score's bands.
 
+## Revenue attribution (#871)
+
+Two built-ins in the **Pipeline** folder answer "where do our won deals and revenue come from?".
+They sit beside Wins by email (which credits email only) and change nothing it, Email to won or
+Win rate return. Neither sends, schedules, enrolls or writes anything.
+
+| Report | Question | What it shows | Compared |
+| --- | --- | --- | --- |
+| Revenue by first touch (`revenue-by-first-touch`, Pipeline) | What first brought in the people who became customers? | One row per channel the contact first arrived through: Won deals, Share of all won, then New contacts in range, Of them, won a deal, and % of them won. Admins also see Value (current deals), Deals with a value and Average deal value. | Won deals, the share and the three new-contact columns. The value columns are not compared. |
+| Revenue by last touch (`revenue-by-last-touch`, Pipeline) | What was the last thing a customer did before they bought? | One row per last counted touch before the win: an email (campaign, automation, or one "One-to-one email" row), a form, or a site visit with a known traffic source, plus "No recorded touch". Won deals and Share of all won; admins also see Value (current deals), Deals with a value and Average deal value. | Won deals and the share. The value columns are not compared. |
+
+Ranges: 30 days, 90 days (the default), 12 months, or custom dates; a custom range's dates are
+UTC days, exactly as in Win rate.
+
+### The rules both reports share
+
+- **Which wins.** The deals Win rate counts as Won for the same range: each deal once, by its
+  outcome at the end of the range (`closedDealsBetween`, the function behind Win rate and Wins by
+  email). Archived contacts are left out, as there. So the Won deals column adds up to Win rate's
+  Won for the same range (a test checks it).
+- **Rows that would read the same.** Two rows never share a label: when two groups would show the
+  same name (stored `import` and `csv` are both "Import"; stored "Form" and "form"; two forms,
+  campaigns or automations with one name), each also shows its stored source, "Import (source:
+  csv)", or its id, "Form: Contact (#12)". The groups themselves are unchanged.
+- **Every win is in exactly one row.** A win with no known channel goes to **Unknown** (first
+  touch); a win with no counted touch goes to **No recorded touch** (last touch).
+- **Row limit.** When more channels or touches have rows than fit in the report's rows, they are
+  sorted by won deals (then new contacts, then name) and the smallest are added together in one
+  row, **Other sources** (first touch) or **Other touches** (last touch); the report says so.
+  Unknown, One-to-one email and No recorded touch are never folded. So the rows always add up. In
+  a comparison the previous period folds the same way: it keeps the rows this period shows and
+  adds the rest into its Other row, so the previous period's Other holds every row not kept this
+  period; the comparison says so.
+- **Value (admins only).** Value (current deals) = the sum of the card values of the won deals that
+  are still the contact's current deal and have a value; Deals with a value = how many deals that
+  is; Average deal value = Value ÷ Deals with a value. A win whose card value is empty is left out
+  of all three, never counted as 0: wins valued 1,000, 2,000 and empty show Deals with a value 2
+  and an average of 1,500. When no win has a value the average is blank, not 0. A past deal's value was never recorded (the Wins
+  by email and Lost reasons rule), so these are today's values and never compared. Members never
+  see value: not on the page, in the CSV, the API or the assistant.
+- **Small samples.** With fewer than 5 won deals in the range the rows are shown with the note
+  "Only N won deals in this range: too few to tell channels apart."
+- **No wins.** The report says "No deals were won in this range." instead of showing an empty
+  table. Revenue by first touch still lists its new-contact columns when contacts arrived in the
+  range.
+- **Not in these reports: Zoho invoices or payments.** A payment belongs to a company, not to one
+  contact, so crediting a channel with money would be a guess.
+
+### Revenue by first touch: the counting rules
+
+- **Channel.** The contact's stored source, the same field **New contacts by source** groups by,
+  matched exactly (so the two reports agree, and "Form" and "form" stay two rows there and here).
+  It is shown with a plain name: `form` → Form, `import` and `csv` → Import, `api` → API, `manual`
+  → Added by hand, `luma` → Event (Luma), `assistant` → Added by the assistant; any other source
+  is shown as stored. An empty source is **Unknown**. Most paths set the source once, when the
+  contact is created; an edit or an API write can change it, and the report reads it as it is
+  today.
+- **The form's name.** When a hosted form created the contact (their earliest form submission
+  that added them), the source's row is split by that form: "Form: Spring sign-up". The split
+  rows of one source add up to that source's count. A deleted form takes its submissions with it,
+  so its contacts fall back to the plain source row. The split depends on that stored submission,
+  and each form deletes its submissions after its own retention, so a contact whose submission
+  has been pruned also falls back to the plain "Form" row: older wins are the most likely to show
+  as plain "Form".
+- **New contacts in range.** Contacts created in the range that still exist, unsubscribed and
+  archived included: New contacts by source's count for the same range, split the same way.
+- **Of them, won a deal.** Of those new contacts, how many have a deal won after they arrived that
+  is one of the range's Won deals: the same final-outcome rule, judged at the end of the range
+  (`closedDealsBetween`). A deal won and then lost by the end of the range is not counted, and an
+  archived contact's deals are never counted (Win rate leaves archived contacts out), though the
+  contact is still in New contacts in range. It is a conversion figure for the contacts who
+  arrived in the range, **not** a count of the period's wins: a deal won in the range by someone
+  who arrived earlier is in Won deals, not here.
+- **% of them won** = Of them, won a deal ÷ New contacts in range, one decimal. Blank when no
+  contact arrived.
+- **No credit window**: the first touch is how the contact arrived, however long ago.
+
+### Revenue by last touch: the counting rules
+
+- **Counted touches**, each strictly before the win and no more than 90 days before it (the
+  window Wins by email uses, `CREDIT_DAYS`; exactly 90 days still counts, a touch in the same
+  second as the win does not):
+  - **An email click**, exactly as in Wins by email: a real click (never a security scanner's
+    fetch, never the unsubscribe link, never system mail). A click on an automation's email
+    credits the automation; a broadcast credits its campaign; an email with no list and no
+    automation (a one-to-one email, a conversation reply) credits the single row **One-to-one
+    email**.
+  - **A hosted form submission** that added or updated the contact, credited to the form: "Form:
+    Spring sign-up". Spam, rejected, anonymous and held submissions don't count. Submissions that
+    arrive through the form webhook (`/api/ingest`) are not stored per contact as form
+    submissions, so they are not counted.
+  - **A site visit with a known traffic source**: a page view by the contact whose address had a
+    UTM source, else whose referrer host is not the tracking site itself: not its own domain, not
+    one of its subdomains, and not a host in its allowed origins list (Settings → Tracking).
+    Credited "Site visit: <UTM source>" or "Site visit: <referrer host>", in lower case. A visit
+    with neither (typed in, a bookmark, a click inside the site) is not a touch.
+  - **A visit right after an email click is that click.** A site visit within 30 minutes after a
+    counted email click by the same contact (`CLICK_LANDING_MINUTES`; the click is in the credit
+    window and at or before the visit) is the click landing on the site, not a touch of its own:
+    the click keeps the credit, even though the page view is stored a second or two later. A
+    visit with no counted click in the 30 minutes before it still counts, so a visit 31 minutes
+    after a click takes the credit.
+  - **Opens never count**: mail apps open mail by themselves.
+- **The last touch wins.** The latest touch in the window gets the credit; touches in the same
+  second go to the email click, then the form, then the visit.
+- **No recorded touch**: none of those in the 90 days before the win.
+- **Deleted records.** Deleting a campaign or a form deletes its clicks or submissions with it,
+  so that touch is gone and an earlier touch in the window may get the credit instead. A deleted
+  automation's row reads "Automation: #<id>".
+- **Kept history.** Site visits are kept for 180 days and form submissions for each form's own
+  retention, so a touch older than that can't be credited. When the credit windows of the range
+  (or, in a comparison, of the previous period) reach past the site visit history, the report
+  says so.
+
+### Where the data comes from, and what differs from the issue
+
+- **Plain channel names** are labels on New contacts by source's own groups (the stored source),
+  not a new grouping, so the two reports always agree. The newer `added_via` field (form, import,
+  API, by hand, integration) is not used: contacts created before it existed have none.
+- **Site visits** are counted: page views store a referrer host and UTM values per contact.
+- No migration.
+
 ## Business review (#862)
 
 **Reports → Business review** (`/reports/review`) reads the built-in reports for you. For the last
@@ -1195,6 +1318,71 @@ for them.
 
 Wording rule: a headline or detail says what the numbers show, never a cause they can't show
 ("It had the highest click rate. Look at what was different about it.", not "its subject worked").
+
+### Acting on a finding (#872)
+
+A finding can offer **at most two next steps**: one main button and one quiet link, shown right under
+its headline (so they are reachable at the top of the card, wide and on a phone). The link to the
+report behind the number stays at the bottom of the card. **No next step sends, schedules, activates
+or enrolls anything, and none creates anything by itself**: each one only opens a page where you
+look and decide. A draft email is the furthest any of them goes, and even that is only saved when you
+click Save draft.
+
+- **See …** contacts links open Contacts with the existing Contacts filters only (no new filter).
+  Each label says what the list holds, and where that is not exactly the people the finding counts,
+  the card says so in one short line under its next steps.
+- **Save … as a segment** opens the same filtered Contacts list with its **Save as segment** box open
+  and a name filled in. The name carries the review period's own days (for example "Quiet now (review
+  of 24 Nov to 23 Dec 2026)"), so each period gets a new name. You check the people and the name, pick
+  live or snapshot where both are offered, and click Save segment yourself. Filters a segment rule
+  can't express (such as "going cold") can only be saved as a snapshot of today's contacts; the box
+  says so.
+- **A save opened from the review never joins an existing group.** If the name (as filled in, or as
+  you edited it) is already used by any list, segment or tag, ignoring case, the save is refused with
+  "A group named … already exists. Pick a different name: this save only creates a new segment."
+  Nothing is created and nobody is added, so no automation that starts on "added to a list" starts.
+  A name made only of digits is refused too ("Use a name with letters in it, not only digits."). A
+  save that passes only ever creates a brand new segment under exactly that name and adds the
+  people to it; it never adds them to an existing group, by name or by number.
+  A save from the review that arrives with no filter at all (it would take every contact) is
+  refused too, with "This save has lost its filter, so it would take every contact."
+- After a refused save you stay on the same filtered list with the same count, and the box keeps
+  the name you typed and your live or snapshot choice, so you can fix the name and save again.
+  After a save the list stays filtered and the box closes.
+  An ordinary Save as segment on the Contacts page (not opened from the review) is unchanged: a
+  snapshot with an existing name still adds to that group.
+- **Draft a win-back email** (only on Went quiet, and only when its level is Act or Watch, not
+  Good) opens a new campaign in Compose with a suggested subject and **no audience chosen**: you
+  pick the audience. Nothing is scheduled.
+- A member only sees next steps they may take: admin-only pages (Settings → Deliverability, Settings →
+  Unsubscribe page) are offered to admins only, and admin-only findings stay admin-only.
+- The weekly email (#866) is unchanged: it keeps the links it had, and gets no next-step buttons.
+
+| Finding | Main next step | Quiet link |
+| --- | --- | --- |
+| Audience, removals outnumbered new subscribers | **See recent unsubscribes** (`/contacts?status=all&unsub_from=<first day>`: every unsubscribe from the period's first day to today, not only the counted ones) | none |
+| Audience, new subscribers outnumbered removals, or level | **See contacts added in this period** (`/contacts?added_from=<first day>&added_to=<last day>`: contacts created on those days by UTC day, with their status today). Card note: "The list shows contacts added on these days (UTC days) with their status today, so it can differ from the count." | **Save them as a segment**, named "Contacts added &lt;period&gt;" |
+| Went quiet | **Save contacts who are quiet now as a segment** (the Contacts "going cold" filter, range + 1 days: people cool or cold today whose last tier change was a recent drop; a snapshot, since the filter isn't a segment rule), named "Quiet now (review of &lt;period&gt;)". Card note: "The list shows who is quiet today, so it can differ from the count." The finding counts moves into cool or cold per day, so one person can count more than once. | **Draft a win-back email** (Act or Watch only) |
+| Cool or cold today | **See cold contacts only** (Contacts filters one tier at a time) | **Save cold contacts as a segment** (live: the tier is a segment rule; cold only, while the finding counts cool or cold), named "Cold contacts (review of &lt;period&gt;)" |
+| Click rate | none: the report link is enough | none |
+| Best campaign, weakest campaign | Open the campaign | none |
+| Campaign bounce rate | **Open the suppressed list** (Deliverability, Suppressed contacts) | Admins: **Alert settings** (Settings → Deliverability) |
+| Campaign complaint rate | **Open the suppressed list** | Admins: **Alert settings** |
+| Unsubscribe rate | **See recent unsubscribes** (from the email dates' first day to today, every unsubscribe) | none |
+| Top unsubscribe reason | **See recent unsubscribes** (from the period's first day to today, every unsubscribe) | Admins: **Unsubscribe page settings** (where the reasons are asked) |
+| Held submissions | **Open “&lt;form&gt;” submissions**: the form with the most held (its Submissions tab, where they are released or discarded); "Open this form’s submissions" when the form has no name | **Open Forms** |
+| Form submissions | **Open “&lt;form&gt;”**: the form that got the most ("Open this form" when it has no name) | **Open Forms** |
+| Failed automation passes | **See all failed passes in “&lt;automation&gt;”**: the automation with the most (its enrollment inspector, filtered to failed: every failed pass it ever had, not only this period's); "in this automation" when it has no name | **Open Automations** |
+| Needs attention | Open the first campaign (else automation, else segment) it lists | none |
+| Deals won | Open Pipeline (these findings are about the whole board: no stage or owner to filter by) | none |
+| Wins from email | Open Pipeline | none |
+| Money owed (admins) | **See overdue companies** (`/companies?filter=overdue`) when anything is overdue, else **Open Companies** | none |
+
+&lt;period&gt; is the review's period in its own time zone, short, for example "24 Nov to 23 Dec 2026"
+("25 Oct 2025 to 22 Jan 2026" across a year end). Names stay within the box's 60 characters.
+
+Contact sets the review has no finding for (moved down a score band, never opened, came back on its
+own) get no next step here.
 
 ### Cost of one page load
 

@@ -193,7 +193,7 @@
 		return scores.find((s) => String(s.id) === (r.value2 ?? ''))?.bands ?? [];
 	}
 	function betweenPart(r: SegmentRule, i: 0 | 1): string {
-		return (r.value ?? '').split(':')[i] ?? '';
+		return (typeof r.value === 'string' ? r.value : '').split(':')[i] ?? ''; // #864: a value that is not text used to throw
 	}
 	function setBetween(idx: number, r: SegmentRule, i: 0 | 1, v: string) {
 		const parts = [betweenPart(r, 0), betweenPart(r, 1)];
@@ -270,6 +270,10 @@
 
 	{#each rules.rules as r, i (i)}
 		<div class="rb-row">
+			{#if r === null}
+			<!-- #864: a stored entry that is not a condition at all; it matches nobody. Remove it to fix. -->
+			<span class="rb-deleted" title="This {noun} could not be read, so it matches nobody. Remove it, then add the {noun} again."><Icon name="alert" size={14} /> Could not be read</span>
+			{:else}
 			{#if deadWord(r)}<span class="rb-deleted" title="What this rule used no longer exists. The rule matches nobody until you re-pick it or remove it."><Icon name="alert" size={14} /> {deadWord(r)}</span>{/if}
 			{#if hiddenMetric(r)}
 			<span class="rb-hidden" title="Only people who may see billing can view or edit this {noun}.">Company metric: {BILLING_HIDDEN_LABEL}</span>
@@ -423,6 +427,7 @@
 				<span class="rb-in">in last</span>
 				<input class="rb-days" type="number" min="1" value={r.value2 ?? ''} placeholder="any" aria-label="Days (blank = any time)" oninput={(e) => patch(i, { value2: (e.target as HTMLInputElement).value })} />
 				<span class="rb-in">days</span>
+			{/if}
 			{/if}
 			{/if}
 			<button type="button" class="rb-x" title="Remove {noun}" aria-label="Remove {noun}" onclick={() => removeAt(i)}><Icon name="close" size={14} /></button>

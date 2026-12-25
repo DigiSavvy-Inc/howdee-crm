@@ -75,6 +75,17 @@ delete) happen in place.
   members, and a rule-based segment has none), so it is saved as a hand-picked snapshot of
   exactly the people the table shows. **Create report** is not offered for such a view; a note
   says to remove that filter first.
+- **Save as segment** keeps you on the filtered list: after a refusal (for example a name that is
+  taken) the filter, the count, the typed name and the live or snapshot choice stay as they were;
+  after a save the list stays filtered and the box closes.
+- **Save as segment**, snapshot, with a name an existing list, segment or tag already has (ignoring
+  case): the people are added to that existing group, and any automation that starts when someone
+  is added to it starts for the new members. **Except from a Business review next step** (#872):
+  when the box was opened from the review, a name any existing group has is refused with "A group
+  named … already exists. Pick a different name", even if you edited the name, and nothing is
+  created and nobody is added or enrolled. A name of digits only is refused there too. A save from
+  the review only ever creates a new segment under that exact name. The review fills in a name with
+  the period's dates, so it is new each period.
 - **Add to segment** in the bulk bar still takes hand-picked segments only. A rule-based segment
   fills itself from its rules.
 
@@ -531,6 +542,21 @@ excluded nobody, and a segment without the condition doesn't either.
 needs no step: a stored condition already marked as using a deleted list matches nobody from the
 first load (so a segment like "tag is customer AND is in list VIP" whose VIP was deleted earlier now
 matches nobody rather than everyone tagged customer), and it is listed under Needs attention.
+
+### A condition whose value isn't text
+
+A stored condition whose value is not text (a number, a yes / no, a list), written by hand or
+restored from an old backup, no longer causes an error.
+
+- In a segment, such a condition matches nobody, and so does an empty (`null`) entry in the
+  segment's list of conditions. Either one marks the segment **Broken rule** ("A rule here has a
+  value that could not be read"), and its sends are held. The segment's page still opens: an empty
+  entry shows as **Could not be read** with a Remove button.
+- Renaming, merging or deleting a list or tag now completes where it used to fail. A condition
+  whose value is not text is left as stored, with two exceptions that work as before or as their
+  text would: a number naming a list in a segment's conditions is still rewritten by a merge, and a
+  number in a scoring condition or an "until conditions are met" wait is treated as its text.
+- A number in an automation's conditions was always read as its text.
 
 ### A segment inside another segment's rules
 

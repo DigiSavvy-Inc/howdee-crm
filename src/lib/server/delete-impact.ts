@@ -35,6 +35,15 @@ function rulesOf(raw: unknown): RuleRef[] | null {
 	return Array.isArray(rules) ? (rules.filter((r) => r && typeof r === 'object' && typeof (r as RuleRef).field === 'string') as RuleRef[]) : null;
 }
 
+/** #864: contact conditions, rules waits and scoring conditions are read at run time through
+ *  `normalizeRuleSet`, which reads a finite number as its text; these reads see it the same way. */
+function numbersAsText(rules: RuleRef[] | null): RuleRef[] | null {
+	const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+	return (
+		rules?.map((r) => (num(r.value) || num(r.value2) ? { ...r, ...(num(r.value) ? { value: String(r.value) } : {}), ...(num(r.value2) ? { value2: String(r.value2) } : {}) } : r)) ?? null
+	);
+}
+
 /** One place an automation names something. */
 type Use =
 	| { part: ImpactPart; rules: RuleRef[] }
@@ -58,7 +67,7 @@ async function automationUses(db: D1Database, onlyId?: number): Promise<AutoUses
 	const byId = new Map<number, AutoUses>();
 	for (const a of autos.results) {
 		const uses: Use[] = [];
-		const entry = rulesOf(parseJson(a.entry_rules));
+		const entry = numbersAsText(rulesOf(parseJson(a.entry_rules)));
 		if (entry?.length) uses.push({ part: 'conditions', rules: entry });
 		for (const g of parseExitRules(a.exit_rules)) {
 			if (g.kind === 'segment') uses.push({ part: 'goal', groupId: g.list_id });
@@ -108,7 +117,7 @@ async function automationUses(db: D1Database, onlyId?: number): Promise<AutoUses
 			a.uses.push({ part: 'condition_step', tagGate: st.gate_name.trim(), negative: st.gate_kind === 'no-tag' });
 		}
 		const waitCfg = parseJson(st.wait_config);
-		const wait = waitCfg && typeof waitCfg === 'object' ? rulesOf((waitCfg as { rules?: unknown }).rules) : null;
+		const wait = waitCfg && typeof waitCfg === 'object' ? numbersAsText(rulesOf((waitCfg as { rules?: unknown }).rules)) : null;
 		if (wait?.length) a.uses.push({ part: 'wait', rules: wait });
 		if (st.action_kind === 'adjust_score') {
 			const cfg = parseJson(st.action_config);
@@ -173,7 +182,7 @@ async function loadWorld(db: D1Database, withPins: boolean): Promise<World> {
 		.all<{ score_id: number; name: string; rules: string }>();
 	const scoreConds: World['scoreConds'] = [];
 	for (const c of condRows.results) {
-		const rules = rulesOf(parseJson(c.rules));
+		const rules = numbersAsText(rulesOf(parseJson(c.rules)));
 		if (rules?.length) scoreConds.push({ scoreId: c.score_id, scoreName: c.name, rules });
 	}
 	const tags = (await db.prepare("SELECT id, name FROM lists WHERE kind = 'tag'").all<{ id: number; name: string }>()).results;
@@ -204,7 +213,8 @@ function impactIn(w: World, target: Gone): DeleteImpact {
 	};
 	// Segments naming the target, then every segment naming one of those (to a fixed point).
 	const dep = new Set<number>(gGroups);
-	const namesDep = (r: RuleRef) => !r.invalid && r.field === 'list' && dep.has(positiveInt((r.value ?? '').trim()) ?? 0);
+	// #864: a value that is not text used to throw; it names nothing.
+	const namesDep = (r: RuleRef) => !r.invalid && r.field === 'list' && typeof (r.value ?? '') === 'string' && dep.has(positiveInt((r.value ?? '').trim()) ?? 0);
 	const hitsRules = (rules: RuleRef[]) => rules.some((r) => r && (direct(r) || namesDep(r)));
 	let grew = true;
 	while (grew) {

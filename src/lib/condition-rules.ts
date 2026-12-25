@@ -19,8 +19,8 @@ export type ConditionRuleSet = { match: 'all' | 'any'; rules: ConditionRule[] };
 export const DELETED_LIST = 'deleted_list';
 
 /** True for a `list` rule marked as pointing at a deleted group (#228). */
-export function isDeletedListRule(r: { field: string; invalid?: string }): boolean {
-	return r.field === 'list' && r.invalid === DELETED_LIST;
+export function isDeletedListRule(r: { field: string; invalid?: string } | null): boolean {
+	return !!r && r.field === 'list' && r.invalid === DELETED_LIST; // #864: a null entry is not a rule
 }
 
 /** #836: `invalid` marker for a `score_value` / `score_band` rule whose score was deleted. Unlike a
@@ -44,8 +44,8 @@ export function isDeletedTagRule(r: { field: string; invalid?: string }): boolea
 export const SCORE_RULE_FIELDS: readonly string[] = ['score_value', 'score_band'];
 
 /** True for a score rule marked as pointing at a deleted score (#836). */
-export function isDeletedScoreRule(r: { field: string; invalid?: string }): boolean {
-	return SCORE_RULE_FIELDS.includes(r.field) && r.invalid === DELETED_SCORE;
+export function isDeletedScoreRule(r: { field: string; invalid?: string } | null): boolean {
+	return !!r && SCORE_RULE_FIELDS.includes(r.field) && r.invalid === DELETED_SCORE; // #864: a null entry is not a rule
 }
 
 /** The score id a `score_value` / `score_band` rule names, or null (#836). */

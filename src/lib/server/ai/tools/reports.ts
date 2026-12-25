@@ -43,6 +43,48 @@ import { ToolInputError, UndoRefused, intArg, strArg, type ReadTool, type Tool, 
 
 export const RUN_REPORT_MAX_ROWS = 50;
 
+/**
+ * #871: list_reports' answer stays under this many characters, below `TOOL_RESULT_MAX` (tools/index.ts,
+ * 24,000), which cuts longer results mid-JSON. The full library outgrew it, so the model got broken JSON.
+ */
+export const LIST_REPORTS_MAX_CHARS = 22_000;
+
+/** Description lengths tried, longest first, when the whole catalog doesn't fit. */
+const DESCRIPTION_STEPS = [240, 160, 100, 0];
+
+function shortDescription(text: unknown, max: number): string | undefined {
+	const t = typeof text === 'string' ? text : '';
+	if (!max || !t) return undefined;
+	return t.length <= max ? t : `${t.slice(0, max - 1).trimEnd()}…`;
+}
+
+/**
+ * #871: the catalog as valid JSON within {@link LIST_REPORTS_MAX_CHARS}: in full when it fits, else with
+ * descriptions shortened step by step (a note says so), else as many reports as fit (a note gives the
+ * total and asks for a folder). Never cut mid-JSON.
+ */
+export function fitCatalog<T extends { description?: string | null }>(reports: T[], folder: string | null): Record<string, unknown> {
+	const full = { total: reports.length, reports };
+	if (JSON.stringify(full).length <= LIST_REPORTS_MAX_CHARS) return full;
+	let shortened: Record<string, unknown>[] = [];
+	for (const max of DESCRIPTION_STEPS) {
+		shortened = reports.map((r) => {
+			const { description, ...rest } = r;
+			const d = shortDescription(description, max);
+			return d == null ? rest : { ...rest, description: d };
+		});
+		const out = { total: reports.length, reports: shortened, note: folder ? 'Descriptions shortened to fit.' : 'Descriptions shortened to fit; pass "folder" for full descriptions.' };
+		if (JSON.stringify(out).length <= LIST_REPORTS_MAX_CHARS) return out;
+	}
+	const kept: Record<string, unknown>[] = [];
+	for (const r of shortened) {
+		const next = { total: reports.length, reports: [...kept, r], note: '' };
+		if (JSON.stringify(next).length > LIST_REPORTS_MAX_CHARS - 200) break;
+		kept.push(r);
+	}
+	return { total: reports.length, reports: kept, note: `Showing ${kept.length} of ${reports.length} reports without descriptions; pass "folder" to list the rest.` };
+}
+
 const suggestReport: ReadTool = {
 	name: 'suggest_report',
 	tier: 'read',
@@ -204,7 +246,7 @@ const readTools: Tool[] = [
 					: {}),
 				url: r.kind === 'builtin' ? `${ctx.baseUrl}/reports/b/${r.id.slice('builtin:'.length)}` : `${ctx.baseUrl}/reports/${r.id}`
 			}));
-			return { total: reports.length, reports };
+			return fitCatalog(reports, folder);
 		}
 	},
 	{

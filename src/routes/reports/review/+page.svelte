@@ -1,6 +1,6 @@
 <script lang="ts">
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
-	import { changeText, periodText, valueText } from '$lib/business-review-view';
+	import { actionNotes, changeText, periodText, valueText } from '$lib/business-review-view';
 
 	let { data } = $props();
 
@@ -57,6 +57,20 @@
 				<li class="card finding level-{f.level}">
 					<span class="level">{labelOf.get(f.level)}</span>
 					<h3>{f.headline}</h3>
+					{#if f.actions?.length}
+						<!-- #872: at most two next steps, each only opens a page (nothing is saved, sent or started). -->
+						<p class="next">
+							{#each f.actions as a, i (i)}
+								{#if a.kind === 'main'}
+									<a class="btn" href={a.href}>{a.label}</a>
+								{:else}
+									<a class="quiet" href={a.href}>{a.label}</a>
+								{/if}
+							{/each}
+						</p>
+						<!-- #872: a next step whose page is not exactly the counted set says so, one line each. -->
+						{#each actionNotes(f.actions) as line (line)}<p class="next-note muted">{line}</p>{/each}
+					{/if}
 					<p class="figure">
 						<strong>{f.figureText ?? valueText(f.figure, f)}</strong>
 						{#if f.today}<span class="muted">today</span>{/if}
@@ -67,7 +81,6 @@
 					{#if f.note}<p class="note muted">{f.note}</p>{/if}
 					<p class="links">
 						<a href={f.report.href}>See {f.report.label}</a>
-						{#if f.action}<a href={f.action.href}>{f.action.label}</a>{/if}
 					</p>
 				</li>
 			{/each}
@@ -190,6 +203,36 @@
 	.detail,
 	.note {
 		margin: 0;
+	}
+	/* #872: the next steps, right under the headline: one main button, one quiet link. */
+	.next {
+		margin: 0;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-xs) var(--space-m);
+		min-width: 0;
+	}
+	.next .btn {
+		display: inline-block;
+		max-width: 100%;
+		padding: var(--space-xxs) var(--space-s);
+		border-radius: var(--radius);
+		background: var(--btn-primary-bg);
+		color: var(--btn-primary-text);
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		font-weight: var(--weight-ui-medium);
+		text-decoration: none;
+	}
+	.next-note {
+		margin: 0;
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+	}
+	.next .quiet {
+		font-size: var(--size-s);
+		line-height: var(--line-s);
 	}
 	.links {
 		margin: 0;

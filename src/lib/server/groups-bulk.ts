@@ -548,8 +548,22 @@ export type GroupRuleRef = {
 	automationId: number | null;
 };
 
+/** #864: a stored rule value as text ('' when missing or null), or null when it is something else
+ *  (a number, a yes / no, a list, an object), which these readers used to throw on. */
+function valueText(v: unknown): string | null {
+	if (v === undefined || v === null) return '';
+	return typeof v === 'string' ? v : null;
+}
+
+/** #864: the id a stored value names, read as before; NaN (names nothing) when it is not text. */
+function textId(v: unknown): number {
+	const t = valueText(v);
+	return t === null ? NaN : Number(t.trim());
+}
+
 function listRuleIds(rules: { field: string; value?: string; invalid?: string }[], ids: Set<number>): number[] {
-	return rules.filter((r) => r.field === 'list' && !r.invalid && ids.has(Number((r.value ?? '').trim()))).map((r) => Number((r.value ?? '').trim()));
+	// #864: a null entry or a value that is not text used to throw; it names nothing.
+	return rules.filter((r) => r && r.field === 'list' && !r.invalid && ids.has(textId(r.value))).map((r) => textId(r.value));
 }
 
 /**
@@ -745,14 +759,27 @@ export async function ruleRewriteStatements(
 	};
 	const isRule = (r: unknown): r is StoredRule => !!r && typeof r === 'object' && typeof (r as StoredRule).field === 'string';
 	// One rule list: the new list and how many rules changed (non-objects are kept as they are).
-	const apply = (list: readonly unknown[], ctx: StoreCtx, where: string, key: string): { rules: unknown[]; n: number } => {
-		opts.inspect?.({ where, rules: list.filter(isRule), ctx, key });
+	// #864: scoring conditions and rules waits are read at run time through `normalizeRuleSet`, which
+	// reads a finite number as its text; `asText` gives the walker that same reading (a rule it
+	// rewrites or marks is then written with text). Anything else is seen as stored.
+	const asText = (r: StoredRule): StoredRule => {
+		const o = r as Record<string, unknown>;
+		const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+		if (!num(o.value) && !num(o.value2)) return r;
+		return { ...r, ...(num(o.value) ? { value: String(o.value) } : {}), ...(num(o.value2) ? { value2: String(o.value2) } : {}) } as StoredRule;
+	};
+	const apply = (list: readonly unknown[], ctx: StoreCtx, where: string, key: string, numbersAsText = false): { rules: unknown[]; n: number } => {
+		const view = (r: StoredRule) => (numbersAsText ? asText(r) : r);
+		opts.inspect?.({ where, rules: list.filter(isRule).map(view), ctx, key });
 		if (opts.only && !opts.only(key)) return { rules: [...list], n: 0 };
 		let n = 0;
 		const rules = list.map((r) => {
 			if (!isRule(r)) return r;
-			const next = rewriteIn(r, ctx);
-			if (!next) return r;
+			const seen = view(r);
+			const got = rewriteIn(seen, ctx);
+			if (!got) return r;
+			// #864: a field the rewrite left alone keeps its stored form (a number stays a number).
+			const next = seen === r ? got : (Object.fromEntries(Object.entries(got).map(([k, v]) => [k, v === (seen as Record<string, unknown>)[k] ? (r as Record<string, unknown>)[k] : v])) as StoredRule);
 			n++;
 			return next;
 		});
@@ -789,7 +816,7 @@ export async function ruleRewriteStatements(
 		const list = ruleList(set);
 		if (!set || !list) continue;
 		const where = `a scoring condition of «${sr.name ?? 'a score'}»`;
-		const r = apply(list, 'segment', where, placeKey('score_rules', 'rules', sr.id));
+		const r = apply(list, 'segment', where, placeKey('score_rules', 'rules', sr.id), true);
 		if (!r.n) continue;
 		if (put(scoreRows, 'score_rules', 'rules', sr.id, JSON.stringify({ ...set, rules: r.rules }), sr.rules, where)) out.scoring++;
 	}
@@ -833,7 +860,7 @@ export async function ruleRewriteStatements(
 		const list = ruleList(set);
 		if (!cfg || !set || !list) continue;
 		const where = `a wait step of «${w.name}»`;
-		const r = apply(list, 'condition', where, placeKey('automation_steps', 'wait_config', w.id));
+		const r = apply(list, 'condition', where, placeKey('automation_steps', 'wait_config', w.id), true);
 		if (!r.n) continue;
 		if (put(waitRows, 'automation_steps', 'wait_config', w.id, JSON.stringify({ ...cfg, rules: { ...set, rules: r.rules } }), w.wait_config, where)) out.automation++;
 	}
@@ -1017,7 +1044,7 @@ export async function stageRuleMarks(db: D1Database, rawIds: number[]): Promise<
 	if (ids.size === 0) return { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [] };
 	return ruleMarkStatements(
 		db,
-		(r) => !r.invalid && r.field === 'pipeline_stage' && ((r as { op?: string }).op === 'is' || (r as { op?: string }).op === 'not') && ids.has(Number((r.value ?? '').trim())),
+		(r) => !r.invalid && r.field === 'pipeline_stage' && ((r as { op?: string }).op === 'is' || (r as { op?: string }).op === 'not') && ids.has(textId(r.value)),
 		DELETED_STAGE
 	);
 }
@@ -1035,7 +1062,7 @@ export async function healDanglingScoreRules(db: D1Database, rules: SegmentRules
 	const ids = [
 		...new Set(
 			(rules?.rules ?? [])
-				.filter((r) => !r.invalid)
+				.filter((r) => r && !r.invalid) // #864: a null entry names no score (left as stored)
 				.map((r) => ruleScoreId(r))
 				.filter((n): n is number => n !== null)
 		)
@@ -1079,13 +1106,17 @@ export async function groupRuleMarks(db: D1Database, rawIds: number[], tagNames:
 	const survivingExact = new Set(survivors);
 	const exact = new Set([...named].filter((t) => !survivingExact.has(t)));
 	const lower = new Set([...named].map((t) => t.toLowerCase()).filter((t) => !surviving.has(t)));
-	const tagHit = (v: string, ctx: StoreCtx) => (ctx === 'segment' ? exact.has(v.trim()) : lower.has(v.trim().toLowerCase()));
+	// #864: a value that is not text used to throw; it names no tag (the rule is left as stored).
+	const tagHit = (raw: unknown, ctx: StoreCtx) => {
+		const v = valueText(raw);
+		return v !== null && (ctx === 'segment' ? exact.has(v.trim()) : lower.has(v.trim().toLowerCase()));
+	};
 	const out = await ruleMarkStatements(
 		db,
 		(r, ctx) =>
 			!r.invalid &&
 			// #836: `topic` rules name the topic list by id too.
-			(((r.field === 'list' || r.field === 'topic') && ids.has(Number((r.value ?? '').trim()))) || (r.field === 'tag' && tagHit(r.value ?? '', ctx))),
+			(((r.field === 'list' || r.field === 'topic') && ids.has(textId(r.value))) || (r.field === 'tag' && tagHit(r.value, ctx))),
 		(r) => (r.field === 'tag' ? DELETED_TAG : DELETED_LIST),
 		{ skip: opts.skip }
 	);
@@ -1153,8 +1184,8 @@ export async function healDanglingListRules(db: D1Database, rules: SegmentRules 
 	const ids = [
 		...new Set(
 			(rules?.rules ?? [])
-				.filter((r) => r.field === 'list' && !r.invalid)
-				.map((r) => Number((r.value ?? '').trim()))
+				.filter((r) => r && r.field === 'list' && !r.invalid) // #864: a null entry used to throw
+				.map((r) => textId(r.value))
 				.filter((n) => Number.isInteger(n) && n > 0)
 		)
 	];
@@ -1308,7 +1339,11 @@ export async function groupRewriteStatements(db: D1Database, spec: GroupRewrite)
 	const lower = new Set([...exact].map((n) => n.toLowerCase()));
 	const lowerList = [...lower];
 	const idFrom = new Set(ids?.from ?? []);
-	const tagHit = (v: string, ctx: StoreCtx) => (ctx === 'segment' ? exact.has(v.trim()) : lower.has(v.trim().toLowerCase()));
+	// #864: a value that is not text used to throw; it names no tag (the rule is left as stored).
+	const tagHit = (raw: unknown, ctx: StoreCtx) => {
+		const v = valueText(raw);
+		return v !== null && (ctx === 'segment' ? exact.has(v.trim()) : lower.has(v.trim().toLowerCase()));
+	};
 	const toId = ids ? String(ids.to) : '';
 
 	// Merge: a rule set naming two of the groups would change meaning ("has A or does not have B"
@@ -1333,8 +1368,9 @@ export async function groupRewriteStatements(db: D1Database, spec: GroupRewrite)
 						if (FORM_LIST_FIELDS.has(r.field)) for (const v of formRuleValues(r)) if (checkIds.has(Number(v.trim()))) keys.add(`i:${v.trim()}`);
 						continue;
 					}
-					if (r.field === 'tag') {
-						const v = (r.value ?? '').trim();
+					const tv = r.field === 'tag' ? valueText(r.value) : null; // #864: a value that is not text used to throw
+					if (tv !== null) {
+						const v = tv.trim();
 						if (seen.ctx === 'segment' ? checkExact.has(v) : checkLower.has(v.toLowerCase())) keys.add(`n:${seen.ctx === 'segment' ? v : v.toLowerCase()}`);
 					}
 					if (r.field === 'list' || r.field === 'topic') {
@@ -1356,7 +1392,7 @@ export async function groupRewriteStatements(db: D1Database, spec: GroupRewrite)
 				if (ids && FORM_LIST_FIELDS.has(r.field)) return mapFormRule(r, (v) => (idFrom.has(Number(v.trim())) ? toId : null));
 				return null;
 			}
-			if (tags && r.field === 'tag' && r.value !== tags.toName && tagHit(r.value ?? '', ctx)) return { ...r, value: tags.toName };
+			if (tags && r.field === 'tag' && r.value !== tags.toName && tagHit(r.value, ctx)) return { ...r, value: tags.toName };
 			if (ids && (r.field === 'list' || r.field === 'topic') && idFrom.has(positiveIdOf(r.value) ?? 0)) return { ...r, value: toId };
 			return null;
 		},
@@ -1634,7 +1670,7 @@ export async function targetNameUses(db: D1Database, kind: 'tag' | 'list', targe
 		inspect: (seen) => {
 			for (const r of seen.rules) {
 				if (r.invalid) continue;
-				if (seen.ctx === 'form' ? FORM_TAG_FIELDS.has(r.field) && formRuleValues(r).some((v) => names(v, 'form')) : r.field === 'tag' && names(r.value ?? '', seen.ctx)) add(seen.where);
+				if (seen.ctx === 'form' ? FORM_TAG_FIELDS.has(r.field) && formRuleValues(r).some((v) => names(v, 'form')) : r.field === 'tag' && typeof (r.value ?? '') === 'string' && names(r.value ?? '', seen.ctx)) add(seen.where); // #864: not text used to throw
 			}
 		},
 		extras: {

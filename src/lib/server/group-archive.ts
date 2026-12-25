@@ -77,7 +77,7 @@ export function ruleListIds(raw: string | null | undefined): number[] {
 	const rules = parseGateRules(raw)?.rules ?? parseRules(raw)?.rules ?? [];
 	const out: number[] = [];
 	for (const r of rules) {
-		if (r.field !== 'list' && r.field !== 'topic') continue;
+		if (!r || (r.field !== 'list' && r.field !== 'topic')) continue; // #864: a null entry names nothing
 		const n = Number(String(r.value ?? '').trim());
 		if (Number.isInteger(n) && n > 0) out.push(n);
 	}

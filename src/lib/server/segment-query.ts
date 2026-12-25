@@ -107,7 +107,7 @@ export function isAbsenceRule(r: Pick<SegmentRule, 'field' | 'op' | 'value'>): b
 		case 'never_opened':
 			return r.op !== 'no';
 		case 'opens_last_90d':
-			return r.op === 'lte' || r.op === 'lt' || (r.op === 'eq' && Number((r.value ?? '').trim()) === 0);
+			return r.op === 'lte' || r.op === 'lt' || (r.op === 'eq' && Number(storedText(r.value).trim()) === 0);
 		default:
 			return false;
 	}
@@ -118,10 +118,45 @@ export function isAbsenceRule(r: Pick<SegmentRule, 'field' | 'op' | 'value'>): b
  *  #809: `since` = only count activity strictly after that moment (rules about what the contact
  *  did; state rules ignore it). */
 export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { clause: string; binds: unknown[] } | null {
+	try {
+		return compileOne(r, opts);
+	} catch (e) {
+		if (e instanceof UnreadableValue) return null; // #864
+		throw e;
+	}
+}
+
+/** #864: thrown inside this module (and caught) where a rule's stored value is read as text but is
+ *  a number, a yes / no, a list or an object. Before #864 that read threw a TypeError. */
+class UnreadableValue extends Error {}
+
+/** #864: a stored rule value read as text, '' when missing or null (as before). */
+function storedText(v: unknown): string {
+	if (v === undefined || v === null) return '';
+	if (typeof v !== 'string') throw new UnreadableValue();
+	return v;
+}
+
+/** #864: true when compiling this stored rule reads a value that is not text, or the entry is null
+ *  (both used to throw). Such a rule matches nobody, and its segment is broken (rule-health.ts).
+ *  A string, number or array entry never threw (it is skipped, as before). */
+export function ruleValueUnreadable(r: SegmentRule): boolean {
+	if (r === null) return true;
+	if (typeof r !== 'object' || r.invalid) return false;
+	try {
+		compileOne(r);
+		return false;
+	} catch (e) {
+		if (e instanceof UnreadableValue) return true;
+		throw e;
+	}
+}
+
+function compileOne(r: SegmentRule, opts: { since?: string } = {}): { clause: string; binds: unknown[] } | null {
 	if (r.invalid) return null; // #228 / #836: a marked rule (deleted list or score) has no clause; it counts as false
 	// #809: "did not" rules stay unbounded (isAbsenceRule).
 	const since = opts.since && !isAbsenceRule(r) ? opts.since : undefined;
-	const v = (r.value ?? '').trim();
+	const v = storedText(r.value).trim();
 	const days = Math.max(0, Math.floor(Number(v) || 0));
 
 	switch (r.field) {
@@ -179,7 +214,7 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 			if (r.op !== 'yes' && r.op !== 'no') return null;
 			const formId = v ? Number(v) : null;
 			if (formId !== null && !(Number.isInteger(formId) && formId > 0)) return null;
-			const w = (r.value2 ?? '').trim();
+			const w = storedText(r.value2).trim();
 			const days = w ? Number(w) : null;
 			if (days !== null && !(Number.isInteger(days) && days > 0)) return null;
 			return formSubmittedClause('c.id', formId, days ? Math.min(days, 3650) : null, r.op === 'no', since);
@@ -205,7 +240,7 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 		}
 
 		case 'company_metric': {
-			const cond = normalizeCondition((r.value2 ?? '').trim(), r.op, v);
+			const cond = normalizeCondition(storedText(r.value2).trim(), r.op, v);
 			return cond ? metricClause(cond, 'c.company_id') : null;
 		}
 
@@ -228,7 +263,7 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 
 		// Scores (#467) — shared with the /contacts score / band filters (scoreValueClause).
 		case 'score_value': {
-			const scoreId = Number((r.value2 ?? '').trim());
+			const scoreId = Number(storedText(r.value2).trim());
 			if (r.op === 'between') {
 				const [lo, hi] = v.split(':').map((x) => x.trim());
 				if (!lo || !hi) return null;
@@ -238,7 +273,7 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 		}
 
 		case 'score_band':
-			return scoreBandClause(Number((r.value2 ?? '').trim()), v, 'c.id', r.op === 'not');
+			return scoreBandClause(Number(storedText(r.value2).trim()), v, 'c.id', r.op === 'not');
 
 		// Pipeline (#207). `not` = not in that stage, INCLUDING contacts not on the board.
 		case 'pipeline_stage': {
@@ -279,7 +314,7 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 		case 'visited':
 		case 'event': {
 			if (!v) return null;
-			const n = Math.floor(Number((r.value2 ?? '').trim()) || 0);
+			const n = Math.floor(Number(storedText(r.value2).trim()) || 0);
 			const act = siteActivity(r.field === 'visited' ? 'pageview' : 'event', r.op === 'not', n > 0 ? n : 0, since);
 			return { clause: act.sql, binds: [v, ...act.binds] };
 		}
@@ -287,7 +322,7 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 		// Substring of a custom field, case-insensitive (the legacy field-contains gate; #448: in
 		// segments too). A missing field reads as '' — so "does not contain" passes. Malformed meta = ''.
 		case 'field_contains': {
-			const name = (r.value2 ?? '').trim();
+			const name = storedText(r.value2).trim();
 			if (!name || !v || (r.op !== 'contains' && r.op !== 'not')) return null;
 			const text = `LOWER(COALESCE(CASE WHEN json_valid(c.meta) THEN CAST(json_extract(c.meta, ?) AS TEXT) END, ''))`;
 			const path = `$."${name.replaceAll('"', '')}"`;
@@ -299,7 +334,7 @@ export function compileRule(r: SegmentRule, opts: { since?: string } = {}): { cl
 		}
 
 		case 'field': {
-			const name = (r.value2 ?? '').trim();
+			const name = storedText(r.value2).trim();
 			if (!name) return null;
 			const expr = 'json_extract(c.meta, ?)';
 			const path = `$."${name.replaceAll('"', '')}"`;
@@ -344,11 +379,20 @@ export function compileSegment(rules: SegmentRules | null | undefined, opts: { i
 	const parts: string[] = [];
 	const binds: unknown[] = [];
 	for (const r of rules?.rules ?? []) {
-		if (r.invalid) {
+		// #864: a null entry used to throw (nothing counted or sent); it matches nobody, never everybody.
+		if (r === null || r.invalid) {
 			parts.push('(0=1)');
 			continue;
 		}
-		const c = compileRule(r);
+		let c: ReturnType<typeof compileOne>;
+		try {
+			c = compileOne(r);
+		} catch (e) {
+			// #864: a value that is not text used to throw (no count, no send): it matches nobody.
+			if (!(e instanceof UnreadableValue)) throw e;
+			parts.push('(0=1)');
+			continue;
+		}
 		if (c) {
 			parts.push(`(${c.clause})`);
 			binds.push(...c.binds);

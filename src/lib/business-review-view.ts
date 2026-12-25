@@ -46,3 +46,38 @@ export function changeText(f: Figure): string | null {
 	if (f.changeUnit === 'pct') return `${sign}${abs}%`;
 	return `${sign}${abs.toLocaleString('en-US')}`;
 }
+
+/**
+ * #872: the Contacts query parameter a Business review next step adds to open the Overview's Save as
+ * segment box with this name filled in. It only fills the box: the person checks it and clicks Save.
+ */
+export const SAVE_SEGMENT_PARAM = 'save_segment';
+
+/**
+ * #872: the field the Save as segment form posts when the box was opened from a Business review next
+ * step. With it, the save refuses a name any existing list, segment or tag already has (ignoring
+ * case), so a review's save never adds people to an existing group or starts its automations.
+ */
+export const FROM_REVIEW_FIELD = 'from_review';
+
+/** #872: the one-line notes of a finding's next steps, each once, in order (the card shows them under the steps). */
+export function actionNotes(actions: { note?: string }[] | undefined): string[] {
+	const out: string[] = [];
+	for (const a of actions ?? []) if (a.note && !out.includes(a.note)) out.push(a.note);
+	return out;
+}
+
+/** 'YYYY-MM-DD' as "24 Dec 2026" (short month, no locale). */
+function shortDayText(day: string): string {
+	const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+	if (!m) return day;
+	return `${Number(m[3])} ${(MONTHS[Number(m[2]) - 1] ?? '').slice(0, 3)} ${m[1]}`;
+}
+
+/** #872: a period as "24 Nov to 23 Dec 2026" (the year said once when both days share it). Short, for names. */
+export function shortPeriodText(p: { fromDay: string; toDay: string }): string {
+	const from = shortDayText(p.fromDay);
+	const to = shortDayText(p.toDay);
+	if (p.fromDay.slice(0, 4) === p.toDay.slice(0, 4)) return `${from.replace(/ \d{4}$/, '')} to ${to}`;
+	return `${from} to ${to}`;
+}

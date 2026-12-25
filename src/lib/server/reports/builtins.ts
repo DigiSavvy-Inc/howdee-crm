@@ -101,8 +101,22 @@ import {
 	type TierWindowCounts
 } from '$lib/server/tier-history';
 import { RESTART_PRUNE_DAYS } from '$lib/server/restart-prune';
+import {
+	creditBeforeSiteHistory,
+	firstTouchCredit,
+	foldAttributionRows,
+	lastTouchCredit,
+	NO_TOUCH_LABEL,
+	NO_WINS_TEXT,
+	OTHER_SOURCES_TOUCH_LABEL,
+	OTHER_TOUCHES_LABEL,
+	SMALL_SAMPLE_WINS,
+	CLICK_LANDING_MINUTES,
+	UNKNOWN_SOURCE_LABEL,
+	type AttributionRow
+} from '$lib/server/reports/attribution';
 import { localDayOf, localMidnightMs } from '$lib/contacts-overview';
-import { compareOverrides, comparisonWindows, widensContacts, type CompareCell, type CompareWindows } from '$lib/report-compare';
+import { compareOverrides, comparisonWindows, SITE_RETENTION_DAYS, widensContacts, type CompareCell, type CompareWindows } from '$lib/report-compare';
 import { getTimezone } from '$lib/server/settings';
 import { resendPassBreakdown } from '$lib/server/resend-read';
 import { applyCounts, campaignCounts } from '$lib/server/reports/campaign-counts';
@@ -2255,6 +2269,52 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			return result;
 		}
 	},
+	// #871: revenue attribution (reads in attribution.ts). Wins = Win rate's Won, so the rows add up.
+	{
+		key: 'revenue-by-first-touch',
+		question: 'What first brought in the people who became customers?',
+		compare: 'on',
+		compareKey: 'channel',
+		name: 'Revenue by first touch',
+		description:
+			"Deals won in the range (each once, by its outcome at the end of the range: Win rate's Won), each credited to how the contact first arrived: their stored source, the grouping New contacts by source uses, split by the hosted form that created them. For each channel also the contacts who arrived in the range and how many of them won a deal. Admins also see the value of the wins that are still the contact's current deal.",
+		folder: 'Pipeline',
+		chart: 'bar',
+		duplicable: false,
+		audience: false,
+		params: rangeParams('90d', ['30d', '90d', '12m']),
+		spec: (p) => pipelineSpec('bar', { range: timeRangeFor(p) }),
+		compareMemoNotes: (memo) => attributionFoldNote(memo, 'first'),
+		run: async ({ db, viewer, now, pass, memo }, spec) => {
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const credit = await firstTouchCredit(db, from, to);
+			return attributionResult(credit, { kind: 'first', admin: viewer.role === 'admin', spec, pass, memo, from, now });
+		}
+	},
+	{
+		key: 'revenue-by-last-touch',
+		question: 'What was the last thing a customer did before they bought?',
+		compare: 'on',
+		compareKey: 'touch',
+		name: 'Revenue by last touch',
+		description: `Deals won in the range (each once, by its outcome at the end of the range: Win rate's Won), each credited to the contact's last counted touch before the win, no more than ${CREDIT_DAYS} days before it: an email click, a form submission, or a site visit with a known traffic source. Opens never count. Admins also see the value of the wins that are still the contact's current deal.`,
+		folder: 'Pipeline',
+		chart: 'bar',
+		duplicable: false,
+		audience: false,
+		params: rangeParams('90d', ['30d', '90d', '12m']),
+		spec: (p) => pipelineSpec('bar', { range: timeRangeFor(p) }),
+		compareLimits: async ({ now, windows }) =>
+			creditBeforeSiteHistory(windows.previous.from, now, SITE_RETENTION_DAYS)
+				? { notes: [`Site visits are kept for ${SITE_RETENTION_DAYS} days, so some of the previous period's wins may miss a site visit as their last touch`] }
+				: {},
+		compareMemoNotes: (memo) => attributionFoldNote(memo, 'last'),
+		run: async ({ db, viewer, now, pass, memo }, spec) => {
+			const { from, to } = boundsOf(spec.timeRange, now);
+			const credit = await lastTouchCredit(db, from, to);
+			return attributionResult(credit, { kind: 'last', admin: viewer.role === 'admin', spec, pass, memo, from, now });
+		}
+	},
 	{
 		key: 'stage-conversion',
 		question: 'Where do deals stall?',
@@ -3764,6 +3824,141 @@ function keyedResult(
 	result.rowKeys = page.map((item) => item.key);
 	if (only) result.restricted = true;
 	if (opts.rowLabel) result.rowLabel = opts.rowLabel;
+	return result;
+}
+
+/** #871: the memo key a revenue attribution report's current pass leaves its kept row keys under. */
+function attributionMemoKey(kind: 'first' | 'last'): string {
+	return kind === 'first' ? 'revenue-by-first-touch:kept' : 'revenue-by-last-touch:kept';
+}
+
+/** #871: when the current period folded rows, the previous period's Other row holds every row it didn't keep. */
+function attributionFoldNote(memo: Map<string, unknown>, kind: 'first' | 'last'): string[] {
+	if (!(memo.get(attributionMemoKey(kind)) instanceof Set)) return [];
+	const other = kind === 'first' ? OTHER_SOURCES_TOUCH_LABEL : OTHER_TOUCHES_LABEL;
+	return [`The previous period’s “${other}” holds the rows not kept this period`];
+}
+
+/** #871: the shared result of the two revenue attribution built-ins. */
+function attributionResult(
+	credit: { total: number; rows: AttributionRow[] },
+	o: { kind: 'first' | 'last'; admin: boolean; spec: ReportSpec; pass: PassOptions | undefined; memo: Map<string, unknown>; from: string; now: Date }
+): ReportResult {
+	const first = o.kind === 'first';
+	const memoKey = attributionMemoKey(o.kind);
+	const otherLabel = first ? OTHER_SOURCES_TOUCH_LABEL : OTHER_TOUCHES_LABEL;
+	// Within the row limit and still adding up to every win; a compared run's previous pass keeps
+	// the rows the current pass kept (left in `memo`).
+	const keep = o.memo.get(memoKey) as Set<string> | null | undefined;
+	const rows = foldAttributionRows(credit.rows, o.spec.limit, otherLabel, keep ?? null);
+	const folded = rows.some((r) => r.kind === 'other');
+	if (!o.memo.has(memoKey)) o.memo.set(memoKey, folded ? new Set(rows.filter((r) => r.kind !== 'other').map((r) => r.key)) : null);
+	const keyCol = first ? 'channel' : 'touch';
+	const columns: ReportColumn[] = [
+		first
+			? col(
+					'channel',
+					'First touch',
+					'text',
+					`How the contact first arrived: their stored source (the grouping New contacts by source uses), with a plain name, split by the hosted form that created them while that form keeps the submission. Two rows that would read the same also show the stored source (or the form’s id). "${UNKNOWN_SOURCE_LABEL}": no source stored. "${OTHER_SOURCES_TOUCH_LABEL}": the channels past the row limit, added together.`
+				)
+			: col(
+					'touch',
+					'Last touch',
+					'text',
+					`The contact's last counted touch before the win, within ${CREDIT_DAYS} days (exactly ${CREDIT_DAYS} days still counts; a touch in the same second as the win does not): a real email click (credited to its campaign or automation; "${DIRECT_LABEL}" for an email with no list and no automation), a hosted form submission that added or updated them, or a site visit with a UTM source or an outside referrer (not the site’s own domain, its subdomains or its allowed origins). A site visit within ${CLICK_LANDING_MINUTES} minutes after a counted email click is that click landing: the click keeps the credit. Opens never count. "${NO_TOUCH_LABEL}" when there was none. "${OTHER_TOUCHES_LABEL}": the touches past the row limit, added together.`
+				),
+		windowed(col('won_deals', 'Won deals', 'count', 'Deals whose final outcome in the range is a win (the Win rate rule), credited here.')),
+		windowed(col('share', 'Share of all won', 'pct', 'Won deals here ÷ every deal won in the range.'))
+	];
+	if (o.admin) {
+		columns.push(
+			{
+				...col('value', 'Value (current deals)', 'currency', 'Sum of the card values of the wins that are still the contact’s current deal and have a value. A past deal’s value was never recorded; an empty value adds nothing.'),
+				windowed: false,
+				notComparable: 'The cards’ value today, not their value when they were won.'
+			},
+			{
+				...col('value_known', 'Deals with a value', 'count', 'How many of the wins are still the contact’s current deal and have a value on the card, so their value is in Value. A win whose card value is empty is not counted here.'),
+				windowed: false,
+				notComparable: 'Depends on which deals are still current today.'
+			},
+			{
+				...col('avg_value', 'Average deal value', 'currency', 'Value (current deals) ÷ Deals with a value: the average over the wins that have a value only. Blank when none has one.'),
+				windowed: false,
+				notComparable: 'The cards’ value today, not their value when they were won.'
+			}
+		);
+	}
+	if (first) {
+		columns.push(
+			windowed(
+				col(
+					'new_contacts',
+					'New contacts in range',
+					'count',
+					'Contacts who arrived through this channel in the range and still exist, unsubscribed and archived included (New contacts by source’s count). Not a count of wins.'
+				)
+			),
+			windowed(
+				col(
+					'new_won',
+					'Of them, won a deal',
+					'count',
+					'Of the new contacts in range, how many have a deal won after they arrived that counts in Won deals: its final outcome at the end of the range is a win (the Win rate rule), so a deal won and then lost is not counted. A conversion figure for those contacts, not the period’s wins: a win by someone who arrived earlier is in Won deals only. An archived contact’s deals are never counted (Win rate leaves them out).'
+				)
+			),
+			windowed(col('new_rate', '% of them won', 'pct', 'Of them, won a deal ÷ New contacts in range. Blank when no contact arrived.'))
+		);
+	}
+	const href = (r: AttributionRow): string | null =>
+		r.kind === 'campaign' ? `/campaign/${r.id}` : r.kind === 'automation' ? `/automations/${r.id}` : r.kind === 'form' && r.id != null ? `/forms/${r.id}` : null;
+	const result = keyedResult(
+		columns,
+		rows.map((r) => {
+			const row: Record<string, unknown> = { [keyCol]: r.label, won_deals: r.won, share: reportPct(r.won, credit.total) };
+			if (o.admin) {
+				row.value = r.value;
+				row.value_known = r.valueKnown;
+				row.avg_value = r.valueKnown ? Math.round((r.value / r.valueKnown) * 100) / 100 : null;
+			}
+			if (first) {
+				row.new_contacts = r.newContacts;
+				row.new_won = r.newWon;
+				row.new_rate = reportPct(r.newWon, r.newContacts);
+			}
+			return { key: r.key, row, links: { [keyCol]: href(r) } };
+		}),
+		{ ...o.spec, limit: Math.max(o.spec.limit, rows.length) },
+		o.pass,
+		{ chart: 'bar', xKey: keyCol, yKey: 'won_deals', rowLabel: first ? { one: 'channel', many: 'channels' } : { one: 'touch', many: 'touches' } }
+	);
+	const method = first
+		? [
+				'Each win credits one row: how the contact first arrived, read from the source stored on them today (the grouping New contacts by source uses), split by the hosted form that created them. A deal is counted once, by its outcome at the end of the range, so the rows add up to Win rate’s Won for the same range. Two rows that would read the same also show the stored source.',
+				'The form split reads the contact’s stored form submission. Each form deletes its submissions after its own retention, so a contact whose submission is gone falls back to the plain “Form” row (older wins most often).',
+				`“${UNKNOWN_SOURCE_LABEL}” means the contact has no source stored. New contacts in range and Of them, won a deal describe the contacts who arrived in the range, not the period’s wins. Of them, won a deal uses the Won deals rule: a deal won and then lost by the end of the range is not counted.`
+			]
+		: [
+				`Each win credits one row: the contact’s last counted touch before the win, no more than ${CREDIT_DAYS} days before it. Counted touches: a real email click, a hosted form submission that added or updated them, and a site visit with a UTM source or an outside referrer (a host that is not the site’s own domain, one of its subdomains or one of its allowed origins). A site visit within ${CLICK_LANDING_MINUTES} minutes after a counted email click is that click landing, not a touch of its own: the click keeps the credit. Opens never count. A deal is counted once, by its outcome at the end of the range, so the rows add up to Win rate’s Won for the same range.`,
+				`“${NO_TOUCH_LABEL}” means none of those in the ${CREDIT_DAYS} days before the win. Site visits are kept for ${SITE_RETENTION_DAYS} days and form submissions for each form’s own retention, so an older touch can’t be credited.`
+			];
+	if (o.admin)
+		method.push(
+			'Value is the sum of the card values of the wins that are still the contact’s current deal: a past deal’s value was never recorded. A win whose card value is empty is left out of Value, Deals with a value and the average (never counted as 0); with no value at all the average is blank.'
+		);
+	const status: string[] = [];
+	if (credit.total === 0) status.push(NO_WINS_TEXT);
+	else if (credit.total < SMALL_SAMPLE_WINS) status.push(`Only ${credit.total} won deal${credit.total === 1 ? '' : 's'} in this range: too few to tell channels apart.`);
+	if (folded)
+		status.push(
+			`More ${first ? 'channels' : 'touches'} have rows than fit in ${o.spec.limit} rows: the ones with the fewest are added together in “${otherLabel}”.`
+		);
+	if (!first && credit.total > 0 && creditBeforeSiteHistory(o.from, o.now, SITE_RETENTION_DAYS))
+		status.push(`Site visits are kept for ${SITE_RETENTION_DAYS} days, so wins early in this range may miss a site visit as their last touch.`);
+	result.notices = [...method, ...status];
+	result.noticeLayout = { status, method } satisfies NoticeLayout;
+	if (rows.length === 0) result.emptyText = NO_WINS_TEXT;
 	return result;
 }
 

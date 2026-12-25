@@ -213,7 +213,7 @@ export const load: PageServerLoad = async (event) => {
 	// whether the segment is broken (also through a segment it names).
 	// #836: one snapshot for this load (dead rules, the broken note, the not-in filters, the bulk pickers).
 	const ruleHealth = await loadRuleHealth(db);
-	const deadKeys: string[] = (segRules?.rules ?? []).filter((r) => !r.invalid && ruleHealth?.deadRule(r, 'segment')).map(deadRuleKey);
+	const deadKeys: string[] = (segRules?.rules ?? []).filter((r) => r && !r.invalid && ruleHealth?.deadRule(r, 'segment')).map(deadRuleKey);
 	const brokenSegment = !!ruleHealth?.brokenSegments.has(id);
 	// #836: what makes it broken (its own rule, another segment, or both), for the note.
 	const brokenWhy = ruleHealth ? brokenCause(ruleHealth, id) : null;
