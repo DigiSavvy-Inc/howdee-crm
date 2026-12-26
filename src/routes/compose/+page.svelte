@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { afterNavigate } from '$app/navigation';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
 	import { untrack } from 'svelte';
 	import Icon from '$lib/components/Icon.svelte';
@@ -18,6 +19,7 @@
 	import { assistantDraftUpdate } from '$lib/assistant.svelte';
 	import { sendButtonLabel } from '$lib/send-button-label';
 	import { leaveGuard } from '$lib/leave-guard';
+	import { newDraftKey, notSavedMessage, samePage, staysOnPage } from '$lib/unsaved-changes';
 
 	let { data, form } = $props();
 
@@ -132,6 +134,18 @@
 		mode, subject, from, bodyBlocks, preheader, templateId, includeIds, excludeIds, topicChoice, directTo,
 		sendWhen, schedLocal, weekdayOnly, bestTime, archiveAfterSend, tagOnOpen, tagOnClick, resendDelay, resendAtLocal, resendSubject
 	}));
+
+	// #904: a Save draft that gets no answer stays on the page with every edit. Its key (made here,
+	// kept while the page stays at this address: a sign-in or a refusal in between changes nothing)
+	// lets the server update the draft the first save may have made, so pressing Save draft again
+	// never makes a second copy. A saved draft, or New campaign, is another address: another key.
+	let draftNotSaved = $state(false);
+	let draftKey: string | null = null;
+	afterNavigate(({ from, to }) => {
+		if (samePage(from, to)) return;
+		draftKey = null;
+		draftNotSaved = false;
+	});
 
 	const directValid = $derived(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(directTo.trim()));
 
@@ -331,7 +345,7 @@
 		until the hold is released.{#if data.user?.role !== 'admin'}{' '}Only an admin can change who it goes to.{/if}
 	</div>
 {/if}
-{#if draftSaved && !form}<p class="ok">Draft saved.</p>{/if}
+{#if draftSaved && !form && !draftNotSaved}<p class="ok">Draft saved.</p>{/if}
 {#if form?.error}
 	<p class="err">
 		{form.error}
@@ -351,12 +365,16 @@
 	use:noImplicitSubmit
 	method="POST"
 	action={mode === 'direct' ? '?/direct' : '?/send'}
-	use:enhance={({ action, cancel }) => {
+	use:enhance={({ action, formData, cancel }) => {
 		if (action.search === '?/saveDraft') {
 			savingDraft = true;
+			const key = (draftKey ??= newDraftKey());
+			formData.set('draft_key', key);
 			const posted = guard.posting();
 			return async ({ result, update }) => {
-				await posted(result, () => update({ reset: false, navigate: false }));
+				const stay = staysOnPage('save', result);
+				if (draftKey === key) draftNotSaved = stay; // not when the page moved on to another draft meanwhile
+				await posted(result, () => (stay ? Promise.resolve() : update({ reset: false, navigate: false })));
 				if (result.type === 'failure') keepReturnedAudience(result.data?.values);
 				savingDraft = false;
 			};
@@ -709,6 +727,8 @@
 			<button type="submit" formaction="?/saveDraft" formnovalidate class="secondary" disabled={savingDraft || !subject.trim()}>
 				{savingDraft ? 'Saving…' : 'Save draft'}
 			</button>
+			<!-- #904: right under the button that was pressed (the top of the page is far away). Gone while a save is on its way. -->
+			{#if draftNotSaved && !savingDraft}<p class="err not-saved" role="alert">{notSavedMessage('Save draft')}</p>{/if}
 			{#if sendBtn.needsTime}
 				<span class="muted hint" id="pick-time-hint">Pick a date and time above to schedule.</span>
 			{/if}
@@ -1032,7 +1052,21 @@
 	.err {
 		color: var(--danger);
 	}
+	.send-row:has(.not-saved) {
+		flex-wrap: wrap;
+	}
+	.not-saved {
+		flex: 1 0 100%;
+		margin: 0;
+		font-size: var(--size-s);
+		line-height: var(--line-s);
+		letter-spacing: var(--letter-spacing-s);
+	}
 	@media (max-width: 768px) {
+		/* Clear of the help and assistant bubbles in the bottom corners, which hid the word "Not". */
+		.not-saved {
+			padding: 0 3rem;
+		}
 		.fields {
 			grid-template-columns: minmax(0, 1fr);
 		}

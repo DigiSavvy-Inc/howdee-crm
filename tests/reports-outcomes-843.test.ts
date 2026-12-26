@@ -786,9 +786,9 @@ describe('second review', () => {
 		expect(comparisonLine(compared.compare!)).toBe('Compared with 1 to 31 Mar 2026. This period: 1 to 30 Apr 2026.');
 		const to = builtInByKey('audience-growth')!.params!.find((p) => p.key === 'to')!;
 		expect(to.help).toBe('Dates in Settings → Timezone, at most 2 years apart.');
-		// Email to won and Wins by email keep UTC dates (Engagement by signup month has no range).
+		// #895: Email to won and Wins by email read local days too (Engagement by signup month has no range).
 		for (const key of ['email-to-won', 'wins-by-email']) {
-			expect(builtInByKey(key)!.params!.find((p) => p.key === 'to')!.help, key).toBe('UTC dates, at most 2 years apart.');
+			expect(builtInByKey(key)!.params!.find((p) => p.key === 'to')!.help, key).toBe('Dates in Settings → Timezone, at most 2 years apart.');
 		}
 	});
 
@@ -964,14 +964,14 @@ describe('third review', () => {
 		expect(utc(localMidnightMs('2026-06-02', 'Not/AZone'))).toBe('2026-06-02 00:00:00');
 	});
 
-	it('a custom range with no "to" ends on the local today for Audience growth, the UTC today elsewhere', async () => {
+	it('a custom range with no "to" ends on the local today, in Audience growth and (#895) elsewhere', async () => {
 		// 16 June 03:00 UTC is still 15 June in Los Angeles (Settings → Timezone in this file).
 		const late = new Date('2026-06-16T03:00:00Z');
 		const query = new URLSearchParams('?p_range=custom&p_from=2026-06-01');
 		const growth = await resolveParamsIn(db, builtInByKey('audience-growth')!, query, late);
 		expect([growth.from, growth.to]).toEqual(['2026-06-01', '2026-06-15']);
 		const wins = await resolveParamsIn(db, builtInByKey('wins-by-email')!, query, late);
-		expect(wins.to).toBe('2026-06-16');
+		expect(wins.to).toBe('2026-06-15');
 		const kolkata = resolveParams(builtInByKey('audience-growth')!, query, new Date('2026-06-15T23:30:00Z'), 'Asia/Kolkata');
 		expect(kolkata.to).toBe('2026-06-16');
 	});

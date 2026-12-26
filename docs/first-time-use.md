@@ -16,6 +16,22 @@ or after Delete. The editor tidies the blocks it loads; that never counts as a c
 type while a save is still on its way counts as a new change, and so does anything typed before the
 editor has finished loading. A save that was refused, or that found you signed out, keeps the question.
 
+**A save that gets no answer keeps your work (#904).** If the connection drops while Save draft
+(Compose) or Save (a template or a hosted page) is on its way, or the server fails to answer, you
+stay on the page with everything you typed, and it says "Not saved: the server could not be reached
+or did not answer. Your work is still on this page. Press Save draft again." (Save, on a template or
+page). Compose says it under the Save draft button. Press it again when you are back online. A second
+Save draft after such a failure updates the same draft: if the first one did reach the server, you
+never end up with two copies. If someone scheduled, sent or deleted that draft in the meantime, the
+save is refused and says so. A refusal (a missing subject, no permission) shows as it always did.
+
+If you press Send or Schedule instead of Save draft after such a failure, the email goes out as its
+own campaign. Look under Campaigns for a leftover draft of it and delete it.
+
+Send, Schedule and Send test work as before: when one of those gets no answer, the error page
+shows. Staying on the page could let you press it again while the first one may already have gone
+out. Open Campaigns to see whether it was sent or scheduled.
+
 ## The tour
 
 The tour shows plain text. One step showed the HTML tags around "New campaign".
@@ -155,6 +171,15 @@ how things are shown and worded.
   whole days, weeks or months in the account's time zone, so its first bar can start a few days
   before the tile's date and the bars can add up to a different number; the line under its title
   says so. Neither figure changed.
+- **The Growth chart's Unsubscribed line counts the people "Unsubscribed in period" counts (#895).**
+  It used to count only the contacts the table shows, and with no status picked the table hides
+  unsubscribed people, so the tile could read 1 while the chart read 0. Both now count everyone
+  matching the page's other filters who unsubscribed, whatever their status today, each person once:
+  someone who left, came back and left again is on the day they last left. Archived contacts are out
+  of both unless the page shows them. The Added line
+  still counts the contacts the table shows, like "New in period", and
+  the card says so. The chart's days are still your
+  time zone's and the tile's UTC days, as above.
 - On a list, segment or tag page, **Contacts** stays highlighted in the menu.
 - **Lists**, **Segments** and **Tags** each say in one sentence what they are, at the top of
   their page and in the empty state:
@@ -247,3 +272,73 @@ A brand new install (no contacts and no campaigns yet) gets:
 - A plain, unbranded starter email template, **Simple letter**: "Hi {{first_name}},",
   your email content, and a short sign-off, in the neutral colours. Nothing in it has to be replaced
   before it can be sent.
+
+# First-time use: deletes ask first (#905)
+
+A browser check of the release found deletes that acted on one click, with no question and no
+undo, and a few small faults. No migration; nothing here sends, schedules, activates or enrolls.
+
+## Deleting asks first
+
+Every delete that can't be undone now asks before anything is posted, and the question names what
+is being deleted and what stops working. Cancel posts nothing.
+
+- **Delete template** (on the template's page, and Delete on the Templates list): "Delete the
+  template “Monthly newsletter”? This can't be undone." Then what uses it:
+  - drafts that started from it: "2 drafts use it. They keep their text but lose this design." A
+    draft is put together with its template when it is sent;
+  - scheduled campaigns: "1 scheduled campaign uses it. It still goes out with this design, unless
+    you take it back to draft." Its email was put together when it was scheduled;
+  - for a web template, the newsletter archive: "The newsletter archive uses it: it goes back to the
+    built-in design."
+
+  Automations and forms don't use templates, so none are named. A newsletter issue that was sent from
+  a raw HTML template still shows in the archive as it was sent (it used to show only the template's
+  name once the template was gone).
+- **Delete page** (on the page's own screen, and Delete on the Pages list): "Delete the page “How
+  you got on this list”? This can't be undone." A published page adds "It is published: its
+  address /p/how-you-got-on-this-list stops working. Any link to it, in an email already sent or on
+  a website, will show a not found page." Someone who opened it in the last five minutes may still
+  see it from their browser's own copy.
+- **Delete an automation** (the ⋯ menu on an automation): "Delete the automation “Welcome
+  series”? Its steps and enrollment history go with it. This can't be undone." With people in it:
+  "12 contacts are in it now and leave it." The app still refuses once the automation has sent an
+  email; pause it instead.
+- **Revoke a webhook key** (Settings → Webhooks): forms and tools that post to its address stop
+  working. (Revoking a Data API key already asked.)
+- **Delete permanently** on a revoked Data API key (Settings → API) and a revoked webhook key
+  (Settings → Webhooks) ask first. The key already stopped working when it was revoked; deleting
+  removes it from the list for good.
+- **Remove from the pipeline** (the card's menu on the board, and Remove on a contact's Pipeline
+  card) asks first: the card's value, note and next step are removed. The history is kept.
+- **Remove a field from a contact** asks first: its value is deleted.
+- **Remove a secret saved in the app** (the Postmark, account and Resend secrets under Settings →
+  Sending, the assistant's keys, an integration's token, the newsletter archive's proxy secret). A
+  saved secret is never shown again, so the question says that, and what the app uses without it.
+- **Remove a logo or a colour** (Settings → Branding, Settings → Brand kit) and **Remove signature**
+  ask first.
+
+Deletes that already asked, or that offer Undo, are unchanged. A test (`tests/delete-asks-905.test.ts`)
+scans every page for anything that takes something away (forms, a second button in a form, requests
+made in code) and fails when it neither asks (through `$lib/confirmed`, `confirm()` or a dialog that is
+the question) nor is on its short list of things put back in one step on the same page: a tag taken
+off a contact or an automation, an issue taken out of the newsletter archive (Publish again brings it
+back at the same address), a person taken off the weekly review email, and settings that go back to
+their defaults or empty one address.
+
+## Pipeline
+
+- **The contact page says who was won** after Mark won (or a move into a won stage): "Won: Ann
+  Lee. The value is saved." or "Won: Ann Lee. No value yet: add one with Edit when you know it.",
+  the board's message, never the amount. Other pipeline actions on that card say what happened
+  too ("Moved.", "Saved.", "Removed from the pipeline.").
+- **A column's count and total match the header.** An archived contact's card stays on the board,
+  now marked **Archived**, but it is left out of its column's count and total, as it already was
+  from the header and the weighted value. Won and lost columns follow the same rule. The card can
+  still be moved, dragged, edited and removed.
+
+## Reports
+
+The sentence at the top of a report, and the Business review, say "an" before a figure read with a vowel sound: "an 80%
+open rate", "an 85% win rate", "an 8% click rate", "an 11% open rate", "an 18% win rate". Other
+figures keep "a": "a 40% win rate".

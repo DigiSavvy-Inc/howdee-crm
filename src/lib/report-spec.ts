@@ -656,7 +656,7 @@ function parseTimeRange(value: unknown): TimeRange | undefined {
 		return { preset: raw.preset as TimePreset };
 	}
 	if (typeof raw.from !== 'string' || typeof raw.to !== 'string') {
-		throw new ReportError('Time range from/to must be UTC dates.');
+		throw new ReportError('Time range from/to must be dates (YYYY-MM-DD).');
 	}
 	const from = normalizeTimestamp(raw.from, 'start');
 	const to = normalizeTimestamp(raw.to, 'end');
@@ -743,15 +743,15 @@ function normalizeTimestamp(raw: string, bound: 'start' | 'end'): string {
 		return bound === 'start' ? `${day[1]}-${day[2]}-${day[3]} 00:00:00` : `${day[1]}-${day[2]}-${day[3]} 23:59:59`;
 	}
 	const dt = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/.exec(s);
-	if (!dt) throw new ReportError('Time range from/to must be UTC dates.');
+	if (!dt) throw new ReportError('Time range from/to must be dates (YYYY-MM-DD).');
 	assertRealUtcDate(+dt[1], +dt[2], +dt[3]);
 	const hour = +dt[4];
 	const minute = +dt[5];
 	const second = +dt[6];
-	if (hour > 23 || minute > 59 || second > 59) throw new ReportError('Time range from/to must be UTC dates.');
+	if (hour > 23 || minute > 59 || second > 59) throw new ReportError('Time range from/to must be dates (YYYY-MM-DD).');
 	if (dt[7]) {
 		const ms = Date.parse(s.includes(' ') ? s.replace(' ', 'T') : s);
-		if (Number.isNaN(ms)) throw new ReportError('Time range from/to must be UTC dates.');
+		if (Number.isNaN(ms)) throw new ReportError('Time range from/to must be dates (YYYY-MM-DD).');
 		return sqliteUtc(ms);
 	}
 	return `${dt[1]}-${dt[2]}-${dt[3]} ${dt[4]}:${dt[5]}:${dt[6]}`;
@@ -761,7 +761,7 @@ function assertRealUtcDate(year: number, month: number, date: number): void {
 	const ms = Date.UTC(year, month - 1, date);
 	const d = new Date(ms);
 	if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== date) {
-		throw new ReportError('Time range from/to must be UTC dates.');
+		throw new ReportError('Time range from/to must be dates (YYYY-MM-DD).');
 	}
 }
 

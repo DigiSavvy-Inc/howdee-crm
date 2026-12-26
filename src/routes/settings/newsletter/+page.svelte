@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { applyAction, deserialize, enhance } from '$app/forms';
 	import { invalidateAll } from '$app/navigation';
+	import { confirmed } from '$lib/confirmed';
 	import type { SubmitFunction } from '$app/forms';
 	import { untrack } from 'svelte';
 	let { data, form } = $props();
@@ -247,7 +248,7 @@
 				<button type="submit" class="secondary small">{data.publicHost.hasSecret ? 'Rotate secret' : 'Generate secret'}</button>
 			</form>
 			{#if data.publicHost.hasSecret}
-				<form method="POST" action="?/removeProxySecret" use:enhance class="inline">
+				<form method="POST" action="?/removeProxySecret" use:enhance={confirmed("Remove the proxy secret? A website that uses it to show the archive no longer works properly until you generate a new secret and put it there. This can't be undone.")} class="inline">
 					<button type="submit" class="secondary small">Remove secret</button>
 				</form>
 			{/if}

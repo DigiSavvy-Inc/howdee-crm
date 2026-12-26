@@ -233,6 +233,7 @@
 						Added since {overview.growth[0].start}, by {overview.growthUnit}. {overview.growth[0].start === overview.periodStart
 							? 'Days follow the account time zone; New in period counts UTC days, so the two can differ slightly.'
 							: `New in period counts from ${overview.periodStart} (UTC days), so the bars can add up to a different number.`}
+						New counts the contacts in the table below. Unsubscribed counts each person who left once, even when the table hides unsubscribed people.
 					</p>
 				{/if}
 				<GrowthChart points={overview.growth} unit={overview.growthUnit} />

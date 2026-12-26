@@ -88,7 +88,7 @@ function rangeParams(): BuiltInParam[] {
 			options: [...Object.entries(RANGE_LABELS).map(([value, label]) => ({ value, label })), { value: 'custom', label: 'Custom range' }]
 		},
 		{ key: 'from', label: 'From', kind: 'date', default: '', when },
-		{ key: 'to', label: 'To', kind: 'date', default: '', when, help: 'UTC dates, at most 2 years apart.' }
+		{ key: 'to', label: 'To', kind: 'date', default: '', when, help: 'Dates in Settings → Timezone, at most 2 years apart.' }
 	];
 }
 
@@ -102,7 +102,7 @@ function pipelineSpec(chart: ReportChart, range?: ReportSpec['timeRange']): Repo
 	return parseReportSpec({ entity: 'pipeline', filters: { match: 'all', rules: [] }, columns: ['cards'], ...(range ? { timeRange: range } : {}), limit: 100, chart });
 }
 
-/** UTC bounds of a spec range: a preset ends now; a custom range is used as given (whole UTC days). */
+/** UTC bounds of a spec range: a preset ends now; a custom range is used as given (#895: local days, turned into UTC edges by the runner). */
 function boundsOf(range: ReportSpec['timeRange'], now: Date): { from: string; to: string } {
 	if (range && !('preset' in range)) return { from: range.from, to: range.to };
 	const start = new Date(now.getTime());

@@ -7,6 +7,7 @@ import { apiData, apiError } from '$lib/server/api-v1';
 import { capRows } from '$lib/server/reports/access';
 import type { ReportResult } from '$lib/server/reports/engine';
 import { compareJson } from '$lib/report-compare';
+import { customDatesJson } from '$lib/server/reports/local-days';
 
 export const API_VIEWER: ReportViewer = { role: 'member' };
 export const API_ROWS_MAX = 5000;
@@ -37,6 +38,8 @@ export function resultData(result: ReportResult, max: number, extra: Record<stri
 		// #833: this period's own caveats (e.g. data kept for a limited time).
 		...(result.warnings?.length ? { warnings: result.warnings } : {}),
 		...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {}),
+		// #895: the time zone a custom range's dates were read in.
+		...(result.customDates ? { custom_dates: customDatesJson(result.customDates) } : {}),
 		// #834: what the numbers hold and how fresh they are; a report waiting on an integration says so.
 		...(result.notices?.length ? { notices: result.notices } : {}),
 		...(result.setup ? { setup: result.setup.text } : {})

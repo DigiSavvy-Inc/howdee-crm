@@ -6,6 +6,7 @@ import { blocksForEditor, loadGlobalChrome, readTemplateBlocks, readTemplateCanv
 import { countContentAreas, parseCanvas, type Block } from '$lib/blocks';
 import { WEB_DEFAULTS, WEB_FONTS, WEB_FONT_SIZES, WEB_TEMPLATE_KIND, WEB_WIDTHS, defaultArchiveTheme, sanitizeWebCanvas, webCanvasFromEmail, webCanvasFromForm } from '$lib/newsletter-archive';
 import { getArchiveTheme } from '$lib/server/newsletter-archive';
+import { templateUses } from '$lib/server/template-uses';
 
 /** #493: a copy never shares block ids with its source (sections and column cells too). */
 function freshIds(blocks: Block[]): Block[] {
@@ -40,6 +41,8 @@ export const load: PageServerLoad = async (event) => {
 		},
 		webOptions: { widths: WEB_WIDTHS, sizes: WEB_FONT_SIZES, fonts: WEB_FONTS.map((f) => ({ key: f.key, label: f.label })), defaults: { bg: theme.bg, link: theme.link, width: WEB_DEFAULTS.width, fontSize: WEB_DEFAULTS.fontSize } },
 		mergeTags: MERGE_TAGS,
+		// #905: what uses it, for the Delete question.
+		use: (await templateUses(db))[t.id] ?? null,
 		// #493: just made by "Copy as newsletter archive page".
 		copied: event.url.searchParams.get('copied') === '1',
 		wideLayout: true

@@ -2,7 +2,7 @@
 // were last saved. No SvelteKit import, so tests read it as it is.
 import { fingerprint } from './automation-editor';
 
-type Result = { type: string; location?: string };
+type Result = { type: string; location?: string; status?: number; error?: { status?: number } };
 export type LeavingNavigation = { type: string; cancel(): void };
 
 export type UnsavedChanges = {
@@ -25,6 +25,45 @@ export type UnsavedChanges = {
 	/** The answer to a navigation: stops it when the person wants to stay. */
 	check(nav: LeavingNavigation, ask: () => boolean): void;
 };
+
+/**
+ * #904: what a post is. A `save` (Save draft, Save on a template or page) can be pressed again
+ * safely: a second one changes the same record. A `send` (Send, Schedule, Send test) can't: the
+ * first may have been accepted, so a second press could send another copy.
+ */
+export type PostKind = 'save' | 'send';
+
+/** The request was answered with a refusal (403, 404, …), so trying again changes nothing. 408 and 429 ask for another try. */
+function refused(result: Result): boolean {
+	const status = result.status ?? result.error?.status ?? 500;
+	return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+/**
+ * #904: whether the page stays as it is instead of applying the result. Only a save that got no
+ * usable answer (`error`: the connection dropped, or the server failed) stays: SvelteKit would
+ * otherwise show its error page and the typed work would be gone. A refusal shows as it always did.
+ * A send keeps the error page, so nobody presses it a second time without first checking whether it
+ * went out.
+ */
+export function staysOnPage(kind: PostKind, result: Result): boolean {
+	return kind === 'save' && result.type === 'error' && !refused(result);
+}
+
+/** #904: the line shown when a save stays on the page. `button` = the button to press again. */
+export function notSavedMessage(button: string): string {
+	return `Not saved: the server could not be reached or did not answer. Your work is still on this page. Press ${button} again.`;
+}
+
+/** #904: a new draft's key: 32 random hex characters. (crypto.randomUUID is missing on plain http.) */
+export function newDraftKey(): string {
+	return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** #904: whether a navigation stayed on the same address (a #link on the page): the draft on it is the same one. */
+export function samePage(from: { url: URL } | null | undefined, to: { url: URL } | null | undefined): boolean {
+	return !!from && !!to && from.url.pathname + from.url.search === to.url.pathname + to.url.search;
+}
 
 /** Nothing was saved: the session ended, so the post was sent to the sign-in (or first password) page. */
 function signedOut(location: string | undefined): boolean {

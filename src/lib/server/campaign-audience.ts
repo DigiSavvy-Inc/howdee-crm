@@ -122,13 +122,21 @@ export async function readAudiences(db: D1Database, campaigns: { id: number; lis
 	return out;
 }
 
+/** A campaign by id, or (#904) the one an app_state row names: a draft created earlier in the same
+ *  batch, whose id isn't known yet. */
+export type CampaignRef = number | { stateKey: string };
+export const campaignRefSql = (c: CampaignRef) => (typeof c === 'number' ? '?' : '(SELECT CAST(value AS INTEGER) FROM app_state WHERE key = ?)');
+export const campaignRefBind = (c: CampaignRef) => (typeof c === 'number' ? c : c.stateKey);
+
 /** Statements that replace a campaign's audience and keep `list_id` = the first include. */
-export function audienceStatements(db: D1Database, campaignId: number, a: Audience): D1PreparedStatement[] {
-	const stmts = [db.prepare('DELETE FROM campaign_audiences WHERE campaign_id = ?').bind(campaignId)];
-	const ins = db.prepare('INSERT OR IGNORE INTO campaign_audiences (campaign_id, list_id, mode, position) VALUES (?, ?, ?, ?)');
+export function audienceStatements(db: D1Database, campaign: CampaignRef, a: Audience): D1PreparedStatement[] {
+	const ref = campaignRefSql(campaign);
+	const campaignId = campaignRefBind(campaign);
+	const stmts = [db.prepare(`DELETE FROM campaign_audiences WHERE campaign_id = ${ref}`).bind(campaignId)];
+	const ins = db.prepare(`INSERT OR IGNORE INTO campaign_audiences (campaign_id, list_id, mode, position) VALUES (${ref}, ?, ?, ?)`);
 	a.include.forEach((id, i) => stmts.push(ins.bind(campaignId, id, 'include', i)));
 	a.exclude.forEach((id, i) => stmts.push(ins.bind(campaignId, id, 'exclude', i)));
-	stmts.push(db.prepare('UPDATE campaigns SET list_id = ? WHERE id = ?').bind(a.include[0] ?? null, campaignId));
+	stmts.push(db.prepare(`UPDATE campaigns SET list_id = ? WHERE id = ${ref}`).bind(a.include[0] ?? null, campaignId));
 	return stmts;
 }
 

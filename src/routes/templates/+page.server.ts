@@ -4,13 +4,15 @@ import { getDB } from '$lib/server/db';
 import { publicBaseUrlFor } from '$lib/server/public-url';
 import { builtInBlocks } from '$lib/server/newsletter-archive';
 import { WEB_TEMPLATE_KIND } from '$lib/newsletter-archive';
+import { templateUses } from '$lib/server/template-uses';
 
 export const load: PageServerLoad = async (event) => {
 	const db = getDB(event);
 	const templates = await db
 		.prepare('SELECT id, name, kind, created_at, updated_at FROM templates ORDER BY updated_at DESC')
 		.all<{ id: number; name: string; kind: string; created_at: string; updated_at: string }>();
-	return { templates: templates.results };
+	// #905: what uses each template, for the Delete question.
+	return { templates: templates.results, uses: await templateUses(db) };
 };
 
 export const actions: Actions = {

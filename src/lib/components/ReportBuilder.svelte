@@ -48,7 +48,8 @@
 	import type { SegmentRules } from '$lib/server/segment-query';
 	import { alignText, compareModeFor, compareOverrides, comparisonWindows, NOT_POOLABLE, NOT_SUMMABLE, comparisonLine } from '$lib/report-compare';
 	import { findMetric, metricComparability } from '$lib/report-metrics';
-	import { periodText } from '$lib/business-review-view';
+	import { isWholeDayRange, localDayRange, specUsesUtcBuckets } from '$lib/report-local-days';
+	import { localDayOf } from '$lib/contacts-overview';
 
 	let {
 		data,
@@ -261,9 +262,10 @@
 		if (mode === 'default' || mode === 'all') delete next.compare;
 		if (mode === 'default') delete next.timeRange;
 		else if (mode === 'custom') {
-			const to = new Date();
-			const from = new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
-			next.timeRange = { from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) };
+			// #895: the last 30 days up to today on the account's calendar.
+			const to = localDayOf(Date.now(), data.tz);
+			const from = new Date(Date.parse(`${to}T00:00:00Z`) - 30 * 86_400_000).toISOString().slice(0, 10);
+			next.timeRange = { from, to };
 		} else next.timeRange = { preset: mode as TimePreset };
 		patch(next);
 	}
@@ -336,7 +338,10 @@
 	const compareWindows = $derived.by(() => {
 		if (!canCompare || !draft.compare) return null;
 		try {
-			return comparisonWindows(parseReportSpec(draft).timeRange, new Date(), { groupBy: draft.groupBy ?? null });
+			// #895: the same windows the run uses: local days, or UTC days for rows by UTC week or month.
+			const range = parseReportSpec(draft).timeRange;
+			const zone = isWholeDayRange(range) && !specUsesUtcBuckets(draft) ? data.tz : null;
+			return comparisonWindows(zone ? localDayRange(range, zone) : range, new Date(), { groupBy: draft.groupBy ?? null, ...(zone ? { zone } : {}) });
 		} catch {
 			return null;
 		}
@@ -369,6 +374,8 @@
 	const showReadback = $derived(!!nlReadback && serialized === nlSerialized);
 	// #456: a built-in's own range param replaces the panel's Time range control.
 	const builtInRange = $derived(!!data.builtIn?.params.some((param) => param.key === 'range'));
+	// #862 / #895: a link's `p_localdays=1` stays on its forms (local days need no flag since #895).
+	const localDaysLink = $derived(new URLSearchParams(data.builtIn?.query ?? '').get('p_localdays') === '1');
 	const csvHref = $derived(data.builtIn ? `/reports/b/${data.builtIn.key}.csv${data.builtIn.query ? `?${data.builtIn.query}` : ''}` : null);
 </script>
 
@@ -418,7 +425,7 @@
 					<form method="POST" action="?/pin" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
 						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
-						{#if data.builtIn.localDays}<input type="hidden" name="p_localdays" value="1" />{/if}
+						{#if localDaysLink}<input type="hidden" name="p_localdays" value="1" />{/if}
 						<input type="hidden" name="pinned" value="1" />
 						<button type="submit" class="secondary">{data.builtIn.pinned ? 'Pin these settings' : 'Pin to Reports home'}</button>
 					</form>
@@ -427,7 +434,7 @@
 					<form method="POST" action="?/pin" use:enhance>
 						{#each data.builtIn.params as param (param.key)}<input type="hidden" name="p_{param.key}" value={param.value} />{/each}
 						{#if data.builtIn.compare}<input type="hidden" name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'} />{/if}
-						{#if data.builtIn.localDays}<input type="hidden" name="p_localdays" value="1" />{/if}
+						{#if localDaysLink}<input type="hidden" name="p_localdays" value="1" />{/if}
 						<input type="hidden" name="pinned" value="0" />
 						<button type="submit" class="secondary">Unpin</button>
 					</form>
@@ -439,10 +446,9 @@
 	{#if dirty && data.saved}<p class="dirty">Unsaved changes</p>{/if}
 	{#if data.builtIn}<p class="desc">{data.builtIn.description}</p>{/if}
 	{#if data.builtIn?.readback}<p class="readback">{data.builtIn.readback}</p>{/if}
-	{#if data.builtIn?.localDays}
-		<!-- #862: a link with p_localdays=1 (the Business review's) reads the custom dates as local days. -->
-		{@const day = (key: string) => data.builtIn?.params.find((param) => param.key === key)?.value ?? ''}
-		<p class="readback">Showing {periodText({ fromDay: day('from'), toDay: day('to') })}, as whole days in {data.tz}, not UTC days.</p>
+	{#if data.result?.customDates}
+		<!-- #895: every report says which time zone its custom dates were read in. -->
+		<p class="readback">{data.result.customDates.note}</p>
 	{/if}
 	{#if form?.error}<p class="err" role="alert">{form.error}</p>{/if}
 	{#if describe && !readOnly}<ReportDescribe status={describe} current={serialized} onspec={applyDescribed} />{/if}
@@ -490,7 +496,7 @@
 				</label>
 				{/if}
 			{/each}
-			{#if data.builtIn.localDays}<input type="hidden" name="p_localdays" value="1" />{/if}
+			{#if localDaysLink}<input type="hidden" name="p_localdays" value="1" />{/if}
 			{#if data.builtIn.compare}
 				<label class="field">Compare to
 					<select name="p_compare" value={data.builtIn.compare.on ? 'previous' : 'off'}>

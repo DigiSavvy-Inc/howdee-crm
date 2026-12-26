@@ -39,7 +39,8 @@ import {
 	NO_EARLIER_PERIOD,
 	noWindowReason,
 	runCompared,
-	runReport,
+	// #895: a built-in's window is worked out before its run, so nothing here reads it as local days twice.
+	runReportAsGiven as runReport,
 	runReportPass,
 	type HeatmapMeta,
 	type NoticeLayout,
@@ -117,12 +118,13 @@ import {
 	type AttributionRow
 } from '$lib/server/reports/attribution';
 import { returnOnSpendResult, spendCompareDirection } from '$lib/server/reports/spend-report';
-import { localDayOf, localMidnightMs } from '$lib/contacts-overview';
+import { localDayOf } from '$lib/contacts-overview';
 import { compareOverrides, comparisonWindows, SITE_RETENTION_DAYS, widensContacts, type CompareCell, type CompareWindows } from '$lib/report-compare';
 import { getTimezone } from '$lib/server/settings';
 import { resendPassBreakdown } from '$lib/server/resend-read';
 import { applyCounts, campaignCounts } from '$lib/server/reports/campaign-counts';
 import { PERIOD_REPORTS, withCurrentPeriod } from '$lib/server/reports/current-period';
+import { CALENDAR_DATE_REPORTS, customDatesFor, localDayRange } from '$lib/server/reports/local-days';
 import { MANUAL_LABEL, pickScore, scoreDistribution, scoreMovers, scoreRuleActivity } from '$lib/server/scoring/reports';
 import {
 	companyHistory,
@@ -284,7 +286,7 @@ export const MAX_CUSTOM_RANGE_DAYS = 730;
 const CUSTOM_RANGE_DEFAULT_DAYS = 30;
 
 /** The range select (presets + Custom) and its `from` / `to` dates, shown only for Custom. */
-function rangeParams(defaultValue: TimePreset, options: TimePreset[] = ['7d', '30d', '90d', '12m', 'all'], opts: { local?: boolean } = {}): BuiltInParam[] {
+function rangeParams(defaultValue: TimePreset, options: TimePreset[] = ['7d', '30d', '90d', '12m', 'all'], opts: { calendar?: boolean } = {}): BuiltInParam[] {
 	const when = { key: 'range', value: 'custom' };
 	return [
 		{
@@ -301,8 +303,8 @@ function rangeParams(defaultValue: TimePreset, options: TimePreset[] = ['7d', '3
 			kind: 'date',
 			default: '',
 			when,
-			// #843: a report of local periods (`compareZone`) reads the dates as local days.
-			help: opts.local ? 'Dates in Settings → Timezone, at most 2 years apart.' : 'UTC dates, at most 2 years apart.'
+			// #895: every custom range is local days, except plain calendar dates (`calendar`), which have no zone.
+			help: opts.calendar ? 'Calendar dates, at most 2 years apart.' : 'Dates in Settings → Timezone, at most 2 years apart.'
 		}
 	];
 }
@@ -1169,7 +1171,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 					{ value: 'month', label: 'Month' }
 				]
 			},
-			...rangeParams('90d', ['7d', '30d', '90d', '12m'], { local: true })
+			...rangeParams('90d', ['7d', '30d', '90d', '12m'])
 		],
 		spec: (p) =>
 			parseReportSpec({
@@ -1296,7 +1298,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		compareZone: true,
 		duplicable: false,
 		audience: false,
-		params: rangeParams('90d', ['30d', '90d', '12m'], { local: true }),
+		params: rangeParams('90d', ['30d', '90d', '12m']),
 		spec: (p) =>
 			parseReportSpec({
 				entity: 'pipeline',
@@ -1602,9 +1604,9 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				rows: { keys: restart.map((a) => String(a.id)), columns: ['started', 'restarted', 'left_early'] }
 			};
 		},
-		run: async ({ db, now, pass }, spec) => {
+		run: async ({ db, now, pass, zone }, spec) => {
 			const w = windowOf(spec.timeRange, now);
-			const rows = await automationResults(db, w);
+			const rows = await automationResults(db, w, { localDays: !!zone });
 			const anyDate = rows.some((row) => row.date_passed > 0);
 			const short = beforeRestartHorizon(w.from, now);
 			const result = keyedResult(
@@ -1618,7 +1620,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 					periodCol(
 						'restarted',
 						'Restarted',
-						`Ended by a restart start trigger. Restarted passes deleted after ${RESTART_PRUNE_DAYS} days count from the daily tally kept for them, for the days wholly inside the range.`
+						`Ended by a restart start trigger. Restarted passes deleted after ${RESTART_PRUNE_DAYS} days count from the tally kept for them per UTC day: ${zone ? 'a day at the edge of the range counts when its midday is inside' : 'the days wholly inside the range'}.`
 					),
 					periodCol('failed', 'Failed', 'Ended because a send kept failing.'),
 					...(anyDate ? [periodCol('date_passed', 'Date passed', 'Ended at a date field wait whose date had already passed.')] : []),
@@ -2357,7 +2359,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		adminOnly: true,
 		duplicable: false,
 		audience: false,
-		params: rangeParams('90d', ['30d', '90d', '12m'], { local: true }),
+		params: rangeParams('90d', ['30d', '90d', '12m']),
 		spec: (p) => pipelineSpec('bar', { range: timeRangeFor(p) }),
 		run: async ({ db, now, memo, pass, zone }, spec) => {
 			const { from, to } = boundsOf(spec.timeRange, now);
@@ -2849,7 +2851,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		requires: 'zoho',
 		duplicable: false,
 		params: [
-			...rangeParams('12m', ['90d', '12m']),
+			...rangeParams('12m', ['90d', '12m'], { calendar: true }),
 			{ key: 'currency', label: 'Currency', kind: 'text', default: '', help: 'A currency code such as USD. Blank = the organization’s base currency.' }
 		],
 		spec: (p) => pipelineSpec('line', { range: timeRangeFor(p), groupBy: 'month' }),
@@ -3031,7 +3033,8 @@ export function resolveParams(
 	const local = wantsLocalDays(def, source);
 	if (local) out[LOCAL_DAYS_PARAM] = LOCAL_DAYS;
 	if (hasDateRange(def)) {
-		Object.assign(out, customRange(out.from ?? '', out.to ?? '', now, def.compareZone || local ? zone : undefined));
+		// #895: a missing custom "to" is the local today wherever the dates are local days.
+		Object.assign(out, customRange(out.from ?? '', out.to ?? '', now, calendarDates(def) ? undefined : zone));
 	}
 	// #827: `p_compare` = previous | off (also true / false / on / none); else the built-in's default.
 	// A built-in that offers no comparison keeps an asked-for `previous`, so the run can say why not.
@@ -3045,8 +3048,9 @@ export function resolveParams(
  * #862: the value of the opt-in link parameter `p_localdays` that makes a built-in read a custom range's
  * `from` / `to` as whole local days in Settings → Timezone (the Business review's links), through the
  * same `localDayRange` the local-period reports (`compareZone`) use, the comparison window included.
- * Without it a custom range means what it always meant (UTC days). A `compareZone` report already
- * reads local days and ignores it.
+ * #895: local days are now the default for every custom range (`localDaysOn`), so the flag changes
+ * nothing; it is still accepted and kept on a link. A `compareZone` report and one of plain calendar
+ * dates (`CALENDAR_DATE_REPORTS`) ignore it.
  */
 export const LOCAL_DAYS = '1';
 /** #862: the param's key (`p_localdays` in a link). No built-in may declare a param of this name. */
@@ -3058,16 +3062,25 @@ function hasDateRange(def: BuiltInDef): boolean {
 	return kinds.get('from') === 'date' && kinds.get('to') === 'date';
 }
 
-/** #862: `p_localdays=1` asked for, on a built-in it changes (a custom range, not `compareZone`). */
+/** #862: `p_localdays=1` asked for, on a built-in it changes (a custom range, not `compareZone`). Kept on the link (#895). */
 function wantsLocalDays(def: BuiltInDef, source?: { get(name: string): unknown } | null): boolean {
-	if (def.compareZone || !hasDateRange(def)) return false;
+	if (def.compareZone || calendarDates(def) || !hasDateRange(def)) return false;
 	const raw = source?.get(`p_${LOCAL_DAYS_PARAM}`);
 	return typeof raw === 'string' && raw.trim() === LOCAL_DAYS;
 }
 
-/** #862: this run reads its custom range as whole local days (`p_localdays=1` on a custom range). */
+/** #895: the built-in's rows carry a plain calendar date, so its custom dates are compared as picked, in no zone. */
+function calendarDates(def: BuiltInDef): boolean {
+	return CALENDAR_DATE_REPORTS.has(def.key);
+}
+
+/**
+ * #895: this run reads its custom range as whole local days (Settings → Timezone): every built-in with a
+ * custom range, except a report of local periods (`compareZone`, which already does) and one of plain
+ * calendar dates.
+ */
 export function localDaysOn(def: BuiltInDef, params: ParamValues): boolean {
-	return !def.compareZone && hasDateRange(def) && params[LOCAL_DAYS_PARAM] === LOCAL_DAYS && params.range === 'custom';
+	return !def.compareZone && !calendarDates(def) && hasDateRange(def) && params.range === 'custom';
 }
 
 /** #827: a compare value from a URL, a pin or a tool: previous / off, or null for "as the report is set". */
@@ -3095,14 +3108,8 @@ export function compareOn(def: BuiltInDef, params: ParamValues): boolean {
 }
 
 /**
- * #456: a usable custom range. A missing `to` is today (UTC), a missing `from` 30 days
- * before it; reversed dates are swapped; a span over {@link MAX_CUSTOM_RANGE_DAYS} keeps
- * `to` and moves `from` up.
- */
-/**
- * #843: `resolveParams` with Settings → Timezone read when the built-in has local periods
- * (`compareZone`), so a missing custom "to" is the local today there. Other built-ins: unchanged,
- * and no extra read.
+ * #843: `resolveParams` with Settings → Timezone, so a missing custom "to" is the local today (#895: in
+ * every built-in with local custom dates). Read only when the source asks for a custom range.
  */
 export async function resolveParamsIn(
 	db: D1Database,
@@ -3110,9 +3117,15 @@ export async function resolveParamsIn(
 	source?: { get(name: string): unknown } | null,
 	now: Date = new Date()
 ): Promise<ParamValues> {
-	return resolveParams(def, source, now, def.compareZone || wantsLocalDays(def, source) ? await getTimezone(db) : undefined);
+	const custom = hasDateRange(def) && !calendarDates(def) && String(source?.get('p_range') ?? '').trim() === 'custom';
+	return resolveParams(def, source, now, custom ? await getTimezone(db) : undefined);
 }
 
+/**
+ * #456: a usable custom range. A missing `to` is today (in `zone`, else UTC), a missing `from` 30 days
+ * before it; reversed dates are swapped; a span over {@link MAX_CUSTOM_RANGE_DAYS} keeps
+ * `to` and moves `from` up.
+ */
 export function customRange(fromRaw: string, toRaw: string, now: Date = new Date(), zone?: string): { from: string; to: string } {
 	const today = zone ? Date.parse(`${localDayOf(now.getTime(), zone)}T00:00:00Z`) : NaN;
 	let to = dayMs(toRaw) ?? (Number.isFinite(today) ? today : Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
@@ -3143,8 +3156,8 @@ export function paramQuery(def: BuiltInDef, params: ParamValues): string {
 	}
 	// #827: only a choice that differs from the built-in's default is part of the link.
 	if (def.compare && params.compare && params.compare !== compareDefault(def)) query.set('p_compare', params.compare);
-	// #862: the opt-in local days travel with the link (CSV, pin).
-	if (localDaysOn(def, params)) query.set(`p_${LOCAL_DAYS_PARAM}`, LOCAL_DAYS);
+	// #862: a link's `p_localdays=1` travels with it (CSV, pin); since #895 local days need no flag.
+	if (localDaysOn(def, params) && params[LOCAL_DAYS_PARAM] === LOCAL_DAYS) query.set(`p_${LOCAL_DAYS_PARAM}`, LOCAL_DAYS);
 	return query.toString();
 }
 
@@ -3276,10 +3289,25 @@ async function runBuiltInWindows(
 	if (opts.limit != null && Number.isFinite(opts.limit) && opts.limit >= 1) {
 		spec = { ...spec, limit: Math.min(Math.floor(opts.limit), CAMPAIGN_FETCH_CAP) };
 	}
-	// #843: a report of local periods reads a custom range's dates as local days too; #862: so does
-	// any built-in with a custom range when the link asks for it (`p_localdays=1`).
+	// #843: a report of local periods reads a custom range's dates as local days too; #895: so does
+	// every built-in with a custom range, except one of plain calendar dates; the result says which.
+	const picked = spec.timeRange;
 	const zone = def.compareZone || localDaysOn(def, params) ? await getTimezone(db) : undefined;
 	if (zone) spec = { ...spec, timeRange: localDayRange(spec.timeRange, zone) };
+	const result = await runBuiltInPasses(db, def, params, viewer, now, spec, zone);
+	const customDates = hasDateRange(def) && params.range === 'custom' ? customDatesFor(picked, zone ? { zone } : 'calendar') : null;
+	return customDates ? { ...result, customDates } : result;
+}
+
+async function runBuiltInPasses(
+	db: D1Database,
+	def: BuiltInDef,
+	params: ParamValues,
+	viewer: ReportViewer,
+	now: Date,
+	spec: ReportSpec,
+	zone: string | undefined
+): Promise<ReportResult> {
 	const base: PassOptions = def.allContacts ? { allContacts: true } : {};
 	const ctx: RunContext = { db, viewer, params, now, memo: new Map(), ...(zone ? { zone } : {}) };
 	const once = async (s: ReportSpec, pass: PassOptions = base): Promise<ReportResult> =>
@@ -3738,19 +3766,8 @@ const DROPOFF_GOTO_REASON =
 /** #833: why a restart automation's drop-off isn't compared past the prune's cut-off. */
 const DROPOFF_RESTART_REASON = `This automation restarts passes, and the passes a restart ended are deleted after ${RESTART_PRUNE_DAYS} days with their steps and paths, so the earlier period is incomplete.`;
 
-/**
- * #843: a custom range of whole days ('YYYY-MM-DD 00:00:00' to '… 23:59:59', how the spec stores
- * picked dates) read as local days in `zone`: from the first day's local midnight to one second
- * before the local midnight after the last day. A preset, or a range with times, is unchanged.
- */
-export function localDayRange(range: ReportSpec['timeRange'], zone: string): ReportSpec['timeRange'] {
-	if (!range || 'preset' in range) return range;
-	if (range.from.slice(11) !== '00:00:00' || range.to.slice(11) !== '23:59:59') return range;
-	return {
-		from: sqliteTime(new Date(localMidnightMs(range.from.slice(0, 10), zone))),
-		to: sqliteTime(new Date(localMidnightMs(addCalendarDays(range.to.slice(0, 10), 1), zone) - 1000))
-	};
-}
+/** #843: moved to local-days.ts (#895), kept here for the callers that import it from builtins. */
+export { localDayRange };
 
 /** #843: Audience growth's memo key for today's quiet line. */
 export const QUIET_MEMO = 'audience-growth:quiet';

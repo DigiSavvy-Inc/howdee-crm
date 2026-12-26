@@ -230,10 +230,11 @@ export type AutomationResultRow = {
  * date field wait whose date had passed is 'wait:…' (#627); a restart ends a pass 'cancelled' with
  * 'restarted' (#806), and restarted passes the heartbeat pruned are added from their daily tally
  * (#812) for the UTC days wholly inside the window only (a day the window cuts is left out, so no
- * day counts in two windows). Rows: automations with anything in the window or anyone in them now;
+ * day counts in two windows). #895: with `localDays` (a window of whole local days, whose edges cut a
+ * UTC day) a UTC day counts when its midday is inside (`middayDays`), so back-to-back ranges miss none. Rows: automations with anything in the window or anyone in them now;
  * only those enrollment rows are read (active, or started or ended in the window).
  */
-export async function automationResults(db: D1Database, w: ActivityWindow): Promise<AutomationResultRow[]> {
+export async function automationResults(db: D1Database, w: ActivityWindow, opts: { localDays?: boolean } = {}): Promise<AutomationResultRow[]> {
 	const started = timeClause('e.enrolled_at', w);
 	const ended = timeClause('e.ended_at', w);
 	const goal = "e.status = 'completed' AND substr(COALESCE(e.completed_reason, ''), 1, 5) = 'goal:'";
@@ -272,7 +273,7 @@ export async function automationResults(db: D1Database, w: ActivityWindow): Prom
 		)
 		.bind(...binds)
 		.all<Omit<AutomationResultRow, 'left_early'>>();
-	const days = timeClause('d.day', wholeDays(w));
+	const days = timeClause('d.day', opts.localDays ? middayDays(w) : wholeDays(w));
 	const pruned = await db
 		.prepare(`SELECT d.automation_id AS id, COALESCE(SUM(d.n), 0) AS n FROM automation_restart_daily d WHERE ${days.sql} GROUP BY d.automation_id`)
 		.bind(...days.binds)
@@ -311,6 +312,16 @@ export function wholeDays(w: ActivityWindow): { from: string | null; to: string 
 	const from = w.from ? (w.from.slice(11) === '00:00:00' ? w.from.slice(0, 10) : shift(w.from.slice(0, 10), 1)) : null;
 	const to = w.to ? (w.to.slice(11) === '23:59:59' ? w.to.slice(0, 10) : shift(w.to.slice(0, 10), -1)) : null;
 	return { from, to };
+}
+
+/**
+ * #895: the first and last UTC day whose midday (12:00 UTC) is inside the window: each UTC day falls in
+ * exactly one of two back-to-back windows, the local day that holds most of it. Whole UTC days: the same days.
+ */
+export function middayDays(w: ActivityWindow): { from: string | null; to: string | null } {
+	const day = (t: string, by: number) => new Date(Date.parse(`${t.replace(' ', 'T')}Z`) + by).toISOString().slice(0, 10);
+	const half = 12 * 3_600_000;
+	return { from: w.from ? day(w.from, half - 1000) : null, to: w.to ? day(w.to, -half) : null };
 }
 
 /**

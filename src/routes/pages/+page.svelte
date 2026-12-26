@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
 	import Modal from '$lib/components/Modal.svelte';
+	import { confirmed } from '$lib/confirmed';
+	import { pageDeleteQuestion } from '$lib/delete-question';
 	let { data, form } = $props();
 
 	let newOpen = $state(false);
@@ -71,7 +73,7 @@
 							</td>
 							<td class="muted">{p.updated_at}</td>
 							<td class="right">
-								<form method="POST" action="?/delete" use:enhance class="inline">
+								<form method="POST" action="?/delete" use:enhance={confirmed(() => pageDeleteQuestion(p.title, p.slug, p.published === 1))} class="inline">
 									<input type="hidden" name="id" value={p.id} />
 									<button type="submit" class="secondary small">Delete</button>
 								</form>

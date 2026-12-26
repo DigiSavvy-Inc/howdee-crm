@@ -1,5 +1,7 @@
 <script lang="ts">
 	import Icon from '$lib/components/Icon.svelte';
+	import { confirmed } from '$lib/confirmed';
+	import { pipelineRemoveQuestion } from '$lib/delete-question';
 	import { openDealsHeader, openDealsText } from '$lib/pipeline-header';
 	import SortCaret from '$lib/components/SortCaret.svelte';
 	import { enhance, deserialize } from '$app/forms';
@@ -19,6 +21,7 @@
 		ageMarker,
 		DEAL_TEXT_MAX,
 		columnWeighted,
+		columnCount,
 		dueStatus,
 		formatValue,
 		QUICK_CHIPS,
@@ -43,7 +46,6 @@
 	const closedStages = $derived(stages.filter((s) => s.kind !== 'open'));
 	const allCards = $derived(stages.flatMap((s) => s.cards));
 	const openHeader = $derived(openDealsHeader(stages));
-	const stageTotal = (s: Stage) => s.cards.reduce((a, c) => a + (c.value ?? 0), 0);
 	// #790: an open column's weighted value and how many of its cards have none, active contacts
 	// only (`columnWeighted`, the loader's own numbers; re-run here so a drag updates them).
 	const limitOf = (s: Stage | undefined) => s?.stale_days ?? STALLED_DAYS;
@@ -345,7 +347,7 @@
 				<button type="button" role="menuitem" onclick={() => openLost(c, null)}><Icon name="stage-lost" size={16} />Mark lost…</button>
 				<button type="button" role="menuitem" onclick={() => openEdit(c)}><Icon name="edit" size={16} />Edit…</button>
 				<a role="menuitem" href="/contacts/{c.contact_id}"><Icon name="contacts" size={16} />Open contact</a>
-				<form method="POST" action="?/remove" use:enhance={closeAfter}>
+				<form method="POST" action="?/remove" use:enhance={confirmed(() => pipelineRemoveQuestion(c.name), closeAfter)}>
 					<input type="hidden" name="contact_id" value={c.contact_id} />
 					<button type="submit" role="menuitem" class="danger"><Icon name="delete" size={16} />Remove</button>
 				</form>
@@ -356,11 +358,12 @@
 
 {#snippet column(s: Stage, compact: boolean)}
 	{@const showCards = !compact || expanded[s.id] || dragId != null}
+	{@const counted = columnCount(s.cards)}
 	<section
 		class="col"
 		class:compact
 		class:over={dropAt?.stageId === s.id}
-		aria-label="{s.name}: {s.cards.length} cards"
+		aria-label="{s.name}: {counted.count} {counted.count === 1 ? 'card' : 'cards'}{counted.count === s.cards.length ? '' : `, ${s.cards.length - counted.count} archived not counted`}"
 		ondragover={(e) => onDragOver(e, s)}
 		ondrop={(e) => onDrop(e, s)}
 		ondragleave={(e) => {
@@ -374,8 +377,9 @@
 				<span class="dot" style="background: {stageColorVar(s.color)}" aria-hidden="true"></span>
 			{/if}
 			<strong class="col-name">{s.name}</strong>
-			<span class="muted col-count">{s.cards.length}</span>
-			<span class="muted col-total">{formatValue(stageTotal(s))}</span>
+			<!-- #905: archived contacts' cards are left out of the count and total, like the header. -->
+			<span class="muted col-count" title={counted.count === s.cards.length ? undefined : `${s.cards.length - counted.count} archived not counted`}>{counted.count}</span>
+			<span class="muted col-total">{formatValue(counted.total)}</span>
 			{#if s.kind === 'open'}
 				<!-- #790: weighted value of the open column (value × the stage's probability). -->
 				{@const w = columnWeighted(s.cards)}
@@ -405,6 +409,7 @@
 							<span class="grip"><Icon name="drag-handle" size={16} /></span>
 							<Avatar contactId={c.contact_id} name={c.name} size={24} />
 							<a class="kname" href="/contacts/{c.contact_id}" draggable="false">{c.name}</a>
+							{#if c.archived}<span class="badge" title="This contact is archived. The card is not counted in the column or the header.">Archived</span>{/if}
 							{@render cardMenu(c)}
 						</div>
 						{#if c.company}<div class="muted kco">{c.company}</div>{/if}
@@ -546,6 +551,7 @@
 										<Avatar contactId={c.contact_id} name={c.name} size={24} />
 										<span>
 											<a href="/contacts/{c.contact_id}">{c.name}</a>
+											{#if c.archived}<span class="badge" title="This contact is archived. The card is not counted in the header.">Archived</span>{/if}
 											{#if c.company}<span class="muted lco">{c.company}</span>{/if}
 										<span class="lco lcontact">
 											<TierBadge tier={isTier(c.tier) ? c.tier : 'new'} />

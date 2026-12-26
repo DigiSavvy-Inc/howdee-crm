@@ -10,6 +10,9 @@
 	import StickyActions from '$lib/components/StickyActions.svelte';
 	import { countContentAreas, type Block, type EmailCanvas } from '$lib/blocks';
 	import { leaveGuard } from '$lib/leave-guard';
+	import { confirmed } from '$lib/confirmed';
+	import { templateDeleteQuestion } from '$lib/delete-question';
+	import { notSavedMessage, staysOnPage } from '$lib/unsaved-changes';
 	import type { SubmitFunction } from '$app/forms';
 	let { data, form } = $props();
 
@@ -38,6 +41,24 @@
 		const posted = guard.posting();
 		return async ({ result, update }) => posted(result, () => update({ reset: false }));
 	};
+	// #904: a Save that gets no answer keeps the page and every edit; it says so and can be pressed again.
+	// With two saves on their way, the last one pressed decides what the page says.
+	let notSaved = $state(false);
+	let saving = $state(false);
+	let presses = 0;
+	const saveKeepingWork: SubmitFunction = () => {
+		const press = ++presses;
+		saving = true;
+		const posted = guard.posting();
+		return async ({ result, update }) => {
+			const stay = staysOnPage('save', result);
+			if (press === presses) {
+				notSaved = stay;
+				saving = false;
+			}
+			await posted(result, () => (stay ? Promise.resolve() : update({ reset: false })));
+		};
+	};
 
 	// #255: Desktop / Mobile preview through the real assembler (header + template +
 	// sample campaign content + footer), with the unsaved blocks and toggles.
@@ -61,14 +82,14 @@
 
 <Breadcrumbs items={[{ label: 'Creative' }, { label: 'Templates', href: '/templates' }, { label: data.template.name }]} />
 
-<form method="POST" action="?/save" use:noImplicitSubmit use:enhance={keepSaved} class="editor">
+<form method="POST" action="?/save" use:noImplicitSubmit use:enhance={saveKeepingWork} class="editor">
 	<div class="head">
 		<input class="title-in" name="name" bind:value={name} required maxlength="120" aria-label="Template name" />
 		<span class="badge {isHtml ? 'draft' : isWeb ? 'scheduled' : 'sent'}">{isHtml ? 'HTML' : isWeb ? 'Web page' : 'Builder'}</span>
 	</div>
 
 	<!-- #520: same DOM order as before (after the name); sticky / fixed by the component. -->
-	<StickyActions status={form?.saved ? 'Saved.' : ''}>
+	<StickyActions status={notSaved ? (saving ? '' : 'Not saved.') : form?.saved ? 'Saved.' : ''}>
 		{#if isHtml}
 			<button type="button" class="secondary" onclick={() => (emailPreview = !emailPreview)}>
 				{emailPreview ? 'Hide preview' : 'Preview'}
@@ -81,8 +102,8 @@
 		<button type="submit">Save</button>
 	</StickyActions>
 
-	{#if form?.error}<p class="err">{form.error}</p>{/if}
-	{#if form?.saved}<p class="ok">Saved.</p>{/if}
+	{#if notSaved}{#if !saving}<p class="err" role="alert">{notSavedMessage('Save')}</p>{/if}{:else if form?.error}<p class="err">{form.error}</p>{/if}
+	{#if form?.saved && !notSaved}<p class="ok">Saved.</p>{/if}
 	{#if data.copied}
 		<p class="ok">Copied from your email template. Blocks above the content area become the page header, below it the footer. Pick this template under Settings → Newsletter archive → Page template.</p>
 	{/if}
@@ -165,7 +186,8 @@
 	<form id="copy-as-web" method="POST" action="?/copyAsWeb" hidden></form>
 {/if}
 
-<form method="POST" action="?/delete" use:enhance={keepSaved} class="del-form">
+<!-- #905: asks first, naming the template and what uses it. -->
+<form method="POST" action="?/delete" use:enhance={confirmed(() => templateDeleteQuestion(data.template.name, data.use), keepSaved)} class="del-form">
 	<button type="submit" class="danger">Delete template</button>
 </form>
 

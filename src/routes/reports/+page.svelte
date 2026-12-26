@@ -113,6 +113,10 @@
 							</table>
 						</div>
 					{/if}
+					{#if card.result?.customDates}
+						<!-- #895: a pinned custom range says which days its figures cover, and in which time zone. -->
+						<span class="question">{card.result.customDates.note}</span>
+					{/if}
 				</a>
 			{/each}
 		</div>

@@ -208,6 +208,21 @@ export function columnWeighted(
 	return { weighted, excluded };
 }
 
+/** #905: a column's count and total value, archived contacts' cards left out (the header's rule,
+ *  `openDealsHeader`; the card itself still shows, marked Archived). */
+export function columnCount(
+	cards: readonly { value: number | null; archived?: number | boolean | null }[]
+): { count: number; total: number } {
+	let count = 0;
+	let total = 0;
+	for (const c of cards) {
+		if (c.archived) continue;
+		count++;
+		total += c.value ?? 0;
+	}
+	return { count, total };
+}
+
 /** #789 / #790: the Pipeline page's quick filters (URL `?quick=`); `over` reads `?over=<value>`.
  *  #790 adds `stalled`, `closing` (closing this month) and `nonext` (no next step). */
 export const QUICK_FILTERS = ['all', 'mine', 'over', 'stalled', 'closing', 'nonext'] as const;

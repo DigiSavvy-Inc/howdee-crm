@@ -19,6 +19,7 @@ import { getDB } from '$lib/server/db';
 import { groupNameProblem } from '$lib/server/groups-bulk';
 import { reportAudienceQuery, specToSegmentRules } from '$lib/server/reports/engine';
 import { reportViewer } from '$lib/server/reports/page';
+import { withLocalDays } from '$lib/server/reports/local-days';
 import { checkSegmentRulesIn, compileSegment } from '$lib/server/segment-query';
 import { comparisonWindows, widensContacts } from '$lib/report-compare';
 import { refreshSegmentCount } from '$lib/server/segment-counts';
@@ -54,7 +55,8 @@ export async function loadAudience(
 	if (!hasAudience(spec)) return null;
 	let query: ReturnType<typeof reportAudienceQuery>;
 	try {
-		query = reportAudienceQuery(spec, viewer);
+		// #895: a custom range's people are the table's: the same local days (or UTC days for UTC rows).
+		query = reportAudienceQuery((await withLocalDays(db, spec)).spec, viewer);
 	} catch (err) {
 		if (err instanceof ReportError) return null;
 		throw err;
@@ -89,15 +91,16 @@ export async function loadAudience(
 		lists: lists.results ?? [],
 		tags: (tags.results ?? []).map((row) => row.name),
 		savedAs: savedAs.results ?? [],
-		tableCountsEveryone: tableCountsEveryone(spec)
+		tableCountsEveryone: await tableCountsEveryone(db, spec)
 	};
 }
 
 /** #827: whether the report's table runs the wide contacts comparison (one clock reading here). */
-function tableCountsEveryone(spec: ReportSpec): boolean {
-	if (!spec.compare) return false;
+async function tableCountsEveryone(db: D1Database, given: ReportSpec): Promise<boolean> {
+	if (!given.compare) return false;
+	const { spec, zone } = await withLocalDays(db, given);
 	const now = new Date();
-	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null });
+	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null, ...(zone ? { zone } : {}) });
 	return windows != null && widensContacts(spec, windows, now);
 }
 
@@ -173,7 +176,7 @@ export function audienceAction(op: Op) {
 				} satisfies AudienceForm;
 			}
 
-			const query = reportAudienceQuery(spec, viewer);
+			const query = reportAudienceQuery((await withLocalDays(db, spec)).spec, viewer);
 			if (!query) return fail(400, { audienceError: 'Only contact and company reports can be saved as contacts.' });
 			const sel = await resolveSelection(db, { query });
 			if (!sel.ok) return fail(400, { audienceError: sel.empty ? 'This report matches no contacts.' : sel.error });

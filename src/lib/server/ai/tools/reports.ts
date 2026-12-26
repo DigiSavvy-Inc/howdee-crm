@@ -24,6 +24,7 @@ import {
 } from '$lib/report-spec';
 import { encodeSpec, folderOf } from '$lib/report-view';
 import { compareJson } from '$lib/report-compare';
+import { customDatesJson } from '../../reports/local-days';
 import { getAssistantConfig, spendCheck } from '../config';
 import { loadPickers } from '../../reports/page';
 import { runReport, type ReportResult } from '../../reports/engine';
@@ -301,6 +302,7 @@ const getReportPreview: ReadTool = {
 				truncated: result.truncated,
 				compare: compareJson(result.compare),
 				...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {}),
+				...(result.customDates ? { custom_dates: customDatesJson(result.customDates) } : {}),
 				url: `/reports/new?spec=${encodeSpec(spec)}`
 			});
 		} catch (e) {
@@ -338,6 +340,8 @@ function rowsOut(result: ReportResult, max: number) {
 		...(capped.compare ? { compare: compareJson(capped.compare) } : {}),
 		...(result.warnings?.length ? { warnings: result.warnings } : {}),
 		...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {}),
+		// #895: the time zone a custom range's dates were read in.
+		...(result.customDates ? { custom_dates: customDatesJson(result.customDates) } : {}),
 		// #834: what the numbers hold and how fresh they are; a report waiting on an integration says so.
 		...(result.notices?.length ? { notices: result.notices } : {}),
 		...(result.setup ? { setup: result.setup.text } : {})
@@ -393,7 +397,7 @@ const readTools: Tool[] = [
 		name: 'get_report_results',
 		tier: 'read',
 		description:
-			'Run a report and return its rows. Give "report" (a built-in "builtin:<key>" or a saved report id from list_reports, with optional "params" for a built-in) or an ad-hoc "spec" (see get_report_metrics). "compare": "previous" also returns the previous period and the change for each number that belongs to the period ("off" turns it off; absent = as the report is set). Numbers in compare.not_comparable are running totals or values as of today: never describe them as a change. Read compare.notes and compare_unavailable when present. Read-only; hours, billing and pipeline value are admins only.',
+			'Run a report and return its rows. Give "report" (a built-in "builtin:<key>" or a saved report id from list_reports, with optional "params" for a built-in) or an ad-hoc "spec" (see get_report_metrics). "compare": "previous" also returns the previous period and the change for each number that belongs to the period ("off" turns it off; absent = as the report is set). Numbers in compare.not_comparable are running totals or values as of today: never describe them as a change. Read compare.notes and compare_unavailable when present. custom_dates says which time zone the dates of a custom range were read in: name it with the figures. Read-only; hours, billing and pipeline value are admins only.',
 		input_schema: {
 			type: 'object',
 			properties: {

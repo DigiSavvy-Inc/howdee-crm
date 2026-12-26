@@ -18,7 +18,7 @@ export const SPEND_SHARE_TEXT =
 	'An entry that overlaps the range counts for its share of days, both ends included: its days inside the range ÷ all its days. A range that starts or ends partway through a day counts that whole day, and one that runs past today counts up to today. In a comparison, the earlier period counts spend for the same number of days, ending the day before this one starts.';
 /** On the report itself: why a custom range can differ from Revenue by first touch's. */
 export const CUSTOM_DATES_TEXT =
-	'Custom dates here are whole days in Settings → Timezone. Revenue by first touch reads custom dates as UTC days, so for the same dates a contact added or a deal won near midnight can count in one report and not in the other.';
+	'Custom dates here are whole days in Settings → Timezone, as in Revenue by first touch and Win rate, so for the same dates the three reports count the same contacts and deals.';
 /** Return on spend's memo key: the current period's first day and day count (the previous pass counts as many, just before). */
 const CURRENT_DAYS_MEMO = 'return-on-spend:current-days';
 export const FUTURE_SPEND_TEXT = 'This range starts after today, so no spend counts yet.';

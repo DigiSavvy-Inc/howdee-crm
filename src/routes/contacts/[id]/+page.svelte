@@ -4,6 +4,7 @@
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { enhance } from '$app/forms';
 	import { confirmed } from '$lib/confirmed';
+	import { contactFieldRemoveQuestion, pipelineRemoveQuestion } from '$lib/delete-question';
 	import { viewEmailHref } from '$lib/view-email-href';
 	import ConversationThread from '$lib/components/ConversationThread.svelte';
 	import CompanyPicker from '$lib/components/CompanyPicker.svelte';
@@ -320,7 +321,7 @@
 				<span class="fd-val">{displayValue(f.type, f.value)}</span>
 				<span class="fd-actions">
 					<button type="button" class="fd-act" title="Edit {f.label}" aria-label="Edit {f.label}" onclick={() => (editingField = `def:${f.key}`)}><Icon name="edit" size={14} /></button>
-					<form method="POST" action="?/removeField" use:enhance class="inlineform">
+					<form method="POST" action="?/removeField" use:enhance={confirmed(() => contactFieldRemoveQuestion(f.label))} class="inlineform">
 						<input type="hidden" name="field_name" value={f.key} />
 						<button type="submit" class="fd-act fd-del" title="Remove {f.label}" aria-label="Remove {f.label}"><Icon name="close" size={14} /></button>
 					</form>
@@ -353,7 +354,7 @@
 				<span class="fd-val">{v}</span>
 				<span class="fd-actions">
 					<button type="button" class="fd-act" title="Edit {k}" aria-label="Edit {k}" onclick={() => (editingField = k)}><Icon name="edit" size={14} /></button>
-					<form method="POST" action="?/removeField" use:enhance class="inlineform">
+					<form method="POST" action="?/removeField" use:enhance={confirmed(() => contactFieldRemoveQuestion(k))} class="inlineform">
 						<input type="hidden" name="field_name" value={k} />
 						<button type="submit" class="fd-act fd-del" title="Remove {k}" aria-label="Remove {k}"><Icon name="close" size={14} /></button>
 					</form>
@@ -694,7 +695,7 @@
 					<button type="submit" class="secondary">Mark won</button>
 				</form>
 			{/if}
-			<form method="POST" action="?/pipelineRemove" use:enhance={pipelineEnhance}>
+			<form method="POST" action="?/pipelineRemove" use:enhance={confirmed(() => pipelineRemoveQuestion(name || c.email), pipelineEnhance)}>
 				<button type="submit" class="secondary pl-remove">Remove</button>
 			</form>
 		</div>
@@ -729,6 +730,8 @@
 		</form>
 	{/if}
 	{#if form?.pipelineError}<p class="err">{form.pipelineError}</p>{/if}
+	<!-- #905: the board's result line here too ("Won: Ann Lee. The value is saved.", never the amount). -->
+	{#if form?.pipelineOk && !form?.pipelineError}<p class="ok" role="status">{form.pipelineOk}</p>{/if}
 	{#if data.pipeline.history.length > 0}
 		<ul class="pl-history">
 			{#each data.pipeline.history as h (h.id)}

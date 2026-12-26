@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import Icon from '$lib/components/Icon.svelte';
 	import { normalizeHex } from '$lib/brand';
 	let { data, form } = $props();
@@ -55,7 +56,7 @@
 								<button type="submit" name="dir" value="down" class="icon" disabled={i === data.kit.swatches.length - 1} aria-label="Move {s.label} down"><Icon name="arrow-down" size={16} /></button>
 							</form>
 							<button type="button" class="secondary" onclick={() => (editing = s.key)}>Edit</button>
-							<form method="POST" action="?/removeSwatch" use:enhance={keep}>
+							<form method="POST" action="?/removeSwatch" use:enhance={confirmed(() => `Remove the colour “${s.label}” from the brand kit? Emails, templates and pages that use it keep it.`, keep)}>
 								<input type="hidden" name="key" value={s.key} />
 								<button type="submit" class="secondary" aria-label="Remove {s.label}">Remove</button>
 							</form>
@@ -111,7 +112,7 @@
 								<button type="submit" name="dir" value="down" class="icon" disabled={i === data.kit.logos.length - 1} aria-label="Move {l.label} down"><Icon name="arrow-down" size={16} /></button>
 							</form>
 							<button type="button" class="secondary" onclick={() => (editingLogo = l.key)}>Edit</button>
-							<form method="POST" action="?/removeLogo" use:enhance={keep}>
+							<form method="POST" action="?/removeLogo" use:enhance={confirmed(() => `Remove the logo “${l.label}” from the brand kit? Emails, templates and pages that use it keep it. To offer it again you upload it again.`, keep)}>
 								<input type="hidden" name="key" value={l.key} />
 								<button type="submit" class="secondary" aria-label="Remove {l.label}">Remove</button>
 							</form>

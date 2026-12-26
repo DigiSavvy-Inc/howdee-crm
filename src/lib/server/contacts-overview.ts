@@ -12,6 +12,7 @@ import {
 	carryResolved,
 	contactsFilterParams,
 	contactsWhere,
+	defaultContactsStatus,
 	guardContactsFilter,
 	isFiltered,
 	parseContactsFilter,
@@ -146,6 +147,15 @@ export async function loadContactsOverview(
 	const mod = offsetModifier(offset);
 	// The charts read at most OVERVIEW_SCOPE_CAP scoped ids (the scope count says when that bit).
 	const ids = `SELECT id FROM contacts ${scope.where} LIMIT ${OVERVIEW_SCOPE_CAP}`;
+	// #895: the Unsubscribed line counts who the "Unsubscribed in period" tile counts: any status,
+	// unless the page picked one (`narrowedExtra`'s rule); the default `active` view hides them.
+	const statusPicked = base.status !== 'all' && base.status !== defaultContactsStatus(base.archived);
+	// Only people who unsubscribed on or after the chart's first (UTC) day are read, so the scan cap is
+	// about them, not the whole audience, and the filter's own `unsub_from` still holds when it is later.
+	const chartFrom = since.slice(0, 10);
+	const unsubFrom = base.unsubFrom && base.unsubFrom > chartFrom ? base.unsubFrom : chartFrom;
+	const unsubScope = contactsWhere(guardContactsFilter({ ...base, status: statusPicked ? base.status : 'all', unsubFrom }));
+	const unsubIds = `SELECT id FROM contacts ${unsubScope.where} LIMIT ${OVERVIEW_SCOPE_CAP}`;
 
 	// Round 1, all at once: the conversations (the awaiting tiles thread them in JS), the charts,
 	// the engagement mix and — unfiltered only — the audience-wide tier trend.
@@ -157,10 +167,14 @@ export async function loadContactsOverview(
 				.bind(mod, ...scope.params, since),
 			db
 				.prepare(
-					`SELECT date(u.created_at, ?) AS d, COUNT(DISTINCT u.email) AS n FROM unsubscribes u
-					 WHERE u.created_at >= ? AND ${realUnsubscribeSql()} AND u.email IN (SELECT email FROM contacts WHERE id IN (${ids})) GROUP BY d`
+					// Each person once, on the day of their latest unsubscribe, like the tile (one contact, one count).
+					`SELECT date(at, ?) AS d, COUNT(*) AS n FROM (
+					   SELECT MAX(u.created_at) AS at FROM unsubscribes u
+					   WHERE u.created_at >= ? AND ${realUnsubscribeSql()} AND u.email IN (SELECT email FROM contacts WHERE id IN (${unsubIds}))
+					   GROUP BY u.email
+					 ) GROUP BY d`
 				)
-				.bind(mod, since, ...scope.params),
+				.bind(mod, since, ...unsubScope.params),
 			db
 				.prepare(
 					`SELECT COALESCE(NULLIF(TRIM(source), ''), '') AS label, COUNT(*) AS n FROM contacts

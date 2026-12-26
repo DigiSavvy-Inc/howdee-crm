@@ -18,6 +18,7 @@
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { deserialize, enhance } from '$app/forms';
 	import { confirmed } from '$lib/confirmed';
+	import { automationDeleteQuestion } from '$lib/delete-question';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
 	import { beforeNavigate, goto, invalidateAll, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
@@ -2131,11 +2132,14 @@
 					<form
 						method="POST"
 						action="?/delete"
-						use:enhance={() =>
-							async ({ update }) => {
-								moreOpen = false;
-								await update();
-							}}
+						use:enhance={confirmed(
+							() => automationDeleteQuestion(a.name, data.activeEnrollments),
+							() =>
+								async ({ update }) => {
+									moreOpen = false;
+									await update();
+								}
+						)}
 					>
 						<button type="submit" role="menuitem" class="danger-item" title="Only possible before any emails have sent.">
 							<Icon name="delete" size={16} /> Delete

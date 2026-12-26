@@ -545,8 +545,8 @@ export async function pinBuiltInAction(event: RequestEvent) {
 	}
 	// #827: a compare choice that isn't the built-in's default is part of the pin.
 	if (new URLSearchParams(paramQuery(def, params)).has('p_compare') && params.compare) stored.compare = params.compare;
-	// #862: a custom range read as local days (a Business review link) keeps that reading in the pin.
-	if (localDaysOn(def, params)) stored[LOCAL_DAYS_PARAM] = LOCAL_DAYS;
+	// #862: a link's `p_localdays=1` stays on the pin (#895: local days need no flag, it is kept as given).
+	if (localDaysOn(def, params) && params[LOCAL_DAYS_PARAM] === LOCAL_DAYS) stored[LOCAL_DAYS_PARAM] = LOCAL_DAYS;
 	await setBuiltInPin(db, def.key, data.get('pinned') === '1' ? stored : null);
 	const query = paramQuery(def, params);
 	redirect(303, `/reports/b/${def.key}${query ? `?${query}` : ''}`);
@@ -582,7 +582,7 @@ export async function deleteReportAction(event: RequestEvent) {
 function csvResponse(result: ReportResult, filename: string, tz: string): Response {
 	// #834: the setup state and the report's notices travel with the CSV (trailing rows, guarded).
 	const notes = [...(result.setup ? [result.setup.text] : []), ...(result.notices ?? [])];
-	return new Response(reportCsv(result.columns, result.rows, { tz, compare: result.compare ?? null, notes, warnings: result.warnings }), {
+	return new Response(reportCsv(result.columns, result.rows, { tz, compare: result.compare ?? null, notes, warnings: result.warnings, dates: result.customDates?.note ?? null }), {
 		headers: {
 			'content-type': 'text/csv; charset=utf-8',
 			'content-disposition': `attachment; filename="${filename}"`,

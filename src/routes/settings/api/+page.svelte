@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Icon from '$lib/components/Icon.svelte';
+	import { revokedKeyDeleteQuestion } from '$lib/delete-question';
 	import { enhance } from '$app/forms';
 	import { confirmed } from '$lib/confirmed';
 	import Modal from '$lib/components/Modal.svelte';
@@ -248,7 +249,7 @@
 						<strong>{k.label}</strong>
 						<code class="mask">{k.token_prefix}…{k.token_last4}</code>
 						<span class="meta muted">revoked {k.revoked_at} UTC · {k.request_count} lifetime requests</span>
-						<form method="POST" action="?/remove" use:enhance class="inline rm">
+						<form method="POST" action="?/remove" use:enhance={confirmed(() => revokedKeyDeleteQuestion(k.label))} class="inline rm">
 							<input type="hidden" name="id" value={k.id} />
 							<button type="submit" class="iconbtn" title="Delete permanently" aria-label="Delete"><Icon name="close" size={14} /></button>
 						</form>

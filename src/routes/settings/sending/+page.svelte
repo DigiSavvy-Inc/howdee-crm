@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { askFirst } from '$lib/confirmed';
+	import { storedSecretQuestion } from '$lib/delete-question';
 	import AppSecretField from '$lib/components/AppSecretField.svelte';
 	let { data, form } = $props();
 
@@ -115,7 +117,7 @@
 			{data.postmark.token.error} Sending is off until then: the Worker secret POSTMARK_TOKEN is not used while a token is saved here.
 		</p>
 	{/if}
-	<form method="POST" action="?/saveToken" use:enhance={submit}>
+	<form method="POST" action="?/saveToken" use:enhance={askFirst(({ action }) => action.search !== '?/removeToken' || confirm(storedSecretQuestion('Postmark server token', 'The Worker secret POSTMARK_TOKEN is used if it is set. If not, Postmark stops sending.')), submit)}>
 		<label class="field"
 			><span>Server API token <span class="muted">(Postmark → Servers → your server → API Tokens; not the account token)</span></span>
 			<input type="password" name="token" autocomplete="off" disabled={!data.keyReady} />
@@ -177,7 +179,7 @@
 	{#each resendSecrets as sec (sec.kind)}
 		<p class="small">{sec.label}: {secretText(sec.info, sec.env)}</p>
 		{#if sec.info.error}<p class="notice err" role="alert">{sec.info.error}</p>{/if}
-		<form method="POST" action="?/saveResendSecret" use:enhance={submit}>
+		<form method="POST" action="?/saveResendSecret" use:enhance={askFirst(({ action }) => action.search !== '?/removeResendSecret' || confirm(storedSecretQuestion(`Resend ${sec.kind === 'api_key' ? 'API key' : 'webhook signing secret'}`, `The Worker secret ${sec.env} is used if it is set. If not, ${sec.kind === 'api_key' ? 'Resend stops sending' : 'events from Resend are refused'}.`)), submit)}>
 			<input type="hidden" name="kind" value={sec.kind} />
 			<label class="field"
 				><span>{sec.label} <span class="muted">({sec.hint})</span></span>

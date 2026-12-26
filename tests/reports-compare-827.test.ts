@@ -67,7 +67,8 @@ async function cleanup(): Promise<void> {
 		db.prepare(`DELETE FROM contacts WHERE email LIKE '%@r827.test'`),
 		db.prepare(`DELETE FROM campaigns WHERE subject LIKE 'r827%'`),
 		db.prepare(`DELETE FROM reports WHERE name LIKE 'r827%'`),
-		db.prepare(`DELETE FROM api_keys WHERE label = 'r827'`)
+		db.prepare(`DELETE FROM api_keys WHERE label = 'r827'`),
+		db.prepare(`DELETE FROM app_state WHERE key = 'timezone'`)
 	]);
 }
 
@@ -204,7 +205,9 @@ describe('previous window', () => {
 		const sqlite = await db.prepare(`SELECT datetime('now') AS t`).first<{ t: string }>();
 		expect(sqlite!.t).toMatch(format);
 		expect(sqlTime(NOW.getTime())).toMatch(format);
-		// Both ends are inclusive and the two windows never share a second.
+		// Both ends are inclusive and the two windows never share a second. #895: custom dates are days in
+		// Settings → Timezone, so this edge check runs in UTC.
+		await db.prepare(`INSERT OR REPLACE INTO app_state (key, value) VALUES ('timezone', 'UTC')`).run();
 		await contact('r827-edge', '2026-06-01 00:00:00');
 		await contact('r827-edge', '2026-05-31 23:59:59');
 		await contact('r827-edge', '2026-06-14 23:59:59');

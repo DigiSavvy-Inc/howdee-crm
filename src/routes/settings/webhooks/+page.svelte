@@ -1,5 +1,7 @@
 <script lang="ts">
 	import Icon from '$lib/components/Icon.svelte';
+	import { revokedKeyDeleteQuestion, webhookRevokeQuestion } from '$lib/delete-question';
+	import { confirmed } from '$lib/confirmed';
 	import { enhance } from '$app/forms';
 	import Modal from '$lib/components/Modal.svelte';
 	let { data, form } = $props();
@@ -199,7 +201,7 @@
 						<button type="button" class="secondary sm" onclick={() => (editingKey = editingKey === k.id ? null : k.id)}>
 							{editingKey === k.id ? 'Close' : 'Edit'}
 						</button>
-						<form method="POST" action="?/revoke" use:enhance class="inline">
+						<form method="POST" action="?/revoke" use:enhance={confirmed(() => webhookRevokeQuestion(k.label))} class="inline">
 							<input type="hidden" name="id" value={k.id} />
 							<button type="submit" class="secondary sm danger-text">Revoke</button>
 						</form>
@@ -297,7 +299,7 @@
 					<div class="krow">
 						<strong>{k.label}</strong>
 						<span class="meta muted">revoked {k.revoked_at} UTC · {k.request_count} lifetime hits</span>
-						<form method="POST" action="?/remove" use:enhance class="inline rm">
+						<form method="POST" action="?/remove" use:enhance={confirmed(() => revokedKeyDeleteQuestion(k.label))} class="inline rm">
 							<input type="hidden" name="id" value={k.id} />
 							<button type="submit" class="iconbtn" title="Delete permanently" aria-label="Delete"><Icon name="close" size={14} /></button>
 						</form>

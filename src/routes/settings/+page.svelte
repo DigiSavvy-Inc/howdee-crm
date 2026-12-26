@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { askFirst } from '$lib/confirmed';
 	import logomark from '$lib/assets/logomark.svg';
 	import { APP_NAME_MAX, SHORT_NAME_MAX, DEFAULT_APP_NAME, DEFAULT_SHORT_NAME } from '$lib/branding';
 	import { convertFileInput } from '$lib/image-convert';
@@ -25,7 +26,10 @@
 			method="POST"
 			action="?/saveBranding"
 			enctype="multipart/form-data"
-			use:enhance={() => async ({ update }) => update({ reset: false })}
+			use:enhance={askFirst(
+				({ action }) => action.search !== '?/removeLogo' || confirm("Remove the uploaded logo? The app goes back to its built-in logo. To use yours again you upload it again."),
+				() => async ({ update }) => update({ reset: false })
+			)}
 		>
 			<label>
 				App name <span class="muted">(up to {APP_NAME_MAX} characters)</span>

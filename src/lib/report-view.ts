@@ -469,7 +469,7 @@ export function csvChange(change: ChangeValue): string {
 export function reportCsv(
 	columns: CsvColumn[],
 	rows: Record<string, unknown>[],
-	opts: { tz?: string; compare?: ReportComparison | null; notes?: string[]; warnings?: string[] } = {}
+	opts: { tz?: string; compare?: ReportComparison | null; notes?: string[]; warnings?: string[]; dates?: string | null } = {}
 ): string {
 	// #834: a report with no columns (a Connect state) is only its notes.
 	if (!columns.length) return CSV_BOM + (opts.notes ?? []).map(csvCell).join('\r\n') + '\r\n';
@@ -515,6 +515,11 @@ export function reportCsv(
 	for (const warning of warnings) body.push(csvCell(`Warning: ${warning}`));
 	if (opts.compare) {
 		for (const line of compareNotesForCsv(opts.compare)) body.push(csvCell(line));
+	}
+	// #895: the time zone a custom range's dates were read in, last.
+	if (opts.dates) {
+		if (!opts.compare && !opts.notes?.length && !warnings.length) body.push('');
+		body.push(csvCell(opts.dates));
 	}
 	return CSV_BOM + [header, ...body].join('\r\n') + '\r\n';
 }

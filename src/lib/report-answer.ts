@@ -31,6 +31,21 @@ function named(row: Row, ...keys: string[]): string | null {
 	return null;
 }
 
+/**
+ * #905: "a" or "an" before a figure as it is read aloud: an 8%, an 80%, an 11%, an 18%, an 800, an
+ * 11,000; a 40%, a 1%, a 110%. A figure that doesn't start with a digit keeps "a".
+ */
+export function articleFor(shown: string): 'a' | 'an' {
+	const digits = /^\d[\d,]*/.exec(shown.trim())?.[0].replace(/,/g, '') ?? '';
+	if (!digits) return 'a';
+	if (digits[0] === '8') return 'an';
+	// Eleven and eighteen (also eleven thousand, eighteen million): the leading group is 11 or 18.
+	return digits.length % 3 === 2 && (digits.startsWith('11') || digits.startsWith('18')) ? 'an' : 'a';
+}
+
+/** "an 80% open rate". */
+export const withArticle = (shown: string) => `${articleFor(shown)} ${shown}`;
+
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -129,7 +144,7 @@ const ANSWERS: Record<string, Answer> = {
 		const row = [...result.rows].reverse().find((item) => num(item.open_rate) != null);
 		if (!row || num(row.click_rate) == null) return null;
 		const soFar = row.week === result.currentPeriod ? ' so far' : '';
-		return `Campaigns sent in the week of ${row.week}, the latest with any, have a ${formatCell(row.open_rate, 'pct')} open rate and a ${formatCell(row.click_rate, 'pct')} click rate${soFar}.`;
+		return `Campaigns sent in the week of ${row.week}, the latest with any, have ${withArticle(formatCell(row.open_rate, 'pct'))} open rate and ${withArticle(formatCell(row.click_rate, 'pct'))} click rate${soFar}.`;
 	},
 	'best-send-times': (result) => {
 		const slots = result.secondary?.rows ?? [];
@@ -220,7 +235,7 @@ const ANSWERS: Record<string, Answer> = {
 		const [won, lost] = [num(row?.won), num(row?.lost)];
 		if (!row || won == null || lost == null) return null;
 		if (won + lost === 0) return 'No deals were closed in this range.';
-		return num(row.win_rate) == null ? null : `${won} won and ${lost} lost: a ${formatCell(row.win_rate, 'pct')} win rate.`;
+		return num(row.win_rate) == null ? null : `${won} won and ${lost} lost: ${withArticle(formatCell(row.win_rate, 'pct'))} win rate.`;
 	},
 	'wins-by-email': wonDeals('source', 'Other campaigns and automations'),
 	'revenue-by-last-touch': wonDeals('touch', 'Other touches'),

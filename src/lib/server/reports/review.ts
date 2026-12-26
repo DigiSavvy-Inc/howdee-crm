@@ -18,6 +18,7 @@
 import { periodText, SAVE_SEGMENT_PARAM, shortPeriodText } from '$lib/business-review-view';
 import { localDayOf, localMidnightMs } from '$lib/contacts-overview';
 import { pooled, changeBetween } from '$lib/report-compare';
+import { withArticle } from '$lib/report-answer';
 import { reportPct } from '$lib/report-metrics';
 import type { ReportViewer } from '$lib/report-spec';
 import { ATTENTION_LIMIT, brokenAttention, type BrokenAttention } from '$lib/server/delete-impact';
@@ -1104,7 +1105,7 @@ function emailRules(
 			key: 'complaint_rate',
 			level,
 			// The linked report shows complaint counts (and Sent), not this rate: the counts are the figure.
-			headline: `Campaign spam complaints: ${plural(c.spam, 'complaint', 'complaints')} of ${count(c.sent)} sent, a ${pctText(rate)} rate, ${line}.`,
+			headline: `Campaign spam complaints: ${plural(c.spam, 'complaint', 'complaints')} of ${count(c.sent)} sent, ${withArticle(pctText(rate))} rate, ${line}.`,
 			detail:
 				level === 'act'
 					? 'Gmail and Yahoo filter senders whose complaint rate stays this high. Send only to people who asked for your email, and make unsubscribing easy.'
@@ -1371,8 +1372,8 @@ function pipelineRules(
 				level,
 				headline:
 					prevRate != null
-						? `You won ${plural(won, 'deal', 'deals')}, a ${pctText(rate)} win rate (it was ${pctText(prevRate)}).`
-						: `You won ${plural(won, 'deal', 'deals')}, a ${pctText(rate)} win rate.`,
+						? `You won ${plural(won, 'deal', 'deals')}, ${withArticle(pctText(rate))} win rate (it was ${pctText(prevRate)}).`
+						: `You won ${plural(won, 'deal', 'deals')}, ${withArticle(pctText(rate))} win rate.`,
 				detail:
 					level === 'watch'
 						? `Your win rate fell by ${WIN_RATE_MOVE_POINTS} points or more. Look at the lost reasons to see what to fix.`

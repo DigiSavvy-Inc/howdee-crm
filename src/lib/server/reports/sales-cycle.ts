@@ -312,7 +312,8 @@ export type StageUsual = {
  * along or a won stage) from `from` to `to`. A stay runs from the move into the stage to the card's
  * next move; stage-deletion system rows (`from_stage_id = to_stage_id`) are not moves. The exit
  * must be a move (not an add, which starts a new deal). A deal (from its add row) that passed through
- * the stage more than once in the window counts once, by its last such stay. Active contacts only.
+ * the stage more than once in the window counts once, by its last such stay. #895: contacts archived
+ * since count too, #888's rule for closed deals (archiving doesn't change how long a deal took).
  */
 export async function stageStays(db: D1Database, from: string, to: string): Promise<Map<number, number[]>> {
 	const rows = await db
@@ -333,7 +334,7 @@ export async function stageStays(db: D1Database, from: string, to: string): Prom
 			   FROM moves m
 			   JOIN pipeline_stages s ON s.id = m.to_stage_id AND s.kind = 'open'
 			   JOIN pipeline_stages n ON n.id = m.next_to
-			   JOIN contacts c ON c.id = m.contact_id AND c.archived_at IS NULL
+			   JOIN contacts c ON c.id = m.contact_id
 			   WHERE m.next_from IS NOT NULL
 			     AND ((n.kind = 'open' AND n.position > s.position) OR n.kind = 'won')
 			     AND m.next_at >= ?1 AND m.next_at <= ?2

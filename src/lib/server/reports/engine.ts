@@ -42,6 +42,7 @@ import { activeContactSql, segmentAudienceSql } from '$lib/server/active-audienc
 import { containsSql } from '$lib/server/sql-match';
 import { campaignPeopleSql } from '$lib/unsubscribe-reasons';
 import { withCurrentPeriod } from '$lib/server/reports/current-period';
+import { withLocalDays, type CustomDates } from '$lib/server/reports/local-days';
 import { humanPendingWarning, usesHumanOpens } from '$lib/server/reports/human-pending';
 import { readZohoOrg, secretRow, ZOHO_PROVIDER } from '$lib/server/integrations/secrets';
 import {
@@ -164,6 +165,8 @@ export type ReportResult = {
 	currentPeriod?: string;
 	/** #871: with no rows, the page shows this sentence instead of an empty table. */
 	emptyText?: string;
+	/** #895: a custom range's dates, and the time zone they were read in (page, CSV, API, assistant). */
+	customDates?: CustomDates;
 };
 
 /**
@@ -202,22 +205,41 @@ export async function runReport(db: D1Database, input: ReportSpec, viewer: Repor
 	assertViewer(spec, viewer);
 	await assertZohoReady(db, spec);
 	const now = opts.now ?? new Date();
-	// #888: rows by week or month mark the one still running.
-	const byPeriod = spec.groupBy === 'week' || spec.groupBy === 'month';
-	const result = await runWindows(db, spec, now);
-	return byPeriod ? withCurrentPeriod(result, now) : result;
+	// #895: a custom range's dates are whole days in Settings → Timezone (UTC days for UTC week / month rows).
+	const local = await withLocalDays(db, spec);
+	return await runDated(db, local.spec, now, local.zone, local.customDates);
 }
 
-async function runWindows(db: D1Database, spec: ReportSpec, now: Date): Promise<ReportResult> {
+/**
+ * #895: `runReport` for a caller that already worked out the window (a built-in's own run, a compared
+ * pass, the Business review): the range is used exactly as given, never read as local days again.
+ */
+export async function runReportAsGiven(db: D1Database, input: ReportSpec, viewer: ReportViewer, opts: { now?: Date } = {}): Promise<ReportResult> {
+	const spec = parseReportSpec(input);
+	assertViewer(spec, viewer);
+	await assertZohoReady(db, spec);
+	return await runDated(db, spec, opts.now ?? new Date());
+}
+
+async function runDated(db: D1Database, spec: ReportSpec, now: Date, zone?: string, customDates?: CustomDates): Promise<ReportResult> {
+	// #888: rows by week or month mark the one still running.
+	const byPeriod = spec.groupBy === 'week' || spec.groupBy === 'month';
+	const result = await runWindows(db, spec, now, zone);
+	const out = byPeriod ? withCurrentPeriod(result, now) : result;
+	return customDates ? { ...out, customDates } : out;
+}
+
+async function runWindows(db: D1Database, spec: ReportSpec, now: Date, zone?: string): Promise<ReportResult> {
 	if (!spec.compare) return await runSpec(db, spec);
 	const base: ReportSpec = { ...spec };
 	delete base.compare;
-	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null });
+	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null, ...(zone ? { zone } : {}) });
 	if (!windows) return { ...(await runSpec(db, base)), compareUnavailable: noWindowReason(spec.timeRange) };
 	return await runCompared((s, pass) => runSpec(db, s, pass), base, windows, {
 		key: spec.groupBy ?? null,
 		chart: spec.chart ?? 'table',
 		entity: spec.entity,
+		...(zone ? { zone } : {}),
 		pass: comparePass(base, windows, now),
 		override: compareOverrides(base, windows, now),
 		notes: () => comparisonNotes(db, { ...base, timeRange: windows.current }, now, widensContacts(base, windows, now))

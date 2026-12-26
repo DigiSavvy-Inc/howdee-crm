@@ -421,6 +421,13 @@ export async function listIssues(db: D1Database, opts: { limit: number; offset: 
 	});
 }
 
+/**
+ * Sent from a raw-HTML template: the issue is the stored email, its `body_md` only a placeholder
+ * (`prepareBroadcast`). #905: also once the template was deleted, so a published issue stays as it was.
+ */
+const rawHtmlIssue = (r: Pick<IssueListRow, 'body_md' | 'template_kind'>) =>
+	r.template_kind === 'html' || /^\[HTML template: .*\]$/.test((r.body_md ?? '').trim());
+
 /** Tracking pixels / click-tracking hosts — never shown, never a thumbnail. */
 const TRACKING_URL = /pstmrk\.it|\/track\/|open\.gif|pixel/i;
 
@@ -522,7 +529,7 @@ export function issueTeaser(r: Pick<IssueListRow, 'body_blocks' | 'body_md' | 'f
 	const blocks = r.body_blocks ? sanitizeBlocks(parseBlocks(r.body_blocks), { allowContent: false }) : [];
 	let raw = '';
 	if (blocks.length) raw = text(publicBlocks(blocks)).filter((t) => t.trim()).join('\n');
-	else if (r.template_kind !== 'html') raw = markdownPlainText(r.body_md ?? '');
+	else if (!rawHtmlIssue(r)) raw = markdownPlainText(r.body_md ?? '');
 	let s = publicText(raw);
 	if (r.from_email && r.from_email.includes('@')) s = s.replace(new RegExp(escRe(r.from_email.trim()), 'gi'), '');
 	s = s.replace(/\{\{[^}]*\}\}/g, '').replace(/\s+/g, ' ').replace(/\s+([.,;:!?])/g, '$1').trim();
@@ -685,7 +692,7 @@ export function issueContentHtml(r: Pick<IssueRow, 'body_blocks' | 'body_md' | '
 	const blocks = r.body_blocks ? sanitizeBlocks(parseBlocks(r.body_blocks), { allowContent: false }) : [];
 	if (blocks.length || r.web_only) return publicHtml(renderPageBlocks(publicBlocks(blocks)), r.from_email);
 	// #531: the safe page parser (raw HTML shown as text), not the email one.
-	if (r.template_kind !== 'html' && (r.body_md ?? '').trim()) return publicHtml(parseMarkdownSafe(r.body_md ?? ''), r.from_email);
+	if (!rawHtmlIssue(r) && (r.body_md ?? '').trim()) return publicHtml(parseMarkdownSafe(r.body_md ?? ''), r.from_email);
 	// Raw-HTML template campaigns: the stored email, scrubbed, in a sandboxed frame (no scripts,
 	// no same-origin). It looks like the email, not like the web template.
 	const doc = publicHtml(r.body_html ?? '', r.from_email);
@@ -1200,7 +1207,7 @@ export async function webVersionForEditor(db: D1Database, id: number) {
 	if (!row) return null;
 	const saved = row.archive_blocks != null ? sanitizeBlocks(parseBlocks(row.archive_blocks), { allowContent: false }) : null;
 	const email = row.body_blocks ? sanitizeBlocks(parseBlocks(row.body_blocks), { allowContent: false }) : [];
-	const htmlOnly = !email.length && row.template_kind === 'html';
+	const htmlOnly = !email.length && rawHtmlIssue(row);
 	return {
 		id: row.id,
 		subject: row.subject,

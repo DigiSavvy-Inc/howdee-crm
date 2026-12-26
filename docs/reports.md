@@ -58,7 +58,7 @@ as **Not compared**, each with a one-line reason.
 ### Turning it on
 
 - **In the builder:** tick **Compare to previous period**, next to Time range. Under it the
-  builder shows the previous window's dates (UTC) and which of your chosen numbers will be
+  builder shows the previous window's dates and which of your chosen numbers will be
   compared, and why the others won't. The box is off for every report that doesn't set it, so
   saved reports work as before.
 - **On the page (#892):** the previous and change columns are hidden until you tick **Show the
@@ -73,7 +73,7 @@ that doesn't offer it says so when asked for one (for example through the API).
 
 ### What "previous period" means
 
-All times are UTC, like the rest of Reports' ranges. Both periods come from one clock reading.
+Presets are in UTC; custom dates are days in Settings → Timezone (#895, below). Both periods come from one clock reading.
 
 - **Not grouped by time** (a table by source, page or stage, a list of records): the previous
   window has the same length and ends one second before this one starts. Last 30 days is
@@ -96,12 +96,12 @@ All times are UTC, like the rest of Reports' ranges. Both periods come from one 
   from what is left, so a part-finished period is never set against a whole one. The report
   says so above the results.
 
-The line above the results names both periods in plain dates (UTC, both ends included). A
+The line above the results names both periods in plain dates (both ends included; UTC for a preset, your time zone for custom dates). A
 preset says its own length: "Compared with the 90 days before: 25 Jun to 23 Sep 2026. This
 period: 23 Sep to 22 Dec 2026." (or "an earlier 90 days" when the windows were moved back by
 whole weeks or months, followed by the sentence saying how). A custom range of whole days shows
 dates only: "Compared with 1 to 31 Mar 2026. This period: 1 to 30 Apr 2026." Only a custom range
-that doesn't cover whole days shows times, with "UTC". The extra sentences (moved back by whole
+that doesn't cover whole days shows times (one cut off at now does too), in the time zone the report names. The extra sentences (moved back by whole
 weeks, periods of different length, cut off at now) follow. The CSV's trailing rows use the same
 line; the API's `current` and `previous` keep the exact `from` and `to` times.
 
@@ -304,6 +304,70 @@ comparison either.
 - **Describe it** understands "compared to last month", "vs the previous quarter" and similar,
   and turns comparison on.
 
+## Custom dates are days in your time zone (#895)
+
+When you pick **Custom range** and type a From and a To date, a report reads them as whole days in
+**Settings → Timezone**: from midnight at the start of the first day to one second before midnight
+after the last day, on your clock, not on UTC's. This holds for every built-in report and every saved
+or new report you build, on the page, in the CSV, through the API and for the assistant. Before #895
+most reports read the same dates as UTC days, so for an account in Los Angeles "1 to 30 June" started
+at 5 pm on 31 May local time.
+
+- **Presets keep their meaning.** Last 7 days, 30 days, 90 days and 12 months still end now and start
+  that long before it; All time is all time.
+- **The comparison window follows.** With Compare to the previous period on, the earlier period is
+  moved back on your calendar too, so "1 to 30 April" is compared with whole local days before it.
+- **The report says which time zone it used.** Above the results: "Custom dates are whole days in
+  America/Los_Angeles (Settings, Timezone): 1 June to 30 June 2026." The CSV ends with the same
+  line, and the API and the assistant return it as `custom_dates` (`time_zone` and `note`). A custom range pinned to Reports home says it
+  on its card. A preset, or a report with no dates, says nothing.
+- **Reports you group by Week or Month keep UTC days.** Their rows are weeks and months in UTC, so
+  the dates are UTC days too: the first and last rows are whole weeks or months, not cut at your
+  midnight. The report says so: "Custom dates are whole UTC days here, because the rows are UTC weeks
+  or months." So the rows of such a report can add up to a slightly different number than the same
+  report without the grouping.
+- **Invoice and payment dates have no time zone.** Invoiced and paid by month compares the calendar
+  date on each invoice and payment with the dates you picked, as they are. An invoice dated 1 June
+  is in "1 to 30 June" wherever you are. The report says so, and its `time_zone` in the API is null.
+- **A range with times** (only the API and the assistant can send one, such as
+  `2026-06-01 09:00:00`) is used exactly as given, in UTC, and the report says that. Midnight to
+  23:59:59 is the same as giving the two dates, so it is read as days in your time zone; to ask for
+  UTC days there, set the end one second later or the start one second earlier.
+- **Save contacts as a list, and adding or removing a tag,** take the same people as the table: the
+  same days in the same time zone.
+- **Reports that already used local days are unchanged:** Audience growth, Engagement by signup
+  month, Score band changes, Return on spend, and the Business review.
+- **Reports now agree.** Return on spend, Revenue by first touch and Win rate count the same deals and
+  contacts for the same custom range, whatever your time zone (a test checks it for Los Angeles and
+  Auckland).
+
+**Saved links, pins and saved reports keep working.** They open with the same dates, now read as days
+in your time zone. The old `p_localdays=1` link parameter (the Business review's links, #862) is still
+accepted and kept on the link, but changes nothing: local days are the default. `p_localdays=0` never
+meant anything and is dropped, so it reads local days too.
+
+**Which figures can move.** Only things that happened within a few hours of midnight at either end of
+a custom range:
+
+- **Los Angeles** (behind UTC): the evening of the last day, from 4 or 5 pm, is now in; the evening
+  before the first day is now out.
+- **Auckland** (ahead of UTC): the first day up to noon or 1 pm is now in; the morning after the last
+  day is now out.
+- **UTC**: nothing moves.
+
+Ranges picked from a preset, and anything in the middle of the range, do not move. The figures that
+can move are every count, sum and rate a report takes from dated rows inside the range: contacts
+added, sends, opens, clicks, unsubscribes, form submissions, automation starts and ends, page views,
+pipeline moves, deals won and lost, and the previous period's figures with them. Invoices and payments
+do not move.
+
+## Stuck deals counts archived contacts' past deals (#895)
+
+Stuck deals' **usual days** come from past deals that moved on from a stage. Those past deals now
+include contacts archived since, like every other closed-deal figure since #888: archiving a contact
+does not change how long their deal took. The stuck deals themselves are still open cards of active
+contacts.
+
 ## Forms, automations, unsubscribes and links (#833)
 
 Six built-in reports read data that no other report did. Each states its question, can be
@@ -311,19 +375,8 @@ exported as CSV, pinned, and run through the API (`builtin:<key>`) and the assis
 built-in. None of them shows hours, billing or pipeline value, so members and API keys see them
 in full. They only read: nothing here sends, schedules, activates or enrolls.
 
-All times are UTC. A preset range ends now; a custom range covers whole UTC days, unless the link
-asks for local days (`p_localdays=1`, below).
-
-**Local days in a link (`p_localdays=1`, #862).** Any built-in with a custom range reads `p_from` /
-`p_to` as whole days in Settings → Timezone when its link carries `p_localdays=1`: from local
-midnight on the first day to one second before local midnight after the last, the comparison
-window included, through the same rule Audience growth and Score band changes use. The report then
-says above the table which dates it shows and that they are local days, and the CSV and pin keep
-the parameter while the range is custom (a preset range never carries it): pinning that view saves
-the flag, and the pin is "pinned here" for it. A pin saved without the flag reads UTC days, as before. No built-in may have a
-param named `localdays`. It is opt-in: without it a custom range means what it always meant (UTC days).
-Audience growth and Score band changes already read local days and ignore it. The Business
-review's report links carry it, so a linked report counts exactly what the finding counted.
+All times are UTC, except a custom range's dates, which are whole days in Settings → Timezone
+(see Custom dates are days in your time zone, above). A preset range ends now.
 
 **Warnings.** When data a report reads has already been deleted for part of the range, the
 report says so in plain words above the table ("Signup keeps submissions for 30 days, so this
@@ -413,6 +466,9 @@ keeps a daily tally of how many it deleted, by the UTC day each pass ended. So:
 
 - **Restarted** adds the tally only for the UTC days wholly inside the range: a day the range cuts
   is left out, so no day is counted in two periods, and no hours outside the range are counted.
+  With custom dates (#895) the range's edges are your midnights, which cut a UTC day almost
+  everywhere, so there a UTC day counts in the range that holds its midday: every day counts once
+  and none is lost between two ranges.
 - When the previous window starts more than 30 days ago (every comparison of Last 30 days and
   longer), **Starts**, **Restarted** and **Left early** read **n/a** for restart automations, with a
   note naming them; the other automations and columns are compared as usual. Rows are matched by
@@ -806,8 +862,7 @@ writes anything. Deleted contacts leave no record and are in none of them.
   earlier period whose sends have settled against a current one still open is not a fair fight.
   The comparison's note comes from the current period's own run (it is not run twice).
 - **Share of the step before** = people ÷ the previous step's people, one decimal. Sent has none.
-- **Range.** A custom range's dates are UTC days, as in the builder: the funnel has no local
-  periods.
+- **Range.** A custom range's dates are whole days in Settings → Timezone (#895), as in the builder.
 - **One campaign.** The campaign picker (broadcasts) narrows every step to that campaign's sends in
   the range. A system email's id (account mail) matches no sends and its subject is never shown:
   the report says the campaign was not found. There is no automation picker: the automation picker has no "every automation"
@@ -818,7 +873,7 @@ writes anything. Deleted contacts leave no record and are in none of them.
 - **Which wins.** The deals Win rate counts as won for the same range: each deal once, by its
   outcome at the end of the range (`closedDealsBetween`, the function behind Win rate). So the rows
   add up to Win rate's Won for the same range (a test checks it). The window is exactly Win rate's:
-  a custom range's dates are UTC days, as there.
+  a custom range's dates are local days (#895), as there.
 - **Credit.** Each win credits one row: the email of the contact's **last real click before the
   win**, no more than 90 days before it. The 90 days are inclusive: a click exactly 90 days before
   the win gets the credit, one a second earlier does not. A click in the same second as the win is
@@ -1132,7 +1187,7 @@ Win rate return. Neither sends, schedules, enrolls or writes anything.
 | Revenue by last touch (`revenue-by-last-touch`, Pipeline) | What was the last thing a customer did before they bought? | One row per last counted touch before the win: an email (campaign, automation, or one "One-to-one email" row), a form, or a site visit with a known traffic source, plus "No recorded touch". Won deals and Share of all won; admins also see Value (current deals), Deals with a value and Average deal value. | Won deals and the share. The value columns are not compared. |
 
 Ranges: 30 days, 90 days (the default), 12 months, or custom dates; a custom range's dates are
-UTC days, exactly as in Win rate.
+whole days in Settings → Timezone (#895), exactly as in Win rate.
 
 ### The rules both reports share
 
@@ -1327,11 +1382,8 @@ spent and brought nothing is shown (with its costs blank); a channel that brough
 wins with no spend entered is shown with blank Spend and costs. Rows are sorted by spend, then
 won deals. The figures are first touch's: for the same range, New contacts and Won deals per
 channel equal Revenue by first touch's (its form rows added up), and the columns add up to its
-totals. One difference in how dates are read: here a custom range is whole days in Settings →
-Timezone, because spend is entered by those days, while Revenue by first touch reads custom dates as
-UTC days. Someone added, or a deal won, near midnight can so fall in one and not the other; add
-`p_localdays=1` to the first touch link to read the same days there. The report says this under How
-these are calculated.
+totals. A custom range is whole days in Settings → Timezone, here and in Revenue by first touch
+(#895), so the two agree for the same dates.
 
 **Sharing an entry across the range.** An entry that overlaps the range counts for its share of
 days, both ends included: the days of the entry inside the range ÷ all the entry's days. A range
@@ -1410,7 +1462,7 @@ writes anything. Reads: `src/lib/server/reports/sales-cycle.ts`; the report defi
 | Stuck deals (`stuck-deals`) | Which open deals are taking longer than usual? | Open deals that have been in their stage longer than usual for that stage, the most overdue first: contact, stage, days in stage, usual days, which rule set the usual days, next step and its due date, owner; admins also see value. A second table lists each open stage's usual days and the rule behind them. Each row opens the contact's pipeline card. | No: as of today. |
 
 Ranges for Sales cycle and Pipeline velocity: 30 days, 90 days (the default), 12 months, or custom
-dates (UTC days, as in Win rate).
+dates (whole days in Settings → Timezone, as in Win rate).
 
 ### Which wins, and when a deal starts
 
@@ -1491,7 +1543,7 @@ is its No date. Value is the cards' value today; weighted value is value × the 
 
 ### Stuck deals: what "usual" means
 
-- **Past stays.** For each open stage, the past deals that spent time in it and then **moved
+- **Past stays.** For each open stage, the past deals (contacts archived since included, #895) that spent time in it and then **moved
   forward** (to a later open stage or a won stage, skipped stages included), with the forward
   move in the last 12 months. A stay runs from the move into the stage to the card's next move.
   A stay that ended in a move back, a loss or a removal from the board is not counted. A stage
@@ -1560,7 +1612,7 @@ email click and unsubscribe rates pool the rows' rates weighted by Sent, exactly
 summary line does, so the card equals that line; the bounce and complaint counts come from the
 per-contact counts behind the rows). Nothing
 is counted a second way. The report link opens that report on the same dates, read as the same
-local days: the link carries `p_localdays=1` (see Local days in a link, above), so the figure the
+local days: the link's dates are days in Settings → Timezone (#895), so the figure the
 finding shows is the figure the linked report shows, whatever Settings → Timezone is.
 
 **Email findings leave out the last 3 days.** Campaign performance credits a campaign with every

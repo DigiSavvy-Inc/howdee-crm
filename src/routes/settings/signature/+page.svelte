@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { askFirst } from '$lib/confirmed';
 	import { SIGNATURE_MAX, simpleSignatureHtml, simpleSignatureText } from '$lib/signature';
 	import { htmlToText } from '$lib/email-text';
 	let { data, form } = $props();
@@ -39,13 +40,16 @@
 <form
 	method="POST"
 	action="?/save"
-	use:enhance={() => {
-		busy = true;
-		return async ({ update }) => {
-			await update({ reset: false });
-			busy = false;
-		};
-	}}
+	use:enhance={askFirst(
+		({ action }) => action.search !== '?/clear' || confirm("Remove the signature? Emails you send from now on end after their content. This can't be undone."),
+		() => {
+			busy = true;
+			return async ({ update }) => {
+				await update({ reset: false });
+				busy = false;
+			};
+		}
+	)}
 >
 	<section class="card">
 		<fieldset>

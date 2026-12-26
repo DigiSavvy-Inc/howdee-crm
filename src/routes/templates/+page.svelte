@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
 	import Modal from '$lib/components/Modal.svelte';
+	import { confirmed } from '$lib/confirmed';
+	import { templateDeleteQuestion } from '$lib/delete-question';
 	let { data, form } = $props();
 	let newOpen = $state(false);
 	let newKind = $state('builder');
@@ -69,7 +71,7 @@
 							<td><span class="badge {t.kind === 'html' ? 'draft' : t.kind === 'web' ? 'scheduled' : 'sent'}">{KIND_LABEL[t.kind] ?? t.kind}</span></td>
 							<td class="muted">{t.updated_at}</td>
 							<td class="right">
-								<form method="POST" action="?/delete" use:enhance class="inline">
+								<form method="POST" action="?/delete" use:enhance={confirmed(() => templateDeleteQuestion(t.name, data.uses[t.id]))} class="inline">
 									<input type="hidden" name="id" value={t.id} />
 									<button type="submit" class="secondary small">Delete</button>
 								</form>

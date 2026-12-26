@@ -195,7 +195,7 @@ async function linked(href: string, opts: { utc?: boolean; viewer?: { role: 'adm
 	return { params, result: await runBuiltIn(db, def, params, opts.viewer ?? admin, NOW, { limit: 5000 }) };
 }
 
-/** The built-in on custom dates (UTC days unless `local`), no comparison. */
+/** The built-in on custom dates (days in Settings → Timezone, #895; `local` adds the old flag), no comparison. */
 async function report(key: string, p: { from: string; to: string }, extra: Record<string, string> = {}, local = false) {
 	const def = builtInByKey(key)!;
 	const q = new URLSearchParams({ p_range: 'custom', p_from: p.from, p_to: p.to, p_compare: 'off' });
@@ -326,20 +326,22 @@ describe('ordering', () => {
 describe('the local-days link parameter', () => {
 	const AFFECTED = ['campaign-performance', 'unsubscribe-reasons', 'form-results', 'automation-results', 'win-rate', 'wins-by-email'];
 
-	it('is opt-in: without it the params and the link are what they were', () => {
+	it('is never added to a link that lacks it, and custom dates are local days either way (#895)', () => {
 		for (const key of AFFECTED) {
 			const def = builtInByKey(key)!;
 			const plain = resolveParams(def, new URLSearchParams({ p_range: 'custom', p_from: CUR.from, p_to: CUR.to }), NOW);
 			expect(plain[LOCAL_DAYS_PARAM], key).toBeUndefined();
 			expect(paramQuery(def, plain), key).not.toContain('p_localdays');
-			expect(builtInInfo(def, plain).localDays, key).toBe(false);
+			// #895: local days are the default for a custom range; the flag is only kept when given.
+			expect(builtInInfo(def, plain).localDays, key).toBe(true);
 			const local = resolveParams(def, new URLSearchParams({ p_range: 'custom', p_from: CUR.from, p_to: CUR.to, p_localdays: '1' }), NOW, LA);
 			expect(local[LOCAL_DAYS_PARAM], key).toBe('1');
 			expect(paramQuery(def, local), key).toContain('p_localdays=1');
 			// The report page states the dates it shows and that they are local days.
 			expect(builtInInfo(def, local).localDays, key).toBe(true);
 		}
-		expect(builderSource).toContain('as whole days in {data.tz}, not UTC days');
+		// #895: the page states the time zone of every custom range (customDates.note).
+		expect(builderSource).toContain('data.result.customDates.note');
 	});
 
 	it('a report of local periods (compareZone) ignores it', () => {
@@ -353,8 +355,8 @@ describe('the local-days link parameter', () => {
 });
 
 // B1: in a zone that isn't UTC the review's figure equals the linked report's, for each of the six
-// reports, with an event near the local day edge; the same link without `p_localdays` reads UTC days, as
-// before (the late edge event drops out, the early one comes in).
+// reports, with an event near the local day edge; #895: the same link without `p_localdays` now reads the
+// same local days (it used to read UTC days).
 describe('equal to the linked report in America/Los_Angeles', () => {
 	// 18:00 local on the period's last day (01:00 UTC the next day), and 23:00 local the day before the period starts.
 	const LATE = '2026-06-15 01:00:00';
@@ -378,9 +380,9 @@ describe('equal to the linked report in America/Los_Angeles', () => {
 		// By hand: 45 clickers of 300.
 		expect(find(r, 'click_rate')!.figure).toBe(15);
 		expect(total(local.rows, 'recipients')).toBe(300);
-		// Without p_localdays: UTC days, exactly as before.
+		// #895: without p_localdays the dates are local days too.
 		const utc = (await linked(best.report.href, { utc: true })).result;
-		expect(utc.rows.map((row) => row.subject).sort()).toEqual(['Edge early', 'Middle']);
+		expect(utc.rows.map((row) => row.subject).sort()).toEqual(['Edge late', 'Middle']);
 	});
 
 	it('Unsubscribe reasons: the top reason', async () => {
@@ -397,7 +399,7 @@ describe('equal to the linked report in America/Los_Angeles', () => {
 		const top = (rows: Record<string, unknown>[]) => Math.max(...rows.map((row) => Number(row.unsubs) || 0));
 		expect(f.figure).toBe(6);
 		expect(f.figure).toBe(top((await linked(f.report.href)).result.rows));
-		expect(top((await linked(f.report.href, { utc: true })).result.rows)).toBe(7);
+		expect(top((await linked(f.report.href, { utc: true })).result.rows)).toBe(6);
 	});
 
 	it('Form results: submissions', async () => {
@@ -414,7 +416,7 @@ describe('equal to the linked report in America/Los_Angeles', () => {
 		const f = find(r, 'form_submissions')!;
 		expect(f.figure).toBe(11);
 		expect(f.figure).toBe(total((await linked(f.report.href)).result.rows, 'submissions'));
-		expect(total((await linked(f.report.href, { utc: true })).result.rows, 'submissions')).toBe(12);
+		expect(total((await linked(f.report.href, { utc: true })).result.rows, 'submissions')).toBe(11);
 	});
 
 	it('Automation results: failed passes', async () => {
@@ -429,7 +431,7 @@ describe('equal to the linked report in America/Los_Angeles', () => {
 		const f = find(r, 'automation_failed')!;
 		expect(f.figure).toBe(2);
 		expect(f.figure).toBe(total((await linked(f.report.href)).result.rows, 'failed'));
-		expect(total((await linked(f.report.href, { utc: true })).result.rows, 'failed')).toBe(3);
+		expect(total((await linked(f.report.href, { utc: true })).result.rows, 'failed')).toBe(2);
 	});
 
 	async function stages() {
@@ -462,12 +464,12 @@ describe('equal to the linked report in America/Los_Angeles', () => {
 		const won = find(r, 'deals_won')!;
 		expect(won.figure).toBe(5);
 		expect(won.figure).toBe((await linked(won.report.href)).result.rows[0]!.won);
-		expect((await linked(won.report.href, { utc: true })).result.rows[0]!.won).toBe(4);
+		expect((await linked(won.report.href, { utc: true })).result.rows[0]!.won).toBe(5);
 		const email = find(r, 'wins_email')!;
 		const fromEmail = (rows: Record<string, unknown>[]) => total(rows.filter((row) => row.source !== NO_CLICK_LABEL), 'won_deals');
 		expect(email.figure).toBe(1);
 		expect(email.figure).toBe(fromEmail((await linked(email.report.href)).result.rows));
-		expect(fromEmail((await linked(email.report.href, { utc: true })).result.rows)).toBe(0);
+		expect(fromEmail((await linked(email.report.href, { utc: true })).result.rows)).toBe(1);
 	});
 });
 
@@ -1304,7 +1306,7 @@ describe('confirmation pass', () => {
 		const fromPin = await resolveParamsIn(db, def, { get: (n: string) => (n.startsWith('p_') ? (stored.params[n.slice(2)] ?? null) : null) }, NOW);
 		const view = await resolveParamsIn(db, def, new URL(local, 'http://app.test').searchParams, NOW);
 		expect(paramQuery(def, fromPin)).toBe(paramQuery(def, view));
-		// Without the flag: exactly as before, UTC days.
+		// Without the flag: no flag on the pin (#895: the dates read local days either way).
 		const plain = await pin(base);
 		expect(plain).not.toContain('p_localdays');
 		stored = (await listBuiltInPins(db)).find((p) => p.key === def.key)!;

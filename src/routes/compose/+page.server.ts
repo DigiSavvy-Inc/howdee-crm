@@ -1,3 +1,4 @@
+import { createKeyedDraft, draftForKey, draftKeyFromForm } from '$lib/server/draft-key';
 import { readOpening } from '$lib/suggestions-panel';
 import { autoPublishOnSent } from '$lib/server/newsletter-archive';
 import { fail, redirect, type Actions } from '@sveltejs/kit';
@@ -18,7 +19,7 @@ import { getSettings, fromAllowed, getTimezone, DEFAULT_TIMEZONE } from '$lib/se
 import { aiResendSubjectAvailable } from '$lib/server/ai-subject';
 import { applyWeekdayOnly, parseZonedLocal, localParts } from '$lib/server/businessdays';
 import { memberCount } from '$lib/server/segments';
-import { audienceFromForm, audienceStatements, audienceTooBig, existingGroups, readAudience, DRAFT_AUDIENCE_MISSING_MESSAGE } from '$lib/server/campaign-audience';
+import { audienceFromForm, audienceStatements, audienceTooBig, campaignRefBind, campaignRefSql, type CampaignRef, existingGroups, readAudience, DRAFT_AUDIENCE_MISSING_MESSAGE } from '$lib/server/campaign-audience';
 import { topicRows } from '$lib/server/topics';
 import { parseTopicChoice, topicDisplay } from '$lib/topics';
 import { sendTestEmail } from '$lib/server/test-send';
@@ -139,8 +140,10 @@ async function undoUnsentClaim(db: D1Database, id: number, wasDraft: boolean): P
  *  #481 / #802: "Publish to newsletter archive" is stored only from an admin's save; a member's
  *  save keeps whatever is stored (off on a new draft), so the stored flag is always an admin's
  *  choice and POST /api/v1/campaigns/:id/schedule may honour it. */
-async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, isAdmin: boolean) {
-	const draftId = Number(data.get('draft_id')) || 0;
+async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, isAdmin: boolean, userId: number | null) {
+	// #904: a Save draft repeated after an unknown outcome names the draft the first one made.
+	const draftKey = draftKeyFromForm(data, userId);
+	let draftId = Number(data.get('draft_id')) || (draftKey ? await draftForKey(db, draftKey) : null) || 0;
 	const subject = String(data.get('subject') ?? '').trim();
 	const from = String(data.get('from') ?? '').trim() || fallbackFrom;
 	const body = readComposeBody(data);
@@ -217,11 +220,32 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, i
 
 	// #883: the audience (with list_id), the topic and the archive flag (#481) go in one batch with the
 	// content, so a campaign scheduled meanwhile is never changed and nothing is half saved.
-	const withAudience = (id: number) => [
-		...audienceStatements(db, id, audience),
-		db.prepare('UPDATE campaigns SET topic_list_id = ? WHERE id = ?').bind(topic, id),
-		...(isAdmin ? [db.prepare('UPDATE campaigns SET archive_after_send = ? WHERE id = ?').bind(data.get('archive_after_send') === '1' ? 1 : 0, id)] : [])
+	const withAudience = (c: CampaignRef) => [
+		...audienceStatements(db, c, audience),
+		db.prepare(`UPDATE campaigns SET topic_list_id = ? WHERE id = ${campaignRefSql(c)}`).bind(topic, campaignRefBind(c)),
+		...(isAdmin
+			? [db.prepare(`UPDATE campaigns SET archive_after_send = ? WHERE id = ${campaignRefSql(c)}`).bind(data.get('archive_after_send') === '1' ? 1 : 0, campaignRefBind(c))]
+			: [])
 	];
+
+	const insertDraft = () =>
+		db
+			.prepare(
+				`INSERT INTO campaigns (subject, body_md, body_blocks, body_html, body_text, from_email, scheduled_at,
+				        tag_on_open, tag_on_click, weekday_only, best_time, resend_delay, resend_at, resend_subject,
+				        preheader, template_id, status, recipient_count)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0)
+				 RETURNING id`
+			)
+			.bind(...fields);
+
+	if (!draftId && draftKey) {
+		// #904: the draft, its audience and its key in one batch. When a save with the same key got there
+		// first (it was still running when this one looked), this one saves that draft instead.
+		const made = await createKeyedDraft(db, draftKey, insertDraft(), withAudience({ stateKey: draftKey }));
+		if (made.created) return { id: made.id };
+		draftId = values.draft_id = made.id;
+	}
 
 	if (draftId) {
 		// #883: a held draft goes to the same people until an admin says otherwise.
@@ -240,16 +264,7 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, i
 		if (!saved) return fail(400, { error: await notADraftMessage(db, draftId), values });
 		return { id: draftId };
 	}
-	const row = await db
-		.prepare(
-			`INSERT INTO campaigns (subject, body_md, body_blocks, body_html, body_text, from_email, scheduled_at,
-			        tag_on_open, tag_on_click, weekday_only, best_time, resend_delay, resend_at, resend_subject,
-			        preheader, template_id, status, recipient_count)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0)
-			 RETURNING id`
-		)
-		.bind(...fields)
-		.first<{ id: number }>();
+	const row = await insertDraft().first<{ id: number }>();
 	await writeNewDraft(db, row!.id, withAudience(row!.id));
 	return { id: row!.id };
 }
@@ -358,7 +373,7 @@ export const actions: Actions = {
 		const data = await event.request.formData();
 		const isAdmin = event.locals?.user?.role === 'admin'; // #481: the archive flag is admin only
 		const settings = await getSettings(db);
-		const res = await saveDraft(db, data, settings.default_from || (event.platform?.env?.POSTMARK_FROM ?? ''), isAdmin);
+		const res = await saveDraft(db, data, settings.default_from || (event.platform?.env?.POSTMARK_FROM ?? ''), isAdmin, event.locals?.user?.id ?? null);
 		if (!('id' in res)) return res;
 		throw redirect(303, `/compose?draft=${res.id}&saved=1`);
 	},

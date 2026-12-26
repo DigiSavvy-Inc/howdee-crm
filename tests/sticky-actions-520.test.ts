@@ -93,14 +93,14 @@ describe('editor pages use it', () => {
 		expect(bar).toMatch(/<button type="submit">Save<\/button>/);
 		expect(bar).toMatch(/<button type="submit" class="secondary" form="copy-as-web"/);
 		expect(bar).toMatch(/<button type="button" class="secondary" onclick=\{\(\) => \(emailPreview = !emailPreview\)\}>/);
-		expect(template).toMatch(/status=\{form\?\.saved \? 'Saved\.' : ''\}/);
-		expect(template).toMatch(/\{#if form\?\.saved\}<p class="ok">Saved\.<\/p>\{\/if\}/);
+		expect(template).toContain("status={notSaved ? (saving ? '' : 'Not saved.') : form?.saved ? 'Saved.' : ''}"); // #904
+		expect(template).toMatch(/\{#if form\?\.saved && !notSaved\}<p class="ok">Saved\.<\/p>\{\/if\}/);
 	});
 
 	it('page editor: Save inside the bar, Saved. feedback kept', () => {
 		const bar = barMarkup(page);
 		expect(bar).toMatch(/<button type="submit">Save<\/button>/);
-		expect(page).toMatch(/status=\{form\?\.saved \? 'Saved\.' : ''\}/);
-		expect(page).toMatch(/\{#if form\?\.saved\}<p class="ok">Saved\.<\/p>\{\/if\}/);
+		expect(page).toContain("status={notSaved ? (saving ? '' : 'Not saved.') : form?.saved ? 'Saved.' : ''}"); // #904
+		expect(page).toMatch(/\{#if form\?\.saved && !notSaved\}<p class="ok">Saved\.<\/p>\{\/if\}/);
 	});
 });

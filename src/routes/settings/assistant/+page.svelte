@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
+	import { storedSecretQuestion } from '$lib/delete-question';
 	import { kbd } from '$lib/platform.svelte';
 	import type { SubmitFunction } from '$app/forms';
 	import { EFFORT_LABELS, EFFORT_LEVELS, PROVIDER_LABELS, formatMicros } from '$lib/ai-models';
@@ -126,7 +128,7 @@
 			<button type="submit" class="secondary" disabled={!data.keySet || busy !== null}>{busy === 'test' ? 'Testing…' : 'Test key'}</button>
 		</form>
 		{#if data.key.source === 'app' || data.key.storedUnusable}
-			<form method="POST" action="?/removeKey" use:enhance={keyEnhance('remove')}>
+			<form method="POST" action="?/removeKey" use:enhance={confirmed(() => storedSecretQuestion('Anthropic key', data.key.workerSecret ? 'The Worker secret ANTHROPIC_API_KEY is used instead.' : 'No Worker secret is set, so the assistant can no longer use Claude.'), keyEnhance('remove'))}>
 				<button
 					type="submit"
 					class="secondary"
@@ -226,7 +228,7 @@
 			<button type="submit" class="secondary" disabled={(data.openaiKey.source === null && !data.openaiKey.hostMismatch && !data.openaiKey.workerSecretBlocked) || busy !== null}>{busy === 'ptest' ? 'Testing…' : 'Test key'}</button>
 		</form>
 		{#if data.openaiKey.source === 'app' || data.openaiKey.storedUnusable || data.openaiKey.hostMismatch}
-			<form method="POST" action="?/removeProviderKey" use:enhance={keyEnhance('premove')}>
+			<form method="POST" action="?/removeProviderKey" use:enhance={confirmed(() => storedSecretQuestion('API key of this provider', 'The Worker secret OPENAI_API_KEY is used if it is set for this address. If not, its models stop working.'), keyEnhance('premove'))}>
 				<button type="submit" class="secondary" disabled={busy !== null}>{busy === 'premove' ? 'Removing…' : 'Remove'}</button>
 			</form>
 		{/if}

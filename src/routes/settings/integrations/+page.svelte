@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
+	import { storedSecretQuestion } from '$lib/delete-question';
 	import Icon from '$lib/components/Icon.svelte';
 	import type { SubmitFunction } from '$app/forms';
 	let { data, form } = $props();
@@ -279,7 +281,7 @@
 						{p.token.stored ? 'Replace token' : 'Set token'}
 					</button>
 					{#if p.token.stored}
-						<form method="POST" action="?/removeToken" use:enhance={tokenEnhance(`remove:${p.provider}`)}>
+						<form method="POST" action="?/removeToken" use:enhance={confirmed(() => storedSecretQuestion(`${p.label} token`, p.token.workerSecret ? 'The Worker secret is used instead.' : 'No Worker secret is set, so it disconnects.'), tokenEnhance(`remove:${p.provider}`))}>
 							<input type="hidden" name="provider" value={p.provider} />
 							<button
 								type="submit"

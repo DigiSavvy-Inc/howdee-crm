@@ -3,6 +3,8 @@
 	// where the value in effect comes from, a password input with Save, and Remove while a value is
 	// saved in the app. Never receives the value itself: only `info` (source, last 4, who, when).
 	import { enhance } from '$app/forms';
+	import { askFirst } from '$lib/confirmed';
+	import { storedSecretQuestion } from '$lib/delete-question';
 
 	type Info = {
 		source: 'worker' | 'app' | 'none';
@@ -63,7 +65,7 @@
 </script>
 
 <div class="app-secret">
-	<form method="POST" action={setAction} use:enhance={submit}>
+	<form method="POST" action={setAction} use:enhance={askFirst(({ action }) => action.search !== removeAction || confirm(storedSecretQuestion(label, `The Worker secret ${envName} is used if it is set.`)), submit)}>
 		<p class="small">{label}: {sourceText}</p>
 		<label class="field" for={fieldId}>
 			<span>{label}{#if hint} <span class="muted">({hint})</span>{/if}</span>

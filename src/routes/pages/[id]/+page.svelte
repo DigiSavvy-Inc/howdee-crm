@@ -9,6 +9,9 @@
 	import StickyActions from '$lib/components/StickyActions.svelte';
 	import { renderPageHtml, type Block } from '$lib/blocks';
 	import { leaveGuard } from '$lib/leave-guard';
+	import { confirmed } from '$lib/confirmed';
+	import { pageDeleteQuestion } from '$lib/delete-question';
+	import { notSavedMessage, staysOnPage } from '$lib/unsaved-changes';
 	import type { SubmitFunction } from '$app/forms';
 	let { data, form } = $props();
 
@@ -26,6 +29,24 @@
 		const posted = guard.posting();
 		return async ({ result, update }) => posted(result, () => update({ reset: false }));
 	};
+	// #904: a Save that gets no answer keeps the page and every edit; it says so and can be pressed again.
+	// With two saves on their way, the last one pressed decides what the page says.
+	let notSaved = $state(false);
+	let saving = $state(false);
+	let presses = 0;
+	const saveKeepingWork: SubmitFunction = () => {
+		const press = ++presses;
+		saving = true;
+		const posted = guard.posting();
+		return async ({ result, update }) => {
+			const stay = staysOnPage('save', result);
+			if (press === presses) {
+				notSaved = stay;
+				saving = false;
+			}
+			await posted(result, () => (stay ? Promise.resolve() : update({ reset: false })));
+		};
+	};
 </script>
 
 <svelte:head><title>Edit: {data.page.title}</title></svelte:head>
@@ -36,7 +57,7 @@
 	use:noImplicitSubmit
 	method="POST"
 	action="?/save"
-	use:enhance={keepSaved}
+	use:enhance={saveKeepingWork}
 	class="editor"
 >
 	<div class="head">
@@ -45,7 +66,7 @@
 	</div>
 
 	<!-- #520: same DOM order as before (after the title); sticky / fixed by the component. -->
-	<StickyActions status={form?.saved ? 'Saved.' : ''}>
+	<StickyActions status={notSaved ? (saving ? '' : 'Not saved.') : form?.saved ? 'Saved.' : ''}>
 		<button type="submit">Save</button>
 	</StickyActions>
 
@@ -57,8 +78,8 @@
 		{/if}
 	</div>
 
-	{#if form?.error}<p class="err">{form.error}</p>{/if}
-	{#if form?.saved}<p class="ok">Saved.</p>{/if}
+	{#if notSaved}{#if !saving}<p class="err" role="alert">{notSavedMessage('Save')}</p>{/if}{:else if form?.error}<p class="err">{form.error}</p>{/if}
+	{#if form?.saved && !notSaved}<p class="ok">Saved.</p>{/if}
 
 	<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks name="blocks" target="page" placeholder="Start your page, or type '/' for blocks" preview={renderPreview} selectionActions={editorActions('page', data.editorAsk)} slashActions={editorSlashActions('page', data.editorAsk)} onready={(b) => { blocks = b; guard.loaded('blocks'); }} />
 </form>
@@ -75,7 +96,8 @@
 			? 'Live — remember to Save your block changes first; Publish only flips visibility.'
 			: 'Drafts are not visible to the public. Save your blocks, then publish when ready.'}
 	</span>
-	<form method="POST" action="?/delete" use:enhance={keepSaved} class="inline del-form">
+	<!-- #905: asks first; a published page says its address stops working. -->
+	<form method="POST" action="?/delete" use:enhance={confirmed(() => pageDeleteQuestion(data.page.title, data.page.slug, data.page.published === 1), keepSaved)} class="inline del-form">
 		<button type="submit" class="danger">Delete page</button>
 	</form>
 </div>
