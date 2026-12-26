@@ -358,9 +358,10 @@ describe('assistant + MCP', () => {
 	const LOGIN = `score467-${Date.now()}`;
 	let userId = 0;
 	beforeAll(async () => {
-		userId = (await one<{ id: number }>(`INSERT INTO users (github_login, role) VALUES (?, 'member') RETURNING id`, LOGIN)).id;
+		// #885: adding score points is admin-only, as on the contact page.
+		userId = (await one<{ id: number }>(`INSERT INTO users (github_login, role) VALUES (?, 'admin') RETURNING id`, LOGIN)).id;
 	});
-	const user = () => ({ id: userId, github_login: LOGIN, role: 'member', name: null, avatar_url: null, tourSeen: true, navLayout: 'top', passwordSetAt: null, mustChangePassword: false }) as any;
+	const user = () => ({ id: userId, github_login: LOGIN, role: 'admin', name: null, avatar_url: null, tourSeen: true, navLayout: 'top', passwordSetAt: null, mustChangePassword: false }) as any;
 
 	it('registers three reads + one write, also wrapped as MCP reads', () => {
 		const tier = (n: string) => TOOLS.find((t) => t.name === n)?.tier;

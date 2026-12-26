@@ -60,7 +60,7 @@ export const companyWriteTools: WriteTool[] = [
 			let notes: string[] = [];
 			if (newName && newName !== c.name) {
 				const linked = await ctx.db.prepare('SELECT id FROM contacts WHERE company_id = ?').bind(id).all<{ id: number }>();
-				notes = await contactWriteTriggerNotes(ctx.db, linked.results.map((r) => r.id), { companyName: true });
+				notes = await contactWriteTriggerNotes(ctx.db, linked.results.map((r) => r.id), { companyName: true }, ctx.now);
 			}
 			return { count: 1, sample: [c.name], summary: `Update company ${c.name}`, ...(notes.length ? { approve: true, notes } : {}) };
 		},
@@ -93,6 +93,14 @@ export const companyWriteTools: WriteTool[] = [
 			} catch (e) {
 				throw new UndoRefused(e instanceof Error ? e.message : 'Undo failed.');
 			}
+		},
+		// #885: undoing a rename renames the company back on its contacts.
+		undoGuard: async (ctx, before, after) => {
+			const b = before as CompanyState | null;
+			const a = after as CompanyState | null;
+			if (!a?.company_id || !b || b.name === a.name) return [];
+			const linked = await ctx.db.prepare('SELECT id FROM contacts WHERE company_id = ?').bind(a.company_id).all<{ id: number }>();
+			return contactWriteTriggerNotes(ctx.db, linked.results.map((r) => r.id), { companyName: true }, ctx.now);
 		}
 	}
 ];

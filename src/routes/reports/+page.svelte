@@ -2,6 +2,7 @@
 	import EngagementHeatmap from '$lib/components/EngagementHeatmap.svelte';
 	import ReportChart from '$lib/components/ReportChart.svelte';
 	import ReportStat from '$lib/components/ReportStat.svelte';
+	import BusinessAsk from '$lib/components/BusinessAsk.svelte';
 	import { chartView, formatCell, heatmapGrid } from '$lib/report-view';
 
 	let { data } = $props();
@@ -35,11 +36,21 @@
 	<a href="/reports/new"><button>New report</button></a>
 </div>
 
+<!-- #882: ask a business question, answered from these reports (read only). -->
+<BusinessAsk />
+
 <!-- #862: the Business review, first thing on the page at any width. -->
 <a class="card review-link" href="/reports/review">
 	<span class="name">Business review</span>
 	<span class="question">What changed and what to do: findings from these reports for the last 30 days, in plain words.</span>
 </a>
+{#if data.canSpend}
+	<!-- #880: admins only. -->
+	<a class="card review-link" href="/reports/spend">
+		<span class="name">Marketing spend</span>
+		<span class="question">What you spend per channel, for the Return on spend report.</span>
+	</a>
+{/if}
 
 {#if data.pinned.length}
 	<section class="pinned" aria-label="Pinned reports">
@@ -83,7 +94,7 @@
 										{#each card.result.rows as row, index (index)}
 											<tr>
 												{#each card.result.columns as column (column.key)}
-													<td class:num={column.format !== 'text' && column.format !== 'date'}>{formatCell(row[column.key], column.format, data.tz)}</td>
+													<td class:num={column.format !== 'text' && column.format !== 'date'}>{formatCell(row[column.key], column.format, data.tz, column.cents)}</td>
 												{/each}
 											</tr>
 										{/each}

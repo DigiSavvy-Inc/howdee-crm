@@ -11,6 +11,8 @@ import { hygieneMeta, hygieneNotes } from '$lib/email-hygiene';
 import { bulkAddTag, bulkAddToGroup, bulkRemoveFromGroup, findGroup, resolveSelection } from '../../contact-bulk';
 import { applyContactFields, applyContactMeta, validateFieldsBag } from '../../contact-write';
 import { checkAddress } from '../../hygiene';
+import { droppedFieldsNote } from '../../meta';
+import { ADDRESS_OPTED_OUT, addressOptedOut } from '../../address-optout';
 import { snapshot as seoSnapshot } from '../../snapshot';
 import { contactWriteTriggerNotes } from './trigger-guard';
 import { ToolInputError, UndoRefused, intArg, strArg, type ToolContext, type WriteTool } from './types';
@@ -164,7 +166,7 @@ async function removeMembersOutcome(ctx: ToolContext, input: Record<string, unkn
 const SCALARS = ['name', 'first_name', 'last_name', 'company'] as const;
 type Snapshot = { scalars: Record<string, string | null>; fields: Record<string, unknown> };
 type FieldState = Snapshot & { contact_id: number };
-type ContactRow = NameRow & { company: string | null; meta: string | null };
+type ContactRow = NameRow & { company: string | null; company_id: number | null; meta: string | null };
 
 /** A trimmed, lowercased email, or a ToolInputError. */
 export function emailArg(raw: unknown): string {
@@ -209,7 +211,7 @@ function fieldEdits(input: Record<string, unknown>): { body: Record<string, stri
 }
 
 async function contactRow(db: D1Database, id: number): Promise<ContactRow | null> {
-	return db.prepare('SELECT id, email, name, first_name, last_name, company, meta FROM contacts WHERE id = ?').bind(id).first<ContactRow>();
+	return db.prepare('SELECT id, email, name, first_name, last_name, company, company_id, meta FROM contacts WHERE id = ?').bind(id).first<ContactRow>();
 }
 
 function snapshotOf(c: ContactRow, scalarKeys: string[], fieldKeys: string[]): Snapshot {
@@ -236,17 +238,28 @@ function sameSnapshot(a: Snapshot, b: Snapshot): string | null {
 	return null;
 }
 
-async function writeSnapshot(db: D1Database, c: ContactRow, s: Snapshot): Promise<void> {
+/** `dropped` = the custom fields that could not be saved (#884: the contact's fields are full);
+ *  `addressOptedOut` = the new address was unsubscribed before, so the contact is now too. */
+async function writeSnapshot(db: D1Database, c: ContactRow, s: Snapshot): Promise<{ dropped: string[]; addressOptedOut: boolean }> {
+	let optedOut = false;
 	if (Object.keys(s.scalars).length) {
 		try {
-			await applyContactFields(db, c.id, s.scalars, { currentEmail: c.email, enroll: false });
+			optedOut = (await applyContactFields(db, c.id, s.scalars, { currentEmail: c.email, enroll: false })).addressOptedOut;
 		} catch (e) {
 			// The uniqueness pre-check lost a race with another write.
 			if (String(e).includes('UNIQUE')) throw new ToolInputError(`${s.scalars.email} is already used by another contact.`);
 			throw e;
 		}
 	}
-	if (Object.keys(s.fields).length) await applyContactMeta(db, c.id, s.fields);
+	const dropped = Object.keys(s.fields).length ? (await applyContactMeta(db, c.id, s.fields)).dropped : [];
+	return { dropped, addressOptedOut: optedOut };
+}
+
+/** #885: the guard notes for putting `ids` into (or taking them out of) a group again (Undo). */
+async function groupWriteNotes(ctx: ToolContext, groupId: number, ids: number[], removed: boolean): Promise<string[]> {
+	const g = await groupById(ctx.db, groupId);
+	if (!g) return [];
+	return contactWriteTriggerNotes(ctx.db, ids, { ...(g.kind === 'tag' ? { tags: [g.name] } : { listIds: [g.id] }), ...(removed ? { removed: true } : {}) }, ctx.now);
 }
 
 // ---- the tools ----
@@ -272,7 +285,11 @@ function addTool(o: { name: string; kinds: 'tag' | 'list'; description: string }
 			const list = o.kinds === 'list' ? await listArg(ctx, input) : null;
 			const target = list ? `“${list.name}”` : `“${tagNameArg(input)}”`;
 			const n = plural(sel.ids.length, 'contact');
-			const notes = await contactWriteTriggerNotes(ctx.db, sel.ids, list ? { listIds: [list.id] } : { tags: [tagNameArg(input)] });
+			// #885: someone who has it already does not change, so there is nothing to ask about.
+			const group = list ?? (await groupByName(ctx.db, tagNameArg(input), ['tag']));
+			const had = new Set(group ? (await membersOf(ctx.db, group.id, sel.ids)).map((m) => m.contact_id) : []);
+			const joining = sel.ids.filter((id) => !had.has(id));
+			const notes = await contactWriteTriggerNotes(ctx.db, joining, list ? { listIds: [list.id] } : { tags: [tagNameArg(input)] }, ctx.now);
 			return {
 				count: sel.ids.length,
 				sample: await sampleNames(ctx, sel.ids),
@@ -313,7 +330,12 @@ function addTool(o: { name: string; kinds: 'tag' | 'list'; description: string }
 				result: { group_id: group.id, added: added.length, already: had.length, ...(sel.missing ? { not_found: sel.missing } : {}) }
 			};
 		},
-		undo: (ctx, _before, after) => undoAdd(ctx, after, o.kinds)
+		undo: (ctx, _before, after) => undoAdd(ctx, after, o.kinds),
+		// #885: undoing takes the group away again (a "not tagged" rule, a left-out group).
+		undoGuard: async (ctx, _before, after) => {
+			const a = after as AddedState | null;
+			return a?.added?.length ? groupWriteNotes(ctx, a.group_id, a.added, true) : [];
+		}
 	};
 }
 
@@ -342,7 +364,9 @@ function removeTool(o: { name: string; kinds: 'tag' | 'list'; description: strin
 			const g = await target(ctx, input);
 			const n = plural(sel.ids.length, 'contact');
 			// #535: removing can push contacts into a "not tagged / not in" trigger segment too.
-			const notes = await contactWriteTriggerNotes(ctx.db, sel.ids, { ...(o.kinds === 'tag' ? { tags: [g.name] } : { listIds: [g.id] }), removed: true });
+			// #885: only the members change.
+			const leaving = (await membersOf(ctx.db, g.id, sel.ids)).map((m) => m.contact_id);
+			const notes = await contactWriteTriggerNotes(ctx.db, leaving, { ...(o.kinds === 'tag' ? { tags: [g.name] } : { listIds: [g.id] }), removed: true }, ctx.now);
 			return {
 				count: sel.ids.length,
 				sample: await sampleNames(ctx, sel.ids),
@@ -351,7 +375,12 @@ function removeTool(o: { name: string; kinds: 'tag' | 'list'; description: strin
 			};
 		},
 		apply: async (ctx, input) => removeMembersOutcome(ctx, input, await target(ctx, input)),
-		undo: (ctx, before, after) => undoRemove(ctx, before, after)
+		undo: (ctx, before, after) => undoRemove(ctx, before, after),
+		// #885: undoing puts the contacts back in the group.
+		undoGuard: async (ctx, _before, after) => {
+			const a = after as RemovedState | null;
+			return a?.removed?.length ? groupWriteNotes(ctx, a.group_id, a.removed, false) : [];
+		}
 	};
 }
 
@@ -360,7 +389,7 @@ export const contactWriteTools: WriteTool[] = [
 		name: 'update_contact',
 		tier: 'write',
 		description:
-			"Edit one contact's email, name, first_name, last_name, company, phone (stored as the custom field \"phone\") or custom fields. Only the keys you pass change; null or \"\" clears (not email). A new email must be valid and not used by another contact; address-hygiene warnings come back in the result. Subscription status is not a field here: use unsubscribe_contacts / resubscribe_contacts.",
+			"Edit one contact's email, name, first_name, last_name, company, phone (stored as the custom field \"phone\") or custom fields. Only the keys you pass change; null or \"\" clears (not email). A new email must be valid and not used by another contact; address-hygiene warnings come back in the result. Waits for approval when the change can start an automation later, move someone on in an automation they are in, or change who a scheduled campaign or a pending resend reaches (a new address counts). Subscription status is not a field here: use unsubscribe_contacts / resubscribe_contacts.",
 		input_schema: {
 			type: 'object',
 			properties: {
@@ -385,11 +414,20 @@ export const contactWriteTools: WriteTool[] = [
 			if (emailChanges) await assertEmailFree(ctx, body.email!, id);
 			// #535: a field / company a trigger segment reads (a new email also rewrites meta.hygiene,
 			// and `spam_complaint` matches unsubscribes by address). Names and phone: no rule reads them.
+			// #885: a value it already has changes nothing.
+			const now = snapshotOf(c, [], Object.keys(fields)).fields;
+			const company = has(body, 'company') && !((body.company || null) === (c.company || null) && !!c.company === (c.company_id !== null));
+			// The write also unsubscribes them, so the notes read it as that, not as mail to the new address.
+			const optedOut = emailChanges && (await addressOptedOut(ctx.db, body.email!, id));
 			const notes = await contactWriteTriggerNotes(ctx.db, [id], {
-				fields: [...Object.keys(fields), ...(emailChanges ? ['hygiene'] : [])],
-				company: has(body, 'company'),
-				email: emailChanges
-			});
+				fields: [...Object.keys(fields).filter((k) => now[k] !== (fields[k] ?? null)), ...(emailChanges ? ['hygiene'] : [])],
+				company,
+				...(company ? { newCompany: body.company } : {}),
+				email: emailChanges,
+				...(emailChanges ? { newEmails: [body.email!] } : {}),
+				...(optedOut ? { subscribed: true, addressOptedOut: true } : {})
+			}, ctx.now);
+			if (optedOut) notes.push(`${body.email} was unsubscribed before, so this contact will be unsubscribed.`);
 			return { count: 1, sample: [displayName(c)], summary: `Update ${displayName(c)}`, ...(notes.length ? { approve: true, notes } : {}) };
 		},
 		apply: async (ctx, input) => {
@@ -410,7 +448,9 @@ export const contactWriteTools: WriteTool[] = [
 			const scalarKeys = Object.keys(body);
 			const fieldKeys = Object.keys(fields);
 			const before: FieldState = { contact_id: id, ...snapshotOf(c, scalarKeys, fieldKeys) };
-			await writeSnapshot(ctx.db, c, { scalars: body, fields });
+			const { dropped, addressOptedOut: optedOut } = await writeSnapshot(ctx.db, c, { scalars: body, fields });
+			if (optedOut) notes = [...notes, `${ADDRESS_OPTED_OUT} Undo puts the old address back, not the subscription.`];
+			if (dropped.length) notes = [...notes, droppedFieldsNote(dropped, { sentence: true })];
 			const now = await contactRow(ctx.db, id);
 			const after: FieldState = { contact_id: id, ...snapshotOf(now!, scalarKeys, fieldKeys) };
 			const changes = [
@@ -425,7 +465,7 @@ export const contactWriteTools: WriteTool[] = [
 				changes,
 				notes,
 				url: `${ctx.baseUrl}/contacts/${id}`,
-				result: { contact_id: id }
+				result: { contact_id: id, ...(optedOut ? { kept_unsubscribed: true } : {}), ...(dropped.length ? { fields_not_saved: dropped } : {}) }
 			};
 		},
 		undo: async (ctx, before, after) => {
@@ -440,18 +480,32 @@ export const contactWriteTools: WriteTool[] = [
 				throw new UndoRefused(`${oldEmail} is now used by another contact — nothing was undone.`);
 			}
 			await writeSnapshot(ctx.db, c, b);
+		},
+		// #885: undoing writes the old values of the same fields back.
+		undoGuard: async (ctx, before, after) => {
+			const b = before as FieldState | null;
+			const a = after as FieldState | null;
+			if (!b?.contact_id) return [];
+			const company = has(b.scalars ?? {}, 'company') && b.scalars.company !== a?.scalars?.company;
+			return contactWriteTriggerNotes(ctx.db, [b.contact_id], {
+				fields: Object.keys(b.fields ?? {}).filter((k) => b.fields[k] !== a?.fields?.[k]),
+				company,
+				...(company ? { newCompany: b.scalars.company } : {}),
+				email: has(b.scalars ?? {}, 'email'),
+				...(b.scalars?.email ? { newEmails: [b.scalars.email] } : {})
+			}, ctx.now);
 		}
 	},
 	addTool({
 		name: 'add_tag',
 		kinds: 'tag',
-		description: `Tag one or more contacts (the tag is created if missing). Does not start any automation. Over 25 contacts waits for the user's approval.`
+		description: `Tag one or more contacts (the tag is created if missing). Never enrolls anyone itself. Waits for the user's approval over 25 contacts, or when the tag can start an automation later, change who a scheduled campaign reaches, or move someone on in an automation they are in.`
 	}),
-	removeTool({ name: 'remove_tag', kinds: 'tag', description: 'Remove a tag from one or more contacts. Over 25 contacts waits for approval.' }),
+	removeTool({ name: 'remove_tag', kinds: 'tag', description: 'Remove a tag from one or more contacts. Waits for approval over 25 contacts, or when it can start an automation later, change who a scheduled campaign reaches, or move someone on in an automation they are in.' }),
 	addTool({
 		name: 'add_to_list',
 		kinds: 'list',
-		description: 'Add contacts to a list or hand-picked segment (not a dynamic segment). Does not start any automation. Over 25 contacts waits for approval.'
+		description: 'Add contacts to a list or hand-picked segment (not a dynamic segment). Never enrolls anyone itself. Waits for approval over 25 contacts, or when it can start an automation later, change who a scheduled campaign reaches, or move someone on in an automation they are in.'
 	}),
-	removeTool({ name: 'remove_from_list', kinds: 'list', description: 'Remove contacts from a list or hand-picked segment. Membership only — contacts stay. Over 25 contacts waits for approval.' })
+	removeTool({ name: 'remove_from_list', kinds: 'list', description: 'Remove contacts from a list or hand-picked segment. Membership only — contacts stay. Waits for approval over 25 contacts, or when it can change who a scheduled campaign reaches, start an automation later, or move someone on in an automation they are in.' })
 ];

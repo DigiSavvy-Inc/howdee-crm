@@ -70,7 +70,7 @@ export const AGE_REGISTRY: AgeEntry[] = [
 	},
 	{ table: 'webhook_events', link: { kind: 'email', column: 'email' }, columns: ['created_at'] },
 	{ table: 'replies', link: { kind: 'contact', column: 'contact_id' }, columns: ['received_at', 'triggers_done_at', 'forwarded_at'], keep: { processing_until: 'a processing lease' } },
-	{ table: 'unsubscribes', link: { kind: 'contact', column: 'contact_id' }, columns: ['created_at'] },
+	{ table: 'unsubscribes', link: { kind: 'contact', column: 'contact_id' }, columns: ['created_at', 'resubscribed_at'] },
 	{ table: 'topic_optouts', link: { kind: 'contact', column: 'contact_id' }, columns: ['created_at'] },
 	{ table: 'list_members', link: { kind: 'contact', column: 'contact_id' }, columns: ['added_at'] },
 	{ table: 'site_visit_fires', link: { kind: 'contact', column: 'contact_id' }, columns: ['fired_at'] },
@@ -84,7 +84,7 @@ export const AGE_REGISTRY: AgeEntry[] = [
 	{
 		table: 'contact_engagement',
 		link: { kind: 'contact', column: 'contact_id' },
-		columns: ['first_sent_at', 'last_sent_at', 'last_open_at', 'last_click_at', 'last_reply_at', 'tier_changed_at', 'tier_override_until', 'tier_override_at'],
+		columns: ['first_sent_at', 'last_sent_at', 'last_open_at', 'last_click_at', 'last_reply_at', 'tier_changed_at', 'tier_override_until', 'tier_override_at', 'last_human_open_at'],
 		keep: { computed_at: 'when the rollup was computed; the row is marked for recompute instead' },
 		also: 'dirty = 1'
 	},

@@ -34,9 +34,9 @@
 // entrant held back by SEGMENT_TRIGGER_CAP whose marker is removed before the poll that takes it
 // starts at hops 0; the daily limit covers that case too.
 
-import { actorChainHops, enroll, noteChainCapped, wouldStart } from './automations';
+import { actorChainHops, noteChainCapped, wouldStart } from './automations';
+import { keepStarts, startOrKeep } from './start-safe';
 import { TAG_CHAIN_MAX_HOPS } from '$lib/automation-tags';
-import { recordPendingTriggers } from './automation-flow';
 import { parseRules, segmentMembershipSql, type SegmentRules } from './segment-query';
 import { sqliteUtc } from './businessdays';
 import { loadRuleHealth } from './rule-health';
@@ -61,6 +61,8 @@ export type SegmentTriggerSummary = {
 	deferred: number;
 	/** #836: triggers not polled because their segment is broken (snapshot kept); only when any. */
 	broken?: number;
+	/** #886: triggers that failed this tick (tried again next tick); only when any. */
+	failed?: number;
 };
 
 export type SegmentTrigger = { trigger_id: number; list_id: number; name: string; rules: SegmentRules };
@@ -180,87 +182,119 @@ export async function processSegmentTriggers(db: D1Database, now: Date = new Dat
 			summary.broken = (summary.broken ?? 0) + 1;
 			continue;
 		}
-		if (await ensureSegmentBaseline(db, t.trigger_id, t.list_id, t.rules)) {
-			summary.baselined++;
-			continue;
-		}
-		const m = membersSql(t.rules);
-		const left = await db
-			.prepare(`DELETE FROM trigger_segment_members WHERE trigger_id = ? AND contact_id NOT IN (${m.sql})`)
-			.bind(t.trigger_id, ...m.params)
-			.run();
-		summary.left += left.meta.changes ?? 0;
-
-		// One past the budget, to know whether anyone was held back.
-		const entrants = (
-			await db
-				.prepare(
-					`SELECT id FROM (${m.sql}) WHERE id NOT IN (SELECT contact_id FROM trigger_segment_members WHERE trigger_id = ?)
-					 ORDER BY id LIMIT ?`
-				)
-				.bind(...m.params, t.trigger_id, Math.max(0, budget) + 1)
-				.all<{ id: number }>()
-		).results.map((r) => r.id);
-		const take = entrants.slice(0, Math.max(0, budget));
-		if (entrants.length > take.length) {
-			summary.deferred++;
-			mark.deferred = true;
-		}
-		if (take.length === 0) continue;
-		mark.taken.push(...take);
-		budget -= take.length;
-		summary.entered += take.length;
-
-		// #806: whose entry this automation caused itself (its own-change markers).
+		// #886: each automation on its own. `settled` = the entrants dealt with (started, kept as a
+		// pending start, or held by the chain limit): only they become "seen". When something fails, the
+		// others are new again next tick, and the next automation goes on.
+		let take: number[] = [];
 		const own: number[] = [];
-		for (let i = 0; i < take.length; i += IN_CHUNK) {
-			const rows = await db
-				.prepare('SELECT contact_id FROM automation_own_changes WHERE automation_id = ? AND contact_id IN (SELECT value FROM json_each(?))')
-				.bind(t.id, JSON.stringify(take.slice(i, i + IN_CHUNK)))
-				.all<{ contact_id: number }>();
-			own.push(...rows.results.map((r) => r.contact_id));
-		}
-		if (t.status === 'paused') {
-			await recordPendingTriggers(db, t.id, take, 'segment_entered', t.trigger_id, { ownChangeIds: own });
-			summary.pending += take.length;
-		} else {
-			// #807: by chain length; past the limit, not started.
-			const chainOf = await markerChains(db, t.id, take, now);
-			const groups = new Map<string, { hops: number; startedAt: string | null; ids: number[] }>();
-			for (const c of take) {
-				const h = chainOf.get(c);
-				if (h && h.hops > TAG_CHAIN_MAX_HOPS) {
-					if (await wouldStart(db, t.id, c)) await noteChainCapped(db, h.actor, c, now);
-					continue;
-				}
-				const key = `${h?.hops ?? 0}|${h?.startedAt ?? ''}`;
-				const g = groups.get(key) ?? { hops: h?.hops ?? 0, startedAt: h?.startedAt ?? null, ids: [] };
-				g.ids.push(c);
-				groups.set(key, g);
+		const settled = new Set<number>();
+		let failed = false;
+		try {
+			if (await ensureSegmentBaseline(db, t.trigger_id, t.list_id, t.rules)) {
+				summary.baselined++;
+				continue;
 			}
-			for (const g of groups.values()) {
-				summary.enrolled += (
-					await enroll(db, t.id, g.ids, { now, trigger: { id: t.trigger_id, type: 'list_added' }, ownChangeIds: own, chainHops: g.hops, chainStartedAt: g.startedAt })
-				).enrolled;
-			}
-		}
-		// Everyone taken is now "seen", whether enroll() took them or not (unsubscribed,
-		// entry conditions, re-entry) — same as a list add that enrolls nobody.
-		for (let i = 0; i < take.length; i += IN_CHUNK) {
-			await db
-				.prepare(
-					`INSERT OR IGNORE INTO trigger_segment_members (trigger_id, contact_id)
-					 SELECT ?, value FROM json_each(?)`
-				)
-				.bind(t.trigger_id, JSON.stringify(take.slice(i, i + IN_CHUNK)))
+			const m = membersSql(t.rules);
+			const left = await db
+				.prepare(`DELETE FROM trigger_segment_members WHERE trigger_id = ? AND contact_id NOT IN (${m.sql})`)
+				.bind(t.trigger_id, ...m.params)
 				.run();
+			summary.left += left.meta.changes ?? 0;
+
+			// One past the budget, to know whether anyone was held back.
+			const entrants = (
+				await db
+					.prepare(
+						`SELECT id FROM (${m.sql}) WHERE id NOT IN (SELECT contact_id FROM trigger_segment_members WHERE trigger_id = ?)
+						 ORDER BY id LIMIT ?`
+					)
+					.bind(...m.params, t.trigger_id, Math.max(0, budget) + 1)
+					.all<{ id: number }>()
+			).results.map((r) => r.id);
+			take = entrants.slice(0, Math.max(0, budget));
+			if (entrants.length > take.length) {
+				summary.deferred++;
+				mark.deferred = true;
+			}
+			if (take.length === 0) continue;
+			budget -= take.length;
+			summary.entered += take.length;
+
+			// #806: whose entry this automation caused itself (its own-change markers).
+			for (let i = 0; i < take.length; i += IN_CHUNK) {
+				const rows = await db
+					.prepare('SELECT contact_id FROM automation_own_changes WHERE automation_id = ? AND contact_id IN (SELECT value FROM json_each(?))')
+					.bind(t.id, JSON.stringify(take.slice(i, i + IN_CHUNK)))
+					.all<{ contact_id: number }>();
+				own.push(...rows.results.map((r) => r.contact_id));
+			}
+			if (t.status === 'paused') {
+				if (await keepStarts(db, t.id, take, 'segment_entered', t.trigger_id, { ownChangeIds: own })) {
+					summary.pending += take.length;
+					for (const c of take) settled.add(c);
+				}
+			} else {
+				// #807: by chain length; past the limit, not started.
+				const chainOf = await markerChains(db, t.id, take, now);
+				const groups = new Map<string, { hops: number; startedAt: string | null; ids: number[] }>();
+				for (const c of take) {
+					const h = chainOf.get(c);
+					if (h && h.hops > TAG_CHAIN_MAX_HOPS) {
+						settled.add(c);
+						if (await wouldStart(db, t.id, c)) await noteChainCapped(db, h.actor, c, now);
+						continue;
+					}
+					const key = `${h?.hops ?? 0}|${h?.startedAt ?? ''}`;
+					const g = groups.get(key) ?? { hops: h?.hops ?? 0, startedAt: h?.startedAt ?? null, ids: [] };
+					g.ids.push(c);
+					groups.set(key, g);
+				}
+				for (const g of groups.values()) {
+					const r = await startOrKeep(
+						db,
+						t.id,
+						g.ids,
+						{ now, trigger: { id: t.trigger_id, type: 'list_added' }, ownChangeIds: own, chainHops: g.hops, chainStartedAt: g.startedAt },
+						'segment_entered'
+					);
+					summary.enrolled += r.enrolled;
+					summary.pending += r.kept;
+					// Neither started nor kept: left out of the snapshot, so the next tick takes them again.
+					const again = new Set(r.unsaved);
+					for (const c of g.ids) if (!again.has(c)) settled.add(c);
+				}
+			}
+		} catch (e) {
+			failed = true;
+			console.error(`segment trigger: automation ${t.id} failed:`, e instanceof Error ? e.message : e);
+		}
+		const seen = take.filter((c) => settled.has(c));
+		mark.taken.push(...seen);
+		// Everyone settled is now "seen", whether enroll() took them or not (unsubscribed,
+		// entry conditions, re-entry) — same as a list add that enrolls nobody.
+		for (let i = 0; i < seen.length; i += IN_CHUNK) {
+			const part = JSON.stringify(seen.slice(i, i + IN_CHUNK));
+			const write = () =>
+				db.prepare(`INSERT OR IGNORE INTO trigger_segment_members (trigger_id, contact_id) SELECT ?, value FROM json_each(?)`).bind(t.trigger_id, part).run();
+			try {
+				await write().catch(write);
+			} catch (e) {
+				failed = true;
+				console.error(`segment trigger: the snapshot of automation ${t.id} was not saved:`, e instanceof Error ? e.message : e);
+			}
+		}
+		if (failed || seen.length < take.length) {
+			summary.failed = (summary.failed ?? 0) + 1;
+			mark.deferred = true; // its own-change markers stay for the entrants the next tick looks at
 		}
 	}
-	// #807: markers of automations without a segment start were read by every poll above.
-	await db
-		.prepare('DELETE FROM automation_own_changes WHERE at <= ? AND automation_id NOT IN (SELECT value FROM json_each(?))')
-		.bind(pollStart, JSON.stringify([...polled.keys()]))
-		.run();
+	// #807: markers of automations without a segment start were read by every poll above. (#886: kept
+	// for the next tick when one of the polls failed.)
+	if (!summary.failed)
+		await db
+			.prepare('DELETE FROM automation_own_changes WHERE at <= ? AND automation_id NOT IN (SELECT value FROM json_each(?))')
+			.bind(pollStart, JSON.stringify([...polled.keys()]))
+			.run();
 	// #806: the poll has looked at these contacts; their own-change markers are used up.
 	for (const [automationId, mark] of polled) {
 		if (!mark.deferred) {

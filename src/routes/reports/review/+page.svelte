@@ -1,6 +1,8 @@
 <script lang="ts">
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
+	import BusinessAsk from '$lib/components/BusinessAsk.svelte';
 	import { actionNotes, changeText, periodText, valueText } from '$lib/business-review-view';
+	import { askWhyHref, askWhyQuestion } from '$lib/business-ask';
 
 	let { data } = $props();
 
@@ -31,6 +33,9 @@
 		use their own dates, shown on each card.
 	</p>
 </div>
+
+<!-- #882: ask a business question; each finding's Ask why fills it. -->
+<BusinessAsk />
 
 {#if review.unreadable > 0}
 	<p class="notice warn" role="status">
@@ -81,6 +86,11 @@
 					{#if f.note}<p class="note muted">{f.note}</p>{/if}
 					<p class="links">
 						<a href={f.report.href}>See {f.report.label}</a>
+						<!-- #882: fills the Ask box with a question about this finding; it does not send. -->
+						<a
+							href={askWhyHref(askWhyQuestion(f.headline, periodText(review.range)), { range: review.range.key })}
+							data-sveltekit-reset="false">Ask why</a
+						>
 					</p>
 				</li>
 			{/each}

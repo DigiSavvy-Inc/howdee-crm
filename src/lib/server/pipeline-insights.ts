@@ -2,7 +2,9 @@
 // keeps: stage moves are in `pipeline_history` (one row per add / move / remove, `from_stage_id`
 // NULL = added to the board), cards in `pipeline_cards`, conversations in conversations.ts. No
 // SvelteKit imports. Only active contacts count (`contacts.archived_at IS NULL`; a deleted
-// contact's history joins no contact row). Every function takes `now`, so one clock serves a page.
+// contact's history joins no contact row), except what is history (#888: Win rate, Stage conversion,
+// Recently won and lost, closedDealsBetween), which archiving doesn't change. Every function takes `now`, so one
+// clock serves a page.
 // Definitions: docs/pipeline.md → Insights.
 
 import { daysSince } from '$lib/pipeline';
@@ -63,10 +65,12 @@ export type WinRate = {
  *     the two (an add in between means that move belongs to a later deal). A won → won move and a
  *     removal (to NULL) never undo a close; re-adding the contact starts a new deal instead.
  * Then the latest such row per deal (`rn = 1`), so every deal counts once, in its final kind; a
- * repeat customer can count once per closed deal. Active contacts only. Kinds and positions are
- * the stages' current ones (no snapshots).
+ * repeat customer can count once per closed deal. #888: a closed deal counts whether or not its
+ * contact was archived later (archiving doesn't change history); a deleted contact's rows join no
+ * contact and drop out. Kinds and positions are the stages' current ones (no snapshots). #881: exported
+ * for the sales cycle reports, so their wins are these wins.
  */
-function finalClosesSql(windowed: boolean): string {
+export function finalClosesSql(windowed: boolean): string {
 	return `WITH closes AS (
 		  SELECT h.id, h.contact_id, h.from_stage_id, s.kind, s.name AS stage_name, h.created_at AS closed_at,
 		         (SELECT MAX(d.id) FROM pipeline_history d
@@ -74,7 +78,7 @@ function finalClosesSql(windowed: boolean): string {
 		             AND d.id <= h.id) AS deal
 		  FROM pipeline_history h
 		  JOIN pipeline_stages s ON s.id = h.to_stage_id AND s.kind IN ('won', 'lost')
-		  JOIN contacts c ON c.id = h.contact_id AND c.archived_at IS NULL
+		  JOIN contacts c ON c.id = h.contact_id
 		  WHERE h.created_at <= ?2 ${windowed ? 'AND h.created_at >= ?1' : ''}
 		    AND h.from_stage_id IS NOT h.to_stage_id
 		    AND NOT EXISTS (SELECT 1 FROM pipeline_stages f WHERE f.id = h.from_stage_id AND f.kind = s.kind)
@@ -189,7 +193,8 @@ function laterMoveSql(alias: string, stageAlias: string, target: string): string
  * moves into each open stage in the window; "moved on" and "lost" count later moves of the same
  * deal up to `to`, so an earlier window is read as it stood at its end. Per contact and stage,
  * each entrant is in at most one of moved on, lost (without moving on first) and still there; the
- * rest moved back or left the board. "Still there" is today's card, not the end of the window: for
+ * rest moved back or left the board. #888: a contact archived later stays in all of them but still
+ * there, which leaves archived contacts out. "Still there" is today's card, not the end of the window: for
  * a past window, a card that entered in it and moved forward only after the window ended is in
  * none of the three. `stageConversion` is this with the last `days` days up to now, without the
  * outcomes (`outcomes: false`: lost and still there are null and not queried).
@@ -205,7 +210,7 @@ export async function stageConversionBetween(
 	const lostSql = outcomes ? `CASE WHEN h.id IS NULL THEN 0 ELSE ${laterMoveSql('h3', 's3', "s3.kind = 'lost'")} END` : '0';
 	const stillSql = outcomes
 		? `CASE WHEN h.id IS NULL THEN 0 ELSE EXISTS (
-			          SELECT 1 FROM pipeline_cards pc
+			          SELECT 1 FROM pipeline_cards pc JOIN contacts sc ON sc.id = pc.contact_id AND sc.archived_at IS NULL
 			          WHERE pc.contact_id = h.contact_id AND pc.stage_id = s.id
 			            AND NOT EXISTS (
 			              SELECT 1 FROM pipeline_history a
@@ -222,7 +227,7 @@ export async function stageConversionBetween(
 			 LEFT JOIN pipeline_history h
 			   ON h.to_stage_id = s.id AND h.created_at >= ?1 AND h.created_at <= ?2
 			  AND h.from_stage_id IS NOT h.to_stage_id
-			  AND h.contact_id IN (SELECT id FROM contacts WHERE archived_at IS NULL)
+			  AND h.contact_id IN (SELECT id FROM contacts)
 			 WHERE s.kind = 'open'
 			 ORDER BY s.position, s.id, h.id`
 		)

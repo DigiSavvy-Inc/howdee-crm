@@ -3,8 +3,7 @@
 // Condition step — keeping this here avoids an import cycle).
 
 import { TRIGGER_METRICS, crossed, type CrossDirection } from '$lib/company-metrics';
-import { enroll } from './automations';
-import { recordPendingTriggers } from './automation-flow';
+import { keepStarts, startOrKeep } from './start-safe';
 import { liveTriggersOfType } from './automation-triggers';
 
 const TRIGGER_KEYS = TRIGGER_METRICS.map((m) => m.key);
@@ -39,6 +38,9 @@ export async function evaluateMetricCrossings(db: D1Database): Promise<CrossingS
 		}))
 	};
 
+	// #886: every crossing and its contacts are read before anybody is started. A failed read here
+	// starts nobody and leaves the snapshot as it was, so the next sync finds the same crossings.
+	const starts: { a: (typeof autos.results)[number]; contacts: number[] }[] = [];
 	for (const a of autos.results) {
 		if (!a.trigger_metric || !TRIGGER_KEYS.includes(a.trigger_metric) || a.trigger_threshold === null) continue;
 		const dir: CrossDirection = a.trigger_direction === 'below' ? 'below' : 'above';
@@ -56,14 +58,14 @@ export async function evaluateMetricCrossings(db: D1Database): Promise<CrossingS
 				.prepare('SELECT id FROM contacts WHERE company_id = ? ORDER BY id')
 				.bind(row.company_id)
 				.all<{ id: number }>();
-			// #397: a paused automation records the contacts (offered on resume), never enrolls.
-			if (a.status === 'paused') {
-				await recordPendingTriggers(db, a.id, contacts.results.map((c) => c.id), 'company_metric', a.trigger_id);
-				continue;
-			}
-			const res = await enroll(db, a.id, contacts.results.map((c) => c.id), { trigger: { id: a.trigger_id, type: 'company_metric' } });
-			summary.enrolled += res.enrolled;
+			starts.push({ a, contacts: contacts.results.map((c) => c.id) });
 		}
+	}
+	// One automation that fails keeps its starts as pending starts; the others go on.
+	for (const { a, contacts } of starts) {
+		// #397: a paused automation records the contacts (offered on resume), never enrolls.
+		if (a.status === 'paused') await keepStarts(db, a.id, contacts, 'company_metric', a.trigger_id);
+		else summary.enrolled += (await startOrKeep(db, a.id, contacts, { trigger: { id: a.trigger_id, type: 'company_metric' } }, 'company_metric')).enrolled;
 	}
 
 	const upsert = db.prepare(

@@ -16,7 +16,7 @@ export const POST: RequestHandler = async (event) => {
 		}
 		const db = event.platform?.env?.DB;
 		if (!db) return new Response('Unavailable.', { status: 503, headers: plain });
-		await unsubscribeAll(
+		const done = await unsubscribeAll(
 			db,
 			await getMailProvider(db, event.platform?.env),
 			payload,
@@ -24,6 +24,8 @@ export const POST: RequestHandler = async (event) => {
 			null,
 			{ onlyOnce: true }
 		);
+		// #884: only say so when it is true.
+		if (!done.unsubscribed) return new Response('Unavailable, try again later.', { status: 503, headers: plain });
 		return new Response('Unsubscribed.', { status: 200, headers: plain });
 	} catch (e) {
 		console.error('one-click unsubscribe failed:', e);

@@ -21,6 +21,9 @@ export { parseRecipientAllowlist, recipientAllowed, type RecipientAllowlist };
 /** The `message` of a held result. */
 export const HELD_RESULT_MESSAGE = 'Held: outside the test allowlist';
 
+/** #887: the provider was called but gave no result for a message: it may have been sent. */
+export const NO_RESULT_ERROR = 'No result from the provider';
+
 const RECIPIENT_HEADERS = new Set(['to', 'cc', 'bcc']);
 
 /** Bare, lowercased addresses in a header value: `"Ann" <ann@x.test>, bob@y.test` → both. */
@@ -78,7 +81,7 @@ export function withRecipientAllowlist(provider: MailProvider): MailProvider {
 		if (allowedIdx.length) {
 			const sent = (await send(allowedIdx.map((i) => messages[i]))) ?? [];
 			allowedIdx.forEach((idx, j) => {
-				results[idx] = sent[j] ?? { ok: false, error: 'No result from the provider', permanent: false };
+				results[idx] = sent[j] ?? { ok: false, error: NO_RESULT_ERROR, permanent: false };
 			});
 		}
 		return results;

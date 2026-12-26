@@ -15,9 +15,9 @@
 		type StoredMessage,
 		type StreamEvent
 	} from '$lib/assistant-view';
-	import { ASSISTANT_WIDTH_KEY, assistant, assistantSelection, clampAssistantWidth, noteDraftUpdate } from '$lib/assistant.svelte';
+	import { ASSISTANT_WIDTH_KEY, assistant, assistantSelection, assistantThreadRequest, clampAssistantWidth, noteDraftUpdate } from '$lib/assistant.svelte';
 	import AssistantActionCard from '$lib/components/AssistantActionCard.svelte';
-	import { canUndo, draftIdOf, selectionLabel, upsertAction, type ActionCard } from '$lib/assistant-actions';
+	import { actionRequest, canUndo, draftIdOf, selectionLabel, upsertAction, type ActionCard } from '$lib/assistant-actions';
 
 	// The in-app assistant (#287): a right drawer on desktop (380–640px, drag the left edge),
 	// a full-screen sheet at ≤ 768px. Mounted once in the root layout, so a conversation
@@ -71,6 +71,8 @@
 	}
 	let cardBusy = $state<number | null>(null);
 	let cardErrors = $state<Record<number, string>>({});
+	// #885: undoing would start or send something: the reasons, until Undo anyway / Keep it.
+	let undoConfirms = $state<Record<number, string[]>>({});
 
 	if (browser) width = clampAssistantWidth(Number(localStorage.getItem(ASSISTANT_WIDTH_KEY)) || 420);
 
@@ -139,6 +141,13 @@
 		scrollDown();
 	}
 
+	// #882: "Open in the assistant" from the Ask about your business box opens that thread here.
+	$effect(() => {
+		const n = assistantThreadRequest.n;
+		if (!n) return;
+		untrack(() => openThread(assistantThreadRequest.id));
+	});
+
 	function sendExample(text: string) {
 		input = text;
 		send();
@@ -167,35 +176,48 @@
 	}
 
 	/** #301: Approve / Cancel a paused write — the turn resumes as a new streamed reply. */
-	async function resume(id: number, op: 'approve' | 'cancel') {
+	async function resume(card: ActionCard, op: 'approve' | 'cancel') {
 		if (busy) return;
 		items.push({ kind: 'assistant', text: '', tools: [], costMicros: 0, tokens: 0, streaming: true });
 		const current = items[items.length - 1] as Extract<ChatItem, { kind: 'assistant' }>;
-		await runStream(`/api/assistant/actions/${id}`, { op }, current);
+		// #885: Approve sends the notes on the card, so one the person has not seen is never approved.
+		await runStream(`/api/assistant/actions/${card.id}`, actionRequest(op, card.scope?.notes), current);
 	}
 
 	/** #301: Undo a write. A refusal (the record changed since) shows on the card. */
-	async function undo(id: number) {
+	async function undo(id: number, anyway = false) {
 		if (cardBusy !== null) return;
+		// #885: Undo anyway sends back the notes that were shown; a new one asks again.
+		const shown = anyway ? (undoConfirms[id] ?? []) : null;
 		cardBusy = id;
 		cardErrors = { ...cardErrors, [id]: '' };
+		keepChange(id);
 		try {
 			const res = await fetch(`/api/assistant/actions/${id}`, {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ op: 'undo' })
+				body: JSON.stringify(actionRequest('undo', shown))
 			});
-			const body = (await res.json().catch(() => ({}))) as { action?: ActionCard; error?: string };
+			const body = (await res.json().catch(() => ({}))) as { action?: ActionCard; error?: string; confirm?: string[] };
 			if (body.action) {
 				upsertAction(items, null, body.action);
 				cardChanged(body.action);
 			}
-			if (!res.ok) cardErrors = { ...cardErrors, [id]: body.error ?? `Undo failed (HTTP ${res.status}).` };
+			if (!res.ok && Array.isArray(body.confirm) && body.confirm.length) undoConfirms = { ...undoConfirms, [id]: body.confirm };
+			else if (!res.ok) cardErrors = { ...cardErrors, [id]: body.error ?? `Undo failed (HTTP ${res.status}).` };
 		} catch {
 			cardErrors = { ...cardErrors, [id]: 'The connection dropped.' };
 		} finally {
 			cardBusy = null;
 		}
+	}
+
+	/** #885: Keep it — drop the pending Undo question. */
+	function keepChange(id: number) {
+		if (!(id in undoConfirms)) return;
+		const rest = { ...undoConfirms };
+		delete rest[id];
+		undoConfirms = rest;
 	}
 
 	async function runStream(url: string, payload: unknown, current: Extract<ChatItem, { kind: 'assistant' }>) {
@@ -405,9 +427,12 @@
 										action={a}
 										busy={busy || cardBusy !== null}
 										error={cardErrors[a.id] ?? ''}
-										onUndo={undo}
-										onApprove={(id) => resume(id, 'approve')}
-										onCancel={(id) => resume(id, 'cancel')}
+										undoConfirm={undoConfirms[a.id] ?? null}
+										onUndo={(id) => undo(id)}
+										onUndoAnyway={(id) => undo(id, true)}
+										onKeep={keepChange}
+										onApprove={() => resume(a, 'approve')}
+										onCancel={() => resume(a, 'cancel')}
 									/>
 								{/each}
 							{/snippet}

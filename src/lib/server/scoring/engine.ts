@@ -39,7 +39,7 @@ import {
 	type RuleFilter,
 	type SourceTable
 } from '$lib/scoring';
-import { normalizeRuleSet, ruleSetHasUnreadable } from '$lib/condition-rules';
+import { MAX_CONDITION_RULES, normalizeRuleSet, ruleDaysUnfinished, ruleSetHasUnreadable } from '$lib/condition-rules';
 import { evaluateRuleSet } from '$lib/form-logic';
 import type { AnswerValue } from '$lib/forms';
 
@@ -820,7 +820,16 @@ export function conditionUnreadableFrozen(rulesJson: string | null): boolean {
 	}
 	const rules = raw && typeof raw === 'object' ? (raw as { rules?: unknown }).rules : null;
 	if (!Array.isArray(rules)) return false;
-	return ruleSetHasUnreadable(raw) && normalizeRuleSet(raw) !== null;
+	return (ruleSetHasUnreadable(raw) && normalizeRuleSet(raw) !== null) || daysUnfinished(rules);
+}
+
+/** #886: a readable, unmarked condition whose day count or date is unfinished ("opened in the last
+ *  '' days"): before #886 it still had a meaning, so reading it as false would take points back. */
+function daysUnfinished(rules: unknown[]): boolean {
+	return rules.slice(0, MAX_CONDITION_RULES).some((r) => {
+		const o = r && typeof r === 'object' ? (r as { field?: unknown; op?: unknown; value?: unknown; value2?: unknown; invalid?: unknown }) : null;
+		return !!o && !o.invalid && typeof o.field === 'string' && ruleDaysUnfinished({ field: o.field, op: typeof o.op === 'string' ? o.op : '', value: o.value, value2: o.value2 });
+	});
 }
 
 /** #836: true when a stored condition rule set names something deleted (or a broken segment).
@@ -839,6 +848,7 @@ export function conditionFrozen(rulesJson: string | null, health: RuleHealth): b
 	// (A set of only such entries was already read as nothing on main: no match, points taken back.
 	// conditionSql still gives null for it, exactly as on main, so it is not frozen.)
 	if (ruleSetHasUnreadable(raw) && normalizeRuleSet(raw) !== null) return true;
+	if (daysUnfinished(rules)) return true;
 	return health.ruleSetDead(rules.filter((r) => r && typeof r === 'object') as RuleRef[]);
 }
 
@@ -1017,23 +1027,41 @@ export async function computePairs(
 		const v = Math.round(values.get(`${p[0]}:${p[1]}`) ?? 0);
 		return { c: p[0], s: p[1], v, b: bandFor(v, parseBands(meta.get(p[1])?.bands)) };
 	});
-	await recordScoreChanges(db, updates, nowIso, !!opts.quiet, opts.actorAutomationId ?? null);
-	await db.batch(
-		chunks(updates).map((part) =>
-			db
-				.prepare(
-					`UPDATE contact_scores AS cs SET
+	// #886: a score whose bands were saved while this ran is skipped (its contacts stay to be
+	// recomputed): these bands are the old labels, and writing them back would later read as contacts
+	// moving between bands. The changes and the values go in one batch, so they can't disagree.
+	const bandsRead = JSON.stringify(Object.fromEntries([...meta].map(([id, m]) => [String(id), m.bands])));
+	const changes = await scoreChangeStatements(db, updates, nowIso, !!opts.quiet, opts.actorAutomationId ?? null, bandsRead);
+	const writes = chunks(updates).map((part) =>
+		db
+			.prepare(
+				`UPDATE contact_scores AS cs SET
 						prev_value = CASE WHEN cs.value != u.v THEN cs.value ELSE cs.prev_value END,
 						changed_at = CASE WHEN cs.value != u.v THEN ? ELSE cs.changed_at END,
 						value = u.v, band = u.b, updated_at = ?, dirty = 0, trigger_quiet = 0, trigger_actor_automation_id = NULL
 					 FROM (SELECT json_extract(value, '$.c') AS c, json_extract(value, '$.s') AS s, json_extract(value, '$.v') AS v,
 							json_extract(value, '$.b') AS b FROM json_each(?)) AS u
-					 WHERE cs.contact_id = u.c AND cs.score_id = u.s`
-				)
-				.bind(nowIso, nowIso, JSON.stringify(part))
-		)
+					 WHERE cs.contact_id = u.c AND cs.score_id = u.s AND ${bandsUnchangedSql('u.s')}`
+			)
+			.bind(nowIso, nowIso, JSON.stringify(part), bandsRead)
 	);
+	for (let attempt = changes.length ? 1 : 3; ; attempt++) {
+		try {
+			await db.batch(attempt < 3 ? [...changes, ...writes] : writes);
+			break;
+		} catch (e) {
+			if (attempt >= 3) throw e;
+			// Best-effort, as before: a change that can't be recorded (tried twice) never stops the recompute.
+			console.error('score change recording failed:', e);
+		}
+	}
 	return updates.length;
+}
+
+/** #886: SQL true while score `idExpr` still has the bands this recompute read (one bound value: JSON
+ *  of score id → the stored bands text). */
+function bandsUnchangedSql(idExpr: string): string {
+	return `(SELECT d.bands FROM score_defs d WHERE d.id = ${idExpr}) IS (SELECT br.value FROM json_each(?) br WHERE br.key = CAST(${idExpr} AS TEXT))`;
 }
 
 /** Score ids an active or paused `score_changed` automation watches (#467; #805: any of its triggers). */
@@ -1049,26 +1077,27 @@ async function watchedScoreIds(db: D1Database): Promise<Set<number>> {
 }
 
 /**
- * #467: before the cache rows are overwritten, append a `score_change_events` row for each
- * contact × score whose value or band is about to change — only for scores a `score_changed`
+ * #467: the statements that, run before the cache rows are overwritten (in the same batch, #886),
+ * append a `score_change_events` row for each contact × score whose value or band is about to change — only for scores a `score_changed`
  * automation watches. The heartbeat drains them into enroll() right after this job
  * (src/lib/server/score-trigger.ts); the engine never imports the automation engine.
  * Best-effort: a failure here never stops the recompute.
  * #552: a change is `quiet` when this recompute is the assistant's or the pair was flagged
  * (`trigger_quiet`); the drain skips quiet rows, so the assistant never enrolls anyone.
  */
-async function recordScoreChanges(
+async function scoreChangeStatements(
 	db: D1Database,
 	updates: { c: number; s: number; v: number; b: string | null }[],
 	nowIso: string,
 	quiet: boolean,
-	actor: number | null = null
-): Promise<void> {
+	actor: number | null,
+	bandsRead: string
+): Promise<D1PreparedStatement[]> {
 	try {
 		const watched = await watchedScoreIds(db);
-		if (!watched.size) return;
+		if (!watched.size) return [];
 		const mine = updates.filter((u) => watched.has(u.s));
-		if (!mine.length) return;
+		if (!mine.length) return [];
 		const before = new Map<string, { value: number; band: string | null; q: number; a: number | null }>();
 		for (const part of chunks(mine.map((u) => [u.c, u.s]))) {
 			const res = await db
@@ -1084,20 +1113,19 @@ async function recordScoreChanges(
 			.map((u) => ({ u, old: before.get(`${u.c}:${u.s}`) ?? { value: 0, band: null, q: 0, a: null } }))
 			.filter(({ u, old }) => old.value !== u.v || (old.band ?? '') !== (u.b ?? ''))
 			.map(({ u, old }) => ({ c: u.c, s: u.s, ov: old.value, nv: u.v, ob: old.band, nb: u.b, q: quiet || old.q ? 1 : 0, a: actor ?? old.a ?? null }));
-		if (!changes.length) return;
-		await db.batch(
-			chunks(changes).map((part) =>
-				db
-					.prepare(
+		return chunks(changes).map((part) =>
+			db
+				.prepare(
 						`INSERT INTO score_change_events (contact_id, score_id, old_value, new_value, old_band, new_band, created_at, quiet, actor_automation_id)
 						 SELECT json_extract(j.value, '$.c'), json_extract(j.value, '$.s'), json_extract(j.value, '$.ov'), json_extract(j.value, '$.nv'),
-							json_extract(j.value, '$.ob'), json_extract(j.value, '$.nb'), ?, json_extract(j.value, '$.q'), json_extract(j.value, '$.a') FROM json_each(?) j`
-					)
-					.bind(nowIso, JSON.stringify(part))
-			)
+							json_extract(j.value, '$.ob'), json_extract(j.value, '$.nb'), ?, json_extract(j.value, '$.q'), json_extract(j.value, '$.a') FROM json_each(?) j
+						 WHERE ${bandsUnchangedSql("json_extract(j.value, '$.s')")}`
+				)
+				.bind(nowIso, JSON.stringify(part), bandsRead)
 		);
 	} catch (e) {
 		console.error('score change recording failed:', e);
+		return [];
 	}
 }
 

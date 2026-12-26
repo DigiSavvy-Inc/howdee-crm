@@ -71,7 +71,8 @@ export async function fireSiteActivityTriggers(
 		const cfg = parseSiteActivityConfig(a.trigger_config);
 		if (cfg.site_id !== null && cfg.site_id !== ev.siteId) continue;
 		if (!pageCounts(ev.path, cfg)) continue;
-		if (a.status === 'active' && a.last_fired && cfg.cooldown_hours > 0) {
+		// #887: the cooldown applies to a paused automation too (no pending start inside it).
+		if (a.last_fired && cfg.cooldown_hours > 0) {
 			const last = Date.parse(a.last_fired.replace(' ', 'T') + 'Z');
 			if (Number.isFinite(last) && now.getTime() - last < cfg.cooldown_hours * 3_600_000) {
 				summary.cooling++;

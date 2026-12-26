@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { env } from 'cloudflare:test';
+import { actionRequest } from '../src/lib/assistant-actions';
 import { handleAction, handleChat } from '../src/lib/server/ai/chat';
 import {
 	AI_CONFIG_KEY,
@@ -210,7 +211,7 @@ describe('when on', () => {
 
 		const actionId = pending.action.id;
 		const resumed = await readSse(
-			await handleAction(routeEvent(`/api/assistant/actions/${actionId}`, { user: member, body: { op: 'approve' }, params: { id: String(actionId) } }), { fetch: f })
+			await handleAction(routeEvent(`/api/assistant/actions/${actionId}`, { user: member, body: actionRequest('approve', pending.action.scope.notes), params: { id: String(actionId) } }), { fetch: f })
 		);
 		expect(resumed.find((e) => e.type === 'action')).toMatchObject({ action: { id: actionId, status: 'approved', noUndo: true } });
 		expect(await exists(id)).toBe(false);

@@ -11,7 +11,9 @@
 // while the draft is still exactly as the assistant left it.
 
 import { composeUrl, MAX_PREHEADER, MAX_SUBJECT } from '../../campaign-drafts';
-import { audienceView, existingGroups, normalizeAudience, readAudiences, writeAudience, MAX_AUDIENCE_GROUPS, type Audience } from '../../campaign-audience';
+import { audienceStatements, audienceView, existingGroups, normalizeAudience, readAudiences, MAX_AUDIENCE_GROUPS, type Audience } from '../../campaign-audience';
+import { deliverabilityHoldSql, HELD_ADMIN_ONLY, heldAudienceChange } from '../../campaign-hold';
+import { writeIfDraft, writeNewDraft } from '../../draft-write';
 import { audienceLabel } from '$lib/campaign-audience';
 import { renderBody, storedBlocks } from '../../compose-body';
 import { getSignature } from '../../email-signature';
@@ -87,20 +89,25 @@ async function requireDraft(ctx: ToolContext, input: Record<string, unknown>): P
 	return r;
 }
 
-/** Write every draft field (and re-render the stored preview HTML/text). Draft rows only. */
+/** Write every draft field (and re-render the stored preview HTML/text) with the audience, in one
+ *  batch (#883). Draft rows only: a campaign scheduled meanwhile is not changed at all. */
 async function writeState(db: D1Database, s: DraftState): Promise<boolean> {
 	const { html, text } = renderBody({ blocks: storedBlocks(s.body_blocks), md: s.body_md }, { preheader: s.preheader || undefined, signature: await getSignature(db) });
-	const row = await db
-		.prepare(
-			`UPDATE campaigns SET subject = ?, preheader = ?, body_md = ?, body_blocks = ?, body_html = ?, body_text = ?,
-			        list_id = ?, from_email = ?, scheduled_at = ?, template_id = ?
-			 WHERE id = ? AND status = 'draft' RETURNING id`
-		)
-		.bind(s.subject, s.preheader, s.body_md, s.body_blocks, html, text, s.list_id, s.from_email, s.scheduled_at, s.template_id, s.campaign_id)
-		.first<{ id: number }>();
-	if (row) await writeAudience(db, s.campaign_id, audienceOf(s));
-	return !!row;
+	return await writeIfDraft(db, s.campaign_id, [
+		db
+			.prepare(
+				`UPDATE campaigns SET subject = ?, preheader = ?, body_md = ?, body_blocks = ?, body_html = ?, body_text = ?,
+				        list_id = ?, from_email = ?, scheduled_at = ?, template_id = ?
+				 WHERE id = ? AND status = 'draft'`
+			)
+			.bind(s.subject, s.preheader, s.body_md, s.body_blocks, html, text, s.list_id, s.from_email, s.scheduled_at, s.template_id, s.campaign_id),
+		...audienceStatements(db, s.campaign_id, audienceOf(s))
+	]);
 }
+
+/** #883: the acting user may not give this held draft another audience (only an admin may). */
+const heldForUser = async (ctx: ToolContext, next: DraftState): Promise<boolean> =>
+	ctx.user.role !== 'admin' && (await heldAudienceChange(ctx.db, next.campaign_id, audienceOf(next)));
 
 // ── Field arguments (key-present: a key in the call is written, null clears) ─────────────
 
@@ -241,6 +248,7 @@ async function restore(ctx: ToolContext, before: unknown, after: unknown): Promi
 	if (!r) throw new UndoRefused('That draft no longer exists.');
 	if (r.status !== 'draft') throw new UndoRefused(`Campaign #${r.campaign_id} is ${r.status} now — nothing was undone.`);
 	if (!sameState(stateOf(r), a)) throw new UndoRefused(`Draft #${r.campaign_id} was edited since — nothing was undone.`);
+	if (await heldForUser(ctx, b)) throw new UndoRefused(`${HELD_ADMIN_ONLY} Nothing was undone.`);
 	if (!(await writeState(ctx.db, b))) throw new UndoRefused(`Campaign #${r.campaign_id} is no longer a draft — nothing was undone.`);
 }
 
@@ -393,10 +401,11 @@ export const campaignDraftTools: Tool[] = [
 					                        status, recipient_count, sent_at)
 					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, NULL) RETURNING id`
 				)
-				.bind(s.subject, s.preheader, s.body_md, s.body_blocks, html, text, s.list_id, s.from_email, s.scheduled_at, s.template_id)
+				.bind(s.subject, s.preheader, s.body_md, s.body_blocks, html, text, null, s.from_email, s.scheduled_at, s.template_id)
 				.first<{ id: number }>();
 			const after = { ...s, campaign_id: row!.id };
-			await writeAudience(ctx.db, after.campaign_id, audienceOf(after));
+			// #883: inserted with no audience, then the whole audience (and list_id) in one batch.
+			await writeNewDraft(ctx.db, after.campaign_id, audienceStatements(ctx.db, after.campaign_id, audienceOf(after)));
 			return outcome(ctx, `Created draft #${after.campaign_id} “${after.subject}”`, null, after);
 		},
 		undo: async (ctx, _before, after) => {
@@ -408,9 +417,10 @@ export const campaignDraftTools: Tool[] = [
 			const del = await ctx.db
 				.prepare(
 					`DELETE FROM campaigns WHERE id = ? AND status = 'draft' AND recipient_count = 0
-					 AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)`
+					 AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)
+					 AND (? = 1 OR NOT (${deliverabilityHoldSql('campaigns')}))`
 				)
-				.bind(a.campaign_id)
+				.bind(a.campaign_id, ctx.user.role === 'admin' ? 1 : 0)
 				.run();
 			if (!del.meta.changes) throw new UndoRefused(`Draft #${a.campaign_id} was kept.`);
 		}
@@ -425,6 +435,7 @@ export const campaignDraftTools: Tool[] = [
 		plan: async (ctx, input) => {
 			const r = await requireDraft(ctx, input);
 			const next = await patched(ctx, stateOf(r), input);
+			if (await heldForUser(ctx, next)) throw new ToolInputError(HELD_ADMIN_ONLY);
 			const body = bodyChanged(stateOf(r), next);
 			if (!body && !fieldChanges(stateOf(r), next).length && !audienceChanged(stateOf(r), next)) throw new ToolInputError('Nothing to change.');
 			return { count: 0, sample: [], summary: body ? `Replace the whole body of draft “${r.subject}”` : `Update draft “${r.subject}”`, approve: body };
@@ -433,6 +444,7 @@ export const campaignDraftTools: Tool[] = [
 			const r = await requireDraft(ctx, input);
 			const before = stateOf(r);
 			const after = await patched(ctx, before, input);
+			if (await heldForUser(ctx, after)) throw new ToolInputError(HELD_ADMIN_ONLY);
 			if (!(await writeState(ctx.db, after))) throw new ToolInputError(NOT_DRAFT(r.campaign_id, 'no longer a draft'));
 			const changes = await allChanges(ctx.db, before, after);
 			const parts = [...changes.map((c) => c.field), ...(bodyChanged(before, after) ? ['body'] : [])];

@@ -70,10 +70,12 @@ export type OutboundMessage = {
 /** One result per message, same order. A failure is `permanent` when retrying can't help (bad
  *  address, suppressed recipient) — the engine fails fast on those, and a refusal at send time
  *  is a hard bounce. `transport` = the request itself failed, so whether the provider took the
- *  message is unknown. `raw` = the provider's own result object. */
+ *  message is unknown. `maybeSent` (#887) = this answer is a refusal, but an earlier try of the same
+ *  call ended with no clear answer, so the message may have gone out. `raw` = the provider's own
+ *  result object. */
 export type SendResult =
 	| { ok: true; messageId: string; code?: number; message?: string; raw?: unknown }
-	| { ok: false; error: string; permanent: boolean; code?: number; transport?: boolean; raw?: unknown };
+	| { ok: false; error: string; permanent: boolean; code?: number; transport?: boolean; maybeSent?: boolean; raw?: unknown };
 
 /**
  * The per-recipient result the shared send path hands back to its callers (the automation
@@ -89,6 +91,8 @@ export type MailResult = {
 	SubmittedAt?: string;
 	Transport?: boolean;
 	Permanent?: boolean;
+	/** #887: see `SendResult.maybeSent`. */
+	MaybeSent?: boolean;
 };
 
 /** Neutral → caller shape. A Postmark result passes through unchanged. */
@@ -101,8 +105,17 @@ export function toMailResult(r: SendResult | undefined | null): MailResult | und
 		ErrorCode: r.code ?? -1,
 		Message: r.error,
 		...(r.transport ? { Transport: true } : {}),
-		...(r.permanent ? { Permanent: true } : {})
+		...(r.permanent ? { Permanent: true } : {}),
+		...(r.maybeSent ? { MaybeSent: true } : {})
 	};
+}
+
+/** #887: the runtime's own limit stopped the request before it left the Worker (Cloudflare's
+ *  "Too many subrequests" / "Too many API requests by single worker invocation"): nothing was sent.
+ *  Any other failed request ("Network connection lost", a timeout) can't be told apart from one the
+ *  provider took. */
+export function neverLeftWorker(message: string | null | undefined): boolean {
+	return /too many (subrequests|api requests by single worker invocation)/i.test(message ?? '');
 }
 
 export type MailCapabilities = {
@@ -144,13 +157,17 @@ export function capabilityLines(id: MailProviderId, c: MailCapabilities, trackin
  *  operator must not resubscribe over. `scope` = where it sits (Postmark: the stream). */
 export type ProviderSuppression = { email: string; reason: string; hard: boolean; scope?: string; createdAt?: string };
 
-export type SuppressionMap = Map<string, { reason: string; stream: string }>;
+/** `manualStreams` (#884): every scope that holds a manual (not bounce / complaint) entry. */
+export type SuppressionMap = Map<string, { reason: string; stream: string; manualStreams?: string[] }>;
 
 export type ProviderSuppressions = {
 	list(since?: string): AsyncIterable<ProviderSuppression>;
 	add(email: string, reason: 'bounce' | 'complaint' | 'unsubscribe'): Promise<{ ok: boolean; message?: string }>;
 	/** `scope` = where the entry sits (Postmark: its stream); unset = the provider decides. */
 	remove(email: string, scope?: string): Promise<{ ok: boolean; message?: string }>;
+	/** #884: many removals in one scope, at most `maxRequests` requests. `removed` = only the
+	 *  addresses the provider confirmed. Never throws. */
+	removeMany(emails: string[], scope?: string, maxRequests?: number): Promise<{ removed: string[]; requests: number }>;
 	/** Many at once (bulk unsubscribe); a failed request is counted and the rest continue. */
 	addMany(emails: string[], reason: 'bounce' | 'complaint' | 'unsubscribe'): Promise<{ suppressed: number; failed: number }>;
 	/** The whole list keyed by lowercased email (a hard entry wins); `errors` = one line per

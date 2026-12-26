@@ -17,8 +17,10 @@ import { deleteContactsByIds } from './contacts';
 import { archiveContacts, restoreContacts } from './contact-archive';
 import { FilterTooBigError, contactsWhere, parseContactsFilter, resolveContactsFilter } from './contacts-query';
 import { snapshot } from './snapshot';
-import { asMailProvider, isHardSuppression, type MailSource } from './mail';
+import { asMailProvider, isHardSuppression, manualStreamsOf, type MailProvider, type MailSource } from './mail';
+import { markRecordsResubscribed, markResubscribed } from './prior-optout';
 import { subscriptionChanged } from './subscription-trigger';
+import { clearPendingStatements } from './pending-clear';
 import type { SubscriptionSource } from '$lib/subscription-trigger';
 import { exclusionTagName } from '$lib/segment-exclusion';
 import { appendRule } from './segment-filter-rule';
@@ -137,14 +139,22 @@ export async function resolveSelection(
 	return { ok: true, ids: found, all: false, missing: wanted.length - found.length };
 }
 
-/** A list/segment/tag by id, or by name within the given kinds (case-insensitive). */
+/** A list/segment/tag by id, or by name within the given kinds (case-insensitive). #884:
+ *  `nameFirst` (the Data API's bulk `list`, the assistant's create): a text value of digits is
+ *  tried as a name first, then as an id; a number is always an id. Without it (the bulk bar,
+ *  whose pickers post ids) digits are an id first, as before. */
 export async function findGroup(
 	db: D1Database,
 	ref: string | number,
-	kinds: string[]
+	kinds: string[],
+	opts: { nameFirst?: boolean } = {}
 ): Promise<Group | null> {
 	const kindIn = kinds.map(() => '?').join(',');
 	const asId = typeof ref === 'number' ? ref : /^\d+$/.test(ref.trim()) ? Number(ref.trim()) : null;
+	if (opts.nameFirst && typeof ref === 'string' && asId) {
+		const byName = await groupByName(db, ref, kinds);
+		if (byName) return byName;
+	}
 	if (asId) {
 		const byId = await db
 			.prepare(`SELECT id, name, kind, rules FROM lists WHERE id = ? AND kind IN (${kindIn})`)
@@ -486,6 +496,12 @@ export async function unsubscribeIds(
 	const changedIds: number[] = [];
 	for (const part of chunk(ids, BULK_CHUNK)) {
 		const json = JSON.stringify(part);
+		// #884: a contact pending confirmation is unsubscribed for good too (its record written,
+		// the pending flag cleared and the confirmation link stopped). Read before the writes.
+		const pending = await db
+			.prepare(`SELECT id FROM contacts WHERE subscribed = 0 AND confirm_pending = 1 AND id IN ${IDS}`)
+			.bind(json)
+			.all<{ id: number }>();
 		const res = await db
 			.prepare(`UPDATE contacts SET subscribed = 0 WHERE subscribed = 1 AND id IN ${IDS} RETURNING id`)
 			.bind(json)
@@ -496,9 +512,9 @@ export async function unsubscribeIds(
 			db
 				.prepare(
 					`INSERT INTO unsubscribes (contact_id, campaign_id, email, reason, detail)
-					 SELECT id, NULL, email, ?, ? FROM contacts WHERE id IN ${IDS}`
+					 SELECT id, NULL, LOWER(TRIM(email)), ?, ? FROM contacts WHERE id IN ${IDS}`
 				)
-				.bind(reason, detail, JSON.stringify(res.results.map((r) => r.id))),
+				.bind(reason, detail, JSON.stringify([...res.results, ...pending.results].map((r) => r.id))),
 			// #805: passes started by "Subscription changes" (or, with no trigger, in an automation
 			// that has it) keep running; the engine never emails them.
 			db
@@ -510,7 +526,8 @@ export async function unsubscribeIds(
 					       THEN 'subscription_changed' END, '') != 'subscription_changed'`
 				)
 				.bind(json),
-			db.prepare(`SELECT email FROM contacts WHERE id IN ${IDS}`).bind(json)
+			db.prepare(`SELECT email FROM contacts WHERE id IN ${IDS}`).bind(json),
+			...clearPendingStatements(db, json)
 		]);
 		cancelled += ended.meta.changes ?? 0;
 		emails.push(...(rows.results as { email: string }[]).map((r) => r.email));
@@ -559,37 +576,90 @@ export async function bulkUnsubscribe(
 	};
 }
 
+/** #884: most suppression-removal requests (50 addresses each) one bulk resubscribe makes. */
+export const LIFT_MAX_REQUESTS = 100;
+
+/** Lift the manual suppressions in `byStream` (stream → addresses). `lifted` = addresses the
+ *  provider confirmed on every stream that held them; the rest is `left`. Never throws. */
+async function liftManual(mail: MailProvider, byStream: Map<string, string[]>): Promise<{ lifted: number; left: number }> {
+	const all = new Set<string>();
+	const missed = new Set<string>();
+	let budget = LIFT_MAX_REQUESTS;
+	for (const [stream, emails] of byStream) {
+		let removed = new Set<string>();
+		if (budget > 0) {
+			try {
+				const out = await mail.suppressions!.removeMany(emails, stream, budget);
+				budget -= out.requests;
+				removed = new Set(out.removed);
+			} catch (e) {
+				console.error('lifting suppressions failed:', e instanceof Error ? e.message : e);
+			}
+		}
+		for (const e of emails) {
+			all.add(e);
+			if (!removed.has(e)) missed.add(e);
+		}
+	}
+	return { lifted: all.size - missed.size, left: missed.size };
+}
+
 /**
- * Bulk resubscribe (#279): `subscribed = 1`, nothing else. Postmark suppressions are left
- * alone on purpose, and re-adding anyone needs their consent. #285: the stream dumps are read
- * once first and an address Postmark suppresses for a hard bounce or a spam complaint is
- * skipped (a manual suppression may be resubscribed). No token / Postmark unreachable →
- * resubscribe as before, with a note that suppressions weren't checked.
+ * Bulk resubscribe (#279): `subscribed = 1`; re-adding anyone needs their consent. #285: the
+ * stream dumps are read once first and an address the provider suppresses for a hard bounce or a
+ * spam complaint is skipped. #884: this is a recorded resubscribe, so earlier opt-out records are
+ * superseded, "pending confirmation" ends, and every manual suppression of the address is lifted
+ * (each stream that has one), or the next sync would unsubscribe them again. The lift comes last
+ * and is bounded (`LIFT_MAX_REQUESTS`), after the trigger and the tier refresh; what is left is
+ * said in the message. No provider / unreachable → resubscribed with a note that suppressions
+ * weren't checked.
+ *
+ * Nothing is lifted for a contact who is subscribed already: a manual suppression of theirs may be
+ * a new opt-out the CRM hasn't heard of yet. Picked by hand (`sel.all` false), it is only recorded
+ * that this person agreed.
+ *
+ * `undoRecords`: undoing an unsubscribe. Only those records are superseded (an older opt-out of the
+ * address stays) and no suppression is lifted, since the unsubscribe added none.
  */
 export async function bulkResubscribe(
 	db: D1Database,
 	sel: Selection & { ok: true },
-	opts: { postmark?: SuppressionSource; source?: SubscriptionSource; triggers?: boolean } = {}
+	opts: { postmark?: SuppressionSource; source?: SubscriptionSource; triggers?: boolean; undoRecords?: number[] } = {}
 ): Promise<BulkOutcome> {
 	let ids = sel.ids;
 	let blocked = 0;
 	let note = '';
+	/** Subscribed contacts with a hard suppression: left exactly as they are. */
+	const untouched = new Set<number>();
+	const byHand = !sel.all;
+	const manual = new Map<string, string[]>();
 	const mail = asMailProvider(opts.postmark);
-	if (!mail?.suppressions) note = ' · Postmark not configured, suppressions not checked';
+	const label = mail?.label ?? 'Postmark';
+	if (!mail) note = ' · Postmark not configured, suppressions not checked';
+	else if (!mail.suppressions) note = ` · ${label} keeps its own suppression list, which was not checked or changed`;
 	else {
 		const { map, errors, read } = await mail.suppressions.byEmail();
-		if (!read) note = ' · Postmark unreachable, suppressions not checked';
+		if (!read) note = ` · ${label} unreachable, suppressions not checked`;
 		else {
-			if (errors.length) note = ' · some Postmark streams unreachable, not all suppressions checked';
+			if (errors.length) note = ` · some ${label} streams unreachable, not all suppressions checked`;
 			const hard = new Set<number>();
 			for (const part of chunk(ids, BULK_CHUNK)) {
 				const rows = await db
-					.prepare(`SELECT id, email FROM contacts WHERE subscribed = 0 AND id IN ${IDS}`)
+					.prepare(`SELECT id, email, subscribed FROM contacts WHERE id IN ${IDS}`)
 					.bind(JSON.stringify(part))
-					.all<{ id: number; email: string }>();
+					.all<{ id: number; email: string; subscribed: number }>();
 				for (const r of rows.results) {
-					const s = map.get(r.email.trim().toLowerCase());
-					if (s && isHardSuppression(s.reason)) hard.add(r.id);
+					const e = r.email.trim().toLowerCase();
+					const s = map.get(e);
+					if (!s) continue;
+					if (isHardSuppression(s.reason)) (r.subscribed === 1 ? untouched : hard).add(r.id);
+					else if (r.subscribed !== 1 && !opts.undoRecords) {
+						for (const stream of manualStreamsOf(s)) {
+							const list = manual.get(stream);
+							if (list) list.push(e);
+							else manual.set(stream, [e]);
+						}
+					}
 				}
 			}
 			blocked = hard.size;
@@ -599,15 +669,24 @@ export async function bulkResubscribe(
 	let changed = 0;
 	const changedIds: number[] = [];
 	for (const part of chunk(ids, BULK_CHUNK)) {
-		const res = await db
-			.prepare(`UPDATE contacts SET subscribed = 1 WHERE subscribed = 0 AND id IN ${IDS} RETURNING id`)
-			.bind(JSON.stringify(part))
-			.all<{ id: number }>();
+		const json = JSON.stringify(part);
+		// #884: a resubscribe ends "pending confirmation" too (the flag and the open link).
+		const [res] = await db.batch<{ id: number }>([
+			db.prepare(`UPDATE contacts SET subscribed = 1 WHERE subscribed = 0 AND id IN ${IDS} RETURNING id`).bind(json),
+			...clearPendingStatements(db, json)
+		]);
 		changed += res.results.length;
 		changedIds.push(...res.results.map((r) => r.id));
 	}
+	if (opts.undoRecords) await markRecordsResubscribed(db, opts.undoRecords);
+	else await markResubscribed(db, byHand ? ids.filter((id) => !untouched.has(id)) : changedIds);
 	// #444: "Subscription changes" trigger + the score-based tier back (#551: `triggers: false` = tier only).
 	await subscriptionChanged(db, changedIds, 'resubscribed', { source: opts.source ?? 'manual', triggers: opts.triggers });
+	if (mail?.suppressions && manual.size) {
+		const { lifted, left } = await liftManual(mail, manual);
+		if (lifted) note += ` · ${fmt(lifted)} manual suppression${lifted === 1 ? '' : 's'} lifted in ${label}`;
+		if (left) note += ` · ${fmt(left)} still suppressed in ${label}, so the next sync unsubscribes them: choose Resubscribe for them again after that`;
+	}
 	const already = ids.length - changed;
 	return {
 		ok: true,
@@ -616,7 +695,7 @@ export async function bulkResubscribe(
 		blocked,
 		message:
 			`Resubscribed ${fmt(changed)}${already ? ` · ${fmt(already)} already subscribed` : ''}` +
-			`${blocked ? ` · ${fmt(blocked)} skipped: suppressed in Postmark (bounce/spam)` : ''}${note}${missingNote(sel.missing)}`
+			`${blocked ? ` · ${fmt(blocked)} skipped: suppressed in ${label} (bounce/spam)` : ''}${note}${missingNote(sel.missing)}`
 	};
 }
 
@@ -661,9 +740,10 @@ export async function groupsOfIds(db: D1Database, ids: number[]): Promise<Record
 export type BulkOp =
 	// `byName` (#875): `list` / `group` is a name someone typed, never read as a group id (a name
 	// such as "42" must not land on the group whose id is 42).
-	| { action: 'add_list'; list: string | number; create?: boolean; byName?: boolean }
+	// #884: `nameFirst` = the Data API: digit text is a list name first, then an id.
+	| { action: 'add_list'; list: string | number; create?: boolean; byName?: boolean; nameFirst?: boolean }
 	| { action: 'add_segment'; group: string | number; create?: boolean; byName?: boolean }
-	| { action: 'remove_list'; list: string | number; kinds?: string[] }
+	| { action: 'remove_list'; list: string | number; kinds?: string[]; nameFirst?: boolean }
 	| { action: 'exclude_segment'; segment: string | number }
 	| { action: 'add_tag'; tag: string }
 	// #875: a string `tag` is a name (never read as an id); a number is a tag id.
@@ -681,7 +761,7 @@ export type BulkOp =
 export async function runBulk(db: D1Database, sel: Selection & { ok: true }, op: BulkOp): Promise<BulkOutcome> {
 	switch (op.action) {
 		case 'add_list': {
-			let list = op.byName ? await groupByName(db, String(op.list), ['list']) : await findGroup(db, op.list, ['list']);
+			let list = op.byName ? await groupByName(db, String(op.list), ['list']) : await findGroup(db, op.list, ['list'], { nameFirst: op.nameFirst });
 			if (!list && op.create && typeof op.list === 'string' && (op.byName || !/^\d+$/.test(op.list.trim()))) {
 				list = await ensureGroup(db, op.list, 'list');
 			}
@@ -700,7 +780,7 @@ export async function runBulk(db: D1Database, sel: Selection & { ok: true }, op:
 			return bulkAddToGroup(db, sel, group);
 		}
 		case 'remove_list': {
-			const list = await findGroup(db, op.list, op.kinds ?? ['list', 'segment']);
+			const list = await findGroup(db, op.list, op.kinds ?? ['list', 'segment'], { nameFirst: op.nameFirst });
 			if (!list) return { ok: false, status: 404, error: 'List not found.' };
 			return bulkRemoveFromGroup(db, sel, list);
 		}

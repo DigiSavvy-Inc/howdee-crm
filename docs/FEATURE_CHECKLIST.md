@@ -61,6 +61,7 @@ Decide include / exclude / label for each — don't let it leak by default.
 - [ ] Svelte 5 runes; vanilla scoped CSS; reuse `badge` / `card` / `muted` and match `/lists/[id]`, `/contacts/[id]`, `/campaign/[id]`.
 - [ ] **Type every D1 query** — `.all<RowType>()` / `.first<RowType>()`.
 - [ ] New `/contacts` filter key? Parse + `isFiltered` + `contactsFilterParams` + `contactsWhere` in `contacts-query.ts`, a chip and `urlClearFilters` on the page, and `filterToRules` (contacts Overview save-as-segment / report, #423). Needs JS to resolve (like `awaiting`)? Do it in `resolveContactsFilter`.
+- [ ] A form that asks first (delete, revoke, retry, …)? `use:enhance={confirmed(() => '…?')}` from `$lib/confirmed`. Never `onsubmit` + `confirm()` + `preventDefault()` on an enhanced form: it posts even on Cancel. Try Cancel in a browser.
 - [ ] HTML5 drag-and-drop has no touch support → always pair it with buttons.
 
 ## 8. Docs

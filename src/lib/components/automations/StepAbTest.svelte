@@ -5,6 +5,7 @@
 	// sends; the operator picks the winner — B winning becomes the step's email. Lives outside
 	// the step drawer's form (its own forms: ?/setVariant, ?/pickWinner).
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import type { SubmitFunction } from '$app/forms';
 	import { abLeader, type AbStat } from '$lib/automation-ab';
 
@@ -84,14 +85,13 @@
 					<form
 						method="POST"
 						action="?/pickWinner"
-						use:enhance={done}
-						onsubmit={(e) => {
-							const msg =
+						use:enhance={confirmed(
+							() =>
 								w === 'b'
 									? 'Make variant B the step’s email and end the test? Contacts reaching this step from now on get B.'
-									: 'Keep variant A and end the test?';
-							if (!confirm(msg)) e.preventDefault();
-						}}
+									: 'Keep variant A and end the test?',
+							done
+						)}
 					>
 						<input type="hidden" name="step_id" value={stepId} />
 						<input type="hidden" name="winner" value={w} />

@@ -12,6 +12,7 @@ import { FREQUENCY_CAP_PREFIX, parseWait, timelineText, waitLaneLabels } from '$
 import { ACTION_RATE_HOLDS, NOTIFY_NO_ONE, parseNotify } from '$lib/automation-actions';
 import { BRANCH_NOT_CONFIGURED, TOPIC_OPTED_OUT } from '$lib/automation-action-labels';
 import { isFinishSetupMessage } from '$lib/finish-setup';
+import { EMAIL_OUTCOME_TEXTS } from './email-outcome';
 import { EDIT_MARKER_FAILED, EDIT_MARKER_HOLD } from '$lib/edit-marker';
 
 export const PASSES_LIMIT = 20;
@@ -27,6 +28,7 @@ function ownReason(text: string): boolean {
 		text.startsWith(FREQUENCY_CAP_PREFIX) ||
 		isFinishSetupMessage(text) ||
 		ACTION_RATE_HOLDS.includes(text) ||
+		EMAIL_OUTCOME_TEXTS.includes(text) || // #887: never "the provider refused it"
 		text === EDIT_MARKER_HOLD ||
 		text === EDIT_MARKER_FAILED ||
 		text === TOPIC_OPTED_OUT ||

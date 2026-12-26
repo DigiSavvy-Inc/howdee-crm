@@ -3,11 +3,12 @@
 	import type { SegmentRules, SegmentRule } from '$lib/server/segment-query';
 	import { BILLING_HIDDEN_LABEL, groupMetrics, isBillingMetric, opsFor, visibleMetrics, type MetricGroup } from '$lib/company-metrics';
 	import { TIERS, TIER_LABELS } from '$lib/engagement-view';
-	import { AUTOMATION_RULE_OPS, DELETED_STAGE, DELETED_TAG, deadRuleKey, formAnswerOp, formAnswerRef, isDeletedListRule, isDeletedScoreRule, ruleKindGroups } from '$lib/condition-rules';
+	import { AUTOMATION_RULE_OPS, DELETED_BAND, DELETED_COMPANY, DELETED_STAGE, DELETED_TAG, deadRuleKey, formAnswerOp, formAnswerRef, isDeletedListRule, isDeletedScoreRule, isRuleDate, isWholeDays, ruleDateText, ruleKindGroups } from '$lib/condition-rules';
 	import { UNARY_OPS as FORM_UNARY_OPS } from '$lib/form-logic';
 	import SearchSelect from '$lib/components/SearchSelect.svelte';
 	import { groupOptionsFromLists } from '$lib/search-select';
 	import { NO_VALUE, YES_VALUE, type FieldOption } from '$lib/custom-fields';
+	import { ruleRetentionNote, type RuleRetention } from '$lib/rule-retention';
 
 	// Dynamic-segment rule builder (#66). Parent binds `rules`; serialize to a hidden
 	// input for form submit. No value interpolation reaches SQL — the server compiler binds.
@@ -36,7 +37,8 @@
 		automation = null,
 		noun = 'condition',
 		metrics = visibleMetrics(false),
-		deadKeys = []
+		deadKeys = [],
+		retention = null
 	}: {
 		rules?: SegmentRules;
 		companies?: { id: number; name: string }[];
@@ -58,6 +60,8 @@
 		/** #836: rules (as `deadRuleKey`) whose list, tag or score no longer exists though not marked:
 		 *  shown as Deleted list / tag / score until removed or re-picked. */
 		deadKeys?: string[];
+		/** #886: how far back form submissions and site activity go (shown beside "did not" rules). */
+		retention?: RuleRetention | null;
 	} = $props();
 
 	const deadSet = $derived(new Set(deadKeys));
@@ -65,10 +69,17 @@
 	function deadWord(r: { field: string; op: string; value?: string; value2?: string; invalid?: string }): string | null {
 		if (r.invalid === DELETED_TAG) return 'Deleted tag';
 		if (r.invalid === DELETED_STAGE) return 'Deleted stage';
-		if (r.invalid || !deadSet.has(deadRuleKey(r))) return null;
+		if (r.invalid === DELETED_BAND) return 'Deleted band'; // #886
+		if (r.invalid === DELETED_COMPANY) return 'Deleted company'; // #886
+		if (r.invalid) return null;
+		// #886: a band label no longer on its (known) score.
+		const band = typeof r.value === 'string' ? r.value.trim().toLowerCase() : '';
+		if (r.field === 'score_band' && band && scores.some((s) => String(s.id) === (r.value2 ?? '')) && !scoreBands(r).some((b) => b.toLowerCase() === band)) return 'Deleted band';
+		if (!deadSet.has(deadRuleKey(r))) return null;
 		if (r.field === 'tag') return 'Deleted tag';
 		if (r.field === 'score_value' || r.field === 'score_band') return 'Deleted score';
 		if (r.field === 'pipeline_stage') return 'Deleted stage';
+		if (r.field === 'company_id') return 'Deleted company';
 		return 'Deleted list';
 	}
 
@@ -141,6 +152,12 @@
 	}
 	function patch(i: number, p: Partial<SegmentRule>) {
 		rules = { ...rules, rules: rules.rules.map((r, j) => (j === i ? { ...r, ...p } : r)) };
+	}
+	// #886: another comparison clears a deleted mark together with what the rule named, so it has to be
+	// picked again: with the old value kept, "does not have" a deleted tag would match everyone.
+	function onOpChange(i: number, r: SegmentRule, op: string) {
+		const scoreGone = isDeletedScoreRule(r);
+		patch(i, r.invalid ? { op, invalid: undefined, value: '', ...(scoreGone ? { value2: '' } : {}) } : { op });
 	}
 	function opsOf(r: SegmentRule): { op: string; label: string }[] {
 		return r.field === 'company_metric' ? opsFor(r.value2 ?? '') : (OPS[r.field] ?? []);
@@ -237,10 +254,26 @@
 		return true;
 	}
 	// visited/event (#153): optional window in days, stored in value2 (blank = any time).
+	// #886: the value box's type: a number of days (1 or more) or a date.
+	function valueType(r: SegmentRule): 'number' | 'date' | 'text' {
+		if (r.field === 'created') return r.op === 'within' ? 'number' : 'date';
+		if (r.field === 'opened' || r.field === 'clicked' || r.field === 'last_open_within_days') return 'number';
+		return 'text';
+	}
+	/** What a number or date box shows for a stored value it can't show as written ("+30", a date with a
+	 *  time). The stored text stays until someone types. */
+	function shownValue(r: SegmentRule): string {
+		const v = typeof r.value === 'string' ? r.value : '';
+		if (valueType(r) === 'number') return isWholeDays(v) ? String(Number(v)) : v;
+		if (valueType(r) === 'date') return isRuleDate(v) ? (ruleDateText(v)?.slice(0, 10) ?? v) : v;
+		return r.value ?? '';
+	}
 	function needsWindow(r: SegmentRule) {
 		return r.field === 'visited' || r.field === 'event';
 	}
 	function valuePlaceholder(r: SegmentRule) {
+		// #886: created before / after takes a date (the box is a date field), not days.
+		if (r.field === 'created' && r.op !== 'within') return 'YYYY-MM-DD';
 		if (r.field === 'opened' || r.field === 'clicked' || r.field === 'created' || r.field === 'last_open_within_days') return 'days';
 		if (r.field === 'replied') return 'in the last N days (blank = ever)';
 		if (r.field === 'opens_last_90d') return 'opens';
@@ -322,7 +355,7 @@
 					{#each formQuestions(answerForm(r)) as q (q.key)}<option value={q.key}>{q.label}</option>{/each}
 				</select>
 			{/if}
-			<select value={r.op} onchange={(e) => patch(i, { op: (e.target as HTMLSelectElement).value })}>
+			<select value={r.op} onchange={(e) => onOpChange(i, r, (e.target as HTMLSelectElement).value)}>
 				{#each opsOf(r) as o (o.op)}<option value={o.op}>{o.label}</option>{/each}
 			</select>
 			{#if r.field === 'form_submitted'}
@@ -357,7 +390,7 @@
 					options={topics.map((t) => ({ value: String(t.id), label: t.label }))}
 					placeholder="Choose a topic…"
 					ariaLabel="Topic"
-					onpick={(v) => patch(i, { value: String(v) })}
+					onpick={(v) => patch(i, { value: String(v), invalid: undefined })}
 				/>
 			{/if}
 			{#if r.field === 'tag' && tags}
@@ -367,25 +400,25 @@
 					placeholder="Choose a tag…"
 					ariaLabel="Tag"
 					allowCreate
-					onpick={(v) => patch(i, { value: String(v) })}
+					onpick={(v) => patch(i, { value: String(v), invalid: undefined })}
 				/>
 			{/if}
 			{#if r.field === 'company_id' && r.op === 'is'}
 				<SearchSelect
-					value={r.value ?? ''}
+					value={deadWord(r) ? '' : (r.value ?? '')}
 					options={companies.map((c) => ({ value: String(c.id), label: c.name }))}
 					placeholder="Choose a company…"
 					ariaLabel="Company"
-					onpick={(v) => patch(i, { value: String(v) })}
+					onpick={(v) => patch(i, { value: String(v), invalid: undefined })}
 				/>
 			{/if}
 			{#if r.field === 'pipeline_stage' && (r.op === 'is' || r.op === 'not')}
 				<SearchSelect
-					value={r.value ?? ''}
+					value={deadWord(r) ? '' : (r.value ?? '')}
 					options={stages.map((st) => ({ value: String(st.id), label: st.name }))}
 					placeholder="Choose a stage…"
 					ariaLabel="Pipeline stage"
-					onpick={(v) => patch(i, { value: String(v) })}
+					onpick={(v) => patch(i, { value: String(v), invalid: undefined })}
 				/>
 			{/if}
 			{#if r.field === 'engagement_tier'}
@@ -395,7 +428,7 @@
 				</select>
 			{/if}
 			{#if r.field === 'score_band'}
-				<select value={r.value ?? ''} onchange={(e) => patch(i, { value: (e.target as HTMLSelectElement).value })} aria-label="Band">
+				<select value={r.value ?? ''} onchange={(e) => patch(i, { value: (e.target as HTMLSelectElement).value, invalid: undefined })} aria-label="Band">
 					<option value="">Choose a band…</option>
 					{#each scoreBands(r) as b (b)}<option value={b}>{b}</option>{/each}
 				</select>
@@ -414,10 +447,13 @@
 			{#if needsValue(r)}
 				<input
 					class="rb-val"
-					value={r.value ?? ''}
+					type={valueType(r)}
+					min={valueType(r) === 'number' ? 1 : undefined}
+					step={valueType(r) === 'number' ? 1 : undefined}
+					value={shownValue(r)}
 					placeholder={valuePlaceholder(r)}
 					list={r.field === 'form_answer' && questionOptions(r).length ? `${uid}-opts-${i}` : undefined}
-					oninput={(e) => patch(i, { value: (e.target as HTMLInputElement).value })}
+					oninput={(e) => patch(i, { value: (e.target as HTMLInputElement).value, ...(r.field === 'tag' ? { invalid: undefined } : {}) })}
 				/>
 				{#if r.field === 'form_answer' && questionOptions(r).length}
 					<datalist id="{uid}-opts-{i}">{#each questionOptions(r) as o (o.value)}<option value={o.value}>{o.label}</option>{/each}</datalist>
@@ -428,6 +464,8 @@
 				<input class="rb-days" type="number" min="1" value={r.value2 ?? ''} placeholder="any" aria-label="Days (blank = any time)" oninput={(e) => patch(i, { value2: (e.target as HTMLInputElement).value })} />
 				<span class="rb-in">days</span>
 			{/if}
+			{#if needsValue(r) && valueType(r) === 'date' && typeof r.value === 'string' && r.value.trim() && !isRuleDate(r.value)}<span class="rb-in rb-note">Now “{r.value.trim()}”. Pick a full date to save it.</span>{/if}
+			{#if ruleRetentionNote(r, retention)}<span class="rb-in rb-note">{ruleRetentionNote(r, retention)}</span>{/if}
 			{/if}
 			{/if}
 			<button type="button" class="rb-x" title="Remove {noun}" aria-label="Remove {noun}" onclick={() => removeAt(i)}><Icon name="close" size={14} /></button>

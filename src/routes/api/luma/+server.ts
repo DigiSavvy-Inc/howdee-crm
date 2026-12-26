@@ -4,7 +4,10 @@ import { hygieneOnEntry } from '$lib/server/hygiene';
 import { getDB } from '$lib/server/db';
 import { isEmail } from '$lib/csv';
 import { addTag, autoEnroll } from '$lib/server/automations';
-import { safeMetaJson } from '$lib/server/meta';
+import { droppedFieldsNote, fitMeta, parseStoredMeta } from '$lib/server/meta';
+import { hasPriorOptOut } from '$lib/server/prior-optout';
+import { lumaAnswerTags } from '$lib/server/luma-tags';
+import { snapshot } from '$lib/server/snapshot';
 import { guardReportUrl } from '$lib/server/report-url';
 import { getSettings } from '$lib/server/settings';
 import { lumaSecretFor } from '$lib/server/luma-secret';
@@ -120,19 +123,21 @@ export const POST: RequestHandler = async (event) => {
 			.prepare('SELECT id FROM contacts WHERE email = ?')
 			.bind(guest.email)
 			.first<{ id: number }>();
+		// #884: a new contact whose address opted out before (and was deleted) stays unsubscribed.
+		const keptUnsubscribed = !existing && (await hasPriorOptOut(db, guest.email));
 		// #808: an existing contact's watched values before this write ("Field changes").
 		const before: WatchValues = existing ? await watchSnapshot(db, existing.id) : {};
 		await db
 			.prepare(
-				`INSERT INTO contacts (email, name, first_name, last_name, source, added_via)
-				 VALUES (?, ?, ?, ?, 'luma', 'integration')
+				`INSERT INTO contacts (email, name, first_name, last_name, source, added_via, subscribed)
+				 VALUES (?, ?, ?, ?, 'luma', 'integration', ?)
 				 ON CONFLICT(email) DO UPDATE SET
 				   name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
 				   first_name = COALESCE(NULLIF(excluded.first_name, ''), contacts.first_name),
 				   last_name = COALESCE(NULLIF(excluded.last_name, ''), contacts.last_name),
 				   archived_at = NULL` // #280: a new registration = re-engaged → restore
 			)
-			.bind(guest.email, guest.name, guest.first, guest.last)
+			.bind(guest.email, guest.name, guest.first, guest.last, keptUnsubscribed ? 0 : 1)
 			.run();
 		const contact = (await db
 			.prepare('SELECT id FROM contacts WHERE email = ?')
@@ -184,16 +189,10 @@ export const POST: RequestHandler = async (event) => {
 			appliedTags.push(ev);
 		}
 
-		// Interests — each registration answer becomes a plain tag (split multi-selects),
-		// capped so a free-text question can't explode the tag set. All answers are also
-		// stored on the contact's meta regardless.
-		const interestTags: string[] = [];
-		for (const a of guest.answers) {
-			for (const piece of a.answer.split(',')) {
-				const t = piece.trim().slice(0, 60);
-				if (t && interestTags.length < 10 && !interestTags.includes(t)) interestTags.push(t);
-			}
-		}
+		// Interests — each registration answer becomes a tag. #884: named `Luma answer: <answer>`
+		// (free text a registrant typed can never match another tag and start its automations),
+		// protected tags refused, at most 10. All answers are also stored on the contact's meta.
+		const interestTags = lumaAnswerTags(guest.answers, 10, snapshot.protectedTag);
 		for (const t of interestTags) {
 			if (await addTag(db, t, contact.id)) newTags.add(t);
 			appliedTags.push(t);
@@ -201,6 +200,7 @@ export const POST: RequestHandler = async (event) => {
 
 		// Persist status + event + answers into contacts.meta (merged, newest wins).
 		const extras: Record<string, unknown> = {};
+		let droppedFields: string[] = [];
 		if (guest.rawStatus) extras['luma_status'] = guest.rawStatus;
 		if (guest.eventName) extras['luma_event'] = guest.eventName;
 		for (const a of guest.answers) extras[`luma: ${a.label}`.slice(0, 50)] = a.answer.slice(0, 500);
@@ -209,15 +209,15 @@ export const POST: RequestHandler = async (event) => {
 				.prepare('SELECT meta FROM contacts WHERE id = ?')
 				.bind(contact.id)
 				.first<{ meta: string | null }>();
-			let merged: Record<string, unknown> = {};
-			try {
-				merged = prev?.meta ? JSON.parse(prev.meta) : {};
-			} catch {
-				merged = {};
-			}
-			Object.assign(merged, extras);
-			guardReportUrl(merged);
-			await db.prepare('UPDATE contacts SET meta = ? WHERE id = ?').bind(safeMetaJson(merged), contact.id).run();
+			// #884: unreadable stored fields are left alone; over the size limit only new values drop.
+			const stored = parseStoredMeta(prev?.meta);
+			if (stored) {
+				const merged: Record<string, unknown> = { ...stored, ...extras };
+				guardReportUrl(merged);
+				const fit = fitMeta(stored, merged);
+				droppedFields = fit.dropped;
+				await db.prepare('UPDATE contacts SET meta = ? WHERE id = ?').bind(fit.json, contact.id).run();
+			} else droppedFields = Object.keys(extras);
 		}
 		await fireWatchedChange(db, contact.id, before, { created: !existing });
 
@@ -229,7 +229,7 @@ export const POST: RequestHandler = async (event) => {
 			await autoEnroll(db, list.id, [contact.id], { added: (joined.meta?.changes ?? 0) > 0 ? [contact.id] : [] });
 			for (const name of appliedTags) {
 				const tag = await db
-					.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'tag'")
+					.prepare("SELECT id FROM lists WHERE name = ? COLLATE NOCASE AND kind = 'tag'") // #884: any capitals
 					.bind(name)
 					.first<{ id: number }>();
 				if (tag) await autoEnroll(db, tag.id, [contact.id], { added: newTags.has(name) ? [contact.id] : [] });
@@ -239,9 +239,12 @@ export const POST: RequestHandler = async (event) => {
 		}
 
 		const outcome = existing ? 'updated' : 'added';
-		const detail = `${listName}${appliedTags.length ? ` · ${appliedTags.join(', ')}` : ''}`.slice(0, 300);
+		const kept = keptUnsubscribed ? ' · kept unsubscribed: was unsubscribed before' : '';
+		// #884: the notes come before the tags, so a long tag list never cuts them off.
+		const dropped = droppedFields.length ? ` · ${droppedFieldsNote(droppedFields)}` : '';
+		const detail = `${listName}${kept}${dropped}${appliedTags.length ? ` · ${appliedTags.join(', ')}` : ''}`.slice(0, 300);
 		if (rowId) await logFinal(rowId, outcome, guest.email, detail);
-		return json({ ok: true, status: outcome, list: listName, tags: appliedTags });
+		return json({ ok: true, status: outcome, list: listName, tags: appliedTags, ...(keptUnsubscribed ? { kept_unsubscribed: true } : {}) });
 	} catch (e) {
 		// Release the idempotency claim so Luma's retry can re-process this delivery.
 		if (rowId) {

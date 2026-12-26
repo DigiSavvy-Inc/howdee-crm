@@ -81,9 +81,12 @@ export type WriteTool = ToolBase & {
 	undo: (ctx: ToolContext, before: unknown, after: unknown) => Promise<void>;
 	/** #322 addendum: a setting can turn the tool off. Returns the refusal message, or null when
 	 *  allowed. Checked when the call runs (../actions.ts runWrite), again on Approve
-	 *  (resolvePending — the setting may have changed since the card was shown), and for a
+	 *  (resolvePending — the setting may have changed since the card was shown) and Undo, and for a
 	 *  call to a tool left out of the request's tool list (../tools/index.ts runTool). */
 	gate?: (ctx: ToolContext) => Promise<string | null>;
+	/** #885: what undoing would start or send (the same notes the guard gives a write), from the
+	 *  stored before / after. Non-empty = Undo asks the user to confirm those notes first (../actions.ts). */
+	undoGuard?: (ctx: ToolContext, before: unknown, after: unknown) => Promise<string[]>;
 };
 
 export type Tool = ReadTool | WriteTool;

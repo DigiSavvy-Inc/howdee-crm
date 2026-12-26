@@ -169,6 +169,9 @@ describe('live count (#826)', () => {
 		const seg = await group('Web', 'segment');
 		const rules = JSON.stringify({ match: 'all', rules: [SOURCE_IS('web')] });
 		expect(await status(countPost(actionEvent('/count', seg, { rules }, null)))).toBe(401);
+		// Only a deleted company: nobody matches; the editor marks the condition itself.
+		const gone = await countPost(actionEvent('/count', seg, { rules: JSON.stringify({ match: 'all', rules: [{ field: 'company_id', op: 'is', value: '4', invalid: 'deleted_company' }] }) }));
+		expect(await gone.json()).toEqual({ count: 0 });
 		const bad = await countPost(actionEvent('/count', seg, { rules: JSON.stringify({ match: 'all', rules: [{ field: 'tag', op: 'has', value: '' }] }) }));
 		expect(bad.status).toBe(400);
 		expect(((await bad.json()) as { error: string }).error).toMatch(/not finished/);

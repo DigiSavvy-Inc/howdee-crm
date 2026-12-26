@@ -8,6 +8,7 @@
 	import { page } from '$app/state';
 	import Papa from 'papaparse';
 	import { guessColumns } from '$lib/csv';
+	import { guessSubscribedColumn, unpickedStatusColumn } from '$lib/subscribed-cell';
 	import Modal from '$lib/components/Modal.svelte';
 	import Avatar from '$lib/components/Avatar.svelte';
 	import { isTier } from '$lib/engagement-view';
@@ -332,7 +333,7 @@
 	// --- CSV import state ---
 	let headers = $state<string[]>([]);
 	let listName = $state('');
-	let map = $state({ email: '', name: '', first_name: '', last_name: '', company: '' });
+	let map = $state({ email: '', name: '', first_name: '', last_name: '', company: '', subscribed: '' });
 	let splitName = $state(false);
 	let fileName = $state('');
 	let parsing = $state(false);
@@ -342,6 +343,8 @@
 	type PreviewIssue = { row: number; email: string; notes: string[]; suggestion: string | null; invalid: boolean };
 	type Preview = {
 		counts: { rows: number; syntax: number; invalid: number; disposable: number; noMx: number; role: number; typo: number; unchecked: number };
+		// #884: what the Subscribed column says, and new addresses that opted out before.
+		subscription?: { subscribed: number; unsubscribed: number; unclear: number; priorOptOut: number; mapped: boolean };
 		issues: PreviewIssue[];
 		more: number;
 	};
@@ -365,6 +368,7 @@
 		const fd = new FormData();
 		fd.set('file', importFile);
 		fd.set('email_col', map.email);
+		if (map.subscribed) fd.set('subscribed_col', map.subscribed);
 		try {
 			const res = await fetch('?/importPreview', { method: 'POST', body: fd, headers: { 'x-sveltekit-action': 'true' } });
 			const result = deserialize(await res.text());
@@ -510,13 +514,18 @@
 			preview: 1
 		});
 		headers = res.meta.fields ?? [];
+		// #884: a column named `status` is picked only when every filled cell is a clear yes or no.
+		const statusRows = unpickedStatusColumn(headers, '')
+			? Papa.parse<Record<string, string>>(text, { header: true, skipEmptyLines: true }).data
+			: [];
 		const g = guessColumns(headers);
 		map = {
 			email: g.email ?? '',
 			name: g.name ?? '',
 			first_name: g.first_name ?? '',
 			last_name: g.last_name ?? '',
-			company: g.company ?? ''
+			company: g.company ?? '',
+			subscribed: guessSubscribedColumn(headers, statusRows) ?? '' // #884
 		};
 		if (!listName) listName = file.name.replace(/\.csv$/i, '');
 		parsing = false;
@@ -563,7 +572,9 @@
 					>{#if form.hygiene.fixed}{form.hygiene.fixed} typo fix(es) applied.{' '}{/if}{#if form.hygiene.skipped}{form.hygiene.skipped}
 						skipped by hygiene (no mail server / disposable).{' '}{:else if form.hygiene.invalid}{form.hygiene.invalid} tagged
 						<code>hygiene:invalid</code> (new ones unsubscribed).{' '}{/if}{#if form.hygiene.role}{form.hygiene.role} role address(es).{' '}{/if}</span
-				>{#if form.hygiene.invalid && !form.hygiene.skipped}<a href="/contacts?hygiene=invalid">Review invalid</a>{/if}{/if}
+				>{#if form.hygiene.invalid && !form.hygiene.skipped}<a href="/contacts?hygiene=invalid">Review invalid</a>{/if}{/if}{#if form.subscription?.keptUnsubscribed}{' '}<span
+					class="muted">{form.subscription.keptUnsubscribed} kept unsubscribed: they were unsubscribed before.</span>{/if}{#if form.subscription?.unsubscribedByColumn}{' '}<span
+					class="muted">{form.subscription.unsubscribedByColumn} imported unsubscribed by the Subscribed column.</span>{/if}
 		</p>
 	{/if}
 	{#if form?.groupCreated}
@@ -584,6 +595,7 @@
 			{#if form.invalid}<span class="muted"> {form.invalid} invalid skipped.</span>{/if}
 			{#if form.hygiene?.invalid}<span class="muted"> {form.hygiene.invalid} tagged <code>hygiene:invalid</code> (no mail server / disposable).</span>{/if}
 			{#if form.hygiene?.role}<span class="muted"> {form.hygiene.role} role address(es).</span>{/if}
+			{#if form.keptUnsubscribed}<span class="muted"> {form.keptUnsubscribed} kept unsubscribed: they were unsubscribed before.</span>{/if}
 			{#each form.hygiene?.suggestions ?? [] as sg (sg.email)}
 				<span class="muted"> {sg.email}: did you mean {sg.suggestion}?</span>
 			{/each}
@@ -596,6 +608,19 @@
 	     on screen, so it stays after the view= parameter is stripped. -->
 	{#if form?.viewMessage}<p class="notice ok" role="status">{form.viewMessage}</p>{/if}
 	{#each data.viewNotes as note (note)}<p class="notice warn" role="status">{note}</p>{/each}
+	{#if data.earlierOptOuts}
+		{@const n = data.earlierOptOuts.count}
+		<!-- #884: read only; nobody is changed from here. -->
+		<div class="notice warn earlier" role="status">
+			<span>
+				{data.earlierOptOuts.atLeast ? 'At least ' : ''}{n.toLocaleString('en-US')} subscribed {n === 1 ? 'contact was' : 'contacts were'} unsubscribed before,
+				then deleted and added again. Some may have come back on purpose. <a href="/contacts/earlier-opt-outs">See who</a>
+			</span>
+			<form method="POST" action="?/dismissEarlierOptOuts" use:enhance={() => async ({ update }) => update({ reset: false, navigate: false })}>
+				<button type="submit" class="linkish">Dismiss</button>
+			</form>
+		</div>
+	{/if}
 	{#if form?.groupError}
 		<p class="notice err" role="alert">{form.groupError}{#if 'groupHref' in form && typeof form.groupHref === 'string'}{' '}<a href={form.groupHref}>Open the Groups page</a>{/if}</p>
 	{/if}
@@ -697,6 +722,12 @@
 						{#each headers as h (h)}<option value={h}>{h}</option>{/each}
 					</select>
 				</label>
+				<label>Subscribed
+					<select name="subscribed_col" bind:value={map.subscribed} onchange={resetPreview}>
+						<option value="">None (new contacts subscribed)</option>
+						{#each headers as h (h)}<option value={h}>{h}</option>{/each}
+					</select>
+				</label>
 				{#if !splitName}
 					<label>First name
 						<select name="first_col" bind:value={map.first_name}>
@@ -712,6 +743,9 @@
 					</label>
 				{/if}
 			</div>
+			{#if unpickedStatusColumn(headers, map.subscribed)}
+				<p class="muted">This file has a “{unpickedStatusColumn(headers, map.subscribed)}” column. If it says who is subscribed, pick it under Subscribed; anyone it doesn't clearly mark as subscribed is imported unsubscribed.</p>
+			{/if}
 			{#if map.name}
 				<label class="split-row">
 					<input type="checkbox" name="split_name" bind:checked={splitName} />
@@ -771,6 +805,13 @@
 						{c.rows} rows · <strong>{c.invalid}</strong> invalid ({c.noMx} no mail server, {c.disposable} disposable) ·
 						{c.role} role · {c.typo} typo{c.typo === 1 ? '' : 's'}{#if c.syntax} · {c.syntax} bad syntax (skipped){/if}{#if c.unchecked}<span class="muted"> · {c.unchecked} domain check{c.unchecked === 1 ? '' : 's'} not run</span>{/if}
 					</p>
+					{#if preview.subscription}
+						{@const sub = preview.subscription}
+						<p class="hy-counts">
+							{#if sub.mapped}{sub.subscribed} subscribed · {sub.unsubscribed} unsubscribed · {sub.unclear} not clear (imported unsubscribed){:else}No Subscribed column: new contacts are subscribed{/if}{#if sub.priorOptOut}{' '}· <strong>{sub.priorOptOut}</strong> were unsubscribed before (kept unsubscribed){/if}
+							<span class="muted"> Existing contacts keep their status.</span>
+						</p>
+					{/if}
 					{#if preview.issues.length}
 						{#if fixable.length}
 							<p class="hy-fixall">
@@ -1210,6 +1251,8 @@
 	   revealNotice scrolls them into view. */
 	.page-notices { min-width: 0; max-width: 100%; scroll-margin-top: calc(var(--header-h, 0px) + var(--space-s)); }
 	.page-notices .notice { margin: 0 0 var(--space-s); }
+	.earlier { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-xs) var(--space-m); }
+	.earlier form { margin: 0; }
 	.page-notices .notice:last-child { margin-bottom: var(--space-m); }
 	.linkish { background: none; border: 0; padding: 0; min-height: 0; color: var(--text); font: inherit; text-decoration: underline; text-decoration-color: var(--link-underline); cursor: pointer; }
 	.create-group { display: flex; flex-direction: column; gap: var(--space-s); margin: 0; }

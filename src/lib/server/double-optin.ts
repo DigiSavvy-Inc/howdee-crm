@@ -24,11 +24,12 @@ import { addTag } from './automations';
 import { applyContactMeta } from './contact-write';
 import { cleanRatingInputs, insertRatings, type RatingInput } from './contact-ratings';
 import { subscriptionChanged } from './subscription-trigger';
-import { credentialError, getMailProvider, isHardSuppression, mailSetup } from './mail';
+import { credentialError, getMailProvider, isHardSuppression, mailSetup, manualStreamsOf } from './mail';
 import { RESUB_REFUSED } from './unsubscribe-page';
 import { fireFormTriggersForSubmission } from './form-trigger';
 import { wakeActivityWaits } from './activity-wait';
 import { b64urlEncode } from './token';
+import { hasPriorOptOut, markResubscribed } from './prior-optout';
 import { parseMarkdownPreservingMergeTags } from '$lib/merge-tags';
 import { isEmail, isStoredEmail } from '$lib/csv';
 import {
@@ -348,6 +349,13 @@ export type RequestResult = {
 	confirmationId?: number;
 };
 
+/** #884: an unsubscribe record for this contact or its address (a later resubscribe superseding
+ *  a deleted contact's rows aside). */
+async function optedOutBefore(db: D1Database, contactId: number, email: string): Promise<boolean> {
+	const own = await db.prepare('SELECT 1 AS x FROM unsubscribes WHERE contact_id = ? LIMIT 1').bind(contactId).first<{ x: number }>();
+	return !!own || (await hasPriorOptOut(db, email));
+}
+
 /**
  * Start (or re-send) a confirmation for this address. Creates the contact as pending when it's
  * new, marks an unsubscribed one pending (confirming = consent to resubscribe), reuses an open
@@ -413,9 +421,13 @@ export async function requestConfirmation(
 			await applyIntent(db, contact.id, intent);
 			return { sent: false, reason: 'already_subscribed', contactId: contact.id };
 		}
+		// #884: an address that opted out before (and was deleted) is a resubscribe, so the bounce
+		// and spam check runs on confirm and the manual suppression is lifted.
+		if (await hasPriorOptOut(db, email)) intent.resubscribe = true;
 	} else {
-		// Unsubscribed (not yet pending): confirming is their consent to resubscribe.
-		if (!contact.confirm_pending) intent.resubscribe = true;
+		// Unsubscribed (not yet pending): confirming is their consent to resubscribe. #884: so is a
+		// second sign-up while pending (the first link may have expired) when they unsubscribed before.
+		if (!contact.confirm_pending || (await optedOutBefore(db, contact.id, contact.email))) intent.resubscribe = true;
 		await db
 			.prepare(
 				input.keepArchived
@@ -604,14 +616,14 @@ export async function confirmSubscription(
 	if (!contact) return { ok: false, invalid: true };
 	const intent = parseIntent(row.intent);
 
-	let manualStream: string | null = null;
+	let manualStreams: string[] = [];
 	const mail = intent.resubscribe ? await getMailProvider(db, env) : null;
 	if (intent.resubscribe && mail?.suppressions) {
 		try {
 			const { map } = await mail.suppressions.byEmail();
 			const s = map.get(contact.email.toLowerCase());
 			if (s && isHardSuppression(s.reason)) return { ok: false, refused: true, error: RESUB_REFUSED, contactId: contact.id, email: contact.email };
-			if (s) manualStream = s.stream;
+			manualStreams = manualStreamsOf(s);
 		} catch {
 			/* unreachable → not checked */
 		}
@@ -634,6 +646,7 @@ export async function confirmSubscription(
 			.prepare('UPDATE subscription_confirmations SET cancelled_at = ? WHERE contact_id = ? AND id != ? AND confirmed_at IS NULL AND cancelled_at IS NULL')
 			.bind(nowSql, contact.id, row.id)
 	]);
+	await markResubscribed(db, [contact.id]); // #884: confirming is a recorded resubscribe
 	try {
 		// A contact who was never subscribed (not a resubscribe) is new: see applyIntent.
 		await applyIntent(db, contact.id, intent, { created: !intent.resubscribe });
@@ -655,9 +668,9 @@ export async function confirmSubscription(
 			console.error('activity wait wake failed:', e);
 		}
 	}
-	if (manualStream && mail?.suppressions) {
+	for (const stream of mail?.suppressions ? manualStreams : []) {
 		try {
-			await mail.suppressions.remove(contact.email, manualStream);
+			await mail!.suppressions!.remove(contact.email, stream);
 		} catch {
 			/* best-effort */
 		}

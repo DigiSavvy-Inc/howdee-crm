@@ -1,3 +1,4 @@
+import { RULE_KINDS } from '$lib/condition-rules';
 import { fail, isActionFailure, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
 import { impactIsEmpty } from '$lib/delete-impact';
 import { anyWatching, fireTagRemovedTriggers, fireWatchedChanges, watchSnapshots, type WatchValues } from '$lib/server/contact-triggers';
@@ -11,6 +12,10 @@ import { getMailProvider } from '$lib/server/mail';
 import { isEmail } from '$lib/csv';
 import { hygieneInvalid, type Hygiene } from '$lib/email-hygiene';
 import { recordHygieneMany } from '$lib/server/hygiene';
+import { existingEmails, importSubscriptionPreview, newContactSubscribed } from '$lib/server/import-subscribed';
+import { priorOptOuts } from '$lib/server/prior-optout';
+import { dismissEarlierOptOuts, earlierOptOutNotice } from '$lib/server/earlier-optouts';
+import { parseSubscribedCell } from '$lib/subscribed-cell';
 import {
 	countHygiene,
 	hygieneForEmails,
@@ -392,7 +397,9 @@ export const load: PageServerLoad = async (event) => {
 		scoresByContact,
 		adjustScores: event.locals?.user?.role === 'admin' ? scorePicks : [],
 		// #825: the groups rail's Archive item is admin-only (the action re-checks).
-		isAdmin: (event.locals?.user ?? null)?.role === 'admin',
+		isAdmin: viewer?.role === 'admin',
+		// #884: subscribed people who opted out before an earlier delete (admins, until dismissed).
+		earlierOptOuts: viewer?.role === 'admin' ? await earlierOptOutNotice(db) : null,
 		// #835: saved views (the rail's Views section), the one matching the page, the one the link
 		// opened, whether anything a view stores is set, and the notes for a filter that names
 		// something deleted or archived.
@@ -503,6 +510,32 @@ function scopeLabel(
 	return parts.length ? parts.join(' · ') : null;
 }
 
+/** #886: whether the report parser takes this condition on its own. */
+function reportTakes(rule: { field: string; op: string; value?: string; value2?: string }): boolean {
+	try {
+		parseReportSpec({ ...defaultSpec('contacts'), filters: { match: 'all', rules: [rule] } });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** #886: the filters a report can't use, in words (`filterToRules` → `unmapped`). */
+const UNMAPPED_WORDS: Record<string, string> = {
+	search: 'search',
+	status: 'status "pending"',
+	company: 'company name',
+	site: 'site activity',
+	opened_n: 'opened some of the last emails',
+	campaign: 'a campaign',
+	hygiene: 'address check',
+	archived: 'archived',
+	unsub_from: 'unsubscribed since',
+	cooled_days: 'going cold',
+	awaiting: 'awaiting reply',
+	no_list: 'in no list'
+};
+
 /** "Save this view as a segment" (live when the filter maps to rules) + "Create report from this". */
 function overviewActions(filter: ReturnType<typeof parseContactsFilter>, period: PeriodKey) {
 	const { rules, unmapped } = filterToRules(filter);
@@ -516,15 +549,28 @@ function overviewActions(filter: ReturnType<typeof parseContactsFilter>, period:
 			reportBlocked: "A report can't filter by a rule-based segment in In group or Not in group. Remove that filter to create a report."
 		};
 	}
-	let reportHref = '/reports/new';
+	// Live only when the rules pass the editor's check (`saveView` runs it again).
+	const live = rules.length > 0 && unmapped.length === 0 && checkSegmentRules(JSON.stringify({ match: 'all', rules })).ok;
+	// #886: a report can't filter by a score (its spec refuses score rules). Opening the builder
+	// without the filters would show everyone the other filters leave out, so it is refused instead.
+	if (rules.some((r) => r.field === 'score_value' || r.field === 'score_band')) {
+		return { live, unmapped, reportHref: null, reportBlocked: "A report can't filter by a score or a score band. Remove that filter to create a report." };
+	}
+	// #886: a filter that can't become a condition (search, company name, …) would be left out of the
+	// report, which would then show more people than the table: refused too.
+	if (unmapped.length) {
+		return { live, unmapped, reportHref: null, reportBlocked: `A report can't use these filters: ${unmapped.map((k) => UNMAPPED_WORDS[k] ?? k).join(', ')}. Remove them to create a report.` };
+	}
+	let reportHref: string | null = null;
 	try {
 		const spec = parseReportSpec({ ...defaultSpec('contacts'), filters: { match: 'all', rules }, timeRange: { preset: period } });
 		reportHref = `/reports/new?spec=${encodeSpec(spec)}`;
 	} catch {
-		/* a rule the report parser refuses — open the builder empty */
+		// #886: a rule the report parser refuses: never the builder without the filters (it would
+		// show more people than the table).
+		const named = [...new Set(rules.filter((r) => !reportTakes(r)).map((r) => (r.field === 'form_submitted' ? 'form' : (RULE_KINDS.find((k) => k.field === r.field)?.label ?? r.field))))];
+		return { live, unmapped, reportHref: null, reportBlocked: named.length ? `A report can't use these filters: ${named.join(', ')}. Remove them to create a report.` : "A report can't use one of these filters. Remove it to create a report." };
 	}
-	// Live only when the rules pass the editor's check (`saveView` runs it again).
-	const live = rules.length > 0 && unmapped.length === 0 && checkSegmentRules(JSON.stringify({ match: 'all', rules })).ok;
 	return { live, unmapped, reportHref, reportBlocked: null };
 }
 
@@ -631,7 +677,9 @@ export const actions: Actions = {
 		}
 		const parsed = Papa.parse<Record<string, string>>(await file.text(), { header: true, skipEmptyLines: true, transform: unguardCsvCell });
 		const emails = parsed.data.map((r) => String(r[emailCol] ?? ''));
-		return { preview: await previewImportHygiene(emails) };
+		// #884: what the Subscribed column says, and how many new addresses opted out before.
+		const subscription = await importSubscriptionPreview(getDB(event), parsed.data, emailCol, String(data.get('subscribed_col') ?? ''));
+		return { preview: { ...(await previewImportHygiene(emails)), subscription } };
 	},
 
 	import: async (event) => {
@@ -644,6 +692,8 @@ export const actions: Actions = {
 		const firstCol = String(data.get('first_col') ?? '');
 		const lastCol = String(data.get('last_col') ?? '');
 		const companyCol = String(data.get('company_col') ?? '');
+		// #884: an optional Subscribed column (new contacts only; never turns anyone back on).
+		const subscribedCol = String(data.get('subscribed_col') ?? '');
 		const splitName = !!data.get('split_name'); // derive first/last from the name column
 
 		if (!(file instanceof File) || file.size === 0) {
@@ -676,7 +726,7 @@ export const actions: Actions = {
 		const seen = new Set<string>();
 		let invalid = 0;
 		let duplicates = 0;
-		type Row = { email: string; name: string; first: string; last: string; company: string };
+		type Row = { email: string; name: string; first: string; last: string; company: string; subscribedCell: string | null };
 		let rows: Row[] = [];
 
 		let fixed = 0;
@@ -708,7 +758,7 @@ export const actions: Actions = {
 				last = parts.slice(1).join(' ');
 			}
 			const company = companyCol ? String(r[companyCol] ?? '').trim() : '';
-			rows.push({ email, name, first, last, company });
+			rows.push({ email, name, first, last, company, subscribedCell: subscribedCol ? String(r[subscribedCol] ?? '') : null });
 		}
 
 		// #306: hygiene per address. Invalid (no MX / disposable) rows are skipped, or imported
@@ -775,12 +825,22 @@ export const actions: Actions = {
 			}
 		}
 		const added = rows.length - updated;
+		// #884: a new address that opted out before (and was deleted) stays unsubscribed; a mapped
+		// Subscribed column must clearly say subscribed. Existing contacts keep their status.
+		const existingSet = await existingEmails(db, rows.map((r) => r.email));
+		const prior = await priorOptOuts(db, rows.map((r) => r.email).filter((e) => !existingSet.has(e)));
+		const subscribedFor = (r: Row) => newContactSubscribed(r.subscribedCell, prior.has(r.email), hygieneInvalid(byEmail.get(r.email)!));
+		const newRows = rows.filter((r) => !existingSet.has(r.email));
+		const subscription = {
+			keptUnsubscribed: newRows.filter((r) => prior.has(r.email)).length,
+			unsubscribedByColumn: subscribedCol ? newRows.filter((r) => !prior.has(r.email) && parseSubscribedCell(r.subscribedCell) !== 'yes').length : 0
+		};
 
 		const source = file.name.slice(0, 120);
 		for (const part of chunk(rows, 50)) {
 			await db.batch(
 				part.map((r) =>
-					upsert.bind(r.email, r.name, r.first, r.last, r.company, source, hygieneInvalid(byEmail.get(r.email)!) ? 0 : 1)
+					upsert.bind(r.email, r.name, r.first, r.last, r.company, source, subscribedFor(r))
 				)
 			);
 			for (let t = 0; t < targets.length; t++) {
@@ -866,7 +926,8 @@ export const actions: Actions = {
 			listName,
 			target: summary(target, 0),
 			also: also ? summary(also, 1) : null,
-			hygiene
+			hygiene,
+			subscription
 		};
 	},
 
@@ -940,9 +1001,12 @@ export const actions: Actions = {
 			listId = list.id;
 		}
 
+		// #884: a new address that opted out before (and was deleted) is added unsubscribed.
+		const manualExisting = await existingEmails(db, rows.map((r) => r.email));
+		const manualPrior = await priorOptOuts(db, rows.map((r) => r.email).filter((e) => !manualExisting.has(e)));
 		const upsert = db.prepare(
-			`INSERT INTO contacts (email, name, first_name, last_name, source, added_via)
-			 VALUES (?, ?, ?, ?, ?, 'manual')
+			`INSERT INTO contacts (email, name, first_name, last_name, source, added_via, subscribed)
+			 VALUES (?, ?, ?, ?, ?, 'manual', ?)
 			 ON CONFLICT(email) DO UPDATE SET
 			   name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
 			   first_name = COALESCE(NULLIF(excluded.first_name, ''), contacts.first_name),
@@ -967,7 +1031,7 @@ export const actions: Actions = {
 			before.clear();
 		}
 		for (const part of chunk(rows, 50)) {
-			await db.batch(part.map((r) => upsert.bind(r.email, r.name, r.first, r.last, source)));
+			await db.batch(part.map((r) => upsert.bind(r.email, r.name, r.first, r.last, source, manualPrior.has(r.email) ? 0 : 1)));
 			if (listId) {
 				const res = await db.batch(part.map((r) => link.bind(listId, r.email)));
 				for (const r of res) joined.push(...((r.results ?? []) as { contact_id: number }[]).map((x) => x.contact_id));
@@ -1005,7 +1069,8 @@ export const actions: Actions = {
 			invalid,
 			duplicates,
 			listName: listName || null,
-			hygiene
+			hygiene,
+			keptUnsubscribed: manualPrior.size
 		};
 	},
 
@@ -1027,11 +1092,18 @@ export const actions: Actions = {
 	archiveContacts: (event) => bulk(event, 'archive'),
 	restoreContacts: (event) => bulk(event, 'restore'),
 	// #279: unsubscribe (reason `operator (bulk)`, active passes cancelled, optional Postmark
-	// suppression) / resubscribe (subscribed = 1 only — Postmark suppressions stay).
+	// suppression) / resubscribe (#884: manual suppressions are lifted; bounces and complaints stay).
 	bulkUnsubscribe: (event) => bulk(event, 'unsubscribe'),
 	bulkResubscribe: (event) => bulk(event, 'resubscribe'),
 	// #460: set / clear the engagement tier override on the selection.
 	bulkSetTier: (event) => bulk(event, 'set_tier'),
+	// #884: hide the "opted out before" notice. Changes no contact.
+	dismissEarlierOptOuts: async (event) => {
+		const user = event.locals?.user ?? null;
+		if (user?.role !== 'admin') return fail(403, { groupError: 'Only admins can dismiss this notice.' });
+		await dismissEarlierOptOuts(getDB(event), user.id);
+		return { earlierDismissed: true as const };
+	},
 	// #467: ± points on a score for the selection (admin only — like the contact page's Adjust).
 	bulkAdjustScore: async (event) => {
 		if (event.locals?.user?.role !== 'admin') return fail(403, { bulkError: 'Only admins can adjust scores.' });

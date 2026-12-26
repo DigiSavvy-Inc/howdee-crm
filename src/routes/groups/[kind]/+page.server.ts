@@ -17,7 +17,8 @@ import {
 	leftoverMessage,
 	mergeGroups,
 	renameGroup,
-	restoreGroups
+	restoreGroups,
+	leftOutCampaignsSql
 } from '$lib/server/groups-bulk';
 import { parseRules } from '$lib/server/segment-query';
 import { refreshStaleSegmentCounts } from '$lib/server/segment-counts';
@@ -52,6 +53,7 @@ type GroupRow = {
 	count: number;
 	last_used: string | null;
 	campaign_count: number;
+	left_out_count: number;
 	archived_at: string | null;
 	member_count: number | null;
 };
@@ -87,7 +89,9 @@ export const load: PageServerLoad = async (event) => {
 			        (SELECT COUNT(*) FROM list_members lm JOIN contacts ct ON ct.id = lm.contact_id
 			           WHERE lm.list_id = l.id AND ${activeContactSql('ct')}) AS count,
 			        (SELECT MAX(COALESCE(c.sent_at, c.scheduled_at, c.created_at)) FROM campaigns c WHERE c.list_id = l.id) AS last_used,
-			        (SELECT COUNT(*) FROM campaigns c WHERE c.list_id = l.id) AS campaign_count
+			        (SELECT COUNT(*) FROM campaigns c WHERE c.list_id = l.id
+			           OR EXISTS (SELECT 1 FROM campaign_audiences ca WHERE ca.campaign_id = c.id AND ca.list_id = l.id)) AS campaign_count,
+			        ${leftOutCampaignsSql('l')} AS left_out_count
 			 FROM lists l
 			 WHERE l.kind = ? AND (l.archived_at IS NULL) = ? AND (? = '' OR ${containsSql('l.name')})`
 		)
@@ -113,6 +117,7 @@ export const load: PageServerLoad = async (event) => {
 			created_at: r.created_at,
 			last_used: r.last_used,
 			campaign_count: r.campaign_count,
+			left_out_count: r.left_out_count,
 			archived_at: r.archived_at,
 			dynamic,
 			// A rules segment never counted yet is null (the page shows a dash).

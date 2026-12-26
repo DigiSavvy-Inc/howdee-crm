@@ -14,10 +14,17 @@
 // is "Date arrives": a date the assistant writes into a date field such a trigger watches can
 // start the contact when that date comes, so that write asks too (`dateTriggerNotes`).
 //
+// #885: contactWriteTriggerNotes also asks for scheduled campaigns whose audience the write
+// changes, pending resends, scoring condition rules (./send-guard.ts) and contacts in an automation
+// at or just before a step that reads what changes (./step-guard.ts; docs/assistant-safety.md).
+//
 // Read-only, engine-free (no automations / enroll import — tests/ai-no-send.test.ts).
 
 import { eventTypeDef, parseFilter } from '$lib/scoring';
 import { compileRule, compileSegment, parseRules, type SegmentRule, type SegmentRules } from '../../segment-query';
+import { ruleReads, type TouchedAttrs } from './guard-reads';
+import { campaignAudienceNotes, conditionFedScores, newContactCampaignNotes, movingScores, scoreTriggerNotes, tagIds, type FedScore } from './send-guard';
+import { activePassNotes } from './step-guard';
 
 export type TriggerSegment = {
 	automation_id: number;
@@ -46,58 +53,8 @@ export async function triggerSegments(db: D1Database): Promise<TriggerSegment[]>
 	return out;
 }
 
-/** What a write changes, in the terms segment rules read. */
-export type TouchedAttrs = {
-	tags?: string[]; // tag names (case-insensitive)
-	listIds?: number[]; // list_members of these groups (`list` / `topic in` rules)
-	fields?: string[]; // custom-field keys (`field`, `field_contains`)
-	company?: boolean; // a contact's company: text + linked company (its metrics) + company group
-	companyName?: boolean; // a company rename: the linked contacts' text + company group (link and metrics stay)
-	email?: boolean; // the address (`spam_complaint` also matches unsubscribes by email)
-	tier?: boolean; // the effective engagement tier (`engagement_tier`)
-	pipeline?: boolean; // the pipeline card / stage (`pipeline_stage`)
-	subscribed?: boolean; // `subscribed`
-	scoreIds?: number[]; // named scores whose value / band changes (`score_value`, `score_band`; #552)
-	removed?: boolean; // the tags / lists are taken away, not added (no new rows, so no event-rule points)
-};
-
-function ruleReads(r: SegmentRule, t: TouchedAttrs): boolean {
-	// #870: an entry that is not a condition (a null, a word, a number) reads nothing; it matches nobody.
-	if (!r || typeof r !== 'object' || r.invalid) return false;
-	const v = String(r.value ?? '').trim();
-	switch (r.field) {
-		case 'tag':
-			return !!t.tags?.some((n) => n.toLowerCase() === v.toLowerCase());
-		case 'list':
-			// A company change also moves the contact between company groups.
-			return !!t.listIds?.includes(Number(v)) || !!t.company || !!t.companyName;
-		case 'topic':
-			return r.op === 'in' && !!t.listIds?.includes(Number(v));
-		case 'field':
-		case 'field_contains': {
-			const key = String(r.value2 ?? '').trim().toLowerCase();
-			return !!t.fields?.some((f) => f.toLowerCase() === key);
-		}
-		case 'company':
-			return !!t.company || !!t.companyName;
-		case 'company_id':
-		case 'company_metric':
-			return !!t.company;
-		case 'spam_complaint':
-			return !!t.email;
-		case 'engagement_tier':
-			return !!t.tier;
-		case 'pipeline_stage':
-			return !!t.pipeline;
-		case 'subscribed':
-			return !!t.subscribed;
-		case 'score_value':
-		case 'score_band':
-			return !!t.scoreIds?.includes(Number(String(r.value2 ?? '').trim()));
-		default:
-			return false;
-	}
-}
+// #885: TouchedAttrs and the rule predicate live in ./guard-reads.ts (the send guard reads them too).
+export type { TouchedAttrs } from './guard-reads';
 
 /** Count of `ids` not in the segment right now (they are the ones who could enter it). */
 async function notInSegment(db: D1Database, rules: SegmentRules, ids: number[]): Promise<number> {
@@ -155,13 +112,36 @@ export async function dateTriggerContactNotes(db: D1Database, ids: number[]): Pr
 		);
 }
 
+/**
+ * #885: notes for contacts put in the company `name`. A "Company metric" start fires after a sync
+ * for everyone linked to a company whose number crossed its limit (metric-trigger.ts), so someone
+ * moved into a company that has synced numbers can be started by the next one. Says no figure.
+ */
+async function metricTriggerNotes(db: D1Database, name: string | null | undefined): Promise<string[]> {
+	const company = (name ?? '').trim().slice(0, 200);
+	if (!company) return [];
+	const rows = await db
+		.prepare(
+			`SELECT DISTINCT a.id, a.name, a.status FROM automation_triggers t JOIN automations a ON a.id = t.automation_id
+			 WHERE a.status IN ('active', 'paused') AND t.trigger_type = 'company_metric'
+			   AND EXISTS (SELECT 1 FROM companies co JOIN company_metrics m ON m.company_id = co.id WHERE co.name = ? COLLATE NOCASE)
+			 ORDER BY a.id`
+		)
+		.bind(company)
+		.all<{ name: string; status: string }>();
+	return rows.results.map(
+		(r) =>
+			`${r.status === 'paused' ? 'Paused' : 'Active'} automation “${r.name}” starts everyone at a company when one of its numbers crosses a limit. “${company}” has synced numbers, so at a later sync this contact can be ${r.status === 'paused' ? 'held as a pending start' : 'started'}.`
+	);
+}
+
 function automationText(t: TriggerSegment): string {
 	return t.status === 'paused'
 		? `the trigger of paused automation “${t.automation_name}” (contacts who enter are held as pending triggers)`
 		: `the trigger of active automation “${t.automation_name}” (contacts who enter are enrolled on the next heartbeat)`;
 }
 
-type FedScore = { id: number; name: string };
+type PointsScore = FedScore & { later: boolean };
 
 /**
  * #552: named scores an active scoring event rule can award points to for the rows this write
@@ -169,29 +149,21 @@ type FedScore = { id: number; name: string };
  * points are quiet for `score_changed`, but the value still moves, so a `score_value` /
  * `score_band` trigger rule can start matching. A rule on one tag / list counts only for that
  * one; a company or pipeline change could be any company group or stage, so every rule on that
- * source counts.
+ * source counts. #885: `later` = those points run out or fade, and that change is not quiet.
  */
-async function pointsScores(db: D1Database, t: TouchedAttrs): Promise<FedScore[]> {
+async function pointsScores(db: D1Database, t: TouchedAttrs): Promise<PointsScore[]> {
 	if (t.removed) return [];
 	const anyGroup = !!t.company || !!t.companyName;
 	const lists = anyGroup || !!t.tags?.length || !!t.listIds?.length;
 	if (!lists && !t.pipeline) return [];
 	const rules = await db
 		.prepare(
-			`SELECT r.score_id AS id, d.name, r.event_type, r.filter FROM score_rules r JOIN score_defs d ON d.id = r.score_id
+			`SELECT r.score_id AS id, d.name, r.event_type, r.filter, ((d.decay_mode = 'expire' AND r.expires_days IS NOT NULL) OR d.decay_mode = 'half_life') AS later FROM score_rules r JOIN score_defs d ON d.id = r.score_id
 			 WHERE d.status = 'active' AND r.active = 1 AND r.kind = 'event'`
 		)
-		.all<FedScore & { event_type: string; filter: string | null }>();
-	if (!rules.results.length) return [];
-	const groupIds = new Set(t.listIds ?? []);
-	if (t.tags?.length) {
-		const tags = await db
-			.prepare(`SELECT id FROM lists WHERE kind = 'tag' AND lower(name) IN (SELECT lower(value) FROM json_each(?))`)
-			.bind(JSON.stringify(t.tags))
-			.all<{ id: number }>();
-		for (const r of tags.results) groupIds.add(r.id);
-	}
-	const out = new Map<number, string>();
+		.all<FedScore & { event_type: string; filter: string | null; later: number }>();
+	const groupIds = new Set(t.listIds ?? []); // tags too: the callers add their ids
+	const out = new Map<number, PointsScore>();
 	for (const r of rules.results) {
 		const source = eventTypeDef(r.event_type)?.source;
 		const listId = parseFilter(r.filter).list_id;
@@ -199,9 +171,9 @@ async function pointsScores(db: D1Database, t: TouchedAttrs): Promise<FedScore[]
 			source === 'pipeline_history'
 				? !!t.pipeline
 				: source === 'list_members' && lists && (anyGroup || listId == null || groupIds.has(Number(listId)));
-		if (fed) out.set(r.id, r.name);
+		if (fed) out.set(r.id, { id: r.id, name: r.name, later: !!r.later || !!out.get(r.id)?.later });
 	}
-	return [...out].map(([id, name]) => ({ id, name }));
+	return [...out.values()];
 }
 
 function scoresText(s: FedScore[]): string {
@@ -214,10 +186,17 @@ function scoresText(s: FedScore[]): string {
  * write changes (or a score the write can add points to, #552) and at least one of the
  * contacts is not in it yet.
  */
-export async function contactWriteTriggerNotes(db: D1Database, ids: number[], touched: TouchedAttrs): Promise<string[]> {
+export async function contactWriteTriggerNotes(db: D1Database, ids: number[], write: TouchedAttrs, now: Date = new Date()): Promise<string[]> {
+	if (!ids.length) return []; // nobody changes
+	// #885: a `list` rule can name a tag by its id.
+	const touched: TouchedAttrs = { ...write, listIds: [...(write.listIds ?? []), ...(await tagIds(db, write.tags ?? []))] };
 	const notes: string[] = [];
 	const segments = await triggerSegments(db);
-	const fed = segments.length ? await pointsScores(db, touched) : [];
+	// #885: scoring condition rules too. They are not quiet (#552 covers event points only), so a
+	// score they move can also start a "Score changes" automation.
+	const byCondition = await conditionFedScores(db, touched);
+	const byPoints = await pointsScores(db, touched);
+	const fed = [...byPoints, ...byCondition].filter((s, i, all) => all.findIndex((x) => x.id === s.id) === i);
 	for (const t of segments) {
 		const direct = t.rules.rules.some((r) => ruleReads(r, touched));
 		const via = direct ? [] : fed.filter((s) => t.rules.rules.some((r) => ruleReads(r, { scoreIds: [s.id] })));
@@ -231,6 +210,16 @@ export async function contactWriteTriggerNotes(db: D1Database, ids: number[], to
 	}
 	// #808: a date field a "Date arrives" trigger watches.
 	if (touched.fields?.length) notes.push(...(await dateTriggerNotes(db, touched.fields)));
+	notes.push(...(await scoreTriggerNotes(db, byCondition)));
+	// #885: the points are quiet now (#552), but not when they run out or fade.
+	const later = [...byPoints.filter((s) => s.later), ...(await movingScores(db, touched.scoreIds ?? [], !!touched.pointsExpire))];
+	notes.push(...(await scoreTriggerNotes(db, later.filter((s) => !byCondition.some((x) => x.id === s.id)), true)));
+	notes.push(...(await metricTriggerNotes(db, touched.newCompany)));
+	// #885: a scheduled campaign or resend that finds its people at send time, and automation steps
+	// that re-read the contact. Both also read the scores this change can move.
+	const wide: TouchedAttrs = { ...touched, scoreIds: [...(touched.scoreIds ?? []), ...fed.map((s) => s.id)] };
+	notes.push(...(await campaignAudienceNotes(db, ids, wide, now)));
+	notes.push(...(await activePassNotes(db, ids, wide)));
 	return notes;
 }
 
@@ -240,6 +229,8 @@ export type NewContactAttrs = {
 	listIds: number[];
 	company: boolean; // a company puts the contact in a company group too
 	fields?: string[]; // #808: custom field keys it is given (a "Date arrives" field asks)
+	email?: string; // #885: its address (a pending resend can match a recipient by address)
+	companyName?: string | null; // #885: its company (a "Company metric" start)
 };
 
 /**
@@ -247,7 +238,7 @@ export type NewContactAttrs = {
  * rule for something this call doesn't give it. Everything else (subscribed, source, created,
  * negative rules, never_opened, …) may match a new contact, so it counts as "may match".
  */
-function newContactMisses(r: SegmentRule, a: NewContactAttrs): boolean {
+export function newContactMisses(r: SegmentRule, a: NewContactAttrs): boolean {
 	const v = String(r.value ?? '').trim();
 	if (r.field === 'tag') return r.op !== 'not' && !!v && !a.tags.some((n) => n.toLowerCase() === v.toLowerCase());
 	if (r.field === 'list' || r.field === 'topic') return r.op === 'in' && !a.company && !a.listIds.includes(Number(v));
@@ -260,7 +251,9 @@ function newContactMisses(r: SegmentRule, a: NewContactAttrs): boolean {
  * needs (ALL: any one; ANY: every one) is a positive tag / list / topic rule this call doesn't
  * satisfy. Empty = no trigger segment it could enter.
  */
-export async function newContactTriggerNotes(db: D1Database, given: NewContactAttrs): Promise<string[]> {
+export async function newContactTriggerNotes(db: D1Database, attrs: NewContactAttrs, now: Date = new Date()): Promise<string[]> {
+	// #885: a `list` rule can name a tag by its id.
+	const given: NewContactAttrs = { ...attrs, listIds: [...attrs.listIds, ...(await tagIds(db, attrs.tags))] };
 	const notes: string[] = [];
 	for (const t of await triggerSegments(db)) {
 		// #870: an entry that is not a condition is skipped (it matches nobody).
@@ -275,6 +268,16 @@ export async function newContactTriggerNotes(db: D1Database, given: NewContactAt
 	// #808: "Contact is added" never starts a contact the assistant creates, so it adds no note;
 	// a date field a "Date arrives" trigger watches does.
 	if (given.fields?.length) notes.push(...(await dateTriggerNotes(db, given.fields)));
+	// #885: scoring condition rules read a new contact for the first time, so any of them can give it
+	// points and a score that starts an automation. (A trigger segment that reads the score is
+	// counted above: a score rule never rules a new contact out.)
+	const byCondition = await conditionFedScores(db, { archived: true });
+	notes.push(...(await scoreTriggerNotes(db, byCondition)));
+	const later = (await pointsScores(db, { tags: given.tags, listIds: given.listIds, company: given.company })).filter((s) => s.later && !byCondition.some((x) => x.id === s.id));
+	notes.push(...(await scoreTriggerNotes(db, later, true)));
+	notes.push(...(await metricTriggerNotes(db, given.companyName)));
+	// #885: a scheduled campaign whose audience the new contact joins or may match, a pending resend.
+	notes.push(...(await newContactCampaignNotes(db, given, (r) => newContactMisses(r, given), now)));
 	return notes;
 }
 
@@ -282,8 +285,9 @@ export async function newContactTriggerNotes(db: D1Database, given: NewContactAt
  * Card notes for restore_contacts. Archived contacts are never in a dynamic segment
  * (compileSegment), so a restored contact whose rules already match enters it on the next
  * poll. Counts, per trigger segment, the archived contacts of `ids` that match its rules.
+ * #885: `fed` = the scores restoring can change; a segment that reads one of them counts too.
  */
-export async function restoreTriggerNotes(db: D1Database, ids: number[]): Promise<string[]> {
+export async function restoreTriggerNotes(db: D1Database, ids: number[], fed: FedScore[] = []): Promise<string[]> {
 	if (!ids.length) return [];
 	const notes: string[] = [];
 	for (const t of await triggerSegments(db)) {
@@ -293,7 +297,15 @@ export async function restoreTriggerNotes(db: D1Database, ids: number[]): Promis
 			.bind(JSON.stringify(ids), ...c.binds)
 			.first<{ n: number }>();
 		const n = row?.n ?? 0;
-		if (!n) continue;
+		if (!n) {
+			const via = fed.filter((s) => t.rules.rules.some((r) => ruleReads(r, { scoreIds: [s.id] })));
+			if (via.length) {
+				notes.push(
+					`Segment “${t.segment_name}” is ${automationText(t)}. Its rules read ${scoresText(via)}, which can change once these contacts are restored, so they may enter it.`
+				);
+			}
+			continue;
+		}
 		notes.push(
 			`Segment “${t.segment_name}” is ${automationText(t)}. ${n.toLocaleString('en-US')} of these archived contacts ${n === 1 ? 'matches' : 'match'} its rules, so ${n === 1 ? 'it enters' : 'they enter'} it once restored.`
 		);

@@ -40,6 +40,9 @@ import { compileSegment, parseRules, type SegmentRules } from '$lib/server/segme
 import { visibleCampaignSql } from '$lib/server/system-mail';
 import { activeContactSql, segmentAudienceSql } from '$lib/server/active-audience';
 import { containsSql } from '$lib/server/sql-match';
+import { campaignPeopleSql } from '$lib/unsubscribe-reasons';
+import { withCurrentPeriod } from '$lib/server/reports/current-period';
+import { humanPendingWarning, usesHumanOpens } from '$lib/server/reports/human-pending';
 import { readZohoOrg, secretRow, ZOHO_PROVIDER } from '$lib/server/integrations/secrets';
 import {
 	attachComparison,
@@ -66,6 +69,10 @@ export type ReportColumn = {
 	 */
 	windowed?: boolean;
 	notComparable?: string;
+	/** #880: in a comparison, a group absent from a period is blank here, never 0 (a cost, a return). */
+	blankWhenAbsent?: boolean;
+	/** #880: money entered to the cent: the page always shows two decimals. */
+	cents?: boolean;
 	/** #843: in the CSV and the API only, not on the page (Engagement by signup month's counts). */
 	exportOnly?: boolean;
 	/** #850: a shorter header for the page (full `label` kept in the tooltip, for screen readers, the CSV and the API). */
@@ -148,6 +155,13 @@ export type ReportResult = {
 	 * plain state instead of an error. Only ever set for a viewer allowed to see the report.
 	 */
 	setup?: { text: string; href: string; link: string };
+	/**
+	 * #888: the counts behind a rate over every row, for the list summary, when no column shows its
+	 * denominator (the unsubscribe rate divides by people, the Sent column counts emails).
+	 */
+	rateTotals?: Record<string, { num: number; den: number }>;
+	/** #888: the `week` / `month` / `period` value of the period still running: shown with "(so far)". */
+	currentPeriod?: string;
 	/** #871: with no rows, the page shows this sentence instead of an empty table. */
 	emptyText?: string;
 };
@@ -167,6 +181,9 @@ type Built = { sql: string; binds: Bind[] };
 /** The most rows any run fetches (also #456's ceiling for a raised built-in limit). */
 export const CAMPAIGN_FETCH_CAP = 5000;
 
+/** #888: the referrer row of page views from the tracked site itself (Traffic sources). */
+export const OWN_SITE_LABEL = 'Your own site';
+
 /** The SQL `runReport` executes for this spec, with every value in `binds`. */
 export function compileReportQuery(input: ReportSpec, viewer: ReportViewer): Built {
 	const spec = parseReportSpec(input);
@@ -184,8 +201,15 @@ export async function runReport(db: D1Database, input: ReportSpec, viewer: Repor
 	const spec = parseReportSpec(input);
 	assertViewer(spec, viewer);
 	await assertZohoReady(db, spec);
-	if (!spec.compare) return await runSpec(db, spec);
 	const now = opts.now ?? new Date();
+	// #888: rows by week or month mark the one still running.
+	const byPeriod = spec.groupBy === 'week' || spec.groupBy === 'month';
+	const result = await runWindows(db, spec, now);
+	return byPeriod ? withCurrentPeriod(result, now) : result;
+}
+
+async function runWindows(db: D1Database, spec: ReportSpec, now: Date): Promise<ReportResult> {
+	if (!spec.compare) return await runSpec(db, spec);
 	const base: ReportSpec = { ...spec };
 	delete base.compare;
 	const windows = comparisonWindows(spec.timeRange, now, { groupBy: spec.groupBy ?? null });
@@ -311,7 +335,14 @@ export async function comparisonNotes(db: D1Database, current: ReportSpec, now: 
 	return row ? [RECENT_SENDS_NOTE] : [];
 }
 
-function runSpec(db: D1Database, spec: ReportSpec, pass: PassOptions = {}): Promise<ReportResult> {
+/** #888: a run plus, while contacts' open figures are still being worked out, the line saying so. */
+async function runSpec(db: D1Database, spec: ReportSpec, pass: PassOptions = {}): Promise<ReportResult> {
+	const result = await runEntity(db, spec, pass);
+	const warning = usesHumanOpens(spec) ? await humanPendingWarning(db) : null;
+	return warning ? { ...result, warnings: [...(result.warnings ?? []), warning] } : result;
+}
+
+function runEntity(db: D1Database, spec: ReportSpec, pass: PassOptions = {}): Promise<ReportResult> {
 	switch (spec.entity) {
 		case 'contacts':
 			return runContacts(db, spec, pass);
@@ -517,6 +548,10 @@ function contactEntitySql(filters: EntityFilter[] | undefined): Built {
 			const clause = tierClause(filter.value, 'c.id', filter.op === 'not');
 			parts.push(`(${clause.clause})`);
 			binds.push(...clause.binds.map(asBind));
+		} else if (filter.field === 'last_human_open') {
+			// #888: no human open or click in N days. A contact not worked out yet is never listed.
+			parts.push("(ce.marketing_sent IS NOT NULL AND (ce.last_human_open_at IS NULL OR ce.last_human_open_at < datetime('now', ?)))");
+			binds.push(`-${Math.max(0, Math.floor(Number(filter.value) || 0))} days`);
 		} else if (filter.field === 'company_metric') {
 			const cond = normalizeCondition(filter.value2 ?? '', filter.op, filter.value ?? '');
 			const clause = cond ? metricClause(cond, 'c.company_id') : null;
@@ -658,9 +693,9 @@ async function openRatesByCompany(db: D1Database, ids: number[]): Promise<Map<nu
 	for (const slice of chunks(ids, 80)) {
 		const rows = await queryAll(
 			db,
-			`SELECT c.company_id AS company_id, ce.open_rate AS open_rate
+			`SELECT c.company_id AS company_id, ce.human_open_rate AS open_rate
 			 FROM contacts c JOIN contact_engagement ce ON ce.contact_id = c.id
-			 WHERE c.archived_at IS NULL AND ce.open_rate IS NOT NULL
+			 WHERE c.archived_at IS NULL AND ce.human_open_rate IS NOT NULL
 			   AND c.company_id IN (${marks(slice.length)})`,
 			slice
 		);
@@ -706,7 +741,7 @@ async function humanOpenEventsByCompany(db: D1Database, ids: number[], range: Ti
 const CAMPAIGN_POST_COMPUTED = new Set(['opens', 'open_rate', 'click_rate', 'ctor', 'unsub_rate', 'bounce_rate', 'complaint_rate']);
 
 /** Counts summed into a week / month bucket. */
-const CAMPAIGN_BUCKET_SUMS = ['recipients', 'rejected', 'delivered', 'opens', 'total_opens', 'clicks', 'total_clicks', 'unsubs', 'bounces', 'spam', 'replies'];
+const CAMPAIGN_BUCKET_SUMS = ['recipients', 'rejected', 'delivered', 'opens', 'total_opens', 'clicks', 'total_clicks', 'unsubs', 'unsub_people', 'bounces', 'spam', 'replies'];
 
 function campaignBucket(spec: ReportSpec): 'week' | 'month' | null {
 	return spec.groupBy === 'week' || spec.groupBy === 'month' ? spec.groupBy : null;
@@ -737,19 +772,28 @@ async function runCampaigns(db: D1Database, spec: ReportSpec): Promise<ReportRes
 		// (default: the bucket, oldest first) orders what is kept.
 		const recent = [...grouped].sort((a, b) => String(b[bucket] ?? '').localeCompare(String(a[bucket] ?? ''))).slice(0, spec.limit);
 		const page = sortRows(recent, spec);
-		return finish(spec, page, grouped.length, matched >= CAMPAIGN_FETCH_CAP || grouped.length > page.length);
+		return withUnsubTotals(spec, page, finish(spec, page, grouped.length, matched >= CAMPAIGN_FETCH_CAP || grouped.length > page.length));
 	}
 	if (inJs) rows = sortRows(rows, spec).slice(0, spec.limit);
 	if (spec.groupBy === 'campaign') {
 		for (const row of rows) row.campaign = row.subject ?? '';
 	}
-	return finish(spec, rows, matched);
+	return withUnsubTotals(spec, rows, finish(spec, rows, matched));
+}
+
+/** #888: the pooled unsubscribe rate's counts (people), which no column shows. */
+function withUnsubTotals(spec: ReportSpec, rows: Record<string, unknown>[], result: ReportResult): ReportResult {
+	if (!spec.columns.includes('unsub_rate')) return result;
+	const total = (key: string) => rows.reduce((n, row) => n + num(row[key]), 0);
+	return { ...result, rateTotals: { unsub_rate: { num: total('unsubs'), den: total('unsub_people') } } };
 }
 
 function campaignStatement(spec: ReportSpec, limit: number): Built {
 	const widened = campaignColumns(spec);
 	const pieces = selectPieces({ ...spec, columns: widened, groupBy: undefined }, metricContext(spec), false);
 	const select = ['cp.id AS __id', ...pieces.map((piece) => piece.sql)];
+	// #888: the people the unsubscribe rate divides by. On the row, never a column.
+	if (needsUnsubPeople(spec)) select.push(`${campaignPeopleSql('cp.id')} AS __people`);
 	const where = campaignWhere(spec);
 	const binds = [...pieces.flatMap((piece) => piece.binds), ...where.binds, limit];
 	const sql = `SELECT ${select.join(', ')} FROM campaigns cp WHERE ${where.sql}${campaignOrder(spec, pieces)} LIMIT ?`;
@@ -867,6 +911,10 @@ async function adjustCampaignOpens(
 	return rows;
 }
 
+function needsUnsubPeople(spec: ReportSpec): boolean {
+	return spec.columns.includes('unsub_rate') || spec.sort?.key === 'unsub_rate';
+}
+
 /** Every campaign rate, from the counts on the row, at the report precision. */
 function campaignRates(row: Record<string, unknown>): void {
 	const recipients = num(row.recipients);
@@ -875,7 +923,7 @@ function campaignRates(row: Record<string, unknown>): void {
 	row.open_rate = reportPct(opens, recipients);
 	row.click_rate = reportPct(clicks, recipients);
 	row.ctor = reportPct(clicks, opens);
-	row.unsub_rate = reportPct(num(row.unsubs), recipients, true);
+	row.unsub_rate = reportPct(num(row.unsubs), num(row.unsub_people), true);
 	row.bounce_rate = reportPct(num(row.bounces), recipients, true);
 	row.complaint_rate = reportPct(num(row.spam), recipients, true);
 }
@@ -992,8 +1040,8 @@ async function segmentMemberStats(
 		db,
 		`SELECT COUNT(*) AS member_count,
 		        COALESCE(SUM(c.subscribed = 1), 0) AS subscribed_count,
-		        AVG(ce.open_rate) AS avg_open_rate,
-		        AVG(ce.click_rate) AS avg_click_rate
+		        AVG(ce.human_open_rate) AS avg_open_rate,
+		        AVG(ce.human_click_rate) AS avg_click_rate
 		 FROM contacts c LEFT JOIN contact_engagement ce ON ce.contact_id = c.id
 		 WHERE c.id IN (${sql}) AND ${segmentAudienceSql(rules, 'c')}`,
 		binds
@@ -1086,7 +1134,9 @@ function pipelineStatement(spec: ReportSpec, pass: PassOptions = {}): Built {
 }
 
 function pipelineWhere(spec: ReportSpec): Built {
-	const parts = ['1=1'];
+	// #888: cards are today's deals, so archived contacts are left out as on the Dashboard and the
+	// forecast (Pipeline by stage, Stage aging and every builder pipeline report).
+	const parts = ['c.archived_at IS NULL'];
 	const binds: Bind[] = [];
 	if (spec.filters.rules.length) {
 		const compiled = compileSegment(spec.filters as SegmentRules);
@@ -1238,7 +1288,18 @@ function siteDim(groupBy: string): Built {
 		case 'country':
 			return { sql: "COALESCE(se.country, '')", binds: [] };
 		case 'referrer_host':
-			return { sql: "COALESCE(se.referrer_host, '')", binds: [] };
+			// #888: a referrer that is the tracked site itself (its domain, a subdomain of it, or one of
+			// its allowed origins: the rule Revenue by last touch uses) is one "Your own site" row.
+			return {
+				sql: `CASE WHEN TRIM(COALESCE(se.referrer_host, '')) <> '' AND EXISTS (
+				        SELECT 1 FROM tracking_sites ots WHERE ots.id = se.site_id AND (
+				          lower(TRIM(se.referrer_host)) = lower(ots.domain)
+				          OR substr(lower(TRIM(se.referrer_host)), -(length(ots.domain) + 1)) = '.' || lower(ots.domain)
+				          OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(ots.origins) THEN ots.origins ELSE '[]' END) o
+				                     WHERE lower(rtrim(TRIM(o.value), '/')) IN ('https://' || lower(TRIM(se.referrer_host)), 'http://' || lower(TRIM(se.referrer_host))))))
+				      THEN '${OWN_SITE_LABEL}' ELSE COALESCE(se.referrer_host, '') END`,
+				binds: []
+			};
 		case 'utm_source':
 			return { sql: "COALESCE(json_extract(se.utm, '$.source'), '')", binds: [] };
 		case 'utm_campaign':
@@ -1332,6 +1393,7 @@ function readRow(row: Record<string, unknown>, pieces: Piece[], groupKey: string
 	const out: Record<string, unknown> = {};
 	if (groupKey) out[groupKey] = row.g ?? '';
 	if ('__id' in row) out.__id = row.__id;
+	if ('__people' in row) out.unsub_people = row.__people;
 	for (const piece of pieces) {
 		if (piece.rate) out[piece.key] = reportPct(num(row[piece.rate.num]), num(row[piece.rate.den]), FINE_RATE_KEYS.has(piece.key));
 		else out[piece.key] = row[piece.alias];

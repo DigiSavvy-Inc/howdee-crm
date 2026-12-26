@@ -66,6 +66,7 @@ async function event(campaignId: number, r: { rid: number; cid: number }, type: 
 
 beforeEach(async () => {
 	await db.batch([
+		db.prepare('DELETE FROM unsubscribes'),
 		db.prepare('DELETE FROM replies'),
 		db.prepare('DELETE FROM events'),
 		db.prepare('DELETE FROM recipients'),
@@ -116,6 +117,11 @@ describe('lastCampaign (#451)', () => {
 		await event(id, o[0], 'click');
 		await event(id, o[1], 'open');
 		await event(id, o[2], 'unsubscribe');
+		// #888: Unsubscribes are the campaign's unsubscribes rows.
+		await db
+			.prepare(`INSERT INTO unsubscribes (contact_id, campaign_id, email, reason) SELECT contact_id, campaign_id, email, 'one-click' FROM recipients WHERE id = ?`)
+			.bind(o[2].rid)
+			.run();
 		await event(id, o[3], 'bounce');
 		// Resend pass: 2 accepted, 1 opened, 1 spam.
 		const r = [await recipient(id, 'resend'), await recipient(id, 'resend')];
@@ -141,23 +147,27 @@ describe('lastCampaign (#451)', () => {
 		expect(resendBadge(last, last.resend_scheduled)).toBe('Resent to non-openers');
 	});
 
-	it('no split without a resend; direct send label; pending resend time', async () => {
-		const id = await makeCampaign('1:1', '-1 hour', { resendStatus: 'pending', resendAt: '2026-11-02 17:00:00' });
+	it('no split without a resend; a one-to-one send is not the last campaign (#888); pending resend time', async () => {
+		const direct = await makeCampaign('1:1', '-1 hour');
+		await recipient(direct);
+		expect(await lastCampaign(db, TZ)).toBeNull();
+		const id = await makeCampaign('List send', '-2 hours', { listId: await makeList('Pending'), resendStatus: 'pending', resendAt: '2026-11-02 17:00:00' });
 		await recipient(id);
 		const last = (await lastCampaign(db, TZ))!;
+		expect(last.id).toBe(id);
 		expect(last.passes).toBeNull();
-		expect(last.audience).toBe('direct');
 		expect(last.resend_scheduled).toMatch(/Nov 2/);
 		expect(resendBadge(last, last.resend_scheduled)).toMatch(/^Resend scheduled Mon, Nov 2/);
 	});
 
 	it('deltas against the previous campaign', async () => {
-		const prev = await makeCampaign('Older', '-3 days');
+		const listId = await makeList('Deltas');
+		const prev = await makeCampaign('Older', '-3 days', { listId });
 		const p = [await recipient(prev), await recipient(prev), await recipient(prev), await recipient(prev)];
 		await event(prev, p[0], 'open');
 		await event(prev, p[1], 'open');
 		await event(prev, p[0], 'click');
-		const cur = await makeCampaign('Newer', '-1 day');
+		const cur = await makeCampaign('Newer', '-1 day', { listId });
 		const c = [await recipient(cur), await recipient(cur), await recipient(cur), await recipient(cur)];
 		await event(cur, c[0], 'open');
 		const last = (await lastCampaign(db, TZ))!;

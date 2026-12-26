@@ -145,12 +145,14 @@ const addScorePointsTool: WriteTool = {
 		required: ['score', 'points']
 	},
 	summarize: (input) => `${String(input.score ?? '')} ${String(input.points ?? '')}`,
+	// #885: the contact page's Adjust and the bulk Adjust score are admin-only; so is this.
+	gate: async (ctx) => (ctx.user.role === 'admin' ? null : ADMIN_SCORES_MESSAGE),
 	plan: async (ctx, input) => {
 		const s = await scoreArg(ctx, input);
 		const p = pointsInput(input);
 		const ids = contactIdsArg(input);
 		// #552: a trigger segment whose score_value / score_band rule reads this score.
-		const trigger = await contactWriteTriggerNotes(ctx.db, ids, { scoreIds: [s.id] });
+		const trigger = await contactWriteTriggerNotes(ctx.db, ids, { scoreIds: [s.id], pointsExpire: !!p.expires_days }, ctx.now);
 		return {
 			count: ids.length,
 			sample: [],
@@ -201,7 +203,15 @@ const addScorePointsTool: WriteTool = {
 		const pairs = [...new Set(rows.results.map((r) => r.contact_id))].map((c) => [c, a.score_id] as [number, number]);
 		await markPairsDirty(ctx.db, pairs, ctx.now, { quiet: true });
 		await computePairs(ctx.db, pairs.slice(0, 200), ctx.now, { quiet: true });
+	},
+	// #885: undoing moves the score back (a segment, a campaign or a wait may read it).
+	undoGuard: async (ctx, _before, after) => {
+		const a = after as PointsAfter | null;
+		return a?.ids?.length ? contactWriteTriggerNotes(ctx.db, a.ids, { scoreIds: [a.score_id] }, ctx.now) : [];
 	}
 };
+
+/** #885: shown to a member who asks the assistant to change score points. */
+export const ADMIN_SCORES_MESSAGE = 'Only admins can adjust score points.';
 
 export const scoreTools: Tool[] = [...readTools, addScorePointsTool];

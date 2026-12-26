@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { askFirst, confirmed } from '$lib/confirmed';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { relTime } from '$lib/reltime';
 	import { decayText } from '$lib/scoring';
@@ -79,11 +80,8 @@
 				<form
 					method="POST"
 					action="?/rebuild"
-					use:enhance
+					use:enhance={confirmed(() => `Rebuild "${s.name}"? Its earned points are cleared and replayed from the last 365 days. Manual adjustments stay.`)}
 					class="inline"
-					onsubmit={(e) => {
-						if (!confirm(`Rebuild "${s.name}"? Its earned points are cleared and replayed from the last 365 days. Manual adjustments stay.`)) e.preventDefault();
-					}}
 				>
 					<input type="hidden" name="id" value={s.id} />
 					<button type="submit" class="secondary sm">Rebuild</button>
@@ -91,25 +89,19 @@
 				<form
 					method="POST"
 					action="?/delete"
-					use:enhance
-					class="inline"
-					onsubmit={(e) => {
+					use:enhance={askFirst(({ formData }) => {
 						const u = data.usage[s.id];
 						const msg = scoreDeleteConfirm(s.name, u);
+						if (!u || !impactNeedsTyped(u)) return confirm(msg);
 						// #836: an active automation or a scheduled campaign depends on it: typed gate (re-checked on the server).
-						if (u && impactNeedsTyped(u)) {
-							const typed = prompt(`${msg}\n\nAn active automation or a scheduled campaign depends on it. Type delete to confirm.`);
-							if ((typed ?? '').trim().toLowerCase() !== 'delete') {
-								e.preventDefault();
-								return;
-							}
-							const box = (e.currentTarget as HTMLFormElement).elements.namedItem('confirm');
-							if (box instanceof HTMLInputElement) box.value = 'delete';
-						} else if (!confirm(msg)) e.preventDefault();
-					}}
+						const typed = prompt(`${msg}\n\nAn active automation or a scheduled campaign depends on it. Type delete to confirm.`);
+						if ((typed ?? '').trim().toLowerCase() !== 'delete') return false;
+						formData.set('confirm', 'delete');
+						return true;
+					})}
+					class="inline"
 				>
 					<input type="hidden" name="id" value={s.id} />
-					<input type="hidden" name="confirm" value="" />
 					<button type="submit" class="secondary sm danger-text">Delete</button>
 				</form>
 			</div>

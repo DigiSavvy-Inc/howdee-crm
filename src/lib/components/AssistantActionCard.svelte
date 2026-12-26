@@ -9,14 +9,21 @@
 		action,
 		busy = false,
 		error = '',
+		undoConfirm = null,
 		onUndo,
+		onUndoAnyway,
+		onKeep,
 		onApprove,
 		onCancel
 	}: {
 		action: ActionCard;
 		busy?: boolean;
 		error?: string;
+		/** #885: undoing would start or send something — the reasons, shown with Undo anyway / Keep it. */
+		undoConfirm?: string[] | null;
 		onUndo: (id: number) => void;
+		onUndoAnyway?: (id: number) => void;
+		onKeep?: (id: number) => void;
 		onApprove: (id: number) => void;
 		onCancel: (id: number) => void;
 	} = $props();
@@ -59,6 +66,12 @@
 	{#if action.status !== 'pending' && action.notes?.length}
 		<ul class="aac-notes">{#each action.notes as note}<li>{note}</li>{/each}</ul>
 	{/if}
+	{#if undoConfirm?.length && canUndo(action)}
+		<div class="aac-confirm" role="alert">
+			<p>Undoing this can start an automation or change who a campaign reaches:</p>
+			<ul class="aac-notes">{#each undoConfirm as note}<li>{note}</li>{/each}</ul>
+		</div>
+	{/if}
 	{#if action.error}<p class="aac-error">{action.error}</p>{/if}
 	{#if error}<p class="aac-error" role="alert">{error}</p>{/if}
 	<div class="aac-foot">
@@ -71,6 +84,9 @@
 			{#if action.status === 'pending'}
 				<button type="button" class="secondary" disabled={busy} onclick={() => onCancel(action.id)}>Cancel</button>
 				<button type="button" disabled={busy} onclick={() => onApprove(action.id)}>Approve</button>
+			{:else if canUndo(action) && undoConfirm?.length}
+				<button type="button" class="secondary" disabled={busy} onclick={() => onKeep?.(action.id)}>Keep it</button>
+				<button type="button" disabled={busy} onclick={() => onUndoAnyway?.(action.id)}>Undo anyway</button>
 			{:else if canUndo(action)}
 				<button type="button" class="secondary" disabled={busy} onclick={() => onUndo(action.id)}>Undo</button>
 			{/if}
@@ -96,6 +112,8 @@
 	.aac-notes { margin: 0; padding-left: var(--space-m); overflow-wrap: anywhere; }
 	.aac-notes li { white-space: pre-wrap; } /* #346: an automation outline is indented with spaces */
 	.aac-error { margin: 0; color: var(--danger); }
+	.aac-confirm { display: flex; flex-direction: column; gap: var(--space-xxs); }
+	.aac-confirm p { margin: 0; font-weight: var(--weight-ui-medium); }
 	.aac-foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); }
 	.aac-actions { margin-left: auto; display: inline-flex; gap: var(--space-xs); }
 	.aac-actions button { padding: var(--space-xxs) var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); }

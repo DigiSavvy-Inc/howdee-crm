@@ -72,10 +72,19 @@
 		const op = opsForKind(kindOf(field))[0];
 		set([...rules, UNARY_OPS.includes(op) ? { field, op } : { field, op, value: '' }]);
 	}
+	/** #886: what a marked condition used that is gone (it counts as false until something is picked). */
+	function deletedWord(r: FormRule): string | null {
+		if (!r.invalid) return null;
+		const kind = kindOf(r.field);
+		return kind === 'tag' ? 'Deleted tag' : kind === 'list' ? 'Deleted list' : 'Deleted';
+	}
+	/** #886: a newly picked value clears the deleted mark. */
+	const pickValue = (i: number, value: FormRule['value']) => update(i, { value, invalid: undefined });
 	function update(i: number, patch: Partial<FormRule>) {
 		set(rules.map((r, j) => {
 			if (j !== i) return r;
 			const next = { ...r, ...patch };
+			if (!next.invalid) delete next.invalid;
 			if (UNARY_OPS.includes(next.op)) delete next.value;
 			else if (next.value === undefined) next.value = '';
 			return next;
@@ -83,10 +92,13 @@
 	}
 	function pickField(i: number, field: string) {
 		const op = opsForKind(kindOf(field))[0];
-		update(i, { field, op, value: UNARY_OPS.includes(op) ? undefined : '' });
+		update(i, { field, op, value: UNARY_OPS.includes(op) ? undefined : '', invalid: undefined });
 	}
 	function pickOp(i: number, op: FormRuleOp) {
 		const r = rules[i];
+		// #886: another comparison clears a deleted mark together with the tag or list it named, so it
+		// has to be picked again ("doesn't have" a deleted tag would be true for everyone).
+		if (r.invalid) return update(i, { op, value: op === 'in' ? [] : '', invalid: undefined });
 		// `in` takes a list; the others one value.
 		let v: FormRule['value'] = r.value;
 		if (op === 'in' && !Array.isArray(v)) v = v === undefined || v === '' ? [] : [String(v)];
@@ -117,6 +129,7 @@
 	{#each rules as r, i (i)}
 		{@const kind = kindOf(r.field)}
 		<div class="row">
+			{#if deletedWord(r)}<span class="gone" title="What this condition used was deleted. It counts as false until you pick another one or remove it.">{deletedWord(r)}</span>{/if}
 			<label class="f">
 				<span class="sr">Field</span>
 				<select value={r.field} disabled={readonly} onchange={(e) => pickField(i, e.currentTarget.value)}>
@@ -162,7 +175,7 @@
 						</label>
 					{:else if kind === 'list'}
 						<label><span class="sr">List</span>
-							<select value={String(r.value ?? '')} disabled={readonly} onchange={(e) => update(i, { value: e.currentTarget.value })}>
+							<select value={r.invalid ? '' : String(r.value ?? '')} disabled={readonly} onchange={(e) => pickValue(i, e.currentTarget.value)}>
 								<option value="">Choose a list…</option>
 								{#each lists as l (l.id)}<option value={String(l.id)}>{l.name}</option>{/each}
 							</select>
@@ -174,12 +187,12 @@
 					{:else}
 						<label><span class="sr">Value</span>
 							<input
-								value={String(r.value ?? '')}
+								value={r.invalid ? '' : String(r.value ?? '')}
 								disabled={readonly}
 								maxlength="200"
 								list={kind === 'tag' ? `${uid}-tags` : undefined}
 								placeholder={kind === 'tag' ? 'Tag name' : 'Value'}
-								oninput={(e) => update(i, { value: e.currentTarget.value })}
+								oninput={(e) => pickValue(i, e.currentTarget.value)}
 							/>
 						</label>
 					{/if}
@@ -213,6 +226,7 @@
 	.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 	.small { font-size: var(--size-xs); line-height: var(--line-xs); }
 	.add { align-self: flex-start; }
+	.gone { color: var(--danger); font-size: var(--size-s); }
 	.err { color: var(--danger); font-size: var(--size-s); margin: 0; }
 	p.small { margin: 0; }
 </style>

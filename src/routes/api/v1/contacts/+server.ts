@@ -1,4 +1,5 @@
 import type { RequestHandler } from '@sveltejs/kit';
+import { hasPriorOptOut } from '$lib/server/prior-optout';
 import { fireTagRemovedTriggers } from '$lib/server/contact-triggers';
 import { hygieneOnEntry } from '$lib/server/hygiene';
 import { json } from '@sveltejs/kit';
@@ -24,6 +25,7 @@ import {
 	applyMemberships,
 	validateContactWriteBody,
 	coerceSubscribed,
+	recordApiUnsubscribe,
 	fieldStr,
 	type ContactWriteBody
 } from '$lib/server/contact-write';
@@ -179,6 +181,8 @@ export const POST: RequestHandler = async (event) => {
 	// One INSERT carrying every provided field (no partial-write window). Source defaults
 	// to 'api' when absent OR empty — matching /api/contacts/upsert's create semantics.
 	// The UNIQUE catch covers the pre-check race (two concurrent creates): 409, not 500.
+	// #884: an address that opted out before (and was deleted) is created unsubscribed.
+	const keptUnsubscribed = await hasPriorOptOut(db, email);
 	let id: number;
 	try {
 		const inserted = await db
@@ -193,7 +197,7 @@ export const POST: RequestHandler = async (event) => {
 				fieldStr(body, 'last_name'),
 				fieldStr(body, 'company'),
 				fieldStr(body, 'source') ?? 'api',
-				coerceSubscribed(body.subscribed) === false ? 0 : 1
+				keptUnsubscribed || coerceSubscribed(body.subscribed) === false ? 0 : 1
 			)
 			.first<{ id: number }>();
 		id = inserted!.id;
@@ -205,6 +209,8 @@ export const POST: RequestHandler = async (event) => {
 		throw e;
 	}
 
+	// #884: asked to be created unsubscribed → recorded like every other unsubscribe.
+	if (coerceSubscribed(body.subscribed) === false) await recordApiUnsubscribe(db, id);
 	await syncCompanyMembership(db, id, fieldStr(body, 'company'));
 	await hygieneOnEntry(db, id, email); // #306: tag, never reject
 	// #604: no snapshot release hook unless SNAPSHOT_MODE turns snapshots on.
@@ -214,5 +220,5 @@ export const POST: RequestHandler = async (event) => {
 	const memberships = await applyMemberships(db, id, body, approvedHook);
 	for (const tagId of memberships.removedTagIds) await fireTagRemovedTriggers(db, tagId, [id]); // #808
 
-	return json({ data: (await loadContact(db, id))! }, { status: 201 });
+	return json({ data: (await loadContact(db, id))!, ...(keptUnsubscribed ? { kept_unsubscribed: true } : {}) }, { status: 201 });
 };

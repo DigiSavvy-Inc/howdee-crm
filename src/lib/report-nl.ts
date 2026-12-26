@@ -275,6 +275,8 @@ function entityFilterText(f: EntityFilter, names: RuleNames = {}): string {
 	if (f.field === 'tier') return ruleText({ field: 'engagement_tier', op: f.op, value: f.value });
 	if (f.field === 'bounced') return ruleText({ field: 'bounced', op: f.op });
 	if (f.field === 'spam') return ruleText({ field: 'spam_complaint', op: f.op });
+	// #888: a click counts as an open here, an automatic open doesn't.
+	if (f.field === 'last_human_open') return `no real open or click in the last ${f.value} days`;
 	return `${f.field.replaceAll('_', ' ')} ${f.op} ${f.value ?? ''}`.trim();
 }
 

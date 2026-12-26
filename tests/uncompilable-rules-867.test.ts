@@ -42,7 +42,9 @@ const BATCH_URL = 'https://api.postmarkapp.com/email/batch';
 const cfg = { token: 't', secret: 's', baseUrl: 'https://app.test', stream: 'broadcast' };
 
 type Outcome = { ok: unknown } | { threw: string };
-const MAIN = MAIN_JSON as unknown as { rules: Record<string, Record<string, Outcome>> };
+// #886, on purpose: a custom field "exists" rule reads the fields only when they are valid JSON (same
+// members; main's SQL text is read as this).
+const MAIN = JSON.parse(JSON.stringify(MAIN_JSON).replaceAll('json_extract(c.meta, ?) IS NOT NULL', 'json_extract(CASE WHEN json_valid(c.meta) THEN c.meta END, ?) IS NOT NULL')) as { rules: Record<string, Record<string, Outcome>> };
 
 let batches: unknown[] = [];
 

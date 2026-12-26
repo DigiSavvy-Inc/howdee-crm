@@ -110,8 +110,9 @@ Only active contacts (`contacts.archived_at IS NULL`) count in every total and l
 and removal of a card is a row in `pipeline_history` (`from_stage_id` NULL = added to the board,
 `to_stage_id` NULL = removed). Module: `src/lib/server/pipeline-insights.ts` (no SvelteKit
 imports). Every function takes `now`, so a page uses one clock. Only active contacts count
-(`contacts.archived_at IS NULL`); a deleted contact's history joins no contact and drops out too.
-Windows run from `now` minus the days (inclusive) up to `now`.
+(`contacts.archived_at IS NULL`), except what is history (#888: Win rate, Stage conversion and
+Recently won and lost count whatever the contact's state today); a deleted contact's history joins no
+contact and drops out too. Windows run from `now` minus the days (inclusive) up to `now`.
 
 - **Win rate** — `winRate(db, now, days = 90)`. Deals closed in the window, by
   `pipeline_stages.kind`, **each deal counted once by its final outcome**. History is kept per
@@ -137,7 +138,7 @@ Windows run from `now` minus the days (inclusive) up to `now`.
   Proposal has not moved on from Lead. A stage deletion's system row (from = to) is neither an
   entry nor a move on, so the cards
   a deleted stage hands to another stage do not count as entering it. Shown as a percentage per
-  stage (null when nothing entered).
+  stage (null when nothing entered). Archiving a contact later changes neither number.
 - **Hot, not on the board** — `hotNotOnBoard(db, now, limit = 5)`. The Contacts Overview's "Hot,
   no pipeline card" tile, not a second definition: `HOT_NO_PIPELINE_EXTRA` (`tier=hot`,
   `pipeline=none`) over the default `/contacts` filter (active contacts, subscribed or pending).
@@ -299,6 +300,7 @@ Pipeline and money reports.
   still there; the rest moved back or left the board. "Still there" is today's card, not the end
   of the window: a card that entered in March and moved forward in May is in none of the three
   for a March window (moved forward and lost stop at the end of March, and it isn't there today).
+  A contact archived since counts in entered, moved forward and lost, never in still there (#888).
 - `closedDealsBetween(db, from, to)` lists the deals whose final outcome falls in the window, with
   the same lost reason and value rules as Recently won and lost (value only for the contact's
   current deal).
@@ -318,3 +320,38 @@ Pipeline value over time report reads each week or month from its newest snapsho
 stage and the total from that one day, `pivotHistory(…, { sameDay: true })`), and a day, week or
 month with no snapshot is a blank row and a break in the line, never 0, up to the current period:
 when the snapshots stopped, the periods since are blank too, so a stale line doesn't look current.
+
+## Archived contacts in closed-deal figures (#888)
+
+Archiving a contact does not change history. Every closed-deal figure reads closes from
+`pipeline_history` whether or not the contact is archived today: Win rate, Stage conversion (all
+but Still there today), Recently won and lost,
+`closedDealsBetween` (Lost reasons, Deals by owner, Wins by email, revenue attribution, Return on
+spend), Sales cycle and Won this month. A deleted contact still drops out (its history joins no contact). Open-deal figures keep the
+archived limit: Open deals, Open value, Weighted value, Stalled, Forecast, Closing this month, Next
+steps due, Pipeline by stage and Stage aging. **Won this month** now uses `closedDealsBetween` over
+the current month in Settings → Timezone, so a deal won and then moved back to an open stage is no
+longer counted, and a deal won into one won stage and moved to another still counts once.
+
+## Sales cycle, velocity and stuck deals (#881)
+
+Four more reports in the Pipeline folder: **Sales cycle**, **Pipeline velocity**, **Expected value
+by month** and **Stuck deals**. Rules and a worked example: [`reports.md`](reports.md) → Sales
+cycle, velocity, expected value by month and stuck deals.
+
+- A deal starts at the "added to the pipeline" row in `pipeline_history`; a contact re-added after
+  a close starts a new deal. In the sales cycle, a card moved back from a won or lost stage to an
+  open one starts again at that move; Win rate's average days to close keeps counting from the
+  add, so the two can differ. A card that was on the board before stage history was kept has no
+  entry: its wins are left out of the sales cycle and counted as left out. Its creation date is
+  never used instead.
+- Wins are Win rate's wins (`finalClosesSql`, the rule behind `closedDealsBetween`), so the
+  counts agree, archived contacts' wins included (#888).
+- **Usual days in a stage** = the number of days within which about three in four past deals moved
+  forward from that stage, over the last 12 months, each deal once per stage (its last such stay)
+  and never under 1 day; with fewer than 5 such deals, the stage's Stale
+  after setting (else 30 days). Stuck deals lists open deals past it, and the Business review
+  counts them. This is a separate test from **Stalled** (the stage's Stale after setting alone),
+  which the board's Stalled chip and the Dashboard keep using unchanged.
+- Expected value by month splits Pipeline forecast's buckets by month; its rows add up to the
+  forecast's. Pipeline forecast itself is unchanged.

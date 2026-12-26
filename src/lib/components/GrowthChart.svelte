@@ -3,8 +3,12 @@
 	// one hue (--viz-1 solid = new, --viz-3 dashed = unsubscribed) — the dash and the legend
 	// carry identity, never colour alone. Hover or focus a bucket for its numbers.
 	// See CLAUDE.md "Charts (#161)".
+	import { markSoFar } from '$lib/trend-chart';
+
 	type Point = { start: string; label: string; added: number; unsubscribed: number };
-	let { points, unit }: { points: Point[]; unit: 'day' | 'week' | 'month' } = $props();
+	let { points: given, unit }: { points: Point[]; unit: 'day' | 'week' | 'month' } = $props();
+
+	const points = $derived(markSoFar(given)); // #888: the last bucket is still running
 
 	const W = 360;
 	const H = 120;

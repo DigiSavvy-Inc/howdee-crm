@@ -9,6 +9,7 @@
 // truncated payload is not valid JSON, and json_extract would fail the whole query.
 // Spam = a SpamComplaint event, or our own `unsubscribes` row with reason 'Marked as spam'.
 import { segmentWhere } from './campaign-engagement';
+import { campaignUnsubSql } from '../unsubscribe-reasons';
 
 export type BounceKind = 'hard' | 'any';
 export const CAMPAIGN_WHO = ['sent', 'opens', 'opened', 'clicked', 'none', 'bounced', 'unsubscribed'] as const;
@@ -67,8 +68,10 @@ function recipientWhere(who: CampaignWho): string {
 		case 'bounced':
 			return HAS('bounce');
 		case 'unsubscribed':
-			// Postmark's SubscriptionChange event, or our own /unsubscribe page's row.
-			return `(${HAS('unsubscribe')} OR EXISTS (SELECT 1 FROM unsubscribes u WHERE u.campaign_id = r.campaign_id AND u.email = r.email))`;
+			// #888: the campaign's Unsubscribes (`campaignUnsubSql`), matched by contact, so a changed
+			// address still matches, else by address.
+			return `EXISTS (SELECT 1 FROM unsubscribes u WHERE u.campaign_id = r.campaign_id
+				AND (u.contact_id = r.contact_id OR LOWER(TRIM(u.email)) = LOWER(TRIM(r.email))) AND ${campaignUnsubSql('u')})`;
 	}
 }
 

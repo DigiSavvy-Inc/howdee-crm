@@ -28,6 +28,8 @@ export type DeleteImpact = {
 	/** Scores with a condition that uses it: that condition is frozen (awards and removes nothing).
 	 *  `readers` = segments and automations that read the score. */
 	scores: { id: number; name: string; readers: string[] }[];
+	/** #886: forms whose conditions ("contact has tag", "is in list") use it: marked, they count as false. */
+	forms?: { id: number; name: string }[];
 };
 
 export function emptyImpact(): DeleteImpact {
@@ -45,7 +47,7 @@ export function impactNeedsTyped(i: DeleteImpact): boolean {
 }
 
 export function impactIsEmpty(i: DeleteImpact): boolean {
-	return !i.segments.length && !i.automations.length && !i.campaigns.length && !i.reports.length && !(i.scores?.length ?? 0);
+	return !i.segments.length && !i.automations.length && !i.campaigns.length && !i.reports.length && !(i.scores?.length ?? 0) && !(i.forms?.length ?? 0);
 }
 
 /** One line per affected campaign: "Spring sale (scheduled, excluded: will be held, not sent)". */
@@ -68,6 +70,7 @@ export function impactLines(i: DeleteImpact): string[] {
 	if (i.campaigns.length) lines.push(`Campaigns that use it: ${i.campaigns.map(impactCampaignText).join('; ')}`);
 	if (i.reports.length) lines.push(`Reports that use it: ${i.reports.map((r) => r.name).join(', ')}`);
 	for (const sc of i.scores ?? []) lines.push(impactScoreText(sc));
+	if (i.forms?.length) lines.push(`Forms whose conditions use it (they will count as false): ${i.forms.map((f) => f.name).join(', ')}`);
 	return lines;
 }
 
@@ -87,6 +90,7 @@ export function mergeImpacts(list: (DeleteImpact | null | undefined)[]): DeleteI
 	const camps = new Map<number, ImpactCampaign>();
 	const reps = new Map<string, DeleteImpact['reports'][number]>();
 	const scs = new Map<number, DeleteImpact['scores'][number]>();
+	const frm = new Map<number, { id: number; name: string }>();
 	for (const i of list) {
 		if (!i) continue;
 		for (const s of i.segments) segs.set(s.id, s);
@@ -97,11 +101,21 @@ export function mergeImpacts(list: (DeleteImpact | null | undefined)[]): DeleteI
 		for (const c of i.campaigns) if (!camps.has(c.id) || c.mode === 'exclude') camps.set(c.id, c);
 		for (const r of i.reports) reps.set(`${r.id ?? ''}:${r.key ?? ''}`, r);
 		for (const sc of i.scores ?? []) scs.set(sc.id, sc);
+		for (const f of i.forms ?? []) frm.set(f.id, f);
 	}
 	out.segments = [...segs.values()];
 	out.automations = [...autos.values()];
 	out.campaigns = [...camps.values()];
 	out.reports = [...reps.values()];
 	out.scores = [...scs.values()];
+	if (frm.size) out.forms = [...frm.values()];
 	return out;
+}
+
+/** Why a group stays: "sent to by 2 campaigns", "left out by 1 campaign", or both. `total` = campaigns
+ *  whose audience names it, `leftOut` = of those, the ones that only leave it out. */
+export function campaignUseText(total: number, leftOut = 0): string {
+	const n = (k: number) => `${k} campaign${k === 1 ? '' : 's'}`;
+	const sentTo = total - leftOut;
+	return [sentTo > 0 ? `sent to by ${n(sentTo)}` : '', leftOut > 0 ? `left out by ${n(leftOut)}` : ''].filter(Boolean).join(' and ');
 }

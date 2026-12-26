@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import Modal from '$lib/components/Modal.svelte';
 	import ReportAudience from '$lib/components/ReportAudience.svelte';
@@ -402,7 +403,7 @@
 					<button type="submit" class="secondary">{data.saved.pinned ? 'Unpin' : 'Pin to Reports home'}</button>
 				</form>
 				<a href="/reports/{data.saved.id}.csv"><button type="button" class="secondary">Export CSV</button></a>
-				<form method="POST" action="?/delete" use:enhance onsubmit={(event) => { if (!confirm('Delete this report?')) event.preventDefault(); }}>
+				<form method="POST" action="?/delete" use:enhance={confirmed('Delete this report?')}>
 					<button type="submit" class="danger">Delete</button>
 				</form>
 			{:else if data.builtIn}

@@ -25,6 +25,11 @@ const NEXT = 'Tell the user to review the draft and publish it in the builder (O
 
 const url = (ctx: ToolContext, id: number) => `${ctx.baseUrl}/forms/${id}`;
 
+/** #885: creating and changing forms is admin-only in the app (/forms/new, the builder's
+ *  actions), so it is here too: a member gets this refusal and nothing is stored. */
+export const ADMIN_FORMS_MESSAGE = 'Only admins can create or change forms.';
+const adminOnly = async (ctx: ToolContext): Promise<string | null> => (ctx.user.role === 'admin' ? null : ADMIN_FORMS_MESSAGE);
+
 type CreatedAfter = { form_id: number; name: string; snapshot: string };
 type UpdateBefore = { form_id: number; name: string; spec: FormSpec };
 
@@ -105,6 +110,7 @@ export const formDraftTools: Tool[] = [
 			required: ['name', 'spec']
 		},
 		summarize: (input) => String(input.name ?? ''),
+		gate: adminOnly,
 		plan: async (ctx, input) => {
 			const name = nameArg(input);
 			const p = await preparedOrThrow(ctx, input.spec, { name }, 'create_form_draft');
@@ -171,6 +177,7 @@ export const formDraftTools: Tool[] = [
 			required: ['form_id', 'spec']
 		},
 		summarize: (input) => `form #${input.form_id}`,
+		gate: adminOnly,
 		plan: async (ctx, input) => {
 			intArg(input, 'form_id', { required: true, min: 1 });
 			const f = await requireDraft(ctx, input);

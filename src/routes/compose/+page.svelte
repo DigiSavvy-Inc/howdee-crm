@@ -2,6 +2,7 @@
 	import { enhance } from '$app/forms';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
 	import { untrack } from 'svelte';
+	import Icon from '$lib/components/Icon.svelte';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { page } from '$app/state';
 	import BlockEditor from '@digisavvy/block-editor';
@@ -112,6 +113,10 @@
 	let sending = $state(false);
 	let testing = $state(false);
 	let savingDraft = $state(false);
+	// #883: a refusal for a deliverability hold: the campaigns that hold the list ([] = this one's own).
+	const heldBy = $derived(form && 'hold' in form && form.hold ? (form.hold as { list: string; id: number; subject: string }[]) : null);
+	// #883: a refused submit without JavaScript reloads the page without ?draft=; it hands the id back.
+	const draftId = $derived((data.draft?.id ?? form?.values?.draft_id) || null);
 	const draftSaved = $derived(page.url.searchParams.get('saved') === '1');
 	// #309: the assistant changed this draft — offer a reload (the editor holds local edits,
 	// so it never reloads by itself).
@@ -197,6 +202,15 @@
 		}
 	}
 
+	// #883: the results stay on this page (`navigate: false`), so the draft being edited and every
+	// edit are kept. A refused Save draft hands back the audience without a group that was deleted:
+	// it is taken out here too, so the next save posts what the page shows.
+	function keepReturnedAudience(values: unknown) {
+		const v = values as { include_ids?: number[]; exclude_ids?: number[] } | undefined;
+		if (Array.isArray(v?.include_ids)) includeIds = v.include_ids;
+		if (Array.isArray(v?.exclude_ids)) excludeIds = v.exclude_ids;
+	}
+
 	const allGroups = $derived([...data.lists, ...data.segments]);
 	function audienceFields(fd: FormData) {
 		for (const id of includeIds) fd.append('include_id', String(id));
@@ -207,8 +221,10 @@
 	// from the server (the send's own resolver). One group, no exclusions and no topic
 	// opt-outs to subtract (#414): its own count.
 	const audienceSig = $derived(JSON.stringify([includeIds, excludeIds, topicChoice]));
+	// #883: MAX_AUDIENCE_GROUPS (server) per side; more is refused on save, schedule and send.
+	const tooManyGroups = $derived(includeIds.length > 20 || excludeIds.length > 20);
 	const localCount = $derived(
-		includeIds.length === 1 && !excludeIds.length && !effectiveTopic
+		includeIds.length === 1 && !excludeIds.length && !effectiveTopic && !autoTopic // #884: a topic's own opt-outs count too
 			? (allGroups.find((g) => g.id === includeIds[0])?.recipients ?? 0)
 			: null
 	);
@@ -299,10 +315,29 @@
 		<button type="button" class="secondary" onclick={() => location.reload()}>Reload</button>
 	</p>
 {/if}
+{#if data.draft?.held_at}
+	<!-- #883: the hold stays with the draft; scheduling is allowed but waits for the release. -->
+	<div class="notice warn" role="status">
+		<strong><Icon name="pause" size={16} /> Held</strong> since {data.draft.held_at} UTC after a critical deliverability alert. Send now is
+		refused until an admin releases it in <a href="/deliverability">Deliverability</a>. You can schedule it, but it will not go out
+		until the hold is released.{#if data.user?.role !== 'admin'}{' '}Only an admin can change who it goes to.{/if}
+	</div>
+{/if}
 {#if draftSaved && !form}<p class="ok">Draft saved.</p>{/if}
-{#if form?.error}<p class="err">{form.error}</p>{/if}
+{#if form?.error}
+	<p class="err">
+		{form.error}
+		{#if 'openCampaign' in form && form.openCampaign}<a href="/campaign/{form.openCampaign}">Open the campaign</a>{/if}
+	</p>
+	{#if heldBy}
+		<!-- #883: which campaigns hold the list, and where an admin releases them. -->
+		<p class="muted">
+			{#each heldBy as h, i (h.id + h.list)}{i ? ', ' : 'Held by '}<a href="/campaign/{h.id}">{h.subject}</a>{/each}{heldBy.length ? '. ' : ''}<a href="/deliverability">Open Deliverability</a>
+		</p>
+	{/if}
+{/if}
 {#if form?.testError}<p class="err">{form.testError}</p>{/if}
-{#if form?.testSuccess}<p class="ok">Test sent to {form.testTo}. Check your inbox.</p>{/if}
+{#if form?.testSuccess}<p class="ok">Test sent to {form.testTo}. Check your inbox.{#if 'testNote' in form && form.testNote}{' '}{form.testNote}{/if}</p>{/if}
 
 <form
 	use:noImplicitSubmit
@@ -311,15 +346,16 @@
 	use:enhance={({ action, cancel }) => {
 		if (action.search === '?/saveDraft') {
 			savingDraft = true;
-			return async ({ update }) => {
-				await update({ reset: false });
+			return async ({ result, update }) => {
+				await update({ reset: false, navigate: false });
+				if (result.type === 'failure') keepReturnedAudience(result.data?.values);
 				savingDraft = false;
 			};
 		}
 		if (action.search === '?/test') {
 			testing = true;
 			return async ({ update }) => {
-				await update({ reset: false });
+				await update({ reset: false, navigate: false });
 				testing = false;
 			};
 		}
@@ -343,13 +379,13 @@
 		}
 		sending = true;
 		return async ({ update }) => {
-			await update({ reset: false });
+			await update({ reset: false, navigate: false });
 			sending = false;
 		};
 	}}
 >
 	<input type="hidden" name="direct" value={mode === 'direct' ? '1' : ''} />
-	{#if data.draft}<input type="hidden" name="draft_id" value={data.draft.id} />{/if}
+	{#if draftId}<input type="hidden" name="draft_id" value={draftId} />{/if}
 
 	<div class="mode-toggle" role="radiogroup" aria-label="Send mode">
 		<button
@@ -428,6 +464,9 @@
 				<p class="muted audience-count" aria-live="polite">
 					{#if !includeIds.length}
 						Pick one or more. Everyone in any of them gets one email.
+					{:else if tooManyGroups}
+						<!-- #883: the server refuses more than 20 a side (never cuts them); say so here. -->
+						<span class="err">An email can go to at most 20 lists or segments, and leave out at most 20. Remove some to send or save.</span>
 					{:else if countLoading}
 						Counting recipients…
 					{:else}

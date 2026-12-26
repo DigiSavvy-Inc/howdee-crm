@@ -441,7 +441,7 @@ export function validateRule(
 export function ruleTitle(r: { label?: string | null; kind: string; event_type?: string | null; rules?: string | ConditionRuleSet | null }): string {
 	if (r.label) return r.label;
 	if (r.kind === 'event') return eventTypeLabel(r.event_type);
-	const set = typeof r.rules === 'string' ? normalizeRuleSet(safeJson(r.rules)) : r.rules;
+	const set = typeof r.rules === 'string' ? normalizeRuleSet(safeJson(r.rules), { stored: true }) : r.rules;
 	const n = set?.rules.length ?? 0;
 	return n === 1 ? 'Matches a condition' : `Matches ${n} conditions`;
 }

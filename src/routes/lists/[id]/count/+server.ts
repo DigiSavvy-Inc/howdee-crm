@@ -31,6 +31,8 @@ export const POST: RequestHandler = async (event) => {
 	// #870: a condition that could not be read is not a bad request: the editor shows it and the
 	// owner removes it. Say it can't be counted yet (200, no console error), never a wider count.
 	if (!checked.ok && checked.unreadable) return json({ count: null, cannotCount: cannotCountText(checked.error) }, { headers });
+	// Only deleted things: such a segment matches nobody, and the editor marks each condition already.
+	if (!checked.ok && checked.allDeleted) return json({ count: 0 }, { headers });
 	if (!checked.ok) return json({ error: checked.error }, { status: 400, headers });
 	const count = await segmentRulesCount(db, checked.rules);
 	return json({ count }, { headers });

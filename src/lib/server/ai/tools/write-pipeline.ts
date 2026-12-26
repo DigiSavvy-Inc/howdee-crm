@@ -141,7 +141,7 @@ export const pipelineWriteTools: WriteTool[] = [
 	{
 		name: 'add_pipeline_card',
 		tier: 'write',
-		description: 'Put a contact on the pipeline board in a stage, optionally with value, note and owner. Fails if they are already on it (use move_pipeline_card). Does not start any automation.',
+		description: 'Put a contact on the pipeline board in a stage, optionally with value, note and owner. Fails if they are already on it (use move_pipeline_card). Never enrolls anyone itself; waits for approval when the stage can start an automation later, change who a scheduled campaign reaches, or move someone on in an automation they are in.',
 		input_schema: {
 			type: 'object',
 			properties: { contact_id: { type: 'integer' }, stage: { type: 'string', description: 'Stage id or name.' }, ...CARD_PROPS },
@@ -157,7 +157,7 @@ export const pipelineWriteTools: WriteTool[] = [
 			const rule = dealRuleProblem(opts, null, stage.kind);
 			if (rule) throw new ToolInputError(rule);
 			// #535: a trigger segment with a pipeline_stage rule.
-			const notes = await contactWriteTriggerNotes(ctx.db, [id], { pipeline: true });
+			const notes = await contactWriteTriggerNotes(ctx.db, [id], { pipeline: true }, ctx.now);
 			return { count: 1, sample: [who], summary: `Add ${who} to the pipeline in ${stage.name}`, ...(notes.length ? { approve: true, notes } : {}) };
 		},
 		apply: async (ctx, input) => {
@@ -181,13 +181,18 @@ export const pipelineWriteTools: WriteTool[] = [
 			if (!now) return; // already off the board
 			if (!same(now, a)) throw changedRefusal(`Contact #${a.contact_id}`);
 			await removeFromPipeline(ctx.db, a.contact_id, actorOf(ctx), 'Undone in the assistant');
+		},
+		// #885: undoing takes the card off the board (a "not on the board" rule).
+		undoGuard: async (ctx, _before, after) => {
+			const a = after as CardState | null;
+			return a?.contact_id ? contactWriteTriggerNotes(ctx.db, [a.contact_id], { pipeline: true }, ctx.now) : [];
 		}
 	},
 	{
 		name: 'move_pipeline_card',
 		tier: 'write',
 		description:
-			"Move a contact's pipeline card to another stage (id or name). Into a lost stage, pass lost_reason (optional, e.g. 'Price: chose a cheaper plan'); leaving a lost stage clears it. Does not start any automation.",
+			"Move a contact's pipeline card to another stage (id or name). Into a lost stage, pass lost_reason (optional, e.g. 'Price: chose a cheaper plan'); leaving a lost stage clears it. Never enrolls anyone itself; waits for approval when the stage can start an automation later, change who a scheduled campaign reaches, or move someone on in an automation they are in.",
 		input_schema: {
 			type: 'object',
 			properties: { contact_id: { type: 'integer' }, stage: { type: 'string' }, lost_reason: CARD_PROPS.lost_reason },
@@ -201,7 +206,7 @@ export const pipelineWriteTools: WriteTool[] = [
 			if (!card) throw new ToolInputError(`${who} is not on the board — use add_pipeline_card.`);
 			lostReasonArg(input, stage.kind); // #788: refuse a bad reason before the card is shown
 			// #535: a stage change can push the contact into a pipeline_stage trigger segment.
-			const notes = card.stage_id === stage.id ? [] : await contactWriteTriggerNotes(ctx.db, [id], { pipeline: true });
+			const notes = card.stage_id === stage.id ? [] : await contactWriteTriggerNotes(ctx.db, [id], { pipeline: true }, ctx.now);
 			return { count: 1, sample: [who], summary: `Move ${who} to ${stage.name}`, ...(notes.length ? { approve: true, notes } : {}) };
 		},
 		apply: async (ctx, input) => {
@@ -234,6 +239,13 @@ export const pipelineWriteTools: WriteTool[] = [
 				lostReason: b.lost_reason ?? null // back into a lost stage: its old reason
 			});
 			if (!r.ok) throw new UndoRefused(r.error);
+		},
+		// #885: undoing moves the card back to its old stage.
+		undoGuard: async (ctx, before, after) => {
+			const b = before as CardState | null;
+			const a = after as CardState | null;
+			if (!a?.contact_id || !b || b.stage_id === a.stage_id) return [];
+			return contactWriteTriggerNotes(ctx.db, [a.contact_id], { pipeline: true }, ctx.now);
 		}
 	},
 	{

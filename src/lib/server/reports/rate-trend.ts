@@ -9,7 +9,8 @@
  */
 import { tzOffsetMinutes } from '$lib/contacts-overview';
 import { reportPct } from '$lib/report-metrics';
-import { isProxyEvent, openersByCampaign } from '$lib/server/reports/engine';
+import { isProxyEvent } from '$lib/server/reports/engine';
+import { campaignCounts } from '$lib/server/reports/campaign-counts';
 
 type Counts = { sent: number; opens: number; clicks: number };
 
@@ -57,22 +58,23 @@ function add(map: Map<string, Counts>, week: string, sent: number, opens: number
 async function campaignWeeks(db: D1Database, since: string, tz: string): Promise<Map<string, Counts>> {
 	const res = await db
 		.prepare(
-			`SELECT cp.id AS id, cp.sent_at AS sent_at,
-			        (SELECT COUNT(*) FROM recipients r WHERE r.campaign_id = cp.id AND r.status = 'accepted') AS sent,
-			        (SELECT COUNT(DISTINCT e.recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'click') AS clicks
+			`SELECT cp.id AS id, cp.sent_at AS sent_at
 			 FROM campaigns cp
 			 WHERE cp.status = 'sent' AND NOT ${AUTOMATION_SEND_SQL} AND cp.list_id IS NOT NULL
 			   AND cp.sent_at IS NOT NULL AND cp.sent_at >= ?`
 		)
 		.bind(since)
-		.all<{ id: number; sent_at: string; sent: number; clicks: number }>();
+		.all<{ id: number; sent_at: string }>();
 	const rows = res.results ?? [];
-	const openers = await openersByCampaign(db, rows.map((row) => row.id));
+	// #888: per person, as Campaign performance counts: a campaign and its resend to non-openers
+	// are one send per person, and an opener on either pass is one opener.
+	const { counts } = await campaignCounts(db, rows.map((row) => row.id), { perContact: true });
 	const weeks = new Map<string, Counts>();
 	for (const row of rows) {
 		const week = tzWeekStart(row.sent_at, tz);
 		if (!week) continue;
-		add(weeks, week, Number(row.sent) || 0, openers.get(row.id) ?? 0, Number(row.clicks) || 0);
+		const c = counts.get(String(row.id));
+		add(weeks, week, c?.recipients ?? 0, c?.opens ?? 0, c?.clicks ?? 0);
 	}
 	return weeks;
 }

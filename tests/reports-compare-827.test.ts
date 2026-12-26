@@ -918,7 +918,11 @@ describe('built-ins', () => {
 				'audience-growth',
 				// #871
 				'revenue-by-first-touch',
-				'revenue-by-last-touch'
+				'revenue-by-last-touch',
+				// #880
+				'return-on-spend',
+				// #881
+				'sales-cycle'
 			].sort()
 		);
 		for (const key of ['best-send-times', 'rate-trend', 'tier-mix', 'most-active-contacts', 'segment-health', 'list-growth']) {

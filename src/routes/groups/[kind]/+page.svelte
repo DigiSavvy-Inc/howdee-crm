@@ -14,7 +14,7 @@
 	import { segmentKind } from '$lib/segment-kind';
 	import { NOT_COUNTED } from '$lib/groups-rail';
 	import DeleteImpactList from '$lib/components/DeleteImpactList.svelte';
-	import { impactNeedsTyped, mergeImpacts } from '$lib/delete-impact';
+	import { campaignUseText, impactNeedsTyped, mergeImpacts } from '$lib/delete-impact';
 	import { mergeAutoPublishLine } from '$lib/merge-auto-publish';
 	import { viewGroupNote, viewsNaming } from '$lib/contact-views';
 	let { data, form } = $props();
@@ -364,7 +364,7 @@
 					<span class="muted">
 						{countText(g.count)} contact{g.count === 1 ? '' : 's'}{#if g.dynamic} (by rules){/if}
 						· {autos.filter((a) => a.status === 'active').length} active automation{autos.filter((a) => a.status === 'active').length === 1 ? '' : 's'}
-						{#if g.campaign_count > 0}· sent to by {g.campaign_count} campaign{g.campaign_count === 1 ? '' : 's'}, will be skipped{/if}
+						{#if g.campaign_count > 0}· {campaignUseText(g.campaign_count, g.left_out_count)}, will be skipped{/if}
 					</span>
 				</li>
 			{/each}
@@ -400,7 +400,7 @@
 		<DeleteImpactList impact={deleteImpact} />
 		{#if deleteViewsNote}<p class="warn-text">{deleteViewsNote}</p>{/if}
 		{#if deleteSent.length > 0}
-			<p class="muted">A group a campaign was sent to is kept for the send history — empty it instead.</p>
+			<p class="muted">A group that a campaign sends to or leaves out is kept for the send history. Empty it instead.</p>
 		{/if}
 		{#if needTyped}
 			<label class="confirm-field">

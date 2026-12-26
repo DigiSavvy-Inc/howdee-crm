@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import { untrack } from 'svelte';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import ScoreRuleForm from '$lib/components/ScoreRuleForm.svelte';
+	import { bandRows, bandsPayload, type BandRow } from '$lib/score-band-form';
 	import {
 		DECAY_HELP,
 		DECAY_LABELS,
@@ -16,7 +18,6 @@
 		pointsText,
 		ruleTitle,
 		answerRulesText,
-		type Band,
 		type DecayMode
 	} from '$lib/scoring';
 
@@ -32,19 +33,20 @@
 	let status = $state(s0?.status ?? 'active');
 	let decay = $state<DecayMode>(s0?.decay_mode ?? 'expire');
 	let halfLife = $state(s0?.half_life_days != null ? String(s0.half_life_days) : '60');
-	let bands = $state<{ label: string; min: string }[]>(parseBands(s0?.bands).map((b) => ({ label: b.label, min: String(b.min) })));
+	// #886: each band remembers the label it is stored under (`from`), so the server can tell a rename
+	// from a removal; `loadedBands` = the stored list these came from, posted along so a save from an
+	// out-of-date page is refused. Both are read again after every save.
+	let bands = $state<BandRow[]>(bandRows(s0?.bands));
+	let loadedBands = $state(s0?.bands ?? null);
+	function reloadBands() {
+		bands = bandRows(data.score?.bands);
+		loadedBands = data.score?.bands ?? null;
+	}
 	// #621: ?add_form=<id> (from a form's Scoring section) opens a new rule on that form.
 	let adding = $state(untrack(() => !!data.addForm));
 	let editing = $state<number | null>(null);
 
-	const bandsJson = $derived(
-		JSON.stringify(
-			bands
-				.map((b): Band => ({ label: b.label.trim(), min: Number(b.min) }))
-				.filter((b) => b.label || Number.isFinite(b.min))
-				.sort((a, b) => b.min - a.min)
-		)
-	);
+	const bandsJson = $derived(bandsPayload(bands));
 	const backlogTotal = $derived(data.backlog ? Object.values(data.backlog).reduce((n, v) => n + v, 0) : 0);
 
 	function filterText(raw: string | null): string {
@@ -79,7 +81,12 @@
 {#if form?.error}<p class="notice err" role="alert">{form.error}</p>{/if}
 {#if form?.done}<p class="notice ok" role="status">{form.done}</p>{/if}
 
-<form method="POST" action="?/save" use:enhance={() => async ({ update }) => update({ reset: false })} class="card score-form">
+<form method="POST" action="?/save" use:enhance={() =>
+		async ({ update, result }) => {
+			await update({ reset: false });
+			// A new score moves to its own page (this component stays): its bands are stored now too.
+			if (result.type === 'success' || result.type === 'redirect') reloadBands();
+		}} class="card score-form">
 	<label class="field">
 		<span class="muted">Name</span>
 		<input type="text" name="name" bind:value={name} maxlength={SCORE_LIMITS.nameMax} required />
@@ -124,7 +131,8 @@
 			<button type="button" class="secondary sm" onclick={() => (bands = [...bands, { label: '', min: '0' }])}>Add band</button>
 		{/if}
 		<input type="hidden" name="bands" value={bandsJson} />
-		<p class="muted hint">Bands are sorted highest first; a value below the lowest band has no band.</p>
+		<input type="hidden" name="bands_loaded" value={loadedBands ?? ''} />
+		<p class="muted hint">Bands are sorted highest first; a value below the lowest band has no band. Renaming a band updates the conditions and starts that use it; removing one makes those conditions match nobody. Removing a band can also move its people into another band, which starts any automation set to start when someone enters that band.</p>
 	</fieldset>
 
 	<button type="submit">{s ? 'Save score' : 'Create score'}</button>
@@ -161,7 +169,7 @@
 					</p>
 					{#if data.frozenUnreadable.includes(r.id)}
 						<!-- #870: a standing note; when points move is unchanged (frozen, #867). -->
-						<p class="notice warn">Frozen: a condition here could not be read. It awards and takes back no points until you open it with Edit, check its conditions and save.</p>
+						<p class="notice warn">Frozen: a condition here could not be read. Its number of days or its date may be missing. The rule awards and takes back no points until you open it with Edit, check its conditions and save.</p>
 					{/if}
 					<div class="actions">
 						<button type="button" class="secondary sm" onclick={() => (editing = editing === r.id ? null : r.id)}>{editing === r.id ? 'Close' : 'Edit'}</button>
@@ -173,18 +181,15 @@
 						<form
 							method="POST"
 							action="?/deleteRule"
-							use:enhance
+							use:enhance={confirmed('Delete this rule and the points it gave?')}
 							class="inline"
-							onsubmit={(e) => {
-								if (!confirm('Delete this rule and the points it gave?')) e.preventDefault();
-							}}
 						>
 							<input type="hidden" name="rule_id" value={r.id} />
 							<button type="submit" class="secondary sm danger-text">Delete</button>
 						</form>
 					</div>
 					{#if editing === r.id}
-						<ScoreRuleForm rule={r} decayMode={s.decay_mode} pickers={data.pickers} onsaved={() => (editing = null)} />
+						<ScoreRuleForm rule={r} decayMode={s.decay_mode} pickers={data.pickers} retention={data.retention} onsaved={() => (editing = null)} />
 					{/if}
 				</li>
 			{/each}
@@ -192,7 +197,7 @@
 		{#if data.rules.length < SCORE_LIMITS.maxRules}
 			{#if adding}
 				<h3>New rule</h3>
-				<ScoreRuleForm decayMode={s.decay_mode} pickers={data.pickers} presetForm={data.addForm} onsaved={() => (adding = false)} />
+				<ScoreRuleForm decayMode={s.decay_mode} pickers={data.pickers} retention={data.retention} presetForm={data.addForm} onsaved={() => (adding = false)} />
 				<button type="button" class="secondary sm" onclick={() => (adding = false)}>Cancel</button>
 			{:else}
 				<button type="button" class="secondary sm" onclick={() => (adding = true)}>Add rule</button>
@@ -220,10 +225,7 @@
 		<form
 			method="POST"
 			action="?/rebuild"
-			use:enhance
-			onsubmit={(e) => {
-				if (!confirm(`Rebuild "${s.name}" from the last 365 days?`)) e.preventDefault();
-			}}
+			use:enhance={confirmed(() => `Rebuild "${s.name}" from the last 365 days?`)}
 		>
 			<button type="submit" class="secondary sm">Rebuild</button>
 		</form>

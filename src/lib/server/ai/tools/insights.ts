@@ -12,7 +12,7 @@ export const insightTools: Tool[] = [
 		name: 'get_dashboard',
 		tier: 'read',
 		description:
-			'Dashboard tiles: subscribers and 30-day change, sent and unique opens in the last 7 days, conversations awaiting reply, active automations/enrollments, pipeline open cards/value and won this month.',
+			'Dashboard tiles: subscribers and 30-day change (unsubscribes_30d = everyone who left: unsubscribed, bounced, complained or suppressed), sent and unique opens in the last 7 days, conversations awaiting reply, active automations/enrollments, pipeline open cards/value and won this month.',
 		input_schema: { type: 'object', properties: {} },
 		summarize: () => 'dashboard tiles',
 		handler: async (ctx) => {
@@ -52,7 +52,7 @@ export const insightTools: Tool[] = [
 		name: 'get_deliverability',
 		tier: 'read',
 		description:
-			'Deliverability over the last 90 days: accepted sends, bounces, spam complaints, unsubscribes, bounce and complaint rates (warn above 5% / 0.1%), suppressed and bounced contact counts.',
+			'Deliverability over the last 90 days: accepted sends, bounces, spam complaints, unsubscribes (people who unsubscribed from an email; not bounces, complaints or removals by hand), bounce and complaint rates (warn above 5% / 0.1%), suppressed and bounced contact counts.',
 		input_schema: { type: 'object', properties: {} },
 		summarize: () => 'last 90 days',
 		handler: async (ctx) => {

@@ -1,7 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { env } from 'cloudflare:test';
+import { withEnv } from 'cloudflare:workers';
 import { sendCampaignEmail, SEND_CHUNK, ALREADY_SENT, type SendableRecipient } from '../src/lib/server/send';
 import { sendBatch } from '../src/lib/server/postmark';
+import { postmarkProvider } from '../src/lib/server/mail/postmark';
+import { withRecipientAllowlist } from '../src/lib/server/mail/allowlist';
+import { resendProvider } from '../src/lib/server/mail/resend';
+import type { MailProvider } from '../src/lib/server/mail';
 import { processScheduledCampaigns } from '../src/lib/server/scheduled';
 import { stuckSends } from '../src/lib/server/dashboard';
 
@@ -248,5 +253,59 @@ describe('stuckSends (#536)', () => {
 		]);
 		expect(rows[0].accepted).toBe(1);
 		for (const id of [fresh, automationRow, draining, held, soon]) expect(rows.some((r) => r.id === id)).toBe(false);
+	});
+});
+
+describe('answers that leave open whether the email was sent (#883)', () => {
+	const NOTE = /It may have been sent: the provider did not confirm\.$/;
+	/** One send of 2 through a real adapter whose every request gets `answer`. */
+	async function through(make: (f: typeof fetch) => MailProvider, answer: () => Response, allow?: string) {
+		vi.stubGlobal('fetch', async (u: unknown) => (String(u).startsWith('https://api.') ? answer() : new Response('ok')));
+		await db.batch(['recipients', 'campaigns', 'list_members', 'lists', 'contacts'].map((t) => db.prepare(`DELETE FROM ${t}`)));
+		const { recipients } = await makeAudience(2);
+		const campaignId = await makeCampaign();
+		const go = () =>
+			sendCampaignEmail(db, {
+				provider: make(globalThis.fetch), secret: 's', baseUrl: 'https://app.test', campaignId, recipients, subject: 'Hello',
+				htmlTemplate: '<p>x %%UNSUB_URL%%</p>', textTemplate: 'x %%UNSUB_URL%%', from: 'alan@ourco.example', stream: 'broadcast'
+			});
+		const res = await (allow ? withEnv({ ...(env as object), MAIL_RECIPIENT_ALLOWLIST: allow } as any, go) : go());
+		const rows = await db.prepare("SELECT error FROM recipients WHERE campaign_id = ? AND status = 'error'").bind(campaignId).all<{ error: string }>();
+		return { res, errors: rows.results.map((r) => r.error) };
+	}
+	const pm = () => postmarkProvider({ token: 't', broadcast: 'broadcast', transactional: 'outbound' });
+	const rs = (f: typeof fetch) => resendProvider({ apiKey: 're_test', fetch: f, sleep: async () => {} } as any);
+	const json = (status: number, body: unknown) => () => Response.json(body, { status });
+
+	it.each([
+		['Postmark 503', pm, json(503, { Message: 'down' })],
+		['Postmark 500, not JSON', pm, () => new Response('<h1>oops</h1>', { status: 500 })],
+		['Resend 503', rs, json(503, { name: 'internal_server_error', message: 'down' })],
+		['Resend no id', rs, json(200, { data: [{}, {}] })],
+		['Resend unmatched', rs, json(200, { data: [{ id: 'one' }] })],
+		['Resend still processing', rs, json(409, { name: 'concurrent_idempotent_requests', message: 'wait' })]
+	] as [string, (f: typeof fetch) => MailProvider, () => Response][])('%s: may have been sent, allowlist on or off', async (_n, make, answer) => {
+		for (const allow of [undefined, '@example.com']) {
+			const { res, errors } = await through(make, answer, allow);
+			expect(res).toMatchObject({ accepted: 0, failed: 2, unknown: 2 });
+			expect(errors).toHaveLength(2);
+			for (const e of errors) expect(e).toMatch(NOTE);
+		}
+	});
+
+	it('allowlist on and fewer results than messages: no result may have been sent', async () => {
+		const make = () => withRecipientAllowlist({ ...pm(), sendBatch: async () => [{ ok: true as const, messageId: 'm1' }] });
+		const { res, errors } = await through(make, () => new Response('ok'), '@example.com');
+		expect(res).toMatchObject({ accepted: 1, failed: 1, unknown: 1 });
+		expect(errors[0]).toMatch(NOTE);
+	});
+
+	it.each([
+		['Postmark 422', pm, json(422, { ErrorCode: 300, Message: 'bad' })],
+		['Resend 429 quota', rs, json(429, { name: 'daily_quota_exceeded', message: 'quota' })]
+	] as [string, (f: typeof fetch) => MailProvider, () => Response][])('%s: a clear refusal is not counted', async (_n, make, answer) => {
+		const { res, errors } = await through(make, answer);
+		expect(res).toMatchObject({ failed: 2, unknown: 0 });
+		for (const e of errors) expect(e).not.toMatch(NOTE);
 	});
 });

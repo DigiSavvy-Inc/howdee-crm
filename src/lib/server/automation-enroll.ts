@@ -9,7 +9,9 @@
 import { reentersAfterFinish } from '$lib/automation-reentry';
 import { enroll } from './automations';
 import { memberIds } from './segments';
+import { optedOutIds } from './topics';
 import { contactsMatchingRules } from './condition-eval';
+import { lastPassId, passesSince } from './start-safe';
 import { parseGateRules, UNREADABLE_RULE } from '$lib/condition-rules';
 import { ENROLL_GROUP_BROKEN_MESSAGE, loadRuleHealth, type RuleHealth } from './rule-health';
 
@@ -60,9 +62,12 @@ async function brokenList(db: D1Database, list: ListRow): Promise<boolean> {
 
 const BROKEN_LIST: EnrollProblem = { ok: false, status: 400, error: ENROLL_GROUP_BROKEN_MESSAGE };
 
-/** Subscribed, non-archived members, ascending id (the queue cursor needs a stable order). */
+/** Subscribed, non-archived members, ascending id (the queue cursor needs a stable order). #884:
+ *  without the ones who opted out of the list itself (a topic). */
 async function eligibleIds(db: D1Database, list: ListRow): Promise<number[]> {
-	return (await memberIds(db, list, true)).filter((id) => Number.isInteger(id)).sort((a, b) => a - b);
+	const ids = await memberIds(db, list, true);
+	const out = await optedOutIds(db, ids, list.id);
+	return ids.filter((id) => Number.isInteger(id) && !out.has(id)).sort((a, b) => a - b);
 }
 
 export type EnrollPreview = {
@@ -161,13 +166,23 @@ export async function enrollFromList(
 	});
 	const queued = ids.length - batch.length;
 	if (queued > 0) {
-		const jobs = (await readQueue(db)).filter((j) => !(j.automation_id === automationId && j.list_id === list.id));
 		const job: QueueJob = { automation_id: automationId, list_id: list.id, after_id: batch[batch.length - 1] };
 		if (opts.ignoreEntryRules) job.ignore_entry = true;
-		jobs.push(job);
-		await writeQueue(db, jobs);
+		// #887: written against the queue as it is now (compare-and-set), so a drain running at the
+		// same moment never overwrites this job, and this never overwrites the drain's progress.
+		await updateQueue(db, (jobs) => [...jobs.filter((j) => !sameJob(j, job)), job]);
 	}
 	return { ok: true, enrolled, skipped, queued };
+}
+
+/** The same queued enroll (one per automation and list). */
+function sameJob(a: QueueJob, b: QueueJob): boolean {
+	return a.automation_id === b.automation_id && a.list_id === b.list_id;
+}
+
+/** The job exactly as it was read (same cursor and options). */
+function sameState(a: QueueJob, b: QueueJob): boolean {
+	return sameJob(a, b) && a.after_id === b.after_id && (a.ignore_entry === true) === (b.ignore_entry === true);
 }
 
 export type EnrollQueueSummary = { jobs: number; enrolled: number; skipped: number; remaining: number };
@@ -178,19 +193,37 @@ export async function processEnrollQueue(db: D1Database): Promise<EnrollQueueSum
 	const summary: EnrollQueueSummary = { jobs: jobs.length, enrolled: 0, skipped: 0, remaining: 0 };
 	if (jobs.length === 0) return summary;
 	let budget = ENROLL_REQUEST_CAP;
-	const keep: QueueJob[] = [];
+	let kept = 0;
+	// #887: what this drain did to each job it read (dropped, or its new cursor). Written back by
+	// compare-and-set against the queue as it is then: a job added or replaced meanwhile (another
+	// enroll, another tick) is kept exactly as it is.
+	const done = new Map<QueueJob, number | null>();
 	// #870: one rule-health snapshot per pass, loaded the first time a job needs it. `null` = the
 	// load failed: rule-segment jobs are kept as they are for the next tick (nobody enrolled from
 	// them), every other job runs as before, so a failed load never stalls the queue.
 	let health: RuleHealth | null | undefined;
 	for (const job of jobs) {
 		if (budget <= 0) {
-			keep.push(job);
+			kept++;
 			continue;
 		}
-		const a = await readyAutomation(db, job.automation_id);
-		const list = a.ok ? await loadList(db, job.list_id) : null;
-		if (!a.ok || !list) continue; // paused / deleted automation or list — drop the job
+		// #886: a read that fails keeps this job as it is; the others run.
+		const read = await (async () => {
+			const a = await readyAutomation(db, job.automation_id);
+			return { a, list: a.ok ? await loadList(db, job.list_id) : null };
+		})().catch((e: unknown) => {
+			console.error(`enroll queue: automation ${job.automation_id} could not be read`, e);
+			return null;
+		});
+		if (!read) {
+			kept++;
+			continue;
+		}
+		const { a, list } = read;
+		if (!a.ok || !list) {
+			done.set(job, null); // paused / deleted automation or list — drop the job
+			continue;
+		}
 		if (ruleSegment(list)) {
 			if (health === undefined) {
 				try {
@@ -201,31 +234,66 @@ export async function processEnrollQueue(db: D1Database): Promise<EnrollQueueSum
 				}
 			}
 			if (health === null) {
-				keep.push(job);
+				kept++;
 				continue;
 			}
-			if (health.brokenGroup(list.id)) continue; // #870: a broken segment — drop the job, enroll nobody
+			if (health.brokenGroup(list.id)) {
+				done.set(job, null); // #870: a broken segment — drop the job, enroll nobody
+				continue;
+			}
 		}
-		const ids = (await eligibleIds(db, list)).filter((id) => id > job.after_id);
+		const eligible = await eligibleIds(db, list).catch((e: unknown) => {
+			console.error(`enroll queue: the group of automation ${job.automation_id} could not be read`, e);
+			return null;
+		});
+		if (!eligible) {
+			kept++;
+			continue;
+		}
+		const ids = eligible.filter((id) => id > job.after_id);
 		const batch = ids.slice(0, budget);
 		if (batch.length) {
-			const r = await enroll(db, job.automation_id, batch, { ignoreEntryRules: job.ignore_entry === true, source: { kind: 'job' } });
+			// #886: one failing job never stops the others: it stays queued for the next tick, from after
+			// the last contact it did start.
+			let before: number | null = null;
+			let r: Awaited<ReturnType<typeof enroll>>;
+			try {
+				before = await lastPassId(db);
+				r = await enroll(db, job.automation_id, batch, { ignoreEntryRules: job.ignore_entry === true, source: { kind: 'job' } });
+			} catch (e) {
+				console.error(`enroll queue: automation ${job.automation_id} failed`, e);
+				const made = before === null ? [] : await passesSince(db, before, job.automation_id, batch).catch(() => []);
+				kept++;
+				done.set(job, Math.max(job.after_id, ...made.map((m) => m.contact_id)));
+				continue;
+			}
 			summary.enrolled += r.enrolled;
 			summary.skipped += r.skipped;
 			budget -= batch.length;
 		}
-		if (ids.length > batch.length) keep.push({ ...job, after_id: batch[batch.length - 1] ?? job.after_id });
+		if (ids.length > batch.length) {
+			kept++;
+			done.set(job, batch[batch.length - 1] ?? job.after_id);
+		} else done.set(job, null);
 	}
-	summary.remaining = keep.length;
-	await writeQueue(db, keep);
+	summary.remaining = kept;
+	// Only the jobs this drain worked on change. A job that is no longer as it was read (another
+	// enroll replaced it, another tick moved it on) and any job added meanwhile stay as they are.
+	await updateQueue(db, (current) =>
+		current.flatMap((j) => {
+			const read = [...done.keys()].find((o) => sameState(o, j));
+			if (!read) return [j];
+			const after = done.get(read);
+			return after === null || after === undefined ? [] : [{ ...j, after_id: after }];
+		})
+	);
 	return summary;
 }
 
-async function readQueue(db: D1Database): Promise<QueueJob[]> {
-	const row = await db.prepare('SELECT value FROM app_state WHERE key = ?').bind(QUEUE_KEY).first<{ value: string }>();
-	if (!row?.value) return [];
+function parseQueue(raw: string | null | undefined): QueueJob[] {
+	if (!raw) return [];
 	try {
-		const parsed = JSON.parse(row.value);
+		const parsed = JSON.parse(raw);
 		return Array.isArray(parsed)
 			? parsed.filter((j) => j && Number.isInteger(j.automation_id) && Number.isInteger(j.list_id) && Number.isInteger(j.after_id))
 			: [];
@@ -234,16 +302,41 @@ async function readQueue(db: D1Database): Promise<QueueJob[]> {
 	}
 }
 
-async function writeQueue(db: D1Database, jobs: QueueJob[]): Promise<void> {
-	if (jobs.length === 0) {
-		await db.prepare('DELETE FROM app_state WHERE key = ?').bind(QUEUE_KEY).run();
-		return;
+async function readRaw(db: D1Database): Promise<string | null> {
+	const row = await db.prepare('SELECT value FROM app_state WHERE key = ?').bind(QUEUE_KEY).first<{ value: string }>();
+	return row?.value ?? null;
+}
+
+async function readQueue(db: D1Database): Promise<QueueJob[]> {
+	return parseQueue(await readRaw(db));
+}
+
+/**
+ * #887: change the queue by compare-and-set: read it, apply `change`, and write only while it is
+ * still exactly what was read; otherwise read it again and apply `change` to that (a few tries).
+ * So two writers (an enroll adding a job, a drain moving one on, two ticks at once) never lose
+ * each other's jobs.
+ */
+async function updateQueue(db: D1Database, change: (jobs: QueueJob[]) => QueueJob[]): Promise<void> {
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const raw = await readRaw(db);
+		const next = change(parseQueue(raw));
+		let res: D1Result;
+		if (next.length === 0) {
+			if (raw === null) return;
+			res = await db.prepare('DELETE FROM app_state WHERE key = ? AND value = ?').bind(QUEUE_KEY, raw).run();
+		} else if (raw === null) {
+			res = await db
+				.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO NOTHING`)
+				.bind(QUEUE_KEY, JSON.stringify(next))
+				.run();
+		} else {
+			res = await db
+				.prepare(`UPDATE app_state SET value = ?, updated_at = datetime('now') WHERE key = ? AND value = ?`)
+				.bind(JSON.stringify(next), QUEUE_KEY, raw)
+				.run();
+		}
+		if (res.meta?.changes) return;
 	}
-	await db
-		.prepare(
-			`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, datetime('now'))
-			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-		)
-		.bind(QUEUE_KEY, JSON.stringify(jobs))
-		.run();
+	throw new Error('The queue of bulk enrolls is busy. Try again.');
 }

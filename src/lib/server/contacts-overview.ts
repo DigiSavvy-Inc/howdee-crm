@@ -21,6 +21,7 @@ import {
 import { CONTACT_ACTIVITY_TYPES, activityExtras, parseFeedTypes, recentActivity } from './activity';
 import { csvCell } from '$lib/report-view';
 import { awaitingIdsFrom, listedThreads } from './conversations';
+import { realUnsubscribeSql } from './prior-optout';
 import { engagementSummary } from './engagement-query';
 import { tierTrend, type TierTrend } from './engagement-insights';
 import {
@@ -156,7 +157,7 @@ export async function loadContactsOverview(
 			db
 				.prepare(
 					`SELECT date(u.created_at, ?) AS d, COUNT(DISTINCT u.email) AS n FROM unsubscribes u
-					 WHERE u.created_at >= ? AND u.email IN (SELECT email FROM contacts WHERE id IN (${ids})) GROUP BY d`
+					 WHERE u.created_at >= ? AND ${realUnsubscribeSql()} AND u.email IN (SELECT email FROM contacts WHERE id IN (${ids})) GROUP BY d`
 				)
 				.bind(mod, since, ...scope.params),
 			db
@@ -323,8 +324,68 @@ export function filterToRules(f: ContactsFilter): { rules: SegmentRule[]; unmapp
 	if (f.form) {
 		rules.push({ field: 'form_submitted', op: 'yes', value: f.form === 'any' ? '' : String(f.form), value2: f.formDays ? String(f.formDays) : '' });
 	}
+	// #886: the score filters are the score rules' own clauses (scoreValueClause / scoreBandClause).
+	// They used to be dropped, so the saved segment matched everyone the other filters matched.
+	if (f.score) {
+		const value = f.score.op === 'between' ? `${f.score.n}:${f.score.n2 ?? ''}` : String(f.score.n);
+		rules.push({ field: 'score_value', op: f.score.op, value, value2: String(f.score.scoreId) });
+	}
+	if (f.band) rules.push({ field: 'score_band', op: 'is', value: f.band.label, value2: String(f.band.scoreId) });
 	return { rules, unmapped };
 }
+
+/**
+ * #886: how `filterToRules` handles each key of the Contacts filter, so a new filter key can't be
+ * dropped silently (typed: a key missing here fails the type check). `rule` = turned into a
+ * condition, `unmapped` = reported in `unmapped` (the view is then saved as a snapshot),
+ * `with` = read together with another key, `resolved` = filled in by `resolveContactsFilter` /
+ * `guardContactsFilter` (never set by the URL). (`status` is a rule for subscribed / unsubscribed and
+ * unmapped for pending; the default views add no condition.)
+ */
+export const FILTER_KEY_HANDLING: Record<keyof ContactsFilter, 'rule' | 'unmapped' | 'with' | 'resolved'> = {
+	q: 'unmapped',
+	status: 'rule',
+	source: 'rule',
+	company: 'unmapped',
+	companyId: 'rule',
+	addedFrom: 'rule',
+	addedTo: 'rule',
+	inGroup: 'rule',
+	notInGroup: 'rule',
+	inRules: 'resolved',
+	notInRules: 'resolved',
+	notInDead: 'resolved',
+	blocked: 'resolved',
+	visited: 'rule',
+	visitedDays: 'with',
+	site: 'unmapped',
+	hasCompany: 'rule',
+	metrics: 'rule',
+	tier: 'rule',
+	openedDays: 'rule',
+	neverOpened: 'rule',
+	openedN: 'unmapped',
+	openedOf: 'with',
+	pipeline: 'rule',
+	archived: 'unmapped',
+	bounced: 'rule',
+	spam: 'rule',
+	campaign: 'unmapped',
+	campaignWho: 'with',
+	hygiene: 'unmapped',
+	unsubFrom: 'unmapped',
+	cooledDays: 'unmapped',
+	awaiting: 'unmapped',
+	awaitingDays: 'with',
+	awaitingIds: 'resolved',
+	noList: 'unmapped',
+	topicOut: 'rule',
+	createdDays: 'rule',
+	form: 'rule',
+	formDays: 'with',
+	score: 'rule',
+	band: 'rule'
+};
 
 // ---------------------------------------------------------------------------
 // "Export feed CSV" (/contacts/activity/export) — same scope and feed options as the page

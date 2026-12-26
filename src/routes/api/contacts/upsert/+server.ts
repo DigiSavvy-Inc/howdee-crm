@@ -1,4 +1,6 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
+import { hasPriorOptOut } from '$lib/server/prior-optout';
+import { restoreIfArchived } from '$lib/server/contact-archive';
 import { fireTagRemovedTriggers, fireWatchedChange, watchSnapshot, type WatchValues } from '$lib/server/contact-triggers';
 import { getDB } from '$lib/server/db';
 import { isEmail, isStoredEmail } from '$lib/csv';
@@ -11,6 +13,7 @@ import {
 	validateContactWriteBody,
 	validateFieldsBag,
 	coerceSubscribed,
+	recordApiUnsubscribe,
 	type ContactWriteBody
 } from '$lib/server/contact-write';
 import { hygieneOnEntry } from '$lib/server/hygiene';
@@ -137,6 +140,20 @@ export const POST: RequestHandler = async (event) => {
 	let contactId: number;
 	// #808: the watched values before the write ("Field changes", the date recheck mark).
 	const before: WatchValues = creating ? {} : await watchSnapshot(db, target!.id);
+	// #884: a new contact whose address opted out before (and was deleted) is created unsubscribed,
+	// whatever `subscribed` says; resubscribe them afterwards only with their consent.
+	let keptUnsubscribed = creating && (await hasPriorOptOut(db, finalEmail));
+	// #884: an update is treated the same way: a caller that sends `subscribed: true` every time
+	// never turns an unsubscribed contact back on. A real resubscribe is recorded with the bulk
+	// `resubscribe` action or PATCH /api/v1/contacts/:id (docs/contact-consent.md).
+	if (!creating && has('subscribed') && coerceSubscribed(body.subscribed) === true) {
+		const now = await db.prepare('SELECT subscribed FROM contacts WHERE id = ?').bind(target!.id).first<{ subscribed: number }>();
+		if (now?.subscribed !== 1) {
+			keptUnsubscribed = true;
+			delete body.subscribed;
+			await restoreIfArchived(db, { id: target!.id }); // #280: they came by again, as before
+		}
+	}
 	if (creating) {
 		const row = await db
 			.prepare(
@@ -150,10 +167,12 @@ export const POST: RequestHandler = async (event) => {
 				str(body.last_name),
 				str(body.company),
 				str(body.source) ?? 'api',
-				coerceSubscribed(body.subscribed) === false ? 0 : 1
+				keptUnsubscribed || coerceSubscribed(body.subscribed) === false ? 0 : 1
 			)
 			.first<{ id: number }>();
 		contactId = row!.id;
+		// #884: asked to be created unsubscribed → recorded like every other unsubscribe.
+		if (coerceSubscribed(body.subscribed) === false) await recordApiUnsubscribe(db, contactId);
 		// Company sync on create (updates are handled inside applyContactFields).
 		await syncCompanyMembership(db, contactId, str(body.company));
 	} else {
@@ -163,11 +182,13 @@ export const POST: RequestHandler = async (event) => {
 		const patch: ContactWriteBody = { ...(body as ContactWriteBody) };
 		delete patch.email; // upsert's `email` is a lookup key, not a rename
 		if (finalEmail !== target!.email) patch.email = finalEmail;
-		await applyContactFields(db, contactId, patch, { currentEmail: target!.email });
+		// #884: a new address that was unsubscribed before leaves the contact unsubscribed.
+		if ((await applyContactFields(db, contactId, patch, { currentEmail: target!.email })).addressOptedOut) keptUnsubscribed = true;
 	}
 
 	// Custom fields → contacts.meta, key-present per key (#84).
-	if (has('fields')) await applyContactMeta(db, contactId, body.fields as Record<string, unknown>);
+	// #884: over the size limit only incoming values are left out; the answer names them.
+	const fieldsDropped = has('fields') ? (await applyContactMeta(db, contactId, body.fields as Record<string, unknown>)).dropped : [];
 	await fireWatchedChange(db, contactId, before, { created: creating });
 
 	// Address hygiene (#306) on a new address: `meta.hygiene` + `hygiene:invalid`, never a reject.
@@ -188,5 +209,12 @@ export const POST: RequestHandler = async (event) => {
 	// The snapshot feature's magnet transform (#84) + job queue (#95), for the sources it recognises.
 	if (snapshots) await snapshot.afterContactUpsert(db, event.platform?.env, contactId, body);
 
-	return json({ ok: true, status: creating ? 'added' : 'updated', id: contactId, email: finalEmail });
+	return json({
+		ok: true,
+		status: creating ? 'added' : 'updated',
+		id: contactId,
+		email: finalEmail,
+		...(keptUnsubscribed ? { kept_unsubscribed: true } : {}),
+		...(fieldsDropped.length ? { fields_dropped: fieldsDropped } : {})
+	});
 };

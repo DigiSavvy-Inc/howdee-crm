@@ -57,8 +57,9 @@
 	<section class="card held">
 		<h2>Held sends <span class="muted">({data.held.length})</span></h2>
 		<p class="muted">
-			Scheduled broadcasts held after a critical deliverability alert. They are not cancelled: Release puts each
-			back on its schedule (a time already past sends on the next tick).
+			Broadcasts held after a critical deliverability alert. They are not cancelled: Release puts a scheduled one
+			back on its schedule (a time already past sends on the next tick), and lets a draft, a canceled one or a copy
+			be sent again. A list stays blocked for new sends until every campaign held for it is released.
 			{#if !isAdmin}Only an admin can release them.{/if}
 		</p>
 		<div class="table-wrap">
@@ -100,7 +101,7 @@
 	<StatCell label="Delivered" value={data.sent} />
 	<StatCell label="Bounces" value={data.bounces} sub="{pct(data.bounceRate)} rate" tone={data.bounceWarn ? 'warn' : undefined} />
 	<StatCell label="Complaints" value={data.complaints} sub="{pct(data.complaintRate)} rate" tone={data.complaintWarn ? 'warn' : undefined} />
-	<StatCell label="Unsubscribes" value={data.unsubs} />
+	<StatCell label="Unsubscribes" value={data.unsubs} sub="people who unsubscribed from an email" />
 </StatGroup>
 
 <!-- #363: the cards below stack with the shared card gap (#340), like the dashboard. -->

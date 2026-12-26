@@ -18,6 +18,7 @@
  */
 
 import { visibleCampaignSql } from './system-mail';
+import { campaignPeopleSql, campaignUnsubCountSql } from '../unsubscribe-reasons';
 import { containsSql } from './sql-match';
 
 export type SendLogType = 'any' | 'campaign' | 'direct' | 'automation' | 'resent';
@@ -149,7 +150,7 @@ export const SENDLOG_SORTS: Record<string, string> = {
 	clicks: 's.clicks',
 	ctor: 'CASE WHEN s.opens > 0 THEN s.clicks * 1.0 / s.opens END',
 	unsubs: 's.unsubs',
-	unsub_rate: 'CASE WHEN s.accepted > 0 THEN s.unsubs * 1.0 / s.accepted END',
+	unsub_rate: 'CASE WHEN s.people > 0 THEN s.unsubs * 1.0 / s.people END', // #888: per person
 	bounces: 's.bounces',
 	bounce_rate: 'CASE WHEN s.accepted > 0 THEN s.bounces * 1.0 / s.accepted END',
 	replies: 's.replies',
@@ -192,6 +193,8 @@ export type SendLogRow = {
 	opens: number;
 	clicks: number;
 	unsubs: number;
+	/** #888: people the campaign was sent to, each once (the unsubscribe rate's denominator). */
+	people: number;
 	bounces: number;
 	replies: number;
 	sample_emails: string | null;
@@ -212,6 +215,8 @@ export async function sendLogRows(
 	opts: { sort: string; dir: 'asc' | 'desc'; limit: number; offset: number }
 ): Promise<SendLogRow[]> {
 	const { where, params } = sendLogWhere(f);
+	// #888: the people count is only needed for the rows shown, unless they are sorted by its rate.
+	const byUnsubRate = opts.sort === 'unsub_rate';
 	const res = await db
 		.prepare(
 			`SELECT s.* FROM (
@@ -223,9 +228,10 @@ export async function sendLogRows(
 			          (SELECT COUNT(*) FROM recipients r WHERE r.campaign_id = c.id AND r.status = 'accepted') AS accepted,
 			          (SELECT COUNT(DISTINCT recipient_id) FROM events e WHERE e.campaign_id = c.id AND e.type = 'open') AS opens,
 			          (SELECT COUNT(DISTINCT recipient_id) FROM events e WHERE e.campaign_id = c.id AND e.type = 'click') AS clicks,
-			          (SELECT COUNT(*) FROM events e WHERE e.campaign_id = c.id AND e.type = 'unsubscribe') AS unsubs,
+			          ${campaignUnsubCountSql('c.id')} AS unsubs,
+			          ${byUnsubRate ? campaignPeopleSql('c.id') : 'NULL'} AS people,
 			          (SELECT COUNT(DISTINCT recipient_id) FROM events e WHERE e.campaign_id = c.id AND e.type = 'bounce') AS bounces,
-			          (SELECT COUNT(*) FROM replies rp WHERE rp.campaign_id = c.id) AS replies,
+			          (SELECT COUNT(*) FROM replies rp WHERE rp.campaign_id = c.id AND COALESCE(rp.auto_reply, 0) = 0) AS replies,
 			          (SELECT GROUP_CONCAT(email, ', ') FROM (
 			             SELECT email FROM recipients WHERE campaign_id = c.id ORDER BY id LIMIT 3
 			           )) AS sample_emails
@@ -239,5 +245,12 @@ export async function sendLogRows(
 		)
 		.bind(...params, opts.limit, opts.offset)
 		.all<SendLogRow>();
-	return res.results;
+	const rows = res.results;
+	if (byUnsubRate || !rows.length) return rows;
+	const people = await db
+		.prepare(`SELECT c.id, ${campaignPeopleSql('c.id')} AS n FROM campaigns c WHERE c.id IN (SELECT value FROM json_each(?))`)
+		.bind(JSON.stringify(rows.map((r) => r.id)))
+		.all<{ id: number; n: number }>();
+	const byId = new Map(people.results.map((r) => [r.id, r.n]));
+	return rows.map((r) => ({ ...r, people: byId.get(r.id) ?? 0 }));
 }

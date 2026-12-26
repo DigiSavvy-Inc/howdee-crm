@@ -1,6 +1,6 @@
 import { error, json, type RequestHandler } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
-import { audienceCount, audienceFromForm } from '$lib/server/campaign-audience';
+import { audienceCount, audienceFromForm, audienceTooBig } from '$lib/server/campaign-audience';
 import { resolveTopicId } from '$lib/server/topics';
 import { audienceProblem, loadRuleHealth } from '$lib/server/rule-health';
 import { parseTopicChoice } from '$lib/topics';
@@ -18,6 +18,9 @@ export const POST: RequestHandler = async (event) => {
 	}
 	const db = getDB(event);
 	const audience = audienceFromForm(data);
+	// #883: more than 20 included or 20 left-out groups: refused, never cut.
+	const tooBig = audienceTooBig(audience);
+	if (tooBig) return json({ count: 0, problem: tooBig }, { headers: { 'cache-control': 'no-store' } });
 	const topicId = await resolveTopicId(db, parseTopicChoice(data.get('topic_id')), audience);
 	// #836: a deleted group or a broken segment in the audience: no count, the reason instead.
 	const health = await loadRuleHealth(db); // one snapshot for the check and the count

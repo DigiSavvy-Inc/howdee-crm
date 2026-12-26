@@ -223,7 +223,9 @@ export async function deleteStage(db: D1Database, id: number, moveTo: number | n
 				// #788: only a lost destination keeps the cards' lost reasons.
 				.bind(moveTo, id, dest?.kind === 'lost' ? 1 : 0),
 			db.prepare('UPDATE pipeline_history SET from_stage_id = ? WHERE from_stage_id = ?').bind(moveTo, id),
-			db.prepare('UPDATE pipeline_history SET to_stage_id = ? WHERE to_stage_id = ?').bind(moveTo, id)
+			// #887: a rewritten row remembers the deleted stage, so it never reads as a real move into
+			// the destination (exit goals "Moved to a pipeline stage").
+			db.prepare('UPDATE pipeline_history SET to_stage_id = ?, to_stage_deleted = COALESCE(to_stage_deleted, to_stage_id) WHERE to_stage_id = ?').bind(moveTo, id)
 		);
 	}
 	stmts.push(db.prepare('DELETE FROM pipeline_stages WHERE id = ?').bind(id));

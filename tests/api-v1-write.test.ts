@@ -34,6 +34,8 @@ beforeEach(async () => {
 		db.prepare('DELETE FROM api_keys'),
 		db.prepare('DELETE FROM list_members'),
 		db.prepare("DELETE FROM lists WHERE name IN ('Acme','vip','News')"),
+		// #884: `subscribed: false` through the API leaves an unsubscribe record (child row first).
+		db.prepare("DELETE FROM unsubscribes WHERE email LIKE '%@w.test'"),
 		db.prepare("DELETE FROM contacts WHERE email LIKE '%@w.test'")
 	]);
 });

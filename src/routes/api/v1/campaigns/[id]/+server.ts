@@ -2,6 +2,7 @@ import type { RequestHandler } from '@sveltejs/kit';
 import { getDB } from '$lib/server/db';
 import { requireKey, apiError, apiData } from '$lib/server/api-v1';
 import { deleteDraft, parseDraftPatch, updateDraft } from '$lib/server/campaign-drafts';
+import { campaignHeld, HELD_ADMIN_ONLY } from '$lib/server/campaign-hold';
 import { getCampaign, apiBaseUrl } from '$lib/server/campaigns-api';
 
 function parseId(raw: string | undefined): number | null {
@@ -53,6 +54,12 @@ export const DELETE: RequestHandler = async (event) => {
 	if ('response' in gate) return gate.response;
 	const id = parseId(event.params.id);
 	if (!id) return apiError(400, 'Invalid id.');
-	if (!(await deleteDraft(getDB(event), id))) return apiError(404, 'No zero-recipient draft with that id.');
+	const db = getDB(event);
+	if (!(await deleteDraft(db, id))) {
+		// #883: a held draft stays until an admin releases it; a key is never an admin.
+		const held = await db.prepare(`SELECT 1 AS ok FROM campaigns WHERE id = ? AND status = 'draft'`).bind(id).first();
+		if (held && (await campaignHeld(db, id))) return apiError(409, HELD_ADMIN_ONLY);
+		return apiError(404, 'No zero-recipient draft with that id.');
+	}
 	return new Response(null, { status: 204 });
 };

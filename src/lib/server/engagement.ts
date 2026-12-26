@@ -518,11 +518,12 @@ export function inferTz(
 // ---------------------------------------------------------------------------
 
 type SentRow = { contact_id: number; sent_count: number; first_sent_at: string | null; last_sent_at: string | null };
-type DeliveryRow = { contact_id: number; campaign_id: number | null; recorded_at: string };
+type DeliveryRow = { contact_id: number; campaign_id: number | null; recipient_id: number | null; recorded_at: string };
 type EventRow = {
 	contact_id: number;
 	type: string;
 	campaign_id: number | null;
+	recipient_id: number | null;
 	recorded_at: string;
 	detail: string | null;
 };
@@ -578,6 +579,21 @@ export async function markDirty(db: D1Database, contactIds: number[]): Promise<v
 	}
 }
 
+/**
+ * #888: a campaign a contact's report open rate counts, on `campaigns c`: a broadcast (a list) or
+ * an automation email, never system mail (account mail) or a one-to-one / confirmation email (no
+ * list, no automation). One campaign row = one campaign, so a resend is the same campaign.
+ */
+export const MARKETING_CAMPAIGN_SQL = `c.system_kind IS NULL AND (c.list_id IS NOT NULL OR c.automation_id IS NOT NULL OR c.automation_step_id IS NOT NULL)`;
+
+/**
+ * #888: a rollup row to compute: marked dirty, or without its report open figures yet
+ * (`marketing_sent`, 0165, is NULL only until the first compute that writes it). The second half
+ * matters on its own: a Worker from before 0165 clears `dirty` without writing those columns.
+ * Both halves are indexed (idx_contact_engagement_dirty, idx_contact_engagement_marketing_sent).
+ */
+export const TO_COMPUTE_SQL = `(dirty = 1 OR marketing_sent IS NULL)`;
+
 // #460: an override is active while `tier_override_until` is NULL (until cleared) or later
 // than this compute (ISO strings compare in order). The effective tier is the active
 // override, else the computed one (`tier_auto`); an expired override is dropped here.
@@ -591,7 +607,7 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 	if (!ids.length) return;
 	const placeholders = ids.map(() => '?').join(',');
 
-	const [sentRes, deliveryRes, eventRes, replyRes, siteRes, unsubRes] = await Promise.all([
+	const [sentRes, deliveryRes, eventRes, replyRes, siteRes, unsubRes, marketingRes] = await Promise.all([
 		db
 			.prepare(
 				`SELECT r.contact_id AS contact_id, COUNT(*) AS sent_count,
@@ -604,14 +620,14 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 			.all<SentRow>(),
 		db
 			.prepare(
-				`SELECT contact_id, campaign_id, recorded_at FROM events
+				`SELECT contact_id, campaign_id, recipient_id, recorded_at FROM events
 				 WHERE contact_id IN (${placeholders}) AND type = 'delivery'`
 			)
 			.bind(...ids)
 			.all<DeliveryRow>(),
 		db
 			.prepare(
-				`SELECT contact_id, type, campaign_id, recorded_at, detail FROM events
+				`SELECT contact_id, type, campaign_id, recipient_id, recorded_at, detail FROM events
 				 WHERE contact_id IN (${placeholders}) AND type IN ('open', 'click')
 				 ORDER BY contact_id, recorded_at`
 			)
@@ -635,20 +651,43 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 		db
 			.prepare(`SELECT id FROM contacts WHERE id IN (${placeholders}) AND subscribed = 0`)
 			.bind(...ids)
-			.all<{ id: number }>()
+			.all<{ id: number }>(),
+		// #888: the campaigns a report's open rate divides by (human-open columns only; tiers and
+		// scores never read them).
+		db
+			.prepare(
+				`SELECT DISTINCT r.contact_id AS contact_id, r.campaign_id AS campaign_id
+				 FROM recipients r JOIN campaigns c ON c.id = r.campaign_id
+				 WHERE r.contact_id IN (${placeholders}) AND r.status = 'accepted' AND ${MARKETING_CAMPAIGN_SQL}`
+			)
+			.bind(...ids)
+			.all<{ contact_id: number; campaign_id: number }>()
 	]);
 	const unsubscribed = new Set(unsubRes.results.map((r) => r.id));
+	const marketingByContact = new Map<number, Set<number>>();
+	for (const r of marketingRes.results) {
+		const set = marketingByContact.get(r.contact_id) ?? new Set<number>();
+		set.add(r.campaign_id);
+		marketingByContact.set(r.contact_id, set);
+	}
 
 	const sentByContact = new Map(sentRes.results.map((r) => [r.contact_id, r]));
 
 	const deliveredCountByContact = new Map<number, number>();
 	const deliveryTimeByKey = new Map<string, string>(); // `${contact_id}:${campaign_id}` -> earliest recorded_at
+	// #888: the same per email sent (recipient row), for the report columns only: an open of a resend
+	// is judged by the resend's own delivery. Tiers and scores keep the campaign-wide time above.
+	const deliveryTimeByRecipient = new Map<number, string>();
 	for (const d of deliveryRes.results) {
 		deliveredCountByContact.set(d.contact_id, (deliveredCountByContact.get(d.contact_id) ?? 0) + 1);
 		if (d.campaign_id != null) {
 			const key = `${d.contact_id}:${d.campaign_id}`;
 			const existing = deliveryTimeByKey.get(key);
 			if (!existing || d.recorded_at < existing) deliveryTimeByKey.set(key, d.recorded_at);
+		}
+		if (d.recipient_id != null) {
+			const existing = deliveryTimeByRecipient.get(d.recipient_id);
+			if (!existing || d.recorded_at < existing) deliveryTimeByRecipient.set(d.recipient_id, d.recorded_at);
 		}
 	}
 
@@ -689,6 +728,9 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 		let lastRealEngagedAt: string | null = null; // non-proxy open, click, or reply
 		const openCampaigns = new Set<number>();
 		const clickCampaigns = new Set<number>();
+		// #888: human opens (a click, or an open classifyProxyOpen doesn't flag), for reports only.
+		const humanOpenCampaigns = new Set<number>();
+		let lastHumanOpenAt: string | null = null;
 		const clientCounts = new Map<string, number>();
 		const platformCounts = new Map<string, number>();
 		const countryCounts = new Map<string, number>();
@@ -722,6 +764,12 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 				if (!lastOpenAt || ev.recorded_at > lastOpenAt) lastOpenAt = ev.recorded_at;
 				const deliveredAt = ev.campaign_id != null ? deliveryTimeByKey.get(`${contactId}:${ev.campaign_id}`) : undefined;
 				const isProxy = classifyProxyOpen(detail, deliveredAt, ev.recorded_at);
+				// #888: the reports' own check, by the delivery of the same email.
+				const ownDelivery = ev.recipient_id != null ? deliveryTimeByRecipient.get(ev.recipient_id) : deliveredAt;
+				if (!classifyProxyOpen(detail, ownDelivery, ev.recorded_at)) {
+					if (ev.campaign_id != null) humanOpenCampaigns.add(ev.campaign_id);
+					if (!lastHumanOpenAt || ev.recorded_at > lastHumanOpenAt) lastHumanOpenAt = ev.recorded_at;
+				}
 				if (isProxy) {
 					proxyOpenCount++;
 					scoreEvents.push({ type: 'proxy_open', at: ev.recorded_at });
@@ -733,7 +781,9 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 			} else if (ev.type === 'click') {
 				clickCount++;
 				if (ev.campaign_id != null) clickCampaigns.add(ev.campaign_id);
+				if (ev.campaign_id != null) humanOpenCampaigns.add(ev.campaign_id);
 				if (!lastClickAt || ev.recorded_at > lastClickAt) lastClickAt = ev.recorded_at;
+				if (!lastHumanOpenAt || ev.recorded_at > lastHumanOpenAt) lastHumanOpenAt = ev.recorded_at;
 				scoreEvents.push({ type: 'click', at: ev.recorded_at });
 				realTimes.push(ev.recorded_at);
 				if (!lastRealEngagedAt || ev.recorded_at > lastRealEngagedAt) lastRealEngagedAt = ev.recorded_at;
@@ -764,6 +814,7 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 
 		const openRate = sentCount > 0 ? openCampaigns.size / sentCount : null;
 		const clickRate = sentCount > 0 ? clickCampaigns.size / sentCount : null;
+		const human = humanOpenFigures(marketingByContact.get(contactId) ?? new Set(), humanOpenCampaigns, clickCampaigns);
 
 		stmts.push(
 			db
@@ -772,8 +823,9 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 						contact_id, sent_count, delivered_count, open_count, proxy_open_count, unique_open_campaigns,
 						click_count, unique_click_campaigns, reply_count, first_sent_at, last_sent_at, last_open_at,
 						last_click_at, last_reply_at, open_rate, click_rate, hour_hist, dow_hist, best_hour_utc, best_dow,
-						tz_offset_guess, tz_confidence, top_client, top_platform, top_country, score, tier, tier_auto, dirty, computed_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+						tz_offset_guess, tz_confidence, top_client, top_platform, top_country, score, tier, tier_auto, dirty, computed_at,
+						marketing_sent, human_open_campaigns, human_click_campaigns, human_open_rate, human_click_rate, last_human_open_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(contact_id) DO UPDATE SET
 						sent_count = excluded.sent_count, delivered_count = excluded.delivered_count,
 						open_count = excluded.open_count, proxy_open_count = excluded.proxy_open_count,
@@ -795,6 +847,9 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 						tier_override_until = CASE WHEN ${OVERRIDE_EXPIRED_SQL} THEN NULL ELSE contact_engagement.tier_override_until END,
 						tier_override_source = CASE WHEN ${OVERRIDE_EXPIRED_SQL} THEN NULL ELSE contact_engagement.tier_override_source END,
 						tier_override_at = CASE WHEN ${OVERRIDE_EXPIRED_SQL} THEN NULL ELSE contact_engagement.tier_override_at END,
+						marketing_sent = excluded.marketing_sent, human_open_campaigns = excluded.human_open_campaigns,
+						human_click_campaigns = excluded.human_click_campaigns, human_open_rate = excluded.human_open_rate,
+						human_click_rate = excluded.human_click_rate, last_human_open_at = excluded.last_human_open_at,
 						dirty = 0, computed_at = excluded.computed_at`
 				)
 				.bind(
@@ -826,7 +881,13 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 					score,
 					tier,
 					tier,
-					nowIso
+					nowIso,
+					human.sent,
+					human.opened,
+					human.clicked,
+					human.openRate,
+					human.clickRate,
+					lastHumanOpenAt
 				)
 		);
 	}
@@ -835,8 +896,29 @@ async function computeBatch(db: D1Database, ids: number[], now: Date, cfg: Engag
 }
 
 /**
+ * #888: a contact's report open / click figures. `marketing` = the broadcasts and automation
+ * emails they were sent (MARKETING_CAMPAIGN_SQL); `humanOpened` = campaigns with a click or a human
+ * open; `clicked` = campaigns with a click. Only campaigns in `marketing` count on either side, so
+ * the rate never passes 100 %. Rates are 0–1, null when nothing was sent.
+ */
+export function humanOpenFigures(
+	marketing: Set<number>,
+	humanOpened: Set<number>,
+	clicked: Set<number>
+): { sent: number; opened: number; clicked: number; openRate: number | null; clickRate: number | null } {
+	const sent = marketing.size;
+	let opened = 0;
+	let clicks = 0;
+	for (const id of marketing) {
+		if (humanOpened.has(id)) opened++;
+		if (clicked.has(id)) clicks++;
+	}
+	return { sent, opened, clicked: clicks, openRate: sent ? opened / sent : null, clickRate: sent ? clicks / sent : null };
+}
+
+/**
  * Compute (or recompute) engagement rows. Picks `contactIds` when given, otherwise up
- * to `limit` (default 200) dirty rows — inserting missing rows first so every contact
+ * to `limit` (default 200) rows to compute (TO_COMPUTE_SQL) — inserting missing rows first so every contact
  * eventually gets one. Returns how many were computed this call and how many dirty
  * rows remain (0 once the backlog is drained).
  */
@@ -854,7 +936,7 @@ export async function computeEngagement(
 	} else {
 		const limit = opts.limit ?? DIRTY_BATCH_LIMIT;
 		const rows = await db
-			.prepare(`SELECT contact_id FROM contact_engagement WHERE dirty = 1 LIMIT ?`)
+			.prepare(`SELECT contact_id FROM contact_engagement WHERE ${TO_COMPUTE_SQL} LIMIT ?`)
 			.bind(limit)
 			.all<{ contact_id: number }>();
 		targetIds = rows.results.map((r) => r.contact_id);
@@ -867,7 +949,7 @@ export async function computeEngagement(
 	}
 
 	const remainingRow = await db
-		.prepare(`SELECT COUNT(*) AS n FROM contact_engagement WHERE dirty = 1`)
+		.prepare(`SELECT COUNT(*) AS n FROM contact_engagement WHERE ${TO_COMPUTE_SQL}`)
 		.first<{ n: number }>();
 	return { computed, remaining: remainingRow?.n ?? 0 };
 }
@@ -972,7 +1054,7 @@ export async function engagementStatus(db: D1Database): Promise<EngagementStatus
 		.bind(FULL_RECOMPUTE_KEY)
 		.first<{ value: string | null }>();
 	const totals = await db
-		.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(dirty), 0) AS dirty FROM contact_engagement`)
+		.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(${TO_COMPUTE_SQL}), 0) AS dirty FROM contact_engagement`)
 		.first<{ total: number; dirty: number }>();
 	const tierRows = await db
 		.prepare(`SELECT tier, COUNT(*) AS n FROM contact_engagement GROUP BY tier`)

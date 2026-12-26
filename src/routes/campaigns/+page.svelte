@@ -11,6 +11,7 @@
 		DEFAULT_SENDLOG_COLUMNS,
 		SENDLOG_COLS_LS_KEY,
 		cleanSendLogColumns,
+		fineRateText,
 		rateText,
 		type SendLogColumn
 	} from '$lib/sendlog-columns';
@@ -333,7 +334,7 @@
 								{:else if col.key === 'unsubs'}
 									<td class="num-col">{c.unsubs}</td>
 								{:else if col.key === 'unsub_rate'}
-									<td class="num-col">{rateText(c.unsub_rate)}</td>
+									<td class="num-col">{fineRateText(c.unsub_rate)}</td>
 								{:else if col.key === 'bounces'}
 									<td class="num-col">{c.bounces}</td>
 								{:else if col.key === 'bounce_rate'}

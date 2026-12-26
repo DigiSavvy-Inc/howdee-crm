@@ -107,17 +107,26 @@ export async function createScore(db: D1Database, input: ScoreInput): Promise<Re
 }
 
 /** Save a score's settings. Decay mode / half-life / bands changes recompute every contact. */
-export async function updateScore(db: D1Database, id: number, input: ScoreInput): Promise<Result> {
+export async function updateScore(db: D1Database, id: number, input: ScoreInput, opts: { extra?: (before: ScoreRow) => Promise<D1PreparedStatement[]> } = {}): Promise<Result> {
 	const before = await getScore(db, id);
 	if (!before) return { ok: false, error: 'That score no longer exists.' };
 	const slug = before.name === input.name ? before.slug : await uniqueSlug(db, input.name, id);
-	await db
+	const update = db
 		.prepare(
 			`UPDATE score_defs SET name = ?, slug = ?, description = ?, status = ?, decay_mode = ?, half_life_days = ?, bands = ?,
 				updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`
 		)
-		.bind(input.name, slug, input.description, input.status, input.decay_mode, input.half_life_days, bandsJson(input), id)
-		.run();
+		.bind(input.name, slug, input.description, input.status, input.decay_mode, input.half_life_days, bandsJson(input), id);
+	// #886: the rule rewrites a band rename / removal needs (built by the caller, outside scoring/),
+	// sent with the update in ONE batch: all or nothing. A failure is thrown to the caller. The first
+	// statement stops the batch when the bands were changed since they were read above.
+	if (opts.extra) {
+		const extra = await opts.extra(before);
+		const guard = db
+			.prepare(`SELECT CASE WHEN (SELECT bands FROM score_defs WHERE id = ?1) IS ?2 THEN 1 ELSE json('changed meanwhile') END AS ok`)
+			.bind(id, before.bands);
+		await db.batch([guard, update, ...extra]);
+	} else await update.run();
 	if (before.decay_mode !== input.decay_mode || before.half_life_days !== input.half_life_days || before.bands !== bandsJson(input)) {
 		await markScoreDirty(db, id);
 	}

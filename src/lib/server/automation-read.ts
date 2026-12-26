@@ -2,14 +2,15 @@
 // the assistant's read tools (#287). Moved verbatim out of those routes. Nothing here
 // enrolls, ticks or writes — keep it that way (the assistant imports this module).
 
+import { maybeSentSql } from './email-outcome';
 import { reentersAfterFinish } from '$lib/automation-reentry';
 import { SKIP_SETTLING_TEXT } from '$lib/automation-flow';
 import { labelsByAutomation } from './automation-labels';
 import { triggersByAutomation } from './automation-triggers';
-import { classifyProxyOpen } from './engagement';
 import { contactsMatchingRules } from './condition-eval';
 import { parseGateRules, UNREADABLE_RULE } from '$lib/condition-rules';
 import { containsSql } from './sql-match';
+import { campaignCounts } from './reports/campaign-counts';
 
 export type AutomationListRow = {
 	id: number;
@@ -181,76 +182,55 @@ export type StepStatRow = {
 	act_skipped: number;
 };
 
+/** #888: a Performance date range, UTC days 'YYYY-MM-DD' (either end may be open). */
+export type StepStatsRange = { from?: string | null; to?: string | null };
+
 /** Per-step funnel (#14): waiting-at-step + the step campaign's send/engagement stats.
- *  Branch steps (#75/#76) add went-yes/went-no counts from automation_branch_hits. */
-export async function automationStepStats(db: D1Database, automationId: number): Promise<StepStatRow[]> {
+ *  Branch steps (#75/#76) add went-yes/went-no counts from automation_branch_hits.
+ *  #888: with a range, Sent / Opened / Clicked / Unsubs count the step's emails sent in it (each
+ *  by its own send time, `campaignCounts`), and branch / wait / action counts the decisions made
+ *  in it. Waiting is always today's count. Opens are human opens (a click, or an open that isn't
+ *  an automatic one); Unsubs are the people who unsubscribed (the campaign Unsubscribes rule). */
+export async function automationStepStats(db: D1Database, automationId: number, range: StepStatsRange = {}): Promise<StepStatRow[]> {
+	const since = range.from ? `${range.from} 00:00:00` : null;
+	const until = range.to ? `${range.to} 23:59:59` : null;
+	// Every branch-hit subquery: `bh` decided in the range (?2 / ?3, NULL = open end).
+	const inRange = `AND (?2 IS NULL OR bh.decided_at >= ?2) AND (?3 IS NULL OR bh.decided_at <= ?3)`;
 	const stepStats = await db
 		.prepare(
 			`SELECT s.id AS step_id, s.position, s.type,
 			        (SELECT COUNT(*) FROM automation_enrollments ae
 			           WHERE ae.automation_id = s.automation_id AND ae.status = 'active' AND ae.current_step_id = s.id) AS waiting,
 			        c.id AS campaign_id,
-			        (SELECT COUNT(*) FROM recipients r WHERE r.campaign_id = c.id AND r.status = 'accepted') AS sent,
-			        (SELECT COUNT(DISTINCT ev.recipient_id) FROM events ev WHERE ev.campaign_id = c.id AND ev.type = 'open') AS opens,
-			        (SELECT COUNT(DISTINCT ev.recipient_id) FROM events ev WHERE ev.campaign_id = c.id AND ev.type = 'click') AS clicks,
-			        (SELECT COUNT(*) FROM events ev WHERE ev.campaign_id = c.id AND ev.type = 'unsubscribe') AS unsubs,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND bh.label = 'yes') AS went_yes,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND bh.label = 'no') AS went_no,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND bh.label = 'enrolled') AS act_enrolled,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND (bh.label = 'ended' OR bh.label LIKE 'ended % automations')) AS act_ended,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND bh.label LIKE 'jumped to %') AS act_jumped,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND (bh.label LIKE 'moved to «%' OR bh.label LIKE 'added to «%' OR bh.label = 'removed from pipeline')) AS act_pipeline,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND (bh.label LIKE 'tier set to «%' OR bh.label = 'tier override cleared')) AS act_tier,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND bh.label LIKE 'Adjusted %') AS act_score,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND (bh.label LIKE 'notified %' OR bh.label LIKE 'field updated%' OR bh.label LIKE 'webhook sent %')) AS act_done,
-			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id AND bh.label NOT IN ('enrolled', 'ended', 'removed from pipeline', 'tier override cleared') AND bh.label NOT LIKE 'ended % automations' AND bh.label NOT LIKE 'jumped to %'
+			        0 AS sent, 0 AS opens, 0 AS clicks, 0 AS unsubs,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND bh.label = 'yes') AS went_yes,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND bh.label = 'no') AS went_no,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND bh.label = 'enrolled') AS act_enrolled,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND (bh.label = 'ended' OR bh.label LIKE 'ended % automations')) AS act_ended,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND bh.label LIKE 'jumped to %') AS act_jumped,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND (bh.label LIKE 'moved to «%' OR bh.label LIKE 'added to «%' OR bh.label = 'removed from pipeline')) AS act_pipeline,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND (bh.label LIKE 'tier set to «%' OR bh.label = 'tier override cleared')) AS act_tier,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND bh.label LIKE 'Adjusted %') AS act_score,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND (bh.label LIKE 'notified %' OR bh.label LIKE 'field updated%' OR bh.label LIKE 'webhook sent %')) AS act_done,
+			        (SELECT COUNT(*) FROM automation_branch_hits bh WHERE bh.step_id = s.id ${inRange} AND bh.label NOT IN ('enrolled', 'ended', 'removed from pipeline', 'tier override cleared') AND bh.label NOT LIKE 'ended % automations' AND bh.label NOT LIKE 'jumped to %'
 			           AND bh.label NOT LIKE 'moved to «%' AND bh.label NOT LIKE 'added to «%' AND bh.label NOT LIKE 'tier set to «%' AND bh.label NOT LIKE 'Adjusted %'
 			           AND bh.label NOT LIKE 'notified %' AND bh.label NOT LIKE 'field updated%' AND bh.label NOT LIKE 'webhook sent %') AS act_skipped
 			 FROM automation_steps s
 			 LEFT JOIN campaigns c ON c.automation_step_id = s.id
-			 WHERE s.automation_id = ?
+			 WHERE s.automation_id = ?1
 			 ORDER BY s.position`
 		)
-		.bind(automationId)
+		.bind(automationId, since, until)
 		.all<StepStatRow>();
 	// #395: opens without Apple Mail / prefetch auto-opens (the opened branch uses the same rule).
+	// #888: every email column from one count over the step's sends in the range.
 	const campaignIds = stepStats.results.map((r) => r.campaign_id).filter((c): c is number => c !== null);
-	const human = await realOpenCounts(db, campaignIds);
-	return stepStats.results.map((r) => (r.campaign_id === null ? r : { ...r, opens: human.get(r.campaign_id) ?? 0 }));
-}
-
-/**
- * #395: per campaign, recipients with a real open — a click (it implies one), or an open
- * `classifyProxyOpen` doesn't flag as an Apple Mail / prefetch auto-open. The same filter
- * the campaign page uses for its "auto-opens" note and the engine's opened branch.
- */
-export async function realOpenCounts(db: D1Database, campaignIds: number[]): Promise<Map<number, number>> {
-	const seen = new Map<number, Set<number>>();
-	for (let i = 0; i < campaignIds.length; i += 50) {
-		const rows = await db
-			.prepare(
-				`SELECT ev.campaign_id, ev.recipient_id, ev.type, ev.detail, ev.recorded_at,
-				        (SELECT MIN(d.recorded_at) FROM events d
-				          WHERE d.campaign_id = ev.campaign_id AND d.type = 'delivery' AND d.recipient_id = ev.recipient_id) AS delivered_at
-				 FROM events ev
-				 WHERE ev.campaign_id IN (SELECT value FROM json_each(?)) AND ev.type IN ('open', 'click') AND ev.recipient_id IS NOT NULL`
-			)
-			.bind(JSON.stringify(campaignIds.slice(i, i + 50)))
-			.all<{ campaign_id: number; recipient_id: number; type: string; detail: string | null; recorded_at: string; delivered_at: string | null }>();
-		for (const r of rows.results) {
-			const set = seen.get(r.campaign_id) ?? new Set<number>();
-			seen.set(r.campaign_id, set);
-			if (set.has(r.recipient_id)) continue;
-			let detail: unknown = {};
-			try {
-				detail = r.detail ? JSON.parse(r.detail) : {};
-			} catch {
-				/* truncated payload — no UA to judge by */
-			}
-			if (r.type === 'click' || !classifyProxyOpen(detail, r.delivered_at, r.recorded_at)) set.add(r.recipient_id);
-		}
-	}
-	return new Map([...seen].map(([c, s]) => [c, s.size]));
+	const { counts } = await campaignCounts(db, campaignIds, { since, until });
+	return stepStats.results.map((r) => {
+		if (r.campaign_id === null) return r;
+		const c = counts.get(String(r.campaign_id));
+		return { ...r, sent: c?.recipients ?? 0, opens: c?.opens ?? 0, clicks: c?.clicks ?? 0, unsubs: c?.unsubs ?? 0 };
+	});
 }
 
 export type EnrollmentRow = {
@@ -260,6 +240,8 @@ export type EnrollmentRow = {
 	next_run_at: string | null;
 	attempts: number;
 	last_error: string | null;
+	/** #887: 1 = its email may have been sent (Retry warns first). */
+	maybe_sent?: number;
 	enrolled_at: string;
 	last_step_at: string | null;
 	ended_at: string | null;
@@ -345,7 +327,7 @@ export async function enrollmentPage(
 		.first<{ n: number }>();
 	const rows = await db
 		.prepare(
-			`SELECT e.id, e.status, e.current_step_id, e.next_run_at, e.attempts, e.last_error,
+			`SELECT e.id, e.status, e.current_step_id, e.next_run_at, e.attempts, e.last_error, (e.status = 'failed' AND ${maybeSentSql('e')}) AS maybe_sent,
 			        e.enrolled_at, e.last_step_at, e.ended_at, c.email, c.id AS contact_id, e.wait_started_at, e.completed_reason,
 			        e.started_by, ${skippableSql('e', "datetime('now')")} AS can_skip, ${skipStateSql('e')} AS skip_state
 			 FROM automation_enrollments e

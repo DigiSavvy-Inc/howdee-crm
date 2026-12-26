@@ -5,8 +5,23 @@ import { syncCompanyMembership } from '$lib/server/companies';
 import { addTagAndEnroll, removeTag, addToListResult, autoEnroll } from '$lib/server/contacts';
 import { guardReportUrl } from '$lib/server/report-url';
 import { redactSecrets } from '$lib/server/redact';
-import { safeMetaJson } from '$lib/server/meta';
+import { fitMeta, parseStoredMeta } from '$lib/server/meta';
+import { clearPending } from '$lib/server/pending-clear';
+import { markResubscribed } from '$lib/server/prior-optout';
+import { addressOptedOut, unsubscribeForAddress } from '$lib/server/address-optout';
 import { subscriptionChanged } from './subscription-trigger';
+
+/** #884: the `unsubscribes.reason` when the API sets `subscribed` to false. */
+export const API_UNSUB_REASON = 'api';
+
+/** #884: the unsubscribe record for `subscribed` set to false through the API (an update, or a
+ *  create that asked for it), like every other unsubscribe. */
+export async function recordApiUnsubscribe(db: D1Database, id: number): Promise<void> {
+	await db
+		.prepare(`INSERT INTO unsubscribes (contact_id, campaign_id, email, reason, detail) SELECT id, NULL, LOWER(TRIM(email)), ?, ? FROM contacts WHERE id = ?`)
+		.bind(API_UNSUB_REASON, 'Set through the API', id)
+		.run();
+}
 
 export type ContactWriteBody = {
 	email?: unknown;
@@ -65,13 +80,24 @@ export function validateContactWriteBody(body: unknown): string | null {
  * must be pre-validated + collision-checked by the caller. Keeps the company group in sync.
  * Create paths should INSERT all fields in one statement instead (no partial-write window),
  * then call `syncCompanyMembership` themselves.
+ *
+ * #884: a new address that was unsubscribed before (address-optout.ts) leaves the contact
+ * unsubscribed, whatever `subscribed` in the same body says; `addressOptedOut` = that happened, so
+ * the caller can say so. A resubscribe is a write of its own, after it.
  */
 export async function applyContactFields(
 	db: D1Database,
 	id: number,
 	body: ContactWriteBody,
 	opts: { currentEmail: string; enroll?: boolean }
-): Promise<void> {
+): Promise<{ addressOptedOut: boolean }> {
+	const newEmail = has(body, 'email') ? String(body.email ?? '').trim().toLowerCase() : opts.currentEmail;
+	const blocked = newEmail !== opts.currentEmail && (await addressOptedOut(db, newEmail, id));
+	const refused = blocked && has(body, 'subscribed') && coerceSubscribed(body.subscribed) === true;
+	if (refused) {
+		body = { ...body };
+		delete body.subscribed;
+	}
 	const sets: string[] = [];
 	const vals: unknown[] = [];
 	const setField = (col: string, key: keyof ContactWriteBody) => {
@@ -114,6 +140,11 @@ export async function applyContactFields(
 
 	if (wasSubscribed !== undefined) {
 		const now = coerceSubscribed(body.subscribed) ? 1 : 0;
+		// #884: setting the field either way ends "pending confirmation"; an unsubscribe through
+		// the API leaves a record like every other unsubscribe.
+		await clearPending(db, [id]);
+		if (now === 0 && wasSubscribed === 1) await recordApiUnsubscribe(db, id);
+		if (now === 1 && wasSubscribed === 0) await markResubscribed(db, [id]);
 		if (now !== wasSubscribed) {
 			// #551: `enroll: false` (the assistant) never fires the trigger; the tier still refreshes.
 			await subscriptionChanged(db, [id], now ? 'resubscribed' : 'unsubscribed', { source: 'api', triggers: opts.enroll !== false });
@@ -124,6 +155,8 @@ export async function applyContactFields(
 	if (has(body, 'company')) {
 		await syncCompanyMembership(db, id, str(body.company), { enroll: opts.enroll ?? true });
 	}
+	const unsubscribed = blocked && (await unsubscribeForAddress(db, id));
+	return { addressOptedOut: unsubscribed || refused };
 }
 
 /**
@@ -155,15 +188,16 @@ export async function applyContactMeta(
 	db: D1Database,
 	id: number,
 	fields: Record<string, unknown>
-): Promise<void> {
-	if (Object.keys(fields).length === 0) return;
+): Promise<{ dropped: string[] }> {
+	if (Object.keys(fields).length === 0) return { dropped: [] };
 	const prev = await db.prepare('SELECT meta FROM contacts WHERE id = ?').bind(id).first<{ meta: string | null }>();
-	let merged: Record<string, unknown> = {};
-	try {
-		merged = prev?.meta ? JSON.parse(prev.meta) : {};
-	} catch {
-		merged = {};
+	// #884: stored fields that can't be read are never overwritten (that would delete them).
+	const stored = parseStoredMeta(prev?.meta);
+	if (!stored) {
+		console.error('custom fields not saved: the stored ones could not be read');
+		return { dropped: Object.keys(fields) };
 	}
+	const merged: Record<string, unknown> = { ...stored };
 	for (const [k, v] of Object.entries(fields)) {
 		const key = k.trim().slice(0, 50);
 		if (!key) continue;
@@ -171,7 +205,12 @@ export async function applyContactMeta(
 		else merged[key] = typeof v === 'string' ? v.trim().slice(0, 500) : v;
 	}
 	guardReportUrl(merged);
-	await db.prepare('UPDATE contacts SET meta = ? WHERE id = ?').bind(safeMetaJson(merged), id).run();
+	// #884: over the size limit, only incoming values are left out; stored ones always stay.
+	const fit = fitMeta(stored, merged);
+	await db.prepare('UPDATE contacts SET meta = ? WHERE id = ?').bind(fit.json, id).run();
+	// Every caller can report `dropped`; this line covers the ones with nowhere to show it.
+	if (fit.dropped.length) console.warn(`custom fields full: ${fit.dropped.length} new value(s) not saved on contact ${id}`);
+	return { dropped: fit.dropped };
 }
 
 /** Trimmed-string view of a body field for insert paths ("" → null). */

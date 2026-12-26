@@ -141,11 +141,12 @@ export async function fireEngagementTriggers(db: D1Database, ev: EngagementEvent
 			}
 		}
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, [ev.contactId], kind, a.trigger_id);
+			// #887: the email is kept, so enrolling the pending start writes its "once per email" record.
+			await recordPendingTriggers(db, a.id, [ev.contactId], kind, a.trigger_id, { campaignId: campaign.id });
 			summary.pending++;
 			continue;
 		}
-		const r = await enroll(db, a.id, [ev.contactId], { now, trigger: { id: a.trigger_id, type: kind } });
+		const r = await enroll(db, a.id, [ev.contactId], { now, trigger: { id: a.trigger_id, type: kind }, campaignId: campaign.id });
 		if (r.created.length === 0) continue;
 		summary.enrolled++;
 		await db

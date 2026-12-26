@@ -193,6 +193,12 @@
 			their registration answers (interests). In Luma (Plus) → event → <em>Webhooks</em>, point
 			a guest webhook at this URL and paste its signing secret here.
 		</p>
+		<p class="muted">
+			A registration answer becomes a tag that starts with <code>Luma answer:</code> (for example
+			<code>Luma answer: Design</code>). Until December 2026 the tag was the answer alone. If an
+			automation, segment or form of yours uses a tag that came only from Luma answers, check it and
+			choose the new tag. Contacts keep the tags they already have.
+		</p>
 		{#if data.lumaSecret.from === 'none'}
 			<p class="notice" role="status">Not set up: until a signing secret is saved, the webhook URL refuses every delivery.</p>
 		{/if}
@@ -468,7 +474,9 @@
 	.branding { max-width: 720px; margin-bottom: var(--space-m); }
 	.branding form { margin: 0; }
 	.logo-row { display: flex; align-items: center; gap: var(--space-s); margin-bottom: var(--space-s); }
-	.logo-row label { flex: 1 1 auto; margin: 0; }
+	/* A file input has a wide natural size: let it and its label shrink on a phone. */
+	.logo-row label { flex: 1 1 auto; min-width: 0; margin: 0; }
+	.logo-row input[type='file'] { width: 100%; min-width: 0; max-width: 100%; }
 	.logo-preview { flex: 0 0 auto; border-radius: 50%; object-fit: contain; background: var(--surface); border: 0; box-shadow: 0 0 0 var(--border-s) var(--border); }
 	.navchoices { display: flex; gap: var(--space-l); border: 0; padding: 0; margin: 0 0 var(--space-s); }
 	.choice { flex-direction: row; align-items: center; gap: var(--space-xs); margin: 0; }

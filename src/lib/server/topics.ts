@@ -34,15 +34,18 @@ export async function topicRows(db: D1Database): Promise<TopicRow[]> {
 }
 
 /** The topics a subscriber sees (label + blurb, never name / description), each marked
- *  `subscribed` when the contact is a member. `contactId` null = nobody (all unticked). */
+ *  `subscribed` when the contact is a member and (#884) has not opted out of it — an import or
+ *  a bulk add can put them back on the list, and saving the page must keep the opt-out.
+ *  `contactId` null = nobody (all unticked). */
 export async function publicTopics(db: D1Database, contactId: number | null): Promise<PublicTopic[]> {
 	const rows = await db
 		.prepare(
 			`SELECT l.id, l.name, l.topic_label, l.topic_blurb,
-			        EXISTS (SELECT 1 FROM list_members lm WHERE lm.list_id = l.id AND lm.contact_id = ?) AS subscribed
+			        (EXISTS (SELECT 1 FROM list_members lm WHERE lm.list_id = l.id AND lm.contact_id = ?)
+			         AND NOT EXISTS (SELECT 1 FROM topic_optouts o WHERE o.list_id = l.id AND o.contact_id = ?)) AS subscribed
 			 FROM lists l WHERE ${TOPIC_WHERE} ${TOPIC_ORDER}`
 		)
-		.bind(contactId ?? -1)
+		.bind(contactId ?? -1, contactId ?? -1)
 		.all<{ id: number; name: string; topic_label: string | null; topic_blurb: string | null; subscribed: number }>();
 	const out: PublicTopic[] = [];
 	for (const r of rows.results) {
@@ -140,6 +143,29 @@ export async function withoutOptedOut<T extends { id: number | null }>(db: D1Dat
 	return out.size ? rows.filter((r) => r.id == null || !out.has(r.id)) : rows;
 }
 
+/**
+ * #883: drop the rows whose contact opted out, at or after `since` (UTC text; null = ever), of any
+ * topic list `campaignId` goes to. For a best-time queue: who was in when it was built was decided
+ * by the send's own resolver, so only what changed since then is looked at here.
+ */
+export async function withoutNewTopicOptouts<T extends { id: number | null }>(db: D1Database, rows: T[], campaignId: number, since: string | null): Promise<T[]> {
+	const out = new Set<number>();
+	for (let i = 0; i < rows.length; i += 500) {
+		const ids = rows.slice(i, i + 500).map((r) => r.id).filter((id) => id != null);
+		const found = await db
+			.prepare(
+				`SELECT o.contact_id FROM topic_optouts o JOIN lists l ON l.id = o.list_id
+				 WHERE ${TOPIC_WHERE} AND o.contact_id IN (SELECT value FROM json_each(?1)) AND (?3 IS NULL OR o.created_at >= ?3)
+				   AND (o.list_id IN (SELECT list_id FROM campaign_audiences WHERE campaign_id = ?2 AND mode = 'include')
+				        OR o.list_id = (SELECT list_id FROM campaigns WHERE id = ?2))`
+			)
+			.bind(JSON.stringify(ids), campaignId, since)
+			.all<{ contact_id: number }>();
+		for (const r of found.results) out.add(r.contact_id);
+	}
+	return out.size ? rows.filter((r) => r.id == null || !out.has(r.id)) : rows;
+}
+
 export async function contactOptedOut(db: D1Database, contactId: number, topicId: number | null): Promise<boolean> {
 	if (!topicId) return false;
 	return !!(await db.prepare('SELECT 1 FROM topic_optouts WHERE contact_id = ? AND list_id = ?').bind(contactId, topicId).first());
@@ -206,7 +232,8 @@ export async function saveTopicChanges(
 	for (const id of topicIds) {
 		const w = was.get(id);
 		if (keep.has(id) && (!w?.member || w.optout)) optedIn.push(id);
-		else if (!keep.has(id) && w?.member) optedOut.push(id);
+		// #884: already opted out (put back on the list since) is not a new opt-out.
+		else if (!keep.has(id) && w?.member && !w.optout) optedOut.push(id);
 	}
 	return { kept, optedOut, optedIn };
 }

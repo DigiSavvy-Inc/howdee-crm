@@ -2,6 +2,7 @@
 // invariants live in one place.
 import { autoEnroll, addTag } from '$lib/server/automations';
 import { syncCompanyMembership } from '$lib/server/companies';
+import { optOutOnDeleteStatements } from '$lib/server/prior-optout';
 
 function chunk<T>(arr: T[], size: number): T[][] {
 	const out: T[][] = [];
@@ -29,6 +30,9 @@ export async function deleteContactsByIds(db: D1Database, ids: number[]): Promis
 		// Events first (reference recipients + contacts), then recipients, then cascading
 		// membership tables, then null the preserved records, then the contact.
 		const res = await db.batch([
+			// #884: an opt-out outlives the contact (at its current address, record or not); a contact
+			// subscribed now isn't held back when it is added again.
+			...optOutOnDeleteStatements(db, json),
 			db
 				.prepare(
 					`DELETE FROM events WHERE contact_id IN (${ph})
@@ -69,13 +73,13 @@ export async function addTagAndEnroll(db: D1Database, name: string, contactId: n
 	}
 }
 
-/** Remove a contact from a tag by name (no-op if absent). #808: returns the ids of the tags
+/** Remove a contact from a tag by name, whatever its capitals (#884; no-op if absent). #808: returns the ids of the tags
  *  really taken off (for the caller's "Tag is removed" start triggers). */
 export async function removeTag(db: D1Database, name: string, contactId: number): Promise<number[]> {
 	const tn = name.trim();
 	if (!tn) return [];
 	const res = await db
-		.prepare("DELETE FROM list_members WHERE contact_id = ? AND list_id IN (SELECT id FROM lists WHERE name = ? AND kind = 'tag') RETURNING list_id")
+		.prepare("DELETE FROM list_members WHERE contact_id = ? AND list_id IN (SELECT id FROM lists WHERE name = ? COLLATE NOCASE AND kind = 'tag') RETURNING list_id")
 		.bind(contactId, tn)
 		.all<{ list_id: number }>();
 	return res.results.map((r) => r.list_id);

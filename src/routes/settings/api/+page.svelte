@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Icon from '$lib/components/Icon.svelte';
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import Modal from '$lib/components/Modal.svelte';
 	let { data, form } = $props();
 
@@ -215,11 +216,8 @@
 						<form
 							method="POST"
 							action="?/rotate"
-							use:enhance
+							use:enhance={confirmed(() => `Rotate "${k.label}"? The current key stops working immediately and a new one is shown once.`)}
 							class="inline"
-							onsubmit={(e) => {
-								if (!confirm(`Rotate "${k.label}"? The current key stops working immediately and a new one is shown once.`)) e.preventDefault();
-							}}
 						>
 							<input type="hidden" name="id" value={k.id} />
 							<button type="submit" class="secondary sm">Rotate</button>
@@ -227,11 +225,8 @@
 						<form
 							method="POST"
 							action="?/revoke"
-							use:enhance
+							use:enhance={confirmed(() => `Revoke "${k.label}"? Apps using this key will stop working.`)}
 							class="inline"
-							onsubmit={(e) => {
-								if (!confirm(`Revoke "${k.label}"? Apps using this key will stop working.`)) e.preventDefault();
-							}}
 						>
 							<input type="hidden" name="id" value={k.id} />
 							<button type="submit" class="secondary sm danger-text">Revoke</button>

@@ -1,5 +1,6 @@
 import { fillRecipientTemplates } from './email';
 import { HELD_SENDS_KEY, isHeldMessageId } from '$lib/recipient-allowlist';
+import { neverCalledOut, outcomeUnknown } from './automation-send-claim';
 import { signUnsub } from './token';
 import { postmarkProvider, streamFields, toMailResult, type LinkTracking, type MailProvider, type MailResult, type MailStream, type OutboundMessage } from './mail';
 import { buildCondCtx, hasConditionals } from '$lib/conditionals';
@@ -33,6 +34,9 @@ export type SendResult = {
 	 *  this campaign and pass (their result is ErrorCode 0, `ALREADY_SENT`). */
 	skipped?: number;
 	failed: number;
+	/** #883: of `failed`, the messages whose outcome isn't known: the provider was asked and never
+	 *  confirmed (a timeout, a broken answer), so they may have been sent. */
+	unknown?: number;
 	firstError: string | null;
 	/** Per-recipient results, same order as `recipients` (Postmark's own result objects when
 	 *  Postmark sent them). Lets callers (e.g. the automation engine) classify per-recipient
@@ -125,6 +129,9 @@ export async function sendCampaignEmail(
 		skipAlreadySent?: boolean;
 		/** #806: `recipients.sent_at` on accepted rows (SQLite UTC text). Default: the clock now. */
 		sentAt?: string;
+		/** #883: called right before each provider request. Until the first call nothing can have been
+		 *  sent, so a caller that catches an error knows which side of that line it is on. */
+		onProviderCall?: () => void;
 	}
 ): Promise<SendResult> {
 	const {
@@ -152,7 +159,8 @@ export async function sendCampaignEmail(
 		enrollment,
 		abVariant,
 		skipAlreadySent = false,
-		sentAt = new Date().toISOString().replace('T', ' ').slice(0, 19)
+		sentAt = new Date().toISOString().replace('T', ' ').slice(0, 19),
+		onProviderCall
 	} = opts;
 
 	// #700: every message goes through the provider. Without one, a Postmark adapter for the
@@ -289,14 +297,17 @@ export async function sendCampaignEmail(
 	}
 	if (refused.some(Boolean)) console.error(`campaign ${campaignId}: ${refused.filter(Boolean).length} message(s) refused, unsubscribe path incomplete`);
 
+	// #883: a contact deleted while this send runs must not fail the row write (and with it the
+	// record of mail that went out): the reference is NULLed, as unsubscribe.ts does.
 	const insert = db.prepare(
 		`INSERT INTO recipients (campaign_id, contact_id, email, message_id, status, error, send_pass, enrollment_id, enrollment_visit, ab_variant, provider, track_id, sent_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		 VALUES (?, (SELECT id FROM contacts WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	);
 	// #700: `provider` = who holds the message id (the webhook join key). #701: `track_id` = the
 	// id inside the CRM's pixel / links (only on accepted rows — a failed message reached nobody).
 	const update = db.prepare(`UPDATE recipients SET message_id = ?, status = ?, error = ?, provider = ?, track_id = ?, sent_at = ? WHERE id = ?`);
 	let accepted = 0;
+	let unknown = 0;
 	let firstError: string | null = null;
 
 	// #536: one provider request per chunk, and that chunk's rows are written right after it
@@ -308,6 +319,7 @@ export async function sendCampaignEmail(
 		const toSend = part.filter((i) => !refused[i]);
 		let sent: (MailResult | undefined)[] = [];
 		if (toSend.length) {
+			onProviderCall?.();
 			try {
 				sent = ((await provider.sendBatch(toSend.map((i) => messages[i]))) ?? []).map(toMailResult);
 			} catch (e) {
@@ -315,7 +327,16 @@ export async function sendCampaignEmail(
 				sent = toSend.map(() => ({ ErrorCode: -1, Message: why, Transport: true }));
 			}
 		}
-		toSend.forEach((i, k) => (results[i] = sent[k] ?? { ErrorCode: -1, Message: 'No response' }));
+		// #883: answers that leave open whether the message was sent: outcomeUnknown (#887), the one
+		// test the automation engine uses too. A request the runtime says never left the Worker is
+		// counted here as well: the engine gives that step back and sends it later, but a campaign
+		// has no such retry, so its owner is asked to check.
+		const unconfirmed = new Set<number>();
+		toSend.forEach((i, k) => {
+			results[i] = sent[k] ?? { ErrorCode: -1, Message: 'No response' };
+			if (outcomeUnknown(sent[k]) || neverCalledOut(sent[k])) unconfirmed.add(i);
+		});
+		unknown += unconfirmed.size;
 		const rows = part.map((i) => {
 			const r = recipients[i];
 			const res = refused[i] ? { ErrorCode: -1, Message: refused[i]! } : results[i];
@@ -328,14 +349,15 @@ export async function sendCampaignEmail(
 			// error row records this attempt too.
 			const rowId = recipientRowIds ? rowIds[i] : ok ? rowIds[i] : null;
 			const trackId = ok ? trackIds[i] : null;
-			if (rowId != null) return update.bind(res.MessageID ?? null, ok ? 'accepted' : 'error', ok ? null : res.Message, provider.id, trackId, ok ? sentAt : null, rowId);
+			const rowError = ok ? null : unconfirmed.has(i) ? unconfirmedRowError(res.Message) : res.Message;
+			if (rowId != null) return update.bind(res.MessageID ?? null, ok ? 'accepted' : 'error', rowError, provider.id, trackId, ok ? sentAt : null, rowId);
 			return insert.bind(
 				campaignId,
 				r.id,
 				r.email,
 				res.MessageID ?? null,
 				ok ? 'accepted' : 'error',
-				ok ? null : res.Message,
+				rowError,
 				sendPass ?? null,
 				enrollment?.id ?? null,
 				enrollment ? enrollment.visit : null,
@@ -345,15 +367,34 @@ export async function sendCampaignEmail(
 				ok ? sentAt : null
 			);
 		});
-		for (const rowPart of chunk(rows, 50)) await db.batch(rowPart);
+		// #883: the provider has answered for this chunk. If a row write still fails (the rows are
+		// written 50 at a time, each batch all or nothing), the other batches of the chunk are still
+		// written, then sending stops (no later chunk goes out) and the caller gets a SendRecordError:
+		// some of this chunk may have been sent without a record, so nothing may send this campaign
+		// again by itself. Not retried here: a write whose answer was lost may have landed.
+		let unrecorded = 0;
+		for (const rowPart of chunk(rows, 50)) {
+			try {
+				await db.batch(rowPart);
+			} catch (e) {
+				unrecorded += rowPart.length;
+				console.error(`campaign ${campaignId}: recording ${rowPart.length} sent row(s) failed:`, e instanceof Error ? e.message : String(e));
+			}
+		}
+		if (unrecorded) throw new SendRecordError(unrecorded, accepted, unknown);
 		// #811: the test allowlist held some of these: remember that held rows exist (one key), so
-		// the campaign page counts them only on an install that ever held mail.
+		// the campaign page counts them only on an install that ever held mail. Best-effort: the
+		// rows are written, so a failure here must not look like a failed send.
 		if (toSend.some((i) => isHeldMessageId(results[i]?.MessageID))) {
-			await db.prepare(`INSERT OR IGNORE INTO app_state (key, value) VALUES ('${HELD_SENDS_KEY}', '1')`).run();
+			try {
+				await db.prepare(`INSERT OR IGNORE INTO app_state (key, value) VALUES ('${HELD_SENDS_KEY}', '1')`).run();
+			} catch (e) {
+				console.error('held-sends marker write failed:', e instanceof Error ? e.message : String(e));
+			}
 		}
 	}
 
-	return { accepted, skipped, failed: recipients.length - accepted - skipped, firstError, results };
+	return { accepted, skipped, failed: recipients.length - accepted - skipped, unknown, firstError, results };
 }
 
 const LINK_TRACKING: Record<'None' | 'HtmlAndText' | 'HtmlOnly' | 'TextOnly', LinkTracking> = {
@@ -362,6 +403,46 @@ const LINK_TRACKING: Record<'None' | 'HtmlAndText' | 'HtmlOnly' | 'TextOnly', Li
 	HtmlOnly: 'html_only',
 	TextOnly: 'text_only'
 };
+
+/**
+ * #883: thrown by sendCampaignEmail when the provider answered for a chunk but its recipients
+ * rows could not all be written. Mail may have gone out without a record, so a caller must never
+ * send the campaign (or resend) again by itself, and must not say "not sent".
+ * `unrecorded` = rows that could not be written; `providerAccepted` = messages the provider
+ * accepted in this call so far (recorded or not); `unknown` = messages it never confirmed.
+ * `mayHaveSent` is false only when the provider refused every message, so nobody was mailed.
+ */
+export class SendRecordError extends Error {
+	readonly unrecorded: number;
+	readonly providerAccepted: number;
+	readonly unknown: number;
+	readonly mayHaveSent: boolean;
+	constructor(unrecorded: number, providerAccepted: number, unknown = 0) {
+		const mayHaveSent = providerAccepted > 0 || unknown > 0;
+		super(
+			!mayHaveSent
+				? `The sending provider refused every email it was given, and ${unrecorded} refusal${unrecorded === 1 ? '' : 's'} could not be recorded. Sending stopped and will not be retried.`
+				: withUnconfirmed(`The sending provider took ${providerAccepted} email${providerAccepted === 1 ? '' : 's'}, but ${unrecorded} could not be recorded, so some people may have been sent this email without a record. Sending stopped and will not be retried.`, unknown)
+		);
+		this.name = 'SendRecordError';
+		this.unrecorded = unrecorded;
+		this.providerAccepted = providerAccepted;
+		this.unknown = unknown;
+		this.mayHaveSent = mayHaveSent;
+	}
+}
+
+const endSentence = (text: string) => (/[.!?]$/.test(text.trimEnd()) ? text.trimEnd() : `${text.trimEnd()}.`);
+
+/** #883: `text`, plus how many messages the provider never confirmed (unchanged for none). */
+export function withUnconfirmed(text: string, unknown: number | undefined): string {
+	return unknown ? `${endSentence(text)} ${unknown} may have been sent: the provider did not confirm.` : text;
+}
+
+/** #883: what a recipients row says when the provider never confirmed that message. The best-time
+ *  drain finds these rows by this text when it closes a campaign. */
+export const UNCONFIRMED_ROW_NOTE = 'It may have been sent: the provider did not confirm.';
+export const unconfirmedRowError = (message: string | undefined) => `${endSentence(message ?? 'No response')} ${UNCONFIRMED_ROW_NOTE}`;
 
 /** Result message for a recipient skipped because an earlier attempt already sent to them. */
 export const ALREADY_SENT = 'Already sent';

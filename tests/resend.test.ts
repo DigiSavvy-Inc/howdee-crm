@@ -155,3 +155,32 @@ describe('nonOpenerRecipients / nonOpenerCount (#81)', () => {
 		expect(campaignCount!.n).toBe(1);
 	});
 });
+
+describe('opted out of a topic the email went to (#883)', () => {
+	it('leaves out an opt-out of any included topic since the send, and the count agrees', async () => {
+		const id = await makeCampaign();
+		await db.prepare("UPDATE campaigns SET sent_at = '2026-01-02 00:00:00' WHERE id = ?").bind(id).run();
+		const list = async (name: string, topic: number) => (await db.prepare("INSERT INTO lists (name, kind, public_topic) VALUES (?, 'list', ?) RETURNING id").bind(name, topic).first<{ id: number }>())!.id;
+		const main = await list('Main', 0);
+		const second = await list('Second topic', 1);
+		const other = await list('Not in this send', 1);
+		await db.prepare("INSERT INTO campaign_audiences (campaign_id, list_id, mode, position) VALUES (?1, ?2, 'include', 0), (?1, ?3, 'include', 1)").bind(id, main, second).run();
+		const out: Record<string, [number, string] | null> = { stay: null, left: [second, '2026-01-03 00:00:00'], before: [second, '2025-12-01 00:00:00'], elsewhere: [other, '2026-01-03 00:00:00'] };
+		for (const [name, o] of Object.entries(out)) {
+			const c = await makeContact(`${name}@x.example.net`);
+			await makeRecipient(id, c, `${name}@x.example.net`);
+			if (o) await db.prepare('INSERT INTO topic_optouts (contact_id, list_id, created_at) VALUES (?, ?, ?)').bind(c, ...o).run();
+		}
+		const who = async () => (await nonOpenerRecipients(db, id)).map((r) => r.email.split('@')[0]);
+		// "before" was decided by the send itself (they were in through another group).
+		expect(await who()).toEqual(['stay', 'before', 'elsewhere']);
+		expect(await nonOpenerCount(db, id)).toBe(3);
+		// A scheduled send counts from its scheduled time.
+		await db.prepare("UPDATE campaigns SET scheduled_at = '2026-01-04 00:00:00' WHERE id = ?").bind(id).run();
+		expect(await nonOpenerCount(db, id)).toBe(4);
+		// The email's own topic: any opt-out, and the count follows too.
+		await db.prepare('UPDATE campaigns SET topic_list_id = ? WHERE id = ?').bind(other, id).run();
+		expect(await who()).toEqual(['stay', 'left', 'before']);
+		expect(await nonOpenerCount(db, id)).toBe(3);
+	});
+});

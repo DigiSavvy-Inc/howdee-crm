@@ -1,5 +1,7 @@
 import { autoPublishOnSent } from './newsletter-archive';
-import { sendCampaignEmail } from './send';
+import { sendCampaignEmail, withUnconfirmed } from './send';
+import { finishStoppedSend, twice } from './send-outcome';
+import { settleThrownResend } from './resend-claim';
 import { readAudience, recipientsForAudience } from './campaign-audience';
 import { AUDIENCE_HELD_MESSAGE, AUDIENCE_HOLD_REASON, audienceProblem, DeadAudienceError, loadRuleHealth, type RuleHealth } from './rule-health';
 import { campaignTopicId } from './topics';
@@ -69,7 +71,8 @@ export async function claimScheduledCampaign(db: D1Database, id: number, schedul
 	const sameTime = scheduledAt === undefined ? '' : ' AND scheduled_at = ?';
 	const res = await db
 		.prepare(
-			`UPDATE campaigns SET status = 'sending', preflight_override_by = NULL, preflight_override_user_id = NULL
+			`UPDATE campaigns SET status = 'sending', preflight_override_by = NULL, preflight_override_user_id = NULL,
+			        best_time_queueing_since = CASE WHEN best_time = 1 THEN datetime('now') END
 			 WHERE id = ? AND status = 'scheduled' AND held_at IS NULL${sameTime}`
 		)
 		.bind(...(scheduledAt === undefined ? [id] : [id, scheduledAt]))
@@ -87,7 +90,7 @@ export async function claimScheduledCampaign(db: D1Database, id: number, schedul
 export async function holdForAudience(db: D1Database, id: number, from: 'scheduled' | 'sending'): Promise<boolean> {
 	const res = await db
 		.prepare(
-			`UPDATE campaigns SET status = 'scheduled', held_at = datetime('now'), held_reason = ?, held_check_id = NULL, error = ?,
+			`UPDATE campaigns SET status = 'scheduled', held_at = datetime('now'), held_reason = ?, held_check_id = NULL, error = ?, best_time_queueing_since = NULL,
 			        preflight_retry_until = NULL, preflight_override_by = NULL, preflight_override_user_id = NULL
 			 WHERE id = ? AND status = ?${from === 'scheduled' ? ' AND held_at IS NULL' : ''}
 			   AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)`
@@ -213,6 +216,10 @@ async function fireDue(
 		// From here on: the pre-#479 send path, with the claim pinned to the scheduled_at read
 		// above and the content re-read after the claim.
 		if (!row.scheduled_at || !(await claimScheduledCampaign(db, row.id, row.scheduled_at))) continue; // lost the race, held, rescheduled
+		// #883: set right before the provider is asked; after that the campaign never goes back to
+		// 'scheduled', and its status follows what was recorded as accepted.
+		let providerCalled = false;
+		let bestTime = false;
 		try {
 			const c = await db
 				.prepare(`SELECT subject, body_html, body_text, body_md, list_id, from_email, best_time FROM campaigns WHERE id = ?`)
@@ -237,10 +244,16 @@ async function fireDue(
 
 			// #115: best-time send — queue each recipient at their best hour; the
 			// campaign stays 'sending' while processBestTimeQueue drains it.
+			// #883: the claim stamped best_time_queueing_since; while it is set the queue is neither
+			// drained nor finished (an overlapping tick can't close the campaign half-built). It is
+			// cleared only here, once every row is written. A queue that fails ends the campaign as
+			// 'failed' (below); one that just stopped (the Worker died) keeps the stamp and the Dashboard
+			// lists it after 30 minutes. Either way nobody in it is sent.
 			if (c.best_time) {
+				bestTime = true;
 				await queueBestTimeRecipients(db, row.id, recipients.results);
 				await db
-					.prepare(`UPDATE campaigns SET recipient_count = ?, sent_at = datetime('now') WHERE id = ?`)
+					.prepare(`UPDATE campaigns SET recipient_count = ?, sent_at = datetime('now'), best_time_queueing_since = NULL WHERE id = ?`)
 					.bind(recipients.results.length, row.id)
 					.run();
 				fired++;
@@ -262,31 +275,48 @@ async function fireDue(
 				from: c.from_email,
 				stream: cfg.stream,
 				replyToInbound: cfg.inboundAddress,
-				skipAlreadySent: true
+				skipAlreadySent: true,
+				onProviderCall: () => (providerCalled = true)
 			});
 			const accepted = res.accepted + (res.skipped ?? 0);
-			const error =
-				accepted === 0 ? res.firstError : res.failed > 0 ? `${res.failed} failed. First error: ${res.firstError}`.slice(0, 500) : null;
+			// #883: + how many the provider never confirmed; those are not plain failures.
+			const failure = accepted === 0 ? res.firstError : res.failed > 0 ? `${res.failed} failed. First error: ${res.firstError}`.slice(0, 500) : null;
+			const error = failure === null ? null : withUnconfirmed(failure, res.unknown);
 
-			await db
-				.prepare(
-					`UPDATE campaigns SET status = ?, recipient_count = ?, error = ?, sent_at = datetime('now') WHERE id = ?`
-				)
-				.bind(accepted > 0 ? 'sent' : 'failed', accepted, error, row.id)
-				.run();
+			await twice(() =>
+				db
+					.prepare(
+						`UPDATE campaigns SET status = ?, recipient_count = ?, error = ?, sent_at = datetime('now') WHERE id = ?`
+					)
+					.bind(accepted > 0 ? 'sent' : 'failed', accepted, error, row.id)
+					.run()
+			);
 			if (accepted > 0) await autoPublishOnSent(db, row.id); // #481: best-effort, never throws
 			if (accepted > 0) fired++;
 			else failed++;
 		} catch (e) {
 			// #836: the audience broke between the check and the claim: nothing was sent (the
 			// resolver throws before any send), so the campaign goes back to scheduled, held.
-			if (e instanceof DeadAudienceError && (await holdForAudience(db, row.id, 'sending'))) {
+			if (!providerCalled && e instanceof DeadAudienceError && (await holdForAudience(db, row.id, 'sending'))) {
 				held++;
+				continue;
+			}
+			// #883: the provider was asked (e.g. it accepted a chunk whose rows could not be written):
+			// 'sent' when anything is recorded as accepted, else 'failed', with a plain error line.
+			// Never sent again by itself, and not published to the archive by itself.
+			if (providerCalled) {
+				if ((await finishStoppedSend(db, row.id, e)) === 'sent') fired++;
+				else failed++;
 				continue;
 			}
 			await db
 				.prepare(`UPDATE campaigns SET status = 'failed', error = ? WHERE id = ?`)
-				.bind(e instanceof Error ? e.message.slice(0, 500) : 'send error', row.id)
+				.bind(
+					bestTime
+						? `Not sent: the best-time queue could not be built, so nobody was sent this email. Duplicate the campaign to send it. Error: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500)
+						: e instanceof Error ? e.message.slice(0, 500) : 'send error',
+					row.id
+				)
 				.run();
 			failed++;
 		}
@@ -310,18 +340,10 @@ type ResendRow = {
 	resend_subject: string | null;
 };
 
-async function acceptedCount(db: D1Database, campaignId: number): Promise<number> {
-	const row = await db
-		.prepare(`SELECT COUNT(*) AS n FROM recipients WHERE campaign_id = ? AND status = 'accepted'`)
-		.bind(campaignId)
-		.first<{ n: number }>();
-	return row?.n ?? 0;
-}
-
 /** Race-safe claim: flips resend_status pending → sending; only one caller wins. */
 export async function claimScheduledResend(db: D1Database, id: number): Promise<boolean> {
 	const res = await db
-		.prepare(`UPDATE campaigns SET resend_status = 'sending' WHERE id = ? AND resend_status = 'pending'`)
+		.prepare(`UPDATE campaigns SET resend_status = 'sending', resend_claimed_at = datetime('now') WHERE id = ? AND resend_status = 'pending'`)
 		.bind(id)
 		.run();
 	return res.meta.changes > 0;
@@ -372,10 +394,9 @@ export async function processScheduledResends(
 
 		if (!(await claimScheduledResend(db, c.id))) continue; // lost the race
 
-		// Snapshot the accepted-recipient count before attempting the send, so a thrown
-		// error below can tell "nothing went out" from "it actually sent, then something
-		// else failed" — see the catch branch.
-		let beforeAccepted = 0;
+		// #883: set right before the provider is asked. After that the resend never goes back to
+		// 'pending' (the next tick would send it again to people who may already have it).
+		let providerCalled = false;
 		try {
 			const recipients = await nonOpenerRecipients(db, c.id);
 			if (recipients.length === 0) {
@@ -389,43 +410,47 @@ export async function processScheduledResends(
 				continue;
 			}
 
-			beforeAccepted = await acceptedCount(db, c.id);
-
-			// Same core the manual `?/resend` action uses — same subject fallback,
-			// same campaigns-row bookkeeping.
+			// Same core the manual `?/resend` action uses — same subject fallback, same campaigns-row
+			// bookkeeping (counts, resent_at, error and resend_status in one UPDATE). Even when nothing
+			// was accepted (an in-band provider failure), same as the manual action: it's "done", not
+			// retried forever.
 			await performResend(
 				db,
 				{ id: c.id, subject: c.subject, body_html: c.body_html, body_text: c.body_text, from_email: c.from_email },
 				c.resend_subject || c.subject,
 				recipients,
-				{ token: cfg.token, provider: cfg.provider, secret: cfg.secret, baseUrl: cfg.baseUrl, stream: cfg.stream, replyToInbound: cfg.inboundAddress }
+				{
+					token: cfg.token,
+					provider: cfg.provider,
+					secret: cfg.secret,
+					baseUrl: cfg.baseUrl,
+					stream: cfg.stream,
+					replyToInbound: cfg.inboundAddress,
+					onProviderCall: () => (providerCalled = true),
+					endStatus: 'sent'
+				}
 			);
-			// performResend already updated recipient_count/resent_at/resend_recipients/error —
-			// even when nothing was accepted (an in-band Postmark failure), same as the manual
-			// action: it's "done", not retried forever.
-			await db.prepare(`UPDATE campaigns SET resend_status = 'sent' WHERE id = ?`).bind(c.id).run();
 			sent++;
 		} catch (e) {
-			// A thrown error means a D1 write failed (#536: sendCampaignEmail no longer throws
-			// on a Postmark failure, and writes each chunk's rows as it returns). If new
-			// `accepted` rows appeared since the snapshot above, treat it as done (never
-			// loop-resend) instead of retrying.
-			const afterAccepted = await acceptedCount(db, c.id);
-			const msg = e instanceof Error ? e.message.slice(0, 500) : 'resend error';
-			if (afterAccepted > beforeAccepted) {
-				await db
-					.prepare(
-						`UPDATE campaigns SET resend_status = 'sent', resent_at = datetime('now'), error = COALESCE(error, ?) WHERE id = ?`
-					)
-					.bind(msg, c.id)
-					.run();
-			} else {
-				await db
-					.prepare(`UPDATE campaigns SET resend_status = 'pending', error = COALESCE(error, ?) WHERE id = ?`)
-					.bind(msg, c.id)
-					.run();
+			// A thrown error means a D1 read or write failed (#536: sendCampaignEmail never throws on a
+			// provider failure). Before the provider was asked, nothing went out: the resend waits for
+			// the next tick. After it, the resend ends as finished or stopped, never retried (#883).
+			console.error(`resend of campaign ${c.id} failed:`, e instanceof Error ? e.message : String(e));
+			try {
+				const end = await settleThrownResend(db, c.id, { before: 'pending', providerCalled }, e);
+				if (end.state === 'finished') sent++;
+				else failed++;
+				if (end.state === 'waiting') {
+					await db
+						.prepare(`UPDATE campaigns SET error = COALESCE(error, ?) WHERE id = ?`)
+						.bind(e instanceof Error ? e.message.slice(0, 500) : 'resend error', c.id)
+						.run();
+				}
+			} catch (err) {
+				// Left 'sending': never picked up again, and the Dashboard lists it.
+				console.error(`resend of campaign ${c.id}: its state could not be saved:`, err instanceof Error ? err.message : String(err));
+				failed++;
 			}
-			failed++;
 		}
 	}
 

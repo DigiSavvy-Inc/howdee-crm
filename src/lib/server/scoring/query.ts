@@ -43,8 +43,20 @@ export function scoreValueClause(scoreId: number, op: string, n: number, idExpr 
 export function scoreBandClause(scoreId: number, label: string, idExpr = 'c.id', negate = false): Clause | null {
 	const l = label.trim();
 	if (!Number.isInteger(scoreId) || scoreId <= 0 || !l) return null;
-	const inner = `SELECT 1 FROM contact_scores cs WHERE cs.contact_id = ${idExpr} AND cs.score_id = ? AND LOWER(COALESCE(cs.band, '')) = LOWER(?)`;
-	return { clause: `${scoreExists(scoreId)} AND ${negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`}`, binds: [scoreId, l] };
+	const inner = `SELECT 1 FROM contact_scores cs WHERE cs.contact_id = ${idExpr} AND cs.score_id = ${scoreId} AND LOWER(COALESCE(cs.band, '')) = LOWER(?)`;
+	return { clause: `${bandExists(scoreId)} AND ${negate ? `NOT EXISTS (${inner})` : `EXISTS (${inner})`}`, binds: [l, l] };
+}
+
+/**
+ * #886: true only while the score exists and still has a band with this label (any case). A band
+ * removed from its score is gone: "is not in band X" can't say who is outside it, so a rule naming
+ * a band that no longer exists matches nobody, negated too (like a deleted score, #836). Binds the
+ * label once (the score id is a validated integer written into the SQL).
+ */
+function bandExists(scoreId: number): string {
+	const arr = `COALESCE(CASE WHEN json_valid(sd.bands) THEN (CASE WHEN json_type(sd.bands) = 'array' THEN sd.bands END) END, '[]')`;
+	const label = `(CASE WHEN bj.type = 'object' THEN LOWER(TRIM(CAST(json_extract(bj.value, '$.label') AS TEXT))) END)`;
+	return `EXISTS (SELECT 1 FROM score_defs sd, json_each(${arr}) bj WHERE sd.id = ${Math.floor(scoreId)} AND ${label} = LOWER(?))`;
 }
 
 // ── Reads ─────────────────────────────────────────────────────────────────────────────────

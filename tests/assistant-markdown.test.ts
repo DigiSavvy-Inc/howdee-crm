@@ -72,6 +72,14 @@ describe('assistant markdown (#300): links', () => {
 		expect(html).not.toContain('data-app-link');
 	});
 
+	it('never turns an address on the app origin into a link to another host', () => {
+		for (const href of ['https://crm.example.com//evil.test/a', 'https://crm.example.com/..//evil.test', 'https://crm.example.com/x/%2e%2e//evil.test', '/..//evil.test', '/.//evil.test', 'x/..//evil.test']) {
+			expect(safeLink(href, APP)).toBeNull();
+			for (const md of [`[a](${href})`, `![a](${href})`, `[a][r]\n\n[r]: ${href}`, `<${href}>`, href]) expect(r(md)).not.toContain('<a');
+		}
+		expect(safeLink('https://crm.example.com/a//b?x=//c', APP)).toEqual({ href: '/a//b?x=//c', internal: true });
+	});
+
 	it('classifies hrefs', () => {
 		expect(safeLink('/campaign/1')).toEqual({ href: '/campaign/1', internal: true });
 		expect(safeLink('campaign/1')).toEqual({ href: '/campaign/1', internal: true });

@@ -2,10 +2,12 @@ import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltej
 import { conditionFrozen, conditionReconcileCount, conditionUnreadableFrozen } from '$lib/server/scoring/engine';
 import { loadRuleHealth } from '$lib/server/rule-health';
 import { ruleSegmentProblem } from '$lib/server/segment-query';
+import { loadRuleRetention, retentionProblemIn } from '$lib/server/rule-retention';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import { parseFilter, validateRule, validateScore } from '$lib/scoring';
-import { createRule, createScore, deleteRule, getRule, getScore, listRules, moveRule, updateRule, updateScore } from '$lib/server/scoring/store';
+import { createRule, createScore, deleteRule, getRule, getScore, listRules, moveRule, updateRule } from '$lib/server/scoring/store';
+import { saveScoreWithBands } from '$lib/server/score-bands';
 import { ingestBacklog, rebuildScore } from '$lib/server/scoring/engine';
 import { stageOptions } from '$lib/server/pipeline-query';
 import { topicPicker } from '$lib/server/topics';
@@ -91,6 +93,8 @@ export const load: PageServerLoad = async (event) => {
 			forms
 		},
 		backlog,
+		// #886: how far back form submissions and site activity go (beside "did not" conditions).
+		retention: await loadRuleRetention(db),
 		// #870: condition rules frozen because an entry could not be read (display only).
 		frozenUnreadable: rules.filter((r) => r.kind === 'condition' && conditionUnreadableFrozen(r.rules ?? null)).map((r) => r.id),
 		// #621: /settings/scoring/<id>?add_form=<form id> opens a new CRM form rule for that form.
@@ -141,8 +145,18 @@ export const actions: Actions = {
 			if (!r.ok) return fail(400, { error: r.error, values });
 			throw redirect(303, `/settings/scoring/${r.id}`);
 		}
-		const r = await updateScore(db, id, v.value);
-		if (!r.ok) return fail(404, { error: r.error, values });
+		// #886: a band renamed in place (`from` = its label when the page loaded) or removed: the rules
+		// and starts naming it follow in the same save.
+		let posted: unknown = [];
+		try {
+			posted = JSON.parse(values.bands);
+		} catch {
+			posted = [];
+		}
+		// The stored band list the page was opened with; a save from an out-of-date page is refused.
+		const loaded = form.get('bands_loaded');
+		const r = await saveScoreWithBands(db, id, v.value, posted, typeof loaded === 'string' ? loaded : undefined);
+		if (!r.ok) return fail(r.error === 'That score no longer exists.' ? 404 : 409, { error: r.error, values });
 		return { done: 'Saved.' };
 	},
 
@@ -160,6 +174,9 @@ export const actions: Actions = {
 		if (v.value.kind === 'condition' && v.value.rules) {
 			const named = await ruleSegmentProblem(db, v.value.rules.rules);
 			if (named) return fail(400, { ruleError: named, ruleId });
+			// #886: a "did not" window longer than the records behind it go back.
+			const old = await retentionProblemIn(db, v.value.rules.rules);
+			if (old) return fail(400, { ruleError: old, ruleId });
 		}
 		const formId = v.value.filter?.form_id;
 		if (formId && !(await db.prepare('SELECT id FROM forms WHERE id = ?').bind(formId).first()))

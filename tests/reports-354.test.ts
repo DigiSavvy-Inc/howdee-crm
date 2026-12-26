@@ -278,8 +278,9 @@ describe('contact reports', () => {
 			.prepare(
 				`INSERT INTO contact_engagement (
 				   contact_id, sent_count, open_count, proxy_open_count, unique_open_campaigns,
-				   click_count, unique_click_campaigns, open_rate, click_rate, tier
-				 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'warm')`
+				   click_count, unique_click_campaigns, open_rate, click_rate, tier,
+				   marketing_sent, human_open_campaigns, human_click_campaigns, human_open_rate, human_click_rate
+				 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'warm', ?, ?, ?, ?, ?)`
 			)
 			.bind(
 				contactId,
@@ -288,6 +289,12 @@ describe('contact reports', () => {
 				proxy,
 				uniqueOpens,
 				clicks,
+				clicks > 0 ? 1 : 0,
+				sent > 0 ? uniqueOpens / sent : null,
+				sent > 0 && clicks > 0 ? 1 / sent : null,
+				// #888: the report open rate reads the human-open columns (here: one campaign per send).
+				sent,
+				uniqueOpens,
 				clicks > 0 ? 1 : 0,
 				sent > 0 ? uniqueOpens / sent : null,
 				sent > 0 && clicks > 0 ? 1 / sent : null

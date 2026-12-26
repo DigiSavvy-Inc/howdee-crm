@@ -17,6 +17,7 @@
 	} from '$lib/automation-actions';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { deserialize, enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
 	import { beforeNavigate, goto, invalidateAll, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
@@ -366,7 +367,9 @@
 		// #619: custom field rules pick defined fields by label.
 		fields: data.customFields,
 		// #516: the "Submitted form" rule.
-		forms: data.forms
+		forms: data.forms,
+		// #886: how far back form submissions and site activity go.
+		retention: data.retention
 	});
 	function listName(id: number | null): string {
 		return data.lists.find((l) => l.id === id)?.name ?? '(deleted)';
@@ -1288,7 +1291,12 @@
 				headers: { 'x-sveltekit-action': 'true' }
 			});
 			const r = deserialize(await res.text());
-			if (r.type === 'success') testResult = { ok: true, text: `Test sent to ${String(r.data?.testTo ?? '')}. Check your inbox.` };
+			if (r.type === 'success')
+				testResult = {
+					ok: true,
+					// #885: billing tags left blank for someone who may not see billing.
+					text: `Test sent to ${String(r.data?.testTo ?? '')}. Check your inbox.${r.data?.testNote ? ` ${String(r.data.testNote)}` : ''}`
+				};
 			else testResult = { ok: false, text: r.type === 'failure' ? String(r.data?.testError ?? 'The test could not be sent.') : 'The test could not be sent.' };
 		} catch {
 			testResult = { ok: false, text: 'The test could not be sent.' };
@@ -1329,20 +1337,23 @@
 		}
 		undoTimer = setTimeout(() => (undo = null), UNDO_MS);
 	}
-	function confirmDelete(e: SubmitEvent, s: Step) {
-		if (!confirm(deleteMessage(s.type, waitingByStep.get(s.id) ?? 0))) e.preventDefault();
-	}
-	/** use:enhance for both delete buttons: close the drawer if it showed the step, then the toast. */
-	function deleteEnhance(s: Step): import('$app/forms').SubmitFunction {
-		const label = stepLabel(s);
-		return () =>
-			async ({ update, result }) => {
-				await update();
-				if (result.type !== 'success') return;
-				if (selectedId === s.id) closeDrawerNow();
-				const token = result.data?.undoToken;
-				if (typeof token === 'string') showUndo(token, label);
-			};
+	/** use:enhance for both delete buttons: ask, then close the drawer if it showed the step, then
+	 *  the toast. `step` is read at the click (the drawer's form stays while its step changes). */
+	function deleteEnhance(step: () => Step): import('$app/forms').SubmitFunction {
+		return confirmed(
+			() => deleteMessage(step().type, waitingByStep.get(step().id) ?? 0),
+			() => {
+				const { id } = step();
+				const label = stepLabel(step());
+				return async ({ update, result }) => {
+					await update();
+					if (result.type !== 'success') return;
+					if (selectedId === id) closeDrawerNow();
+					const token = result.data?.undoToken;
+					if (typeof token === 'string') showUndo(token, label);
+				};
+			}
+		);
 	}
 
 	// ---- Reorder by drag in any lane, mouse or touch (#396) ------------------------------
@@ -1922,10 +1933,12 @@
 	function reachedOf(id: number | undefined): number {
 		return id === undefined ? 0 : (funnelByStep.get(id)?.reached ?? 0);
 	}
-	/** Conversion from the step before (previous in its lane, else its branch / wait). */
+	/** Conversion from the step before (previous in its lane, else its branch / wait). #888: of the
+	 *  passes that reached the step before in the range, the share that went on to reach this one. */
 	function fromPrevious(id: number): string {
 		const prev = data.funnel.predecessors[String(id)];
-		return prev === undefined ? '—' : pctOf(reachedOf(id), reachedOf(prev));
+		const same = data.funnel.fromPrevious[String(id)];
+		return prev === undefined || !same ? '—' : pctOf(same.went, same.base);
 	}
 	const goalExitTotal = $derived(data.funnel.goals.reduce((n, g) => n + g.n, 0));
 
@@ -2164,14 +2177,14 @@
 {#if data.pendingTriggers > 0}
 	<div class="notice warn pending-triggers" role="status">
 		<span>
-			<strong>{fmt(data.pendingTriggers)}</strong> contact{data.pendingTriggers === 1 ? '' : 's'} triggered this automation while it was paused.
+			<strong>{fmt(data.pendingTriggers)}</strong> contact{data.pendingTriggers === 1 ? '' : 's'} triggered this automation {isActive ? 'but were not enrolled (it was paused, or their data could not be read at that moment)' : 'while it was paused'}.
 			{#if !isActive}Resume it to enroll them.{/if}
 		</span>
 		{#if isActive}
 			<form method="POST" action="?/enrollPending" use:enhance class="inline">
 				{#if form?.pendingPreview}
 					<input type="hidden" name="confirm" value="1" />
-					<span class="muted">{fmt(form.pendingPreview.eligible)} of {fmt(form.pendingPreview.total)} can be enrolled.</span>
+					<span class="muted">{fmt(form.pendingPreview.eligible)} of {fmt(form.pendingPreview.total)} can be enrolled.{#if 'optedOut' in form.pendingPreview && form.pendingPreview.optedOut}{' '}{fmt(form.pendingPreview.optedOut)} opted out since and will be left out.{/if}</span>
 					<button type="submit" class="sm" disabled={form.pendingPreview.eligible === 0}>Enroll {fmt(form.pendingPreview.eligible)}</button>
 				{:else}
 					<button type="submit" class="sm">Enroll the {fmt(data.pendingTriggers)} contacts that triggered while paused…</button>
@@ -2181,11 +2194,8 @@
 		<form
 			method="POST"
 			action="?/discardPending"
-			use:enhance
+			use:enhance={confirmed('Forget these contacts? They will not be enrolled.')}
 			class="inline"
-			onsubmit={(e) => {
-				if (!confirm('Forget these contacts? They will not be enrolled.')) e.preventDefault();
-			}}
 		>
 			<button type="submit" class="secondary sm">Dismiss</button>
 		</form>
@@ -2307,10 +2317,7 @@
 						<form
 							method="POST"
 							action="?/removeTrigger"
-							use:enhance
-							onsubmit={(ev) => {
-								if (a.status === 'active' && !confirm(removeStartConfirm(triggerText(t, triggerCtx), data.triggers.length === 1))) ev.preventDefault();
-							}}
+							use:enhance={confirmed(() => (a.status === 'active' ? removeStartConfirm(triggerText(t, triggerCtx), data.triggers.length === 1) : null))}
 						>
 							<input type="hidden" name="trigger_id" value={t.id} />
 							<button type="submit" class="secondary sm" aria-label="Remove start: {triggerText(t, triggerCtx)}">Remove</button>
@@ -2475,6 +2482,14 @@
 		{#if 'queued' in form && form.queued}
 			· <strong>{fmt(form.queued)}</strong> more queued <span class="muted">(enrolled in batches over the next few minutes)</span>
 		{/if}
+		{#if 'pendingOptedOut' in form && typeof form.pendingOptedOut === 'number'}
+			<!-- #884: off the pending list for good. -->
+			· <strong>{fmt(form.pendingOptedOut)}</strong> left out <span class="muted">(opted out of the list or topic since)</span>
+		{/if}
+		{#if 'pendingUnread' in form && typeof form.pendingUnread === 'number'}
+			<!-- #886: they stay on the pending list. -->
+			· <strong>{fmt(form.pendingUnread)}</strong> could not be read just now <span class="muted">(still listed, try again in a minute)</span>
+		{/if}
 	</p>
 	{#if 'groupSkips' in form && Array.isArray(form.groupSkips) && form.groupSkips.length}
 		<!-- #870: a ticked group that was skipped at Activate, and why. -->
@@ -2489,7 +2504,8 @@
 {#if form?.retried !== undefined}
 	<p class="ok enroll-banner" role="status">
 		Retried <strong>{form.retried}</strong> failed enrollment{form.retried === 1 ? '' : 's'}{#if form.stillFailed}
-			· <strong>{form.stillFailed}</strong> still failed <span class="muted">(the contact already has an active pass, or the step is gone)</span>{/if}
+			· <strong>{form.stillFailed}</strong> still failed <span class="muted">(the contact already has an active pass, or the step is gone)</span>{/if}{#if form.stillMaybeSent}
+			· <strong>{form.stillMaybeSent}</strong> left out: {form.stillMaybeSent === 1 ? 'its email' : 'their emails'} may have been sent. Retry {form.stillMaybeSent === 1 ? 'it' : 'them'} from the Enrollment inspector only after you checked your sending service.{/if}
 	</p>
 {/if}
 
@@ -2947,7 +2963,7 @@
 					<input type="hidden" name="dir" value="down" />
 					<button type="submit" class="iconbtn" disabled={idx === sibCount - 1} title="Move down" aria-label="Move down">↓</button>
 				</form>
-				<form method="POST" action="?/deleteStep" use:enhance={deleteEnhance(s)} class="inline" onsubmit={(e) => confirmDelete(e, s)}>
+				<form method="POST" action="?/deleteStep" use:enhance={deleteEnhance(() => s)} class="inline">
 					<input type="hidden" name="step_id" value={s.id} />
 					<button type="submit" class="iconbtn del" title="Delete step" aria-label="Delete step"><Icon name="close" size={14} /></button>
 				</form>
@@ -3541,9 +3557,8 @@
 			<form
 				method="POST"
 				action="?/deleteStep"
-				use:enhance={deleteEnhance(selected)}
+				use:enhance={deleteEnhance(() => selected!)}
 				class="inline push-right"
-				onsubmit={(e) => confirmDelete(e, selected!)}
 			>
 				<input type="hidden" name="step_id" value={selected.id} />
 				<button type="submit" class="secondary sm del-btn">Delete</button>
@@ -3643,6 +3658,7 @@
 								scores={data.scores}
 								fields={data.customFields}
 								forms={data.forms}
+								retention={data.retention}
 								automation={{
 									lists: memberGroups,
 									emailSteps: emailSteps
@@ -3886,6 +3902,7 @@
 								scores={data.scores}
 								fields={data.customFields}
 								forms={data.forms}
+								retention={data.retention}
 								automation={{ lists: memberGroups, emailSteps: [], noStepRules: true }}
 							/>
 						</div>
@@ -4470,10 +4487,10 @@
 		<div class="table-wrap">
 			<table>
 				<thead>
-					<tr><th>Step</th><th>Reached</th><th title="Share of the contacts who reached the step before">From previous</th><th>Exited by goal</th><th>Waiting</th><th>Sent</th><th>Opened</th><th>Clicked</th><th>Unsubs</th></tr>
+					<tr><th>Step</th><th>Reached</th><th title="Of the contacts who reached the step before in this range, the share who went on to reach this step">From previous</th><th>Exited by goal</th><th title="Contacts at this step now, whatever the range">Waiting now</th><th>Sent</th><th>Opened</th><th>Clicked</th><th>Unsubs</th></tr>
 				</thead>
 				<tbody>
-					{#each data.stepStats as st, i (st.step_id)}
+					{#each data.perfStats as st, i (st.step_id)}
 						{@const step = data.steps.find((x) => x.id === st.step_id)}
 						<tr>
 							<td class="perf-step">{i + 1}. {step ? stepLabel(step) : '—'}</td>
@@ -4526,8 +4543,11 @@
 			</table>
 		</div>
 		<p class="muted perf-note">
-			Reached = contacts who got to the step in the date range (recorded since the timeline shipped). Waiting = active
-			contacts currently at that step. Opens/clicks are unique per recipient.
+			Reached = contacts who got to the step in the date range (recorded since the timeline shipped). From previous = of the
+			contacts who reached the step before in the range, the share who went on to reach this step. Sent, opened, clicked and
+			unsubscribed count the step's emails sent in the range; branch, wait and action counts are the decisions made in it.
+			Waiting now = contacts at that step today, whatever the range. Opens are real opens or clicks, never automatic opens,
+			unique per email; unsubscribes are the people who unsubscribed, each once.
 		</p>
 		{#if data.automation.reentry === 'restart'}
 			<p class="muted perf-note">
@@ -4569,17 +4589,33 @@
 				<option value={String(s.id)}>{stepLabel(s)}</option>
 			{/each}
 		</select>
-		{#if data.counts.failed > 0}
+		{#if data.counts.failed > data.maybeSent}
+			{@const n = data.counts.failed - data.maybeSent}
 			<form
 				method="POST"
 				action="?/retryAllFailed"
-				use:enhance
+				use:enhance={confirmed(() => {
+					const left = data.maybeSent ? ` ${data.maybeSent} more ${data.maybeSent === 1 ? 'is' : 'are'} left out because the email may have been sent.` : '';
+					return `Retry all ${n} failed enrollment${n === 1 ? '' : 's'}? Each goes back to active at the step it failed on.${left}`;
+				})}
 				class="inline insp-retry-all"
-				onsubmit={(e) => {
-					if (!confirm(`Retry all ${data.counts.failed} failed enrollment${data.counts.failed === 1 ? '' : 's'}? Each goes back to active at the step it failed on.`)) e.preventDefault();
-				}}
 			>
-				<button type="submit" class="secondary sm">Retry all failed ({fmt(data.counts.failed)})</button>
+				<button type="submit" class="secondary sm">Retry all failed ({fmt(n)})</button>
+			</form>
+		{/if}
+		{#if data.maybeSent > 0}
+			<!-- #887: these may have gone out; retrying can send a second copy, so they have their own button. -->
+			<form
+				method="POST"
+				action="?/retryAllFailed"
+				use:enhance={confirmed(
+					() =>
+						`${data.maybeSent} email${data.maybeSent === 1 ? '' : 's'} may already have been sent. Retrying sends ${data.maybeSent === 1 ? 'it' : 'them'} again, so people may get a second copy. Check the email log of your sending service first. Retry anyway?`
+				)}
+				class="inline insp-retry-all"
+			>
+				<input type="hidden" name="maybe_sent" value="1" />
+				<button type="submit" class="secondary sm">Retry emails that may have been sent ({fmt(data.maybeSent)})</button>
 			</form>
 		{/if}
 	</div>
@@ -4587,8 +4623,8 @@
 	{#if data.testTools}
 		<!-- #811: test tools (AUTOMATION_TEST_TOOLS=1, admins). docs/automation-testing.md -->
 		<div class="insp-test">
-			<form method="POST" action="?/shiftTime" use:enhance class="inline insp-shift"
-				onsubmit={(ev) => { if (!confirm('Make everything that happened to the contacts in this automation older by this amount? Test tools only.')) ev.preventDefault(); }}>
+			<form method="POST" action="?/shiftTime" class="inline insp-shift"
+				use:enhance={confirmed('Make everything that happened to the contacts in this automation older by this amount? Test tools only.')}>
 				<span>Move time forward by</span>
 				<input type="number" name="amount" min="1" step="1" value="1" required aria-label="Amount" />
 				<select name="unit" aria-label="Unit">
@@ -4651,8 +4687,10 @@
 						<td class="insp-err" title={errText}>{errText.length > 60 ? errText.slice(0, 60) + '…' : errText}</td>
 						<td class="insp-actions">
 							{#if e.status === 'failed'}
-								<form method="POST" action="?/retryEnrollment" use:enhance class="inline">
+								<form method="POST" action="?/retryEnrollment" class="inline"
+									use:enhance={confirmed(() => (e.maybe_sent ? 'This email may already have been sent. Retrying sends it again, so this person may get a second copy. Retry anyway?' : null))}>
 									<input type="hidden" name="enrollment_id" value={e.id} />
+									{#if e.maybe_sent}<input type="hidden" name="maybe_sent" value="1" />{/if}
 									<button type="submit" class="secondary sm">Retry</button>
 								</form>
 							{/if}
@@ -4667,8 +4705,7 @@
 								</form>
 							{/if}
 							{#if e.status === 'active'}
-								<form method="POST" action="?/cancelEnrollment" use:enhance class="inline"
-									onsubmit={(ev) => { if (!confirm('Cancel this enrollment?')) ev.preventDefault(); }}>
+								<form method="POST" action="?/cancelEnrollment" use:enhance={confirmed('Cancel this enrollment?')} class="inline">
 									<input type="hidden" name="enrollment_id" value={e.id} />
 									<button type="submit" class="secondary sm">Cancel</button>
 								</form>

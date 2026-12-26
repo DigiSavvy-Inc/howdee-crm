@@ -16,7 +16,7 @@
 //   and a bucket that isn't whole in either window is "partial": no change is given for it.
 
 import { localDayOf, localMidnightMs, tzOffsetMinutes } from '$lib/contacts-overview';
-import { betterDirection, FINE_RATE_KEYS, metricComparability, type Better, type MetricFormat, type ReportEntity } from '$lib/report-metrics';
+import { betterDirection, FINE_RATE_KEYS, metricComparability, reportPct, type Better, type MetricFormat, type ReportEntity } from '$lib/report-metrics';
 import { fieldColumnKey, type ReportChart, type ReportSpec, type TimePreset, type TimeRange } from '$lib/report-spec';
 
 export type CompareWindow = { from: string; to: string };
@@ -49,7 +49,7 @@ export type ChangeValue = number | 'new' | 'no_data' | 'partial' | null;
 
 export type CompareUnit = 'percent' | 'points';
 
-export type CompareMetric = { key: string; label: string; format: MetricFormat; better: Better; unit: CompareUnit };
+export type CompareMetric = { key: string; label: string; format: MetricFormat; better: Better; unit: CompareUnit; blankWhenAbsent?: boolean; cents?: boolean };
 
 /** `better` is set only when this row's direction differs from the metric's (a lost stage). */
 export type CompareCell = { previous: number | null; change: ChangeValue; better?: Better };
@@ -100,7 +100,7 @@ export type ReportComparison = {
 	nothing: boolean;
 };
 
-type Column = { key: string; label: string; format: MetricFormat; windowed?: boolean; notComparable?: string };
+type Column = { key: string; label: string; format: MetricFormat; windowed?: boolean; notComparable?: string; blankWhenAbsent?: boolean; cents?: boolean };
 
 /** The parts of a report result the comparison reads. */
 export type ComparableResult = {
@@ -111,6 +111,8 @@ export type ComparableResult = {
 	rowLabel?: { one: string; many: string };
 	/** Row identities to match on when they aren't the key column (pipeline movement: stage ids). */
 	rowKeys?: string[];
+	/** #888: a rate's own counts over every row, when no column shows its denominator (`ReportResult`). */
+	rateTotals?: Record<string, { num: number; den: number }>;
 };
 
 const TIME_KEYS = new Set(['week', 'month', 'day']);
@@ -533,6 +535,14 @@ export function changeText(change: ChangeValue, unit: CompareUnit): string {
 	return unit === 'points' ? `${sign}${change} pts` : `${sign}${change}%`;
 }
 
+/**
+ * Which way is good for this cell: the row's own direction when it has one, also when that is a
+ * deliberate null (no direction: no word and no colour), else the metric's.
+ */
+export function cellBetter(metric: Pick<CompareMetric, 'better'>, cell: Pick<CompareCell, 'better'> | null | undefined): Better {
+	return cell?.better !== undefined ? cell.better : metric.better;
+}
+
 /** Whether the change is good news, bad news or neither (for a tone and the words). */
 export function changeTone(change: ChangeValue, better: Better): 'better' | 'worse' | null {
 	if (typeof change !== 'number' || change === 0 || better == null) return null;
@@ -555,7 +565,7 @@ export function changeSentence(metric: Pick<CompareMetric, 'format' | 'better' |
 	const before = previous == null ? '' : ` from ${valueText(previous, metric.format)} the period before`;
 	if (change === 0) return `No change${before}`;
 	const amount = metric.unit === 'points' ? `${Math.abs(change)} pts` : `${Math.abs(change)}%`;
-	const tone = changeTone(change, cell.better ?? metric.better);
+	const tone = changeTone(change, cellBetter(metric, cell));
 	return `${change > 0 ? 'Up' : 'Down'} ${amount}${before}${tone ? ` (${tone})` : ''}`;
 }
 
@@ -586,7 +596,7 @@ export function splitComparable(
 					? { comparable: false, reason: column.notComparable ?? metricComparability(entity, column.key).reason }
 					: metricComparability(entity, column.key);
 		if (verdict.comparable) {
-			metrics.push({ key: column.key, label: column.label, format: column.format, better: betterDirection(column.key), unit: unitFor(column.format) });
+			metrics.push({ key: column.key, label: column.label, format: column.format, better: betterDirection(column.key), unit: unitFor(column.format), ...(column.blankWhenAbsent ? { blankWhenAbsent: true } : {}), ...(column.cents ? { cents: true } : {}) });
 		} else {
 			notComparable.push({ key: column.key, label: column.label, reason: verdict.reason ?? '' });
 		}
@@ -594,9 +604,9 @@ export function splitComparable(
 	return { metrics, notComparable };
 }
 
-/** A value missing from a period: a count is 0 there (when the period had any data), a rate is blank. */
+/** A value missing from a period: a count is 0 there (when the period had any data), a rate (or a `blankWhenAbsent` column, #880) is blank. */
 function missing(metric: CompareMetric, hadData: boolean): number | null {
-	return hadData && metric.format !== 'pct' ? 0 : null;
+	return hadData && metric.format !== 'pct' && !metric.blankWhenAbsent ? 0 : null;
 }
 
 type Direction = (row: Record<string, unknown>, key: string) => Better | undefined;
@@ -908,6 +918,15 @@ function summarize(
 	for (const metric of metrics) {
 		if (sameAsRowCount(metric.key, entity)) continue;
 		if (metric.format === 'pct') {
+			const totals = current.rateTotals?.[metric.key];
+			if (totals) {
+				const before = previous.rateTotals?.[metric.key];
+				const fine = FINE_RATE_KEYS.has(metric.key);
+				const cur = reportPct(totals.num, totals.den, fine);
+				const prev = before ? reportPct(before.num, before.den, fine) : null;
+				out.push({ ...metric, current: cur, previous: prev, change: changeBetween(cur, prev, 'points') });
+				continue;
+			}
 			const parts = SUMMARY_RATE_PARTS[metric.key];
 			if (parts && has(parts.num) && has(parts.den)) {
 				const cur = ratio(current.rows, parts.num, parts.den, parts.fine);

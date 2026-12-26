@@ -10,6 +10,7 @@
 
 import { loadRuleHealth, type RuleHealth } from './rule-health';
 import { buildContactSearch } from './contact-search';
+import { realUnsubscribeSql } from './prior-optout';
 import { parseMetricConditions, serializeMetricConditions, type MetricCondition } from '$lib/company-metrics';
 import { metricClause } from './company-metrics';
 import { isTier, type TierName } from '$lib/engagement-view';
@@ -509,7 +510,7 @@ export function contactsWhere(f: ContactsFilter): { where: string; params: (stri
 
 	// #423: the contacts-overview tile filters.
 	if (f.unsubFrom) {
-		clauses.push('EXISTS (SELECT 1 FROM unsubscribes u WHERE u.email = contacts.email AND date(u.created_at) >= ?)');
+		clauses.push(`EXISTS (SELECT 1 FROM unsubscribes u WHERE u.email = contacts.email AND date(u.created_at) >= ? AND ${realUnsubscribeSql()})`);
 		params.push(f.unsubFrom);
 	}
 	if (f.cooledDays) {

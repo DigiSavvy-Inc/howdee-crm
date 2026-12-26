@@ -8,6 +8,11 @@
 // (one decimal, #453). Campaign rates use the accepted-recipient denominator.
 // Zoho billing columns (#834) read the company's billing roll-up, are admin-only, and a run using
 // one while Zoho Books isn't connected is refused (`assertZohoReady` in the engine).
+// #888: a contact's open / click rate and last open use the human-open columns
+// (`human_*`, `last_human_open_at`): broadcasts and automation emails only, a click or a
+// human open, never an automatic one. Campaign unsubscribes come from `unsubscribes`.
+
+import { campaignUnsubCountSql } from './unsubscribe-reasons';
 
 export type ReportEntity = 'contacts' | 'companies' | 'campaigns' | 'segments' | 'pipeline' | 'site_pages';
 
@@ -176,8 +181,9 @@ const CONTACT_METRICS: MetricDef[] = [
 		format: 'count',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.lifetime,
-		definition: 'Campaigns with an open, from contact_engagement.unique_open_campaigns.',
-		select: lit('COALESCE(ce.unique_open_campaigns, 0)')
+		definition: 'Campaigns (broadcasts and automation emails) with a human open or a click; automatic opens are left out.',
+		// NULL until the contact is computed (0165): unknown, never 0.
+		select: lit('ce.human_open_campaigns')
 	},
 	{
 		key: 'clicks',
@@ -206,8 +212,9 @@ const CONTACT_METRICS: MetricDef[] = [
 		format: 'pct',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.lifetimeRate,
-		definition: 'Unique campaigns opened ÷ campaigns sent (contact_engagement open rate).',
-		rate: { num: 'COALESCE(ce.unique_open_campaigns, 0)', den: 'COALESCE(ce.sent_count, 0)' }
+		definition:
+			'Campaigns opened ÷ campaigns sent. Opened = a human open or a click (automatic opens left out). Campaigns = broadcasts and automation emails; a resend is the same campaign; confirmations, one-to-one and account mail are left out.',
+		rate: { num: 'COALESCE(ce.human_open_campaigns, 0)', den: 'COALESCE(ce.marketing_sent, 0)' }
 	},
 	{
 		key: 'click_rate',
@@ -216,8 +223,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		format: 'pct',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.lifetimeRate,
-		definition: 'Unique campaigns clicked ÷ campaigns sent (contact_engagement click rate).',
-		rate: { num: 'COALESCE(ce.unique_click_campaigns, 0)', den: 'COALESCE(ce.sent_count, 0)' }
+		definition: 'Campaigns clicked ÷ campaigns sent, over the same campaigns as Open rate (broadcasts and automation emails, a resend counted once).',
+		rate: { num: 'COALESCE(ce.human_click_campaigns, 0)', den: 'COALESCE(ce.marketing_sent, 0)' }
 	},
 	{
 		key: 'last_open',
@@ -226,8 +233,8 @@ const CONTACT_METRICS: MetricDef[] = [
 		format: 'date',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.text,
-		definition: 'When the contact last opened, from contact_engagement.last_open_at.',
-		select: lit('ce.last_open_at')
+		definition: 'When the contact last opened: the latest human open or click. Automatic opens are left out.',
+		select: lit('ce.last_human_open_at')
 	},
 	{
 		key: 'last_click',
@@ -256,10 +263,11 @@ const CONTACT_METRICS: MetricDef[] = [
 		format: 'count',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.fromToday,
-		definition: 'Days since the latest open, click or reply on the engagement rollup.',
+		definition: 'Days since the latest human open, click or reply; filled when any one of them exists. Automatic opens are left out.',
 		groupAgg: 'min',
+		// #888: SQLite's MAX(a, b, c) is NULL when any argument is NULL, so each is COALESCEd first.
 		select: lit(
-			"CAST(julianday('now') - julianday(MAX(ce.last_open_at, ce.last_click_at, ce.last_reply_at)) AS INTEGER)"
+			"CASE WHEN ce.marketing_sent IS NOT NULL THEN CAST(julianday('now') - julianday(NULLIF(MAX(COALESCE(ce.last_human_open_at, ''), COALESCE(ce.last_click_at, ''), COALESCE(ce.last_reply_at, '')), '')) AS INTEGER) END"
 		)
 	},
 	{
@@ -404,9 +412,9 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		format: 'pct',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.lifetimeRate,
-		definition: 'Average of linked contacts\' contact_engagement.open_rate.',
+		definition: 'Average of linked contacts\' open rates (human opens and clicks over broadcasts and automation emails).',
 		select: lit(
-			'(SELECT AVG(ce.open_rate) FROM contacts c JOIN contact_engagement ce ON ce.contact_id = c.id WHERE c.company_id = co.id AND c.archived_at IS NULL AND ce.open_rate IS NOT NULL)'
+			'(SELECT AVG(ce.human_open_rate) FROM contacts c JOIN contact_engagement ce ON ce.contact_id = c.id WHERE c.company_id = co.id AND c.archived_at IS NULL AND ce.human_open_rate IS NOT NULL)'
 		)
 	},
 	{
@@ -416,7 +424,7 @@ const COMPANY_METRICS_COLS: MetricDef[] = [
 		format: 'pct',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.lifetimeRate,
-		definition: 'Median of linked contacts\' contact_engagement.open_rate.',
+		definition: 'Median of linked contacts\' open rates (human opens and clicks over broadcasts and automation emails).',
 		select: lit('NULL')
 	},
 	{
@@ -652,10 +660,9 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		entity: 'campaigns',
 		format: 'count',
 		windowed: true,
-		definition: 'Distinct recipients with an unsubscribe event.',
-		select: lit(
-			"(SELECT COUNT(DISTINCT e.recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'unsubscribe')"
-		)
+		definition:
+			'People who unsubscribed because of the campaign (the unsubscribe page, one-click, preferences or the provider), each once. Bounces and spam complaints are not unsubscribes.',
+		select: lit(campaignUnsubCountSql('cp.id'))
 	},
 	{
 		key: 'unsub_rate',
@@ -663,7 +670,7 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		entity: 'campaigns',
 		format: 'pct',
 		windowed: true,
-		definition: 'Unsubscribes ÷ sent. Two decimals below 1 %.',
+		definition: 'Unsubscribes ÷ the people the campaign was sent to, each once (a resend is the same person). Two decimals below 1 %.',
 		select: lit('NULL')
 	},
 	{
@@ -712,8 +719,8 @@ const CAMPAIGN_METRICS: MetricDef[] = [
 		entity: 'campaigns',
 		format: 'count',
 		windowed: true,
-		definition: 'Replies captured for the campaign.',
-		select: lit('(SELECT COUNT(*) FROM replies rp WHERE rp.campaign_id = cp.id)')
+		definition: 'Replies captured for the campaign. Automatic replies (out of office, auto-responders) are left out.',
+		select: lit('(SELECT COUNT(*) FROM replies rp WHERE rp.campaign_id = cp.id AND COALESCE(rp.auto_reply, 0) = 0)')
 	},
 	{
 		key: 'sent_at',
@@ -787,7 +794,7 @@ const SEGMENT_METRICS: MetricDef[] = [
 		format: 'pct',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.noRange,
-		definition: 'Average contact_engagement.open_rate of the members.',
+		definition: 'Average open rate of the members (human opens and clicks over broadcasts and automation emails).',
 		select: lit('NULL')
 	},
 	{
@@ -797,7 +804,7 @@ const SEGMENT_METRICS: MetricDef[] = [
 		format: 'pct',
 		windowed: false,
 		notWindowed: NOT_WINDOWED.noRange,
-		definition: 'Average contact_engagement.click_rate of the members.',
+		definition: 'Average click rate of the members, over the same campaigns as their open rate.',
 		select: lit('NULL')
 	},
 	{

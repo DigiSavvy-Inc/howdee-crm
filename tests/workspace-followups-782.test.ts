@@ -68,6 +68,17 @@ async function deal(name: string, stageId: number, value: number | null, entered
 		.prepare(`INSERT INTO pipeline_cards (contact_id, stage_id, value, entered_stage_at) VALUES (?, ?, ?, ?)`)
 		.bind(c!.id, stageId, value, enteredAt)
 		.run();
+	// #888: Won this month reads the pipeline history (Win rate's rule), so each card gets its moves.
+	const move = (from: number | null, to: number, at: string) =>
+		db
+			.prepare(`INSERT INTO pipeline_history (contact_id, from_stage_id, to_stage_id, actor_kind, created_at) VALUES (?, ?, ?, 'user', ?)`)
+			.bind(c!.id, from, to, at)
+			.run();
+	if (stageId === stage.lead) await move(null, stageId, enteredAt);
+	else {
+		await move(null, stage.lead, '2026-01-01 09:00:00');
+		await move(stage.lead, stageId, enteredAt);
+	}
 }
 
 describe('Pipeline tile = loadPipelineSummary (#782)', () => {
@@ -77,11 +88,11 @@ describe('Pipeline tile = loadPipelineSummary (#782)', () => {
 		await deal('arch', stage.lead, 900, recent, true); // archived: not counted
 		await deal('won-june', stage.won, 300, '2026-06-02 09:00:00');
 		await deal('won-may', stage.won, 50, '2026-05-30 09:00:00'); // last month
-		await deal('won-arch', stage.won, 70, '2026-06-03 09:00:00', true);
+		await deal('won-arch', stage.won, 70, '2026-06-03 09:00:00', true); // #888: a closed deal is history, archived or not
 		await deal('lost', stage.lost, 10, recent);
 
 		const tile = await loadPipelineTile(db, NOW);
-		expect(tile).toEqual({ open_count: 1, open_value: 100, won_month_count: 1, won_month_value: 300 });
+		expect(tile).toEqual({ open_count: 1, open_value: 100, won_month_count: 2, won_month_value: 370 });
 
 		const summary = await loadPipelineSummary(db, NOW);
 		expect(tile).toEqual({
@@ -91,10 +102,9 @@ describe('Pipeline tile = loadPipelineSummary (#782)', () => {
 			won_month_value: summary.won_month_value
 		});
 
-		// A clock in May counts the May win instead (and both June cards are "in the future", still
-		// on or after May 1st).
+		// A clock in May counts the May win instead (#888: the June wins hadn't happened by then).
 		const may = await loadPipelineTile(db, new Date('2026-05-31T12:00:00Z'));
-		expect(may.won_month_count).toBe(2);
+		expect(may.won_month_count).toBe(1);
 	});
 });
 

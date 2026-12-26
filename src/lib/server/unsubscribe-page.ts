@@ -1,7 +1,9 @@
 // Customizable unsubscribe page (#374): the stored config (app_state `unsubscribe_page`,
 // JSON — no migration), uploaded media in R2 (`MEDIA`, `unsubscribe/…`, served by
 // /img/unsubscribe/[file]) and the opt-in "Changed your mind? Resubscribe" action.
-import { asMailProvider, isHardSuppression, type MailSource } from './mail';
+import { clearPending } from './pending-clear';
+import { asMailProvider, isHardSuppression, manualStreamsOf, type MailSource } from './mail';
+import { markResubscribed } from './prior-optout';
 import type { UnsubPayload } from './token';
 import { subscriptionChanged } from './subscription-trigger';
 import {
@@ -83,20 +85,22 @@ export async function selfResubscribe(
 	const contact = await db.prepare('SELECT id FROM contacts WHERE email = ?').bind(email).first<{ id: number }>();
 	if (!contact) return { ok: false, reason: 'not_found', error: 'We couldn’t find this address.' };
 
-	let manualStream: string | null = null;
+	let manualStreams: string[] = [];
 	const mail = asMailProvider(postmark);
 	if (mail?.suppressions) {
 		try {
 			const { map } = await mail.suppressions.byEmail();
 			const s = map.get(email);
 			if (s && isHardSuppression(s.reason)) return { ok: false, reason: 'suppressed', error: RESUB_REFUSED };
-			if (s) manualStream = s.stream;
+			manualStreams = manualStreamsOf(s);
 		} catch {
 			/* unreachable → not checked, like bulkResubscribe */
 		}
 	}
 
 	const flipped = await db.prepare('UPDATE contacts SET subscribed = 1 WHERE id = ? AND subscribed = 0').bind(contact.id).run();
+	await clearPending(db, [contact.id], now); // #884
+	await markResubscribed(db, [contact.id]);
 	const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
 	await db
 		.prepare(
@@ -106,9 +110,9 @@ export async function selfResubscribe(
 		.bind(`Resubscribed via the unsubscribe page ${stamp} UTC`, email)
 		.run();
 
-	if (mail?.suppressions && manualStream) {
+	for (const stream of mail?.suppressions ? manualStreams : []) {
 		try {
-			await mail.suppressions.remove(email, manualStream);
+			await mail!.suppressions!.remove(email, stream);
 		} catch {
 			/* best-effort */
 		}

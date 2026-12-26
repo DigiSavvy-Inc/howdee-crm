@@ -35,17 +35,21 @@ export async function recipientsForList(db: D1Database, listId: number, opts: { 
 	if (!list) return [];
 	const topic = opts.topicId ? NOT_OPTED_OUT : '';
 	const topicBind = opts.topicId ? [opts.topicId] : [];
+	// #884: someone who opted out of this list itself (it is a topic) is skipped, even when an
+	// import or a bulk add put them back on it. A segment has no opt-outs: this matches nobody.
+	const ownTopic = NOT_OPTED_OUT;
+	const ownBind = [listId];
 
 	const rules = list.kind === 'segment' ? parseRules(list.rules) : null;
 	if (rules) {
 		const c = compileSegment(rules);
-		const sql = `SELECT ${RECIPIENT_COLS} FROM contacts c WHERE c.id IN (${c.sql}) AND c.subscribed = 1 AND c.archived_at IS NULL ${topic}`;
-		return (await db.prepare(sql).bind(...c.binds, ...topicBind).all<SendableRow>()).results;
+		const sql = `SELECT ${RECIPIENT_COLS} FROM contacts c WHERE c.id IN (${c.sql}) AND c.subscribed = 1 AND c.archived_at IS NULL ${topic} ${ownTopic}`;
+		return (await db.prepare(sql).bind(...c.binds, ...topicBind, ...ownBind).all<SendableRow>()).results;
 	}
 	const sql = `SELECT ${RECIPIENT_COLS} FROM contacts c
 		JOIN list_members lm ON lm.contact_id = c.id
-		WHERE lm.list_id = ? AND c.subscribed = 1 AND c.archived_at IS NULL ${topic}`;
-	return (await db.prepare(sql).bind(listId, ...topicBind).all<SendableRow>()).results;
+		WHERE lm.list_id = ? AND c.subscribed = 1 AND c.archived_at IS NULL ${topic} ${ownTopic}`;
+	return (await db.prepare(sql).bind(listId, ...topicBind, ...ownBind).all<SendableRow>()).results;
 }
 
 /** Contact ids in a list/segment (for enrollment). `subscribedOnly` filters. Archived

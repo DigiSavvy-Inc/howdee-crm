@@ -666,6 +666,136 @@ Each of these only makes a broken rule do less, or stop. Nothing healthy changes
 - **A frozen scoring rule** shows "Frozen: a condition here could not be read." on its row in
   Settings, Scoring. It awards and takes back nothing until it is saved again (unchanged).
 
+### Closing the widening gaps (#886)
+
+An audit found more places where a rule could quietly match more people than it says. Each fix below
+makes a rule match fewer people, or stop, or be refused when saved. Two of them (number fields and
+Yes / No fields) change which contacts a healthy rule matches, on purpose: they now match what the
+contact page shows. See "What changes for rules you already have" at the end of this section.
+
+- **Save as segment and Create report keep the score filters.** A Contacts filter on a score value
+  ("Lead score is at least 50") or a score band ("Lead score band is Hot") now becomes the same
+  condition in the saved segment or report. Before, those two filters were dropped, so the saved
+  segment matched everyone the other filters matched. Every Contacts filter is now either turned
+  into a condition or named in the note that says it can't be (and the view is saved as a
+  hand-picked snapshot instead). **Create report** is refused, with the filters named, when the view
+  uses one a report can't: a score or score band, a rule-based segment in In group or Not in group,
+  the search box, company name, site activity, "opened N of the last M emails", a campaign, the
+  address check, archived contacts, unsubscribed since, going cold, awaiting reply, in no list, or
+  the pending status, or a form. Before, the report opened without them and showed more people than the table.
+- **Renaming or removing a score band.** On a score's page in Settings, Scoring:
+  - **Renaming a band** (changing its label in place) rewrites every condition that names it:
+    segment rules, Condition steps, an automation's contact conditions, "until conditions are met"
+    waits, "Score changes" start triggers set to "enters band", and saved contact views filtered by
+    that band. The contacts in the band move to the new label in the same step, so every condition
+    matches the same people right away. A rename is not a change of band: nobody counts as entering
+    or leaving one, and no automation starts because of it. Two bands can swap labels in one save.
+    If anything fails, nothing is saved.
+  - **Removing a band** marks every condition that names it as using a deleted band (the rule editor
+    shows **Deleted band**). Such a condition matches nobody, "is in band" and "is not in band"
+    alike. In a segment it makes the segment **Broken rule**, so campaigns to it are held. In an
+    automation "is not in band" pauses the automation the first time a contact reaches it, as for a
+    deleted score. A "Score changes" start set to a removed band simply never starts anyone.
+  - A band label that no longer exists on its score (removed before this release, or by hand) is
+    read the same way even when the condition was never marked.
+  - Removing a band and giving its label to another band in the same save counts as a removal and a
+    rename: conditions on the removed band are marked, and a start trigger or a saved view on it is
+    moved to "(deleted) label", so none of them picks up the other band's people.
+  - Removing a band can move its people into another band. A "Score changes" start set to "enters band"
+    on that band then starts for them, as for any other move. (A rename moves nobody.)
+  - If the bands were changed after you opened the page (in another tab, or by someone else), your
+    save is refused and nothing changes. Reload the page and make your change again.
+- **Day counts and dates must be filled in.** "Opened any email", "Clicked any email" and "Contact
+  created within the last N days" need a whole number of days, 1 or more. "Contact created before"
+  and "after" need a real date (YYYY-MM-DD). A blank, 0 or text used to be read as 0 days
+  (so "opened in the last 0 days" matched nobody and "NOT in the last 0 days" matched everyone), and a
+  date like "soon" compared as text. Now such a condition is **not finished**: saving refuses it, and
+  one already stored matches nobody and marks its segment **Broken rule** (see "A condition that
+  isn't finished" above). The editor uses a number box or a date box for these, with the right hint.
+  - A stored "2.5" days is still read as 2 days, and a stored date of only a year or a month ("2026",
+    "2026-01") still compares as before. They can't be saved again: the next save asks for a whole
+    number of days or a full date.
+  - Values that already worked keep working: "30.0" and "+30" are whole numbers, and a date may have a
+    time, a time zone or single digits ("2026-01-15T10:00:00Z", "2026-1-5"). A date without a time
+    zone is read as UTC, as before.
+  - A day count can be at most 36,500 (100 years) when you save. A longer one that is already stored is
+    still read, unless it is so long that no date can be worked out from it: that one matches nobody.
+    ("NOT in the last 99999999999 days" used to match everybody.)
+  - A scoring condition with a missing day count or date is frozen: it gives and takes back no points
+    until you fill it in and save.
+- **Number comparisons on a custom field ignore text.** "Custom field age > 30" used to read a
+  value that isn't a number as 0, or as the number it starts with: "n/a" counted as 0 and "100 Main
+  St" as 100. Now only a value that is a number takes part (it may have a sign, a decimal point or an
+  exponent, like "1e3"); any other value matches neither "=", "≠", ">" nor "<". This changes results
+  on purpose. People whose field holds text such as "n/a" or "1,000" are no longer matched by a number
+  condition. **If you exclude a segment with such a condition from a campaign** ("exclude age < 18"),
+  those people used to be excluded and now are not, so they get the campaign. To keep them out, add a
+  condition for the text value (age = n/a, with "Match any") or fix the values.
+- **Yes / No custom fields compare the way they are shown.** A Yes / No field shows Yes for yes,
+  true, 1 and on (any capital letters), and No for no, false, 0 and off. A condition "is Yes" or
+  "is not Yes" now reads the value the same way: before, only the exact word "yes" matched. A field
+  that is not a Yes / No field compares as before.
+- **More than 10 conditions are refused, never cut.** An automation's contact conditions, a
+  Condition step, an "until conditions are met" wait and a scoring condition hold at most 10
+  conditions. Saving more used to keep the first 10 silently, which could drop a narrowing
+  condition. Now saving is refused ("At most 10 rules per condition."), also when some of the
+  conditions could not be read. Rules already stored are read as before.
+- **Deleting a company marks the conditions that name it.** "Company is Acme" in a segment, a
+  Condition step, contact conditions or a wait is marked as using a deleted company: it matches
+  nobody, and a segment holding it is **Broken rule**. The company's Delete confirmation lists the
+  segments and automations that name it. A condition naming a company that is already gone is read
+  the same way.
+- **A segment whose stored rules can't be read is broken.** If a segment's stored rules are damaged
+  (not valid rules), the segment used to be treated as hand-picked and sent to whatever members it
+  had stored. Now it matches nobody, shows **Broken rule** ("A rule here has a value that could not
+  be read"), and campaigns to it or excluding it are held. Open the segment and save its rules again.
+- **Deleting a tag or list covers forms.** A form outcome condition "contact has tag X" or "is in
+  list X" naming a deleted tag or list is marked and counts as false, so "does not have tag X" no
+  longer becomes true for everyone. The delete dialog lists the forms.
+- **Renaming and merging cover more places**: a form question that adds a tag or a list (Maps to),
+  the "Added to a list, segment or tag" scoring rule's list, and sign-ups still waiting for their
+  confirmation email to be clicked (the lists and tags they asked for). Before, a rename left them
+  naming the old name, so confirming could create a new list with the old name.
+- **Picking a new tag, stage or topic clears the deleted mark**, as picking a new list or score
+  already did, in form conditions too (which now show **Deleted tag** or **Deleted list**). Before, the
+  condition kept matching nobody after you fixed it. Changing the comparison ("has" to "does not
+  have") clears the mark and the deleted value, so you pick again.
+- **"Did not submit" and "did not happen" say how far back records go.** Form submissions are kept
+  as long as each form's retention setting says (365 days unless changed), and site visits and
+  events for 180 days. A "did not submit" condition (and "NOT path contains" or "did NOT happen" on
+  site activity) shows that limit beside it. A window longer than the records is refused when saved
+  ("Form submissions only go back 90 days. Use 90 days or fewer."), because older activity is gone
+  and the condition would match people who did act. With "any form" the shortest retention of all
+  forms that are published or have had submissions counts; a draft nobody filled in does not. A blank
+  window ("ever") is still allowed and means "as far back as records go". This is only checked when
+  you save. A longer window that is already stored reads the same records as a shorter one would, so
+  an automation holding it can still be activated and resumed.
+- **A failed read is not "does not match".** When a Condition step, a wait or contact conditions
+  can't be read from the database (a passing error), the pass is retried later instead of being sent
+  down the NO lane or kept out. Passing errors only add up when they follow each other: once a wait has
+  read well, the count starts again. One contact's failure never holds up other contacts. A contact
+  whose contact conditions could not be read when a trigger fired is not lost: they are listed on the
+  automation's page with the contacts who triggered it while it was paused, for you to enroll or
+  discard. When you enroll them, anyone who still can't be read stays on that list. Someone who starts
+  the automation another way in the meantime leaves the list, so nobody is started twice. The same happens to an automation's contacts when starting them fails, and every other
+  automation goes on as usual.
+- **Contact conditions run one question per condition.** Two large segments named in contact
+  conditions used to be combined into one database question that could pass the database's limit, so
+  nobody got in. Each condition is now its own question.
+- **A deleted mark that isn't text (#878).** A stored automation or scoring condition carrying a
+  deleted mark that is not text now pauses the automation ("is not" uses) or freezes the scoring rule,
+  exactly like a text mark. Before, that mark was dropped when the rules were read, so "does not have
+  tag X" for a deleted X matched everyone.
+
+#### What changes for rules you already have
+
+- Number conditions on a custom field skip values that are text (see above, also for exclusions).
+- "Is Yes" and "is not Yes" on a Yes / No field also count true, 1 and on as Yes.
+- A stored "created before / after" that is no date ("soon", "01/15/2026") and a stored day count that is
+  blank, 0 or text match nobody, and their segment shows **Broken rule** until you fill in a real value.
+- "Created before / after" with a "T" or a time zone in the stored value is now read as the moment it
+  names. The old text comparison put people created earlier or later that same day on the wrong side.
+
 ### A segment inside another segment's rules
 
 Inside a segment's rules (and a scoring condition's), **is in / is not in** reads the named group's

@@ -2,7 +2,7 @@
 // out the cause (`brokenCause` in $lib/server/rule-health), and the segment page note, the Segments
 // page badge tooltip and the Dashboard's Needs attention row all word it here, the same way.
 
-export type DeadKind = 'list' | 'tag' | 'score' | 'stage';
+export type DeadKind = 'list' | 'tag' | 'score' | 'stage' | 'band' | 'company'; // #886: band, company
 
 export type BrokenCause = {
 	/** Kinds of deleted things this segment's OWN rules use (empty = none). */
@@ -20,7 +20,7 @@ export type BrokenCause = {
 	matchAll: boolean;
 };
 
-const KIND_WORD: Record<DeadKind, string> = { list: 'list', tag: 'tag', score: 'score', stage: 'pipeline stage' };
+const KIND_WORD: Record<DeadKind, string> = { list: 'list', tag: 'tag', score: 'score', stage: 'pipeline stage', band: 'score band', company: 'company' };
 
 function orList(words: string[]): string {
 	if (words.length <= 1) return words[0] ?? '';

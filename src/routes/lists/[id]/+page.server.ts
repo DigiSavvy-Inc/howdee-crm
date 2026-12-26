@@ -1,3 +1,4 @@
+import { loadRuleRetention } from '$lib/server/rule-retention';
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
 import { fireTagRemovedTriggers } from '$lib/server/contact-triggers';
 import type { PageServerLoad } from './$types';
@@ -214,6 +215,8 @@ export const load: PageServerLoad = async (event) => {
 	// #836: one snapshot for this load (dead rules, the broken note, the not-in filters, the bulk pickers).
 	const ruleHealth = await loadRuleHealth(db);
 	const deadKeys: string[] = (segRules?.rules ?? []).filter((r) => r && !r.invalid && ruleHealth?.deadRule(r, 'segment')).map(deadRuleKey);
+	// #886: how far back form submissions and site activity go (beside "did not" rules).
+	const retention = group.kind === 'segment' ? await loadRuleRetention(db) : null;
 	const brokenSegment = !!ruleHealth?.brokenSegments.has(id);
 	// #836: what makes it broken (its own rule, another segment, or both), for the note.
 	const brokenWhy = ruleHealth ? brokenCause(ruleHealth, id) : null;
@@ -337,6 +340,7 @@ export const load: PageServerLoad = async (event) => {
 			deletedRules,
 			deletedScoreRules,
 			deadKeys,
+			retention,
 			brokenSegment,
 			brokenWhy,
 			companyPicker,
@@ -434,6 +438,7 @@ export const load: PageServerLoad = async (event) => {
 		deletedRules,
 		deletedScoreRules,
 		deadKeys,
+		retention,
 		brokenSegment,
 		brokenWhy,
 		companyPicker,

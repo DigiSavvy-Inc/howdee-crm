@@ -14,11 +14,21 @@ import {
 const db = (env as any).DB as D1Database;
 const creds = { token: 't', stream: 'broadcast', txStream: 'outbound' };
 
+/** `stream:address` of every suppression the mock was asked to delete. */
+let lifted: string[] = [];
 type Supp = { EmailAddress: string; SuppressionReason: string };
 /** Mock Postmark: `dumps[stream]` is that stream's dump; `down` = every request throws. */
 function mockPostmark(dumps: Record<string, Supp[]>, opts: { down?: boolean } = {}) {
+	lifted = [];
 	const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
 		if (opts.down) throw new Error('network down');
+		// #884: an operator's resubscribe lifts manual suppressions.
+		const del = /\/message-streams\/([^/]+)\/suppressions\/delete$/.exec(url);
+		if (del && init?.method === 'POST') {
+			const asked = (JSON.parse(String(init.body)).Suppressions as { EmailAddress: string }[]).map((s) => s.EmailAddress);
+			lifted.push(...asked.map((e) => `${decodeURIComponent(del[1])}:${e}`));
+			return new Response(JSON.stringify({ Suppressions: asked.map((EmailAddress) => ({ EmailAddress, Status: 'Deleted', Message: null })) }), { status: 200 });
+		}
 		const m = /\/message-streams\/([^/]+)\/suppressions\/dump$/.exec(url);
 		if (!m || (init?.method && init.method !== 'GET')) return new Response('unexpected', { status: 500 });
 		return new Response(JSON.stringify({ Suppressions: dumps[decodeURIComponent(m[1])] ?? [] }), { status: 200 });
@@ -278,7 +288,9 @@ describe('resubscribe guard', () => {
 		if (!sel.ok) throw new Error(sel.error);
 		const out = await bulkResubscribe(db, sel, { postmark: creds });
 		expect(out).toMatchObject({ ok: true, affected: 2, skipped: 2 });
-		if (out.ok) expect(out.message).toBe('Resubscribed 2 · 2 skipped: suppressed in Postmark (bounce/spam)');
+		if (out.ok) expect(out.message).toBe('Resubscribed 2 · 2 skipped: suppressed in Postmark (bounce/spam) · 1 manual suppression lifted in Postmark');
+		// #884: on both streams for manual@; never for the bounce or the complaint.
+		expect(lifted.sort()).toEqual(['broadcast:manual@b.test', 'outbound:manual@b.test']);
 		expect([await subscribed(hard), await subscribed(spam), await subscribed(manual), await subscribed(clean)]).toEqual([0, 0, 1, 1]);
 	});
 

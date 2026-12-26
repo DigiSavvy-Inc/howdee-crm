@@ -3,6 +3,8 @@
 // No engine / send / enroll imports here, so the write layer and read paths can use it.
 
 import { displayLinksInText } from '$lib/link-display';
+import { isEngagementKind, parseEngagementConfig } from '$lib/engagement-trigger';
+import { parseSubscriptionConfig } from '$lib/subscription-trigger';
 import { localParts, localToUtc, sqliteUtc } from './businessdays';
 import { foldedRestarts } from './restart-prune';
 import type { IgnoredReason } from '$lib/automation-reentry';
@@ -481,8 +483,14 @@ export async function goalHit(
 			}
 			if (hit) return 'segment';
 		} else if (rule.kind === 'stage') {
+			// #887: a real move only. A stage delete writes a system row from = to (the cards it moved)
+			// and rewrites earlier moves into the deleted stage (`to_stage_deleted` set): neither counts.
+			// A person's move out of the deleted stage into this one also reads from = to now: it counts.
 			const hit = await db
-				.prepare('SELECT 1 FROM pipeline_history WHERE contact_id = ? AND to_stage_id = ? AND created_at >= ? LIMIT 1')
+				.prepare(
+					`SELECT 1 FROM pipeline_history WHERE contact_id = ? AND to_stage_id = ? AND created_at >= ?
+					   AND NOT (from_stage_id IS to_stage_id AND actor_kind = 'system') AND to_stage_deleted IS NULL LIMIT 1`
+				)
 				.bind(e.contact_id, rule.stage_id, e.enrolled_at)
 				.first();
 			if (hit) return 'stage';
@@ -586,7 +594,9 @@ export async function recordPendingTriggers(
 	// #806: the restart rules the live start would apply, kept for the resume: `restartable` = the
 	// contacts a list / tag add really added (undefined = all); the start was this automation's own
 	// change for `ownChangeIds`, or for everyone when `actorAutomationId` is this automation.
-	rules: { restartable?: number[]; actorAutomationId?: number | null; ownChangeIds?: number[] } = {}
+	// #887: `campaignId` = the email an opens / clicks start fired on (its "once per email" record
+	// is written when the pending start is enrolled).
+	rules: { restartable?: number[]; actorAutomationId?: number | null; ownChangeIds?: number[]; campaignId?: number | null } = {}
 ): Promise<void> {
 	const ids = [...new Set(contactIds.filter((n) => Number.isInteger(n) && n > 0))];
 	const restartable = rules.restartable ? new Set(rules.restartable) : null;
@@ -603,15 +613,15 @@ export async function recordPendingTriggers(
 		// automation a repeat changes nothing, as with the INSERT OR IGNORE before #806.
 		await db
 			.prepare(
-				`INSERT INTO automation_pending_triggers (automation_id, contact_id, source, trigger_id, can_restart, actor_automation_id)
-				 SELECT ?, c.id, ?, ?, json_extract(j.value, '$.r'), json_extract(j.value, '$.a')
+				`INSERT INTO automation_pending_triggers (automation_id, contact_id, source, trigger_id, can_restart, actor_automation_id, campaign_id)
+				 SELECT ?, c.id, ?, ?, json_extract(j.value, '$.r'), json_extract(j.value, '$.a'), ?
 				 FROM json_each(?) j JOIN contacts c ON c.id = json_extract(j.value, '$.c') WHERE true
 				 ON CONFLICT(automation_id, contact_id) DO UPDATE SET
 				   can_restart = MAX(can_restart, excluded.can_restart),
 				   actor_automation_id = CASE WHEN actor_automation_id IS excluded.actor_automation_id THEN actor_automation_id END
 				 WHERE (SELECT a.reentry FROM automations a WHERE a.id = automation_pending_triggers.automation_id) = 'restart'`
 			)
-			.bind(automationId, source.slice(0, 60), triggerId, JSON.stringify(rows.slice(i, i + 500)))
+			.bind(automationId, source.slice(0, 60), triggerId, rules.campaignId ?? null, JSON.stringify(rows.slice(i, i + 500)))
 			.run();
 	}
 }
@@ -648,6 +658,46 @@ export async function pendingTriggerGroups(
 		groups.set(r.trigger_id, g);
 	}
 	return [...groups].map(([triggerId, g]) => ({ triggerId, ...g }));
+}
+
+/** One start trigger as `pendingOptedOut` reads it. */
+type PendingTrigger = { trigger_type: string; trigger_list_id: number | null; trigger_config: string | null };
+
+/**
+ * #884: of these recorded contacts, who has since opted out of the topic list their start is about:
+ * the list they were added to, the topic they opted in to, or the list an opens / clicks start asks
+ * for. Any opt-out counts for "added to a list" (someone opted out is never recorded there), else
+ * one made since the contact was recorded. A start fired BY an opt-out or an unsubscribe is left
+ * alone. `triggers` = the trigger that fired, or every trigger of the automation when that is gone.
+ */
+export async function pendingOptedOut(db: D1Database, automationId: number, contactIds: number[], triggers: PendingTrigger[]): Promise<Set<number>> {
+	const checks: { list: number; ever: boolean; optIn: boolean }[] = [];
+	for (const t of triggers) {
+		const list =
+			t.trigger_type === 'list_added'
+				? t.trigger_list_id
+				: t.trigger_type === 'subscription_changed'
+					? parseSubscriptionConfig(t.trigger_config).topic_list_id
+					: isEngagementKind(t.trigger_type)
+						? parseEngagementConfig(t.trigger_type, t.trigger_config).list_id
+						: null;
+		if (list) checks.push({ list, ever: t.trigger_type === 'list_added', optIn: t.trigger_type === 'subscription_changed' });
+	}
+	const out = new Set<number>();
+	for (const c of checks) {
+		for (let i = 0; i < contactIds.length; i += 500) {
+			const rows = await db
+				.prepare(
+					`SELECT p.contact_id FROM automation_pending_triggers p JOIN topic_optouts o ON o.contact_id = p.contact_id
+					 WHERE p.automation_id = ?1 AND p.contact_id IN (SELECT value FROM json_each(?2)) AND o.list_id = ?3
+					   AND (?4 = 1 OR o.created_at >= p.at) AND (?5 = 0 OR p.source = 'subscription:topic_optin')`
+				)
+				.bind(automationId, JSON.stringify(contactIds.slice(i, i + 500)), c.list, c.ever ? 1 : 0, c.optIn ? 1 : 0)
+				.all<{ contact_id: number }>();
+			for (const r of rows.results) out.add(r.contact_id);
+		}
+	}
+	return out;
 }
 
 /** #805: drop the recorded rows of these contacts only (the groups a resume did enroll). */

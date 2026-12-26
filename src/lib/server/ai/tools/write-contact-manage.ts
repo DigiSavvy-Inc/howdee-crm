@@ -30,12 +30,19 @@ import { HYGIENE_INVALID_TAG, checkAddress } from '../../hygiene';
 import { snapshot as seoSnapshot } from '../../snapshot';
 import { contactIdsArg, displayName, emailArg, emailOwner } from './write-contacts';
 import { contactWriteTriggerNotes, dateTriggerContactNotes, newContactTriggerNotes, restoreTriggerNotes } from './trigger-guard';
+import { campaignAudienceNotes, conditionFedScores, scoreTriggerNotes } from './send-guard';
+import { activePassNotes } from './step-guard';
 import { ToolInputError, UndoRefused, strArg, type ToolContext, type WriteTool } from './types';
 import { DELETE_OFF_MESSAGE, getAssistantConfig } from '../config';
 import { setTierOverride, tierOverrideStates } from '../../tier-override';
 import { computeEngagement } from '../../engagement';
 import { TIERS } from '$lib/engagement-view';
 import { TIER_OVERRIDE_DAYS_MAX, normalizeTierOverride, tierActionTitle, tierLabel } from '$lib/tier-override';
+import { hasPriorOptOut } from '../../prior-optout';
+import { droppedFieldsNote } from '../../meta';
+
+/** #884: the card note when the new contact is kept unsubscribed. */
+const PRIOR_OPTOUT_CREATE_NOTE = 'Created unsubscribed: this address was unsubscribed before. Resubscribe only with their consent.';
 
 /** Most contacts one delete_contacts call may remove. */
 export const DELETE_MAX = 50;
@@ -167,7 +174,7 @@ async function createInput(ctx: ToolContext, input: Record<string, unknown>): Pr
 	}
 	const lists: CreateInput['lists'] = [];
 	for (const ref of stringList(input, 'lists', 10)) {
-		const g = await findGroup(ctx.db, ref, ['list', 'segment']);
+		const g = await findGroup(ctx.db, ref, ['list', 'segment'], { nameFirst: true }); // #884
 		if (!g) throw new ToolInputError(`No list or segment “${ref}”. Use list_groups to find it, or create_list first.`);
 		if (g.kind === 'segment' && (g.rules ?? '').trim()) throw new ToolInputError(`“${g.name}” is a dynamic segment — its members come from its rules.`);
 		lists.push(g);
@@ -191,7 +198,7 @@ const createContact: WriteTool = {
 	name: 'create_contact',
 	tier: 'write',
 	description:
-		'Create one contact (subscribed, source "assistant"): email (required), name / first_name / last_name, company, phone, custom_fields, and optionally tags (created if missing) and lists (existing lists or hand-picked segments, by id or name). Address-hygiene warnings (typo, role address, disposable, no mail server) come back in the result. If the email already exists nothing is created and the existing contact is returned. Never starts an automation.',
+		'Create one contact (subscribed, source "assistant"): email (required), name / first_name / last_name, company, phone, custom_fields, and optionally tags (created if missing) and lists (existing lists or hand-picked segments, by id or name). Address-hygiene warnings (typo, role address, disposable, no mail server) come back in the result. If the email already exists nothing is created and the existing contact is returned. Never enrolls anyone itself; waits for approval when the new contact may enter a segment that starts an automation, change a score that starts one, or join the audience of a scheduled campaign.',
 	input_schema: {
 		type: 'object',
 		properties: {
@@ -217,21 +224,25 @@ const createContact: WriteTool = {
 			tags: [...c.tags, HYGIENE_INVALID_TAG],
 			listIds: c.lists.map((g) => g.id),
 			company: !!c.scalars.company,
-			fields: Object.keys(c.fields) // #808: a "Date arrives" field
-		});
+			fields: Object.keys(c.fields), // #808: a "Date arrives" field
+			email: c.email,
+			companyName: c.scalars.company
+		}, ctx.now);
 		return { count: 1, sample: [c.email], summary: `Create ${c.email}`, ...(notes.length ? { approve: true, notes } : {}) };
 	},
 	apply: async (ctx, input) => {
 		const c = await createInput(ctx, input);
 		if (await emailOwner(ctx.db, c.email)) await duplicateError(ctx, c.email);
+		// #884: an address that opted out before (and was deleted) is created unsubscribed.
+		const keptUnsubscribed = await hasPriorOptOut(ctx.db, c.email);
 		let id: number;
 		try {
 			const row = await ctx.db
 				.prepare(
 					`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, added_via)
-					 VALUES (?, ?, ?, ?, ?, 'assistant', 1, 'assistant') RETURNING id`
+					 VALUES (?, ?, ?, ?, ?, 'assistant', ?, 'assistant') RETURNING id`
 				)
-				.bind(c.email, c.scalars.name, c.scalars.first_name, c.scalars.last_name, c.scalars.company)
+				.bind(c.email, c.scalars.name, c.scalars.first_name, c.scalars.last_name, c.scalars.company, keptUnsubscribed ? 0 : 1)
 				.first<{ id: number }>();
 			id = row!.id;
 		} catch (e) {
@@ -243,7 +254,7 @@ const createContact: WriteTool = {
 		// #306 hygiene, like the machine entry paths (tag, never reject) — but tagged with
 		// enroll: false, so `hygiene:invalid` can't start an automation from here.
 		const h = await checkAddress(c.email, { lookup: ctx.mxLookup });
-		await applyContactMeta(ctx.db, id, { ...c.fields, hygiene: hygieneMeta(h) });
+		const { dropped } = await applyContactMeta(ctx.db, id, { ...c.fields, hygiene: hygieneMeta(h) });
 		const sel = asSel([id]);
 		const tags = [...c.tags];
 		if (hygieneInvalid(h) && !tags.some((t) => t.toLowerCase() === HYGIENE_INVALID_TAG)) tags.push(HYGIENE_INVALID_TAG);
@@ -260,6 +271,8 @@ const createContact: WriteTool = {
 			.bind(id)
 			.all<{ id: number }>();
 		const notes = hygieneNotes(h);
+		if (keptUnsubscribed) notes.push(PRIOR_OPTOUT_CREATE_NOTE);
+		if (dropped.length) notes.push(droppedFieldsNote(dropped, { sentence: true }));
 		const who = c.scalars.name || [c.scalars.first_name, c.scalars.last_name].filter(Boolean).join(' ') || c.email;
 		return {
 			summary: `Created ${who === c.email ? c.email : `${who} (${c.email})`}`,
@@ -267,7 +280,12 @@ const createContact: WriteTool = {
 			after: { contact_id: id, email: c.email, groups: groups.results.map((g) => g.id) } satisfies CreateState,
 			notes,
 			url: `${ctx.baseUrl}/contacts/${id}`,
-			result: { contact_id: id, hygiene: hygieneMeta(h) }
+			result: {
+				contact_id: id,
+				hygiene: hygieneMeta(h),
+				...(keptUnsubscribed ? { kept_unsubscribed: true } : {}),
+				...(dropped.length ? { fields_not_saved: dropped } : {})
+			}
 		};
 	},
 	undo: async (ctx, _before, after) => {
@@ -293,7 +311,18 @@ const createContact: WriteTool = {
 
 // ---- unsubscribe / resubscribe ----
 
-type UnsubState = { ids: number[]; at: string; suppressed: boolean };
+/** `records` (#884): the unsubscribe records this action wrote (absent on older actions). */
+type UnsubState = { ids: number[]; at: string; suppressed: boolean; records?: number[] };
+
+/** The newest unsubscribe record of each contact written with this reason. */
+async function latestRecords(db: D1Database, ids: number[], reason: string): Promise<{ contact_id: number; id: number }[]> {
+	if (!ids.length) return [];
+	const r = await db
+		.prepare(`SELECT contact_id, MAX(id) AS id FROM unsubscribes WHERE reason = ? AND contact_id IN ${IDS} GROUP BY contact_id`)
+		.bind(reason, JSON.stringify(ids))
+		.all<{ contact_id: number; id: number }>();
+	return r.results;
+}
 type ResubState = { ids: number[] };
 
 const unsubscribeContacts: WriteTool = {
@@ -323,7 +352,7 @@ const unsubscribeContacts: WriteTool = {
 				? 'Also suppresses them in Postmark: Postmark will refuse to send to these addresses. This can’t be undone from here.'
 				: `Not suppressed in Postmark. Undo is available for ${UNSUB_UNDO_HOURS} hours.`,
 			// #551: unsubscribing can move them into a trigger segment on `subscribed` or the tier (cold, #444).
-			...(await contactWriteTriggerNotes(ctx.db, subscribed, { subscribed: true, tier: true }))
+			...(await contactWriteTriggerNotes(ctx.db, subscribed, { subscribed: true, tier: true }, ctx.now))
 		];
 		return { count: sel.ids.length, sample: await sampleWithEmails(ctx, sel.ids), summary: `Unsubscribe ${plural(sel.ids.length, 'contact')}`, notes };
 	},
@@ -334,11 +363,12 @@ const unsubscribeContacts: WriteTool = {
 		const out = await bulkUnsubscribe(ctx.db, sel, { suppress: wantSuppress, postmark: ctx.postmark, reason: assistantReason(ctx), triggers: false });
 		if (!out.ok) throw new ToolInputError(out.error);
 		const now = wasSubscribed.length ? await idsWhere(ctx.db, wasSubscribed, 'subscribed = 0') : [];
+		const records = (await latestRecords(ctx.db, now, assistantReason(ctx))).map((r) => r.id);
 		const suppressed = wantSuppress && !!ctx.postmark?.token && !!ctx.postmark?.stream;
 		return {
 			summary: out.message,
 			before: { subscribed: wasSubscribed },
-			after: { ids: now, at: ctx.now.toISOString(), suppressed } satisfies UnsubState,
+			after: { ids: now, at: ctx.now.toISOString(), suppressed, records } satisfies UnsubState,
 			undoable: !suppressed,
 			url: contactsUrl(ctx, sel.ids),
 			result: { unsubscribed: out.affected, skipped: out.skipped, suppressed_in_postmark: suppressed }
@@ -363,8 +393,17 @@ const unsubscribeContacts: WriteTool = {
 			.all<{ id: number }>();
 		const ids = rows.results.map((r) => r.id);
 		if (!ids.length) throw new UndoRefused('None of these contacts can be resubscribed by Undo any more — nothing was changed.');
-		const out = await bulkResubscribe(ctx.db, asSel(ids), { postmark: ctx.postmark, triggers: false });
+		// #884: only the records this action wrote; an older opt-out of the address stays.
+		const wrote = (await latestRecords(ctx.db, ids, assistantReason(ctx))).map((r) => r.id);
+		const undoRecords = a.records ? wrote.filter((r) => a.records!.includes(r)) : wrote;
+		const out = await bulkResubscribe(ctx.db, asSel(ids), { postmark: ctx.postmark, triggers: false, undoRecords });
 		if (!out.ok) throw new UndoRefused(out.error);
+	},
+	// #885: undoing resubscribes them: trigger segments, scheduled campaigns, "Date arrives".
+	undoGuard: async (ctx, _before, after) => {
+		const a = after as UnsubState | null;
+		if (!a?.ids?.length || a.suppressed) return [];
+		return [...(await contactWriteTriggerNotes(ctx.db, a.ids, { subscribed: true, tier: true }, ctx.now)), ...(await dateTriggerContactNotes(ctx.db, a.ids))];
 	}
 };
 
@@ -391,11 +430,11 @@ const resubscribeContacts: WriteTool = {
 		const already = sel.ids.length - unsubscribed.length;
 		const notes = [
 			"Resubscribing requires each contact's consent. Approve only if you have it.",
-			`Effect: ${plural(unsubscribed.length, 'contact')} resubscribed — they can receive campaigns again. Their unsubscribe records are kept.`,
-			'Contacts Postmark suppresses for a hard bounce or spam complaint are skipped; other Postmark suppressions are not lifted.',
-			...(already ? [`${plural(already, 'contact')} already subscribed — left as is.`] : []),
+			`Effect: ${plural(unsubscribed.length, 'contact')} resubscribed — they can receive campaigns again. Their unsubscribe records are kept, marked as resubscribed since.`,
+			'Contacts the sending provider suppresses for a hard bounce or spam complaint are skipped. A manual suppression in Postmark is lifted for the contacts this resubscribes, so mail reaches them again.',
+			...(already ? [`${plural(already, 'contact')} already subscribed: it is only recorded that they agreed.`] : []),
 			// #535: a trigger segment on `subscribed` (or the tier, which resubscribing restores, #444).
-			...(await contactWriteTriggerNotes(ctx.db, unsubscribed, { subscribed: true, tier: true })),
+			...(await contactWriteTriggerNotes(ctx.db, unsubscribed, { subscribed: true, tier: true }, ctx.now)),
 			// #808: an unsubscribed contact is never started by "Date arrives"; resubscribed ones can be.
 			...(await dateTriggerContactNotes(ctx.db, unsubscribed))
 		];
@@ -421,6 +460,11 @@ const resubscribeContacts: WriteTool = {
 		if (!a?.ids?.length) return;
 		// Back to unsubscribed — a plain flag flip, no new unsubscribe record (they never asked).
 		await ctx.db.prepare(`UPDATE contacts SET subscribed = 0 WHERE subscribed = 1 AND id IN ${IDS}`).bind(JSON.stringify(a.ids)).run();
+	},
+	// #885: undoing unsubscribes them again (a "not subscribed" trigger segment, a campaign's audience).
+	undoGuard: async (ctx, _before, after) => {
+		const a = after as ResubState | null;
+		return a?.ids?.length ? contactWriteTriggerNotes(ctx.db, a.ids, { subscribed: true, tier: true }, ctx.now) : [];
 	}
 };
 
@@ -433,16 +477,20 @@ const archiveContactsTool: WriteTool = {
 	name: 'archive_contacts',
 	tier: 'write',
 	description:
-		'Archive contacts: hidden from day-to-day views and never sent to, history and subscription kept (prefer this over delete). Over 25 contacts waits for approval. Undo restores them.',
+		'Archive contacts: hidden from day-to-day views and never sent to, history and subscription kept (prefer this over delete). Waits for approval over 25 contacts, or when it changes who a scheduled campaign or a pending resend reaches. Undo restores them.',
 	input_schema: { type: 'object', properties: { ...IDS_PROPS } },
 	summarize: (input) => `${Array.isArray(input.contact_ids) ? input.contact_ids.length : 1} contact(s)`,
 	plan: async (ctx, input) => {
 		const sel = await selection(ctx, input);
+		// #885: archived contacts leave every scheduled campaign's audience.
+		const active = await idsWhere(ctx.db, sel.ids, 'archived_at IS NULL');
+		const campaigns = await campaignAudienceNotes(ctx.db, active, { archived: true }, ctx.now);
 		return {
 			count: sel.ids.length,
 			sample: await sampleWithEmails(ctx, sel.ids),
 			summary: `Archive ${plural(sel.ids.length, 'contact')}`,
-			notes: ['Effect: hidden from views and never sent to; history and subscription status are kept. Undo restores them.']
+			notes: ['Effect: hidden from views and never sent to; history and subscription status are kept. Undo restores them.', ...campaigns],
+			...(campaigns.length ? { approve: true } : {})
 		};
 	},
 	apply: async (ctx, input) => {
@@ -464,21 +512,44 @@ const archiveContactsTool: WriteTool = {
 		if (!a?.ids?.length) return;
 		const still = await idsWhere(ctx.db, a.ids, 'archived_at IS NOT NULL');
 		if (still.length) await bulkRestore(ctx.db, asSel(still));
+	},
+	// #885: undoing restores them, the same checks as restore_contacts.
+	undoGuard: async (ctx, _before, after) => {
+		const a = after as ArchiveState | null;
+		if (!a?.ids?.length) return [];
+		const still = await idsWhere(ctx.db, a.ids, 'archived_at IS NOT NULL');
+		return restoreNotes(ctx, still);
 	}
 };
+
+/** #535 / #808 / #885: what restoring `archived` can start or send. */
+async function restoreNotes(ctx: ToolContext, archived: number[]): Promise<string[]> {
+	if (!archived.length) return [];
+	// Scoring condition rules skip archived contacts, so every one of them reads these again.
+	const fed = await conditionFedScores(ctx.db, { archived: true });
+	const touched = { archived: true, scoreIds: fed.map((s) => s.id) };
+	return [
+		...(await restoreTriggerNotes(ctx.db, archived, fed)),
+		...(await dateTriggerContactNotes(ctx.db, archived)),
+		...(await scoreTriggerNotes(ctx.db, fed)),
+		...(await campaignAudienceNotes(ctx.db, archived, touched, ctx.now)),
+		...(await activePassNotes(ctx.db, archived, touched))
+	];
+}
 
 const restoreContactsTool: WriteTool = {
 	name: 'restore_contacts',
 	tier: 'write',
-	description: 'Restore archived contacts: back in views and sends (subscription status unchanged). Over 25 contacts waits for approval. Undo archives them again.',
+	description: 'Restore archived contacts: back in views and sends (subscription status unchanged). Waits for approval over 25 contacts, or when it can start an automation later, change a score that starts one, let an automation they are still in email them again, or change who a scheduled campaign or a pending resend reaches. Undo archives them again.',
 	input_schema: { type: 'object', properties: { ...IDS_PROPS } },
 	summarize: (input) => `${Array.isArray(input.contact_ids) ? input.contact_ids.length : 1} contact(s)`,
 	plan: async (ctx, input) => {
 		const sel = await selection(ctx, input);
 		// #535: archived contacts are in no dynamic segment, so a restored one can enter a trigger segment.
 		// #808: a "Date arrives" trigger skips archived contacts; restored ones count again.
+		// #885: and a scheduled campaign whose audience they rejoin.
 		const archived = await idsWhere(ctx.db, sel.ids, 'archived_at IS NOT NULL');
-		const trigger = [...(await restoreTriggerNotes(ctx.db, sel.ids)), ...(await dateTriggerContactNotes(ctx.db, archived))];
+		const trigger = await restoreNotes(ctx, archived);
 		return {
 			count: sel.ids.length,
 			sample: await sampleWithEmails(ctx, sel.ids),
@@ -519,6 +590,11 @@ const restoreContactsTool: WriteTool = {
 			)
 			.bind(JSON.stringify(back), JSON.stringify(back))
 			.run();
+	},
+	// #885: undoing archives them again: they leave scheduled campaigns' audiences.
+	undoGuard: async (ctx, _before, after) => {
+		const a = after as ArchiveState | null;
+		return a?.ids?.length ? campaignAudienceNotes(ctx.db, a.ids, { archived: true }, ctx.now) : [];
 	}
 };
 
@@ -586,7 +662,7 @@ const updateContactTierTool: WriteTool = {
 	name: 'update_contact_tier',
 	tier: 'write',
 	description:
-		'Override contacts\' engagement tier (hot, warm, cool, cold, never, new) until cleared or for `days` (1–365), or `tier: "clear"` to put them back on the automatic tier. The automatic score keeps computing underneath. Over 25 contacts waits for approval. Undo restores the previous override.',
+		'Override contacts\' engagement tier (hot, warm, cool, cold, never, new) until cleared or for `days` (1–365), or `tier: "clear"` to put them back on the automatic tier. The automatic score keeps computing underneath. Waits for approval over 25 contacts, or when the tier can start an automation later, change who a scheduled campaign reaches, or move someone on in an automation they are in. Undo restores the previous override.',
 	input_schema: {
 		type: 'object',
 		properties: {
@@ -601,7 +677,17 @@ const updateContactTierTool: WriteTool = {
 		const t = tierInput(input);
 		const sel = await selection(ctx, input);
 		// #535: a trigger segment with an engagement_tier rule.
-		const trigger = await contactWriteTriggerNotes(ctx.db, sel.ids, { tier: true });
+		// #885: only those whose override changes (setTierOverride leaves the others alone).
+		const same = await ctx.db
+			.prepare(
+				t.tier
+					? `SELECT contact_id AS id FROM contact_engagement WHERE contact_id IN ${IDS} AND tier_override = ? AND tier_override_until IS NULL AND ? IS NULL`
+					: `SELECT c.id FROM contacts c LEFT JOIN contact_engagement e ON e.contact_id = c.id WHERE c.id IN ${IDS} AND e.tier_override IS NULL`
+			)
+			.bind(JSON.stringify(sel.ids), ...(t.tier ? [t.tier, t.days ?? null] : []))
+			.all<{ id: number }>();
+		const kept = new Set(same.results.map((r) => r.id));
+		const trigger = await contactWriteTriggerNotes(ctx.db, sel.ids.filter((id) => !kept.has(id)), { tier: true }, ctx.now);
 		return {
 			count: sel.ids.length,
 			sample: await sampleWithEmails(ctx, sel.ids),
@@ -655,6 +741,11 @@ const updateContactTierTool: WriteTool = {
 				.run();
 		}
 		await computeEngagement(ctx.db, { contactIds: still.map((x) => x.id) });
+	},
+	// #885: undoing changes the tier back.
+	undoGuard: async (ctx, _before, after) => {
+		const a = after as TierAfter | null;
+		return a?.ids?.length ? contactWriteTriggerNotes(ctx.db, a.ids, { tier: true }, ctx.now) : [];
 	}
 };
 

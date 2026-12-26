@@ -15,6 +15,7 @@
 
 import { removeUnusedGroup } from '../../group-cleanup';
 import { addStep, createFromSpec, deleteStep, readSpec, reorderSteps, updateStep, validateSpec, type Actor, type WriteOpts } from '../../automation-write';
+import { repointTriggerRefs, triggerStepRefs, type TriggerStepRef } from '../../step-trigger-refs';
 import { parseGateRules } from '$lib/condition-rules';
 import { adminOnlyStepError } from '$lib/automation-actions';
 import { blocksToMarkdown } from '$lib/blocks-markdown';
@@ -506,7 +507,7 @@ async function newStepArg(ctx: ToolContext, raw: unknown): Promise<StepSpec> {
 
 type StepAfter = { automation_id: number; step: StepSnap; order: number[] };
 type OrderState = { automation_id: number; parent: number | null; label: string | null; order: number[] };
-type DeletedBefore = { automation_id: number; rows: StepSnap[]; campaigns: { id: number; step_id: number }[] };
+type DeletedBefore = { automation_id: number; rows: StepSnap[]; campaigns: { id: number; step_id: number }[]; triggers?: TriggerStepRef[] };
 
 const AUTOMATION_ID = { automation_id: { type: 'integer', description: 'Automation id (draft or paused).' } };
 const LANE_PROPS = {
@@ -745,11 +746,12 @@ export const automationDraftTools: Tool[] = [
 					.bind(JSON.stringify(ids))
 					.all<{ id: number; step_id: number }>()
 			).results;
+			const triggers = await triggerStepRefs(ctx.db, ids); // #887: starts naming an email step, for Undo
 			const r = await deleteStep(ctx.db, a.id, { step_id: root.step_id }, actorOf(ctx), WRITE_OPTS);
 			if (!r.ok) refused(r);
 			return {
 				summary: `Deleted from “${a.name}”: ${stepTitle(root.type, root.cols)}${ids.length > 1 ? ` (+${ids.length - 1} in its lanes)` : ''}`,
-				before: { automation_id: a.id, rows: subtree, campaigns } satisfies DeletedBefore,
+				before: { automation_id: a.id, rows: subtree, campaigns, triggers } satisfies DeletedBefore,
 				after: { automation_id: a.id, deleted: r.data.deleted },
 				url: url(ctx, a.id),
 				result: { automation_id: a.id, deleted: r.data.deleted }
@@ -956,4 +958,5 @@ async function recreate(db: D1Database, b: DeletedBefore): Promise<void> {
 		const to = ids.get(c.step_id);
 		if (to) await db.prepare('UPDATE campaigns SET automation_step_id = ? WHERE id = ? AND automation_step_id IS NULL').bind(to, c.id).run();
 	}
+	await repointTriggerRefs(db, b.triggers, ids); // #887: starts that named a restored email step
 }

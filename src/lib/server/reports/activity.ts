@@ -7,8 +7,10 @@
 import { stepHasLanes, parseWait, waitLaneLabels } from '$lib/automation-flow';
 import { stepNumbers, stepShortTitle } from '$lib/automation-action-labels';
 import { heldSql } from '$lib/server/forms';
+import { realUnsubscribeSql } from '$lib/server/prior-optout';
 import { linkClickCounts, type LinkClickRow } from '$lib/server/campaign-read';
 import { RESTART_PRUNE_DAYS } from '$lib/server/restart-prune';
+import { bounceReasonSql, campaignUnsubSql, otherRemovalSql, personKeySql, removalSql, spamReasonSql } from '$lib/unsubscribe-reasons';
 
 /** A report window: SQLite UTC bounds, null = open on that side (All time). */
 export type ActivityWindow = { from: string | null; to: string | null };
@@ -462,26 +464,13 @@ export const HARD_BOUNCE_LABEL = 'Hard bounce (not an unsubscribe)';
 export const SPAM_COMPLAINT_LABEL = 'Spam complaint (not an unsubscribe)';
 export const OTHER_REMOVAL_LABEL = 'Other Postmark suppression (not an unsubscribe)';
 
-/**
- * #833: `unsubscribes` rows that record a removal, not a choice to unsubscribe: the webhook writes
- * one for a hard bounce (`HardBounce`) and for a spam complaint (`Marked as spam`), the Postmark
- * suppression sync one per suppressed address (`postmark:HardBounce`, `postmark:SpamComplaint`).
- * Compared in lower case. Any other `postmark:` reason but `postmark:ManualSuppression` (such as
- * `postmark:Unknown`) is a removal too, in its own row. Everything else (the unsubscribe page,
- * one-click, preferences, Postmark's own unsubscribe, `postmark:ManualSuppression`, an operator or
- * bulk action) is an unsubscribe.
- */
-export const BOUNCE_REASONS = ['hardbounce', 'postmark:hardbounce'] as const;
-export const SPAM_REASONS = ['marked as spam', 'spamcomplaint', 'postmark:spamcomplaint'] as const;
-
-const REASON = "LOWER(TRIM(COALESCE(u.reason, '')))";
-const reasonIn = (list: readonly string[]) => `${REASON} IN (${list.map((r) => `'${r}'`).join(', ')})`;
-const BOUNCE_SQL = reasonIn(BOUNCE_REASONS);
-const SPAM_SQL = reasonIn(SPAM_REASONS);
-/** Any other suppression the sync recorded (`postmark:Unknown` and the like): not a choice to unsubscribe either. */
-const OTHER_SQL = `(${REASON} LIKE 'postmark:%' AND ${REASON} != 'postmark:manualsuppression' AND NOT ${BOUNCE_SQL} AND NOT ${SPAM_SQL})`;
-const REMOVED_SQL = `(${BOUNCE_SQL} OR ${SPAM_SQL} OR ${OTHER_SQL})`;
-const PERSON_SQL = 'LOWER(TRIM(u.email))';
+export { BOUNCE_REASONS, SPAM_REASONS } from '$lib/unsubscribe-reasons';
+// #888: the reason rules live in unsubscribe-reasons.ts, shared with every campaign figure.
+const BOUNCE_SQL = bounceReasonSql('u');
+const SPAM_SQL = spamReasonSql('u');
+const OTHER_SQL = otherRemovalSql('u');
+const REMOVED_SQL = removalSql('u');
+const PERSON_SQL = personKeySql('u');
 
 /**
  * #843: what an `unsubscribes` row aliased `u` records, by the rule above: 'bounce' (a hard
@@ -508,10 +497,12 @@ export type UnsubscribeCounts = {
 };
 
 /**
- * People (distinct email addresses, case-insensitive) who unsubscribed in the window, by the
+ * People (`personKeySql`: an old and a new address of one contact are one person) who unsubscribed in the window, by the
  * recorded reason or by the campaign the unsubscribe came from, and apart from them the people a
  * hard bounce or spam complaint removed. By campaign, system mail (`system_kind` set) is never
- * named: it counts under "No campaign, or system mail".
+ * named: it counts under "No campaign, or system mail". #888: a campaign's row counts the causes
+ * its own Unsubscribes count (`campaignUnsubSql`); any other cause that is not a removal goes under
+ * "No campaign", so the total still holds everyone.
  */
 export async function unsubscribeCounts(db: D1Database, w: ActivityWindow, by: UnsubscribeBy): Promise<UnsubscribeCounts> {
 	const t = timeClause('u.created_at', w);
@@ -519,7 +510,7 @@ export async function unsubscribeCounts(db: D1Database, w: ActivityWindow, by: U
 		.prepare(
 			`SELECT COUNT(DISTINCT CASE WHEN NOT ${REMOVED_SQL} THEN ${PERSON_SQL} END) AS unsubs,
 			        COUNT(DISTINCT CASE WHEN ${REMOVED_SQL} THEN ${PERSON_SQL} END) AS bounced_spam
-			 FROM unsubscribes u WHERE ${t.sql}`
+			 FROM unsubscribes u WHERE ${t.sql} AND ${realUnsubscribeSql()}`
 		)
 		.bind(...t.binds)
 		.first<{ unsubs: number; bounced_spam: number }>();
@@ -528,12 +519,12 @@ export async function unsubscribeCounts(db: D1Database, w: ActivityWindow, by: U
 	if (by === 'campaign') {
 		const res = await db
 			.prepare(
-				`SELECT CASE WHEN cp.id IS NOT NULL AND cp.system_kind IS NULL THEN cp.id END AS campaign_id,
+				`SELECT CASE WHEN cp.id IS NOT NULL AND cp.system_kind IS NULL AND (${REMOVED_SQL} OR ${campaignUnsubSql('u')}) THEN cp.id END AS campaign_id,
 				        MAX(cp.subject) AS subject,
 				        COUNT(DISTINCT CASE WHEN NOT ${REMOVED_SQL} THEN ${PERSON_SQL} END) AS unsubs,
 				        COUNT(DISTINCT CASE WHEN ${REMOVED_SQL} THEN ${PERSON_SQL} END) AS bounced_spam
 				 FROM unsubscribes u LEFT JOIN campaigns cp ON cp.id = u.campaign_id
-				 WHERE ${t.sql}
+				 WHERE ${t.sql} AND ${realUnsubscribeSql()}
 				 GROUP BY 1`
 			)
 			.bind(...t.binds)
@@ -553,7 +544,7 @@ export async function unsubscribeCounts(db: D1Database, w: ActivityWindow, by: U
 			`SELECT CASE WHEN ${BOUNCE_SQL} THEN 'removed:bounce' WHEN ${SPAM_SQL} THEN 'removed:spam' WHEN ${OTHER_SQL} THEN 'removed:other'
 			             ELSE COALESCE(NULLIF(TRIM(u.reason), ''), '') END AS reason,
 			        COUNT(DISTINCT ${PERSON_SQL}) AS people
-			 FROM unsubscribes u WHERE ${t.sql}
+			 FROM unsubscribes u WHERE ${t.sql} AND ${realUnsubscribeSql()}
 			 GROUP BY 1`
 		)
 		.bind(...t.binds)

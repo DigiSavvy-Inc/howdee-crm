@@ -5,6 +5,7 @@ import { getMailProvider } from '$lib/server/mail';
 import { requireKey, apiData, apiError } from '$lib/server/api-v1';
 import { contactsFilterQuery, resolveSelection, runBulk, BULK_CAP, type BulkOp } from '$lib/server/contact-bulk';
 import { FilterTooBigError } from '$lib/server/contacts-query';
+import { checkBulkFilter } from '$lib/server/bulk-filter-check';
 
 const ACTIONS = [
 	'add_list',
@@ -21,7 +22,11 @@ const ACTIONS = [
 type Action = (typeof ACTIONS)[number];
 
 // POST /api/v1/contacts/bulk (read_write, #214) — one bulk action over explicit `ids` or a
-// `filter` (the same query params as /contacts, e.g. { company_id: 4, tag… }). Same caps and
+// `filter` (the same query params as /contacts, e.g. { company_id: 4, status: "subscribed" }).
+// #884: a filter it doesn't fully understand is refused with a 400 that names the problem
+// (checkBulkFilter): an unknown key, a list or object value, a value the parser refuses or would
+// ignore, or a filter that narrows nothing. `all_contacts: true` acts on every contact on
+// purpose (with an empty or no `filter`). A `list` given as text of digits is a name first. Same caps and
 // guards as the UI bulk bar ($lib/server/contact-bulk): ≤ 20,000 contacts, chunks of 500,
 // `snapshot:approved` refused, a filter delete needs `confirm: "delete"`. `archive` / `restore`
 // (#280) set / clear `archived_at`; a filter excludes archived contacts unless it carries
@@ -32,7 +37,7 @@ type Action = (typeof ACTIONS)[number];
 // sync (#285) is not a bulk action here: it acts on Postmark's list, not on a selection.
 // `exclude_segment` (`segment`: id|name of a dynamic segment) tags the selection with the segment's
 // exclusion tag and appends a `tag is absent` rule to it.
-// Body: { ids?: number[], filter?: object, action, list?: id|name, segment?: id|name, tag?: name, confirm?, suppress? }
+// Body: { ids?: number[], filter?: object, all_contacts?: true, action, list?: id|name, segment?: id|name, tag?: name, confirm?, suppress? }
 // → { data: { action, matched, affected, skipped, message } }.
 export const POST: RequestHandler = async (event) => {
 	const gate = await requireKey(event, 'read_write');
@@ -53,6 +58,13 @@ export const POST: RequestHandler = async (event) => {
 	const action = body.action as Action;
 	if (!ACTIONS.includes(action)) return apiError(400, `action must be one of: ${ACTIONS.join(', ')}.`);
 
+	if (body.all_contacts !== undefined && body.all_contacts !== true) {
+		return apiError(400, 'all_contacts must be true (or left out).');
+	}
+	const allContacts = body.all_contacts === true;
+	if (allContacts && body.ids !== undefined) return apiError(400, 'all_contacts goes with a filter, not with ids.');
+	// #884: `all_contacts: true` alone = every contact (an empty filter).
+	if (allContacts && body.filter === undefined) body.filter = {};
 	const hasIds = body.ids !== undefined;
 	const hasFilter = body.filter !== undefined;
 	if (hasIds === hasFilter) return apiError(400, 'Provide exactly one of ids or filter.');
@@ -71,7 +83,8 @@ export const POST: RequestHandler = async (event) => {
 		case 'remove_list': {
 			const list = ref(body.list);
 			if (list === '') return apiError(400, 'list (id or name) is required.');
-			op = action === 'add_list' ? { action, list, create: true } : { action, list };
+			// #884: a `list` of digits as text is a name first, then an id (a number is an id).
+			op = action === 'add_list' ? { action, list, create: true, nameFirst: true } : { action, list, nameFirst: true };
 			break;
 		}
 		case 'exclude_segment': {
@@ -109,10 +122,10 @@ export const POST: RequestHandler = async (event) => {
 	const db = getDB(event);
 	let sel;
 	if (hasFilter) {
-		const params = new URLSearchParams();
-		for (const [k, v] of Object.entries(body.filter as Record<string, unknown>)) {
-			if (v !== null && v !== undefined && typeof v !== 'object') params.set(k, String(v));
-		}
+		// #884: refused unless every key is understood and the filter narrows something.
+		const checked = checkBulkFilter(body.filter as Record<string, unknown>, allContacts);
+		if (!checked.ok) return apiError(400, checked.error);
+		const params = checked.params;
 		// #705: no `status` in an API filter still means every status (not the page's `active`).
 		let query;
 		try {

@@ -7,6 +7,7 @@
 	import StatGroup from '$lib/components/StatGroup.svelte';
 	import {
 		alignText,
+		cellBetter,
 		changeSentence,
 		changeText,
 		changeTone,
@@ -18,7 +19,7 @@
 		type CompareMetric
 	} from '$lib/report-compare';
 	import type { MetricFormat } from '$lib/report-metrics';
-	import { chartView, formatCell, headerText, heatmapGrid, recordHref, scrollHint, statusBox, tableLayout } from '$lib/report-view';
+	import { chartView, formatCell, headerText, heatmapGrid, periodLabel, recordHref, scrollHint, statusBox, tableLayout } from '$lib/report-view';
 	import { overflowWatch } from '$lib/overflow-watch';
 	import type { ReportSpec } from '$lib/report-spec';
 	import type { ReportResult } from '$lib/server/reports/engine';
@@ -55,13 +56,13 @@
 	const cmp = $derived(result?.compare ?? null);
 	const perRow = $derived(cmp && cmp.mode !== 'summary' ? cmp : null);
 	type Cell =
-		| { kind: 'value'; key: string; format: MetricFormat; label: string; short?: string; sortable: boolean }
+		| { kind: 'value'; key: string; format: MetricFormat; label: string; short?: string; cents?: boolean; sortable: boolean }
 		| { kind: 'previous' | 'change'; key: string; metric: CompareMetric; label: string; sortable: false };
 	const cells = $derived.by((): Cell[] => {
 		if (!result) return [];
 		const out: Cell[] = [];
 		for (const column of result.columns) {
-			out.push({ kind: 'value', key: column.key, format: column.format, label: column.label, short: column.short, sortable: true });
+			out.push({ kind: 'value', key: column.key, format: column.format, label: column.label, short: column.short, cents: column.cents, sortable: true });
 			const metric = perRow?.metrics.find((item) => item.key === column.key);
 			if (metric) {
 				out.push({ kind: 'previous', key: `${column.key}:previous`, metric, label: compareLabel(metric, 'previous'), sortable: false });
@@ -99,9 +100,9 @@
 
 {#snippet compareCell(kind: 'previous' | 'change', metric: CompareMetric, value: CompareCell | null)}
 	{#if kind === 'previous'}
-		<td class="num prev-col">{formatCell(value?.previous ?? null, metric.format, tz)}</td>
+		<td class="num prev-col">{formatCell(value?.previous ?? null, metric.format, tz, metric.cents)}</td>
 	{:else}
-		{@const tone = changeTone(value?.change ?? null, value?.better ?? metric.better)}
+		{@const tone = changeTone(value?.change ?? null, cellBetter(metric, value))}
 		<td class="num prev-col" class:better={tone === 'better'} class:worse={tone === 'worse'} title={tone ?? undefined}>
 			{changeText(value?.change ?? null, metric.unit)}{#if tone}<span class="tone-word"> {tone}</span>{/if}
 		</td>
@@ -229,7 +230,7 @@
 						<tr>
 							{#each cells as cell (cell.key)}
 								{#if cell.kind === 'value'}
-									{@const text = formatCell(row[cell.key], cell.format, tz)}
+									{@const text = cell.format === 'text' ? periodLabel(formatCell(row[cell.key], cell.format, tz), result.currentPeriod) : formatCell(row[cell.key], cell.format, tz, cell.cents)}
 									{@const href = result.links?.[cell.key]?.[index] ?? (cell.key === linkKey ? hrefFor(index) : null)}
 									<td class:num={numeric(cell)}>
 										{#if href}<a {href}>{text}</a>{:else}{text}{/if}
@@ -246,7 +247,7 @@
 							<tr>
 								{#each cells as cell (cell.key)}
 									{#if cell.kind === 'value'}
-										<td class:num={numeric(cell)}>{cell.key === perRow.key ? only.label || 'n/a' : cell.key in only.current ? formatCell(only.current[cell.key] ?? null, cell.format, tz) : formatCell(only.fields[cell.key] ?? null, cell.format, tz)}</td>
+										<td class:num={numeric(cell)}>{cell.key === perRow.key ? only.label || 'n/a' : cell.key in only.current ? formatCell(only.current[cell.key] ?? null, cell.format, tz, cell.cents) : formatCell(only.fields[cell.key] ?? null, cell.format, tz)}</td>
 									{:else}
 										{@render compareCell(cell.kind, cell.metric, only.cells[cell.metric.key] ?? null)}
 									{/if}

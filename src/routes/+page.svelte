@@ -185,11 +185,11 @@
 			{/if}
 			Scheduled sends, automation emails and background jobs are not running. Check the clock: the app's own cron trigger (<code>triggers.crons</code> in wrangler.jsonc, and Settings → Setup), or the heartbeat Worker (cron trigger + CRON_KEY) if you run one.
 		</div>
-	{:else if data.health.overdue > 0}
-		<div class="notice warn">
-			<strong><Icon name="alert" size={16} /> {data.health.overdue} enrollment{data.health.overdue === 1 ? '' : 's'} overdue.</strong>
-			Steps due over 30 minutes ago haven't run — the heartbeat is ticking
-			{#if data.health.last_tick_at}(last {data.health.last_tick_at} UTC){/if}, so check the automations for stuck contacts.
+	{:else if data.automationLag}
+		<!-- #887: the oldest due step of an active automation is more than 15 minutes late. -->
+		<div class="notice warn" role="status">
+			<strong><Icon name="alert" size={16} /> {data.automationLag}</strong>
+			The heartbeat is running{#if data.health.last_tick_at} (last at {data.health.last_tick_at} UTC){/if}, but automations are falling behind. Check the automations for contacts that are stuck.
 		</div>
 	{/if}
 
@@ -203,6 +203,12 @@
 						<a href="/campaign/{s.id}">{s.subject}</a>
 						{#if s.kind === 'sending'}
 							— still sending since {s.at} UTC ({s.accepted} sent so far); the send was interrupted.
+						{:else if s.kind === 'queue'}
+							<!-- #883: a best-time queue is only sent once it is complete. -->
+							: its best-time queue stopped while it was being built ({s.at} UTC), so nobody in it has been sent this email. It will not finish on its own: open it and duplicate it to send it.
+						{:else if s.kind === 'resend'}
+							<!-- #883: a claimed resend is never retried by itself. -->
+							: a resend to non-openers was left unfinished{#if s.at}{' '}({s.at} UTC), {s.accepted} email{s.accepted === 1 ? '' : 's'} of it recorded as sent{/if}. It will not be retried by itself, and some people may have received it. An admin can mark it as finished on the campaign page.
 						{:else}
 							— scheduled for {s.at} UTC and not sent yet; check the heartbeat.
 						{/if}
@@ -215,18 +221,18 @@
 
 {#snippet tile(key: DashboardTileKey)}
 	{#if key === 'subscribers'}
-		<StatCell href="/contacts" label="Subscribers" value={data.tiles.subscribers} subTitle="Last 30 days: new subscribed contacts / unsubscribes">
-			<span class="up">+{data.tiles.new_subscribed_30d}</span>
-			<span class="down">−{data.tiles.unsubscribes_30d}</span>
-			<span>30d</span>
+		<StatCell href="/contacts" label="Subscribers" value={data.tiles.subscribers} subTitle="Last 30 days: new subscribed contacts, and people who left (unsubscribed, bounced, marked an email as spam or were suppressed)">
+			<span class="up">+{data.tiles.new_subscribed_30d} new</span>
+			<span class="down">−{data.tiles.unsubscribes_30d} left</span>
+			<span>in 30d</span>
 		</StatCell>
 	{:else if key === 'sent_7d'}
-		<StatCell label="Sent 7d" value={data.tiles.sent_7d} sub="recipients accepted" />
+		<StatCell label="Sent 7d" value={data.tiles.sent_7d} sub="emails sent in the last 7 days" />
 	{:else if key === 'opens_7d'}
 		<StatCell
-			label="Opens 7d"
+			label="Opens 7d (incl. automatic)"
 			value={data.tiles.opens_7d}
-			sub={data.tiles.open_rate_7d === null ? 'no sends' : `${data.tiles.open_rate_7d}% unique open rate`}
+			sub={data.tiles.open_rate_7d === null ? 'no sends' : `${data.tiles.open_rate_7d}% unique open rate, automatic opens included`}
 		/>
 	{:else if key === 'awaiting_reply'}
 		<StatCell
@@ -401,7 +407,7 @@
 					value={l.sent}
 					sub={l.errored > 0 ? `${l.errored} failed` : undefined}
 				/>
-				<StatCell href="/campaign/{l.id}?who=opens" label="Opened" value={rateText(l.open_rate)} tone={deltaWarn(l.open_delta) ? 'warn' : undefined}>
+				<StatCell href="/campaign/{l.id}?who=opens" label="Opened (incl. automatic opens)" value={rateText(l.open_rate)} tone={deltaWarn(l.open_delta) ? 'warn' : undefined}>
 					{plural(l.opens, 'contact')}{#if openD}<br />{openD}{/if}
 				</StatCell>
 				<StatCell href="/campaign/{l.id}?who=clicks" label="Clicked" value={rateText(l.click_rate)} tone={deltaWarn(l.click_delta) ? 'warn' : undefined}>

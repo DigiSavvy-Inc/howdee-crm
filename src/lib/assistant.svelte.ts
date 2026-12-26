@@ -29,3 +29,13 @@ export function clampAssistantWidth(w: number): number {
 	if (!Number.isFinite(w)) return 420;
 	return Math.max(ASSISTANT_MIN_WIDTH, Math.min(ASSISTANT_MAX_WIDTH, Math.round(w)));
 }
+
+/** #882: a request to open thread `id` in the panel (the Ask about your business box's "Open in the assistant"). */
+export const assistantThreadRequest = $state({ id: 0, n: 0 });
+
+export function openAssistantThread(id: number): void {
+	if (!Number.isInteger(id) || id <= 0) return;
+	assistantThreadRequest.id = id;
+	assistantThreadRequest.n++;
+	assistant.open = true;
+}

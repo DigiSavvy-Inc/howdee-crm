@@ -47,17 +47,43 @@ export type LoopOptions = {
 	maxToolCalls?: number;
 	deadlineMs?: number;
 	maxTokens?: number;
+	/**
+	 * #882: at the tool-call limit, ask the model once more with tools switched off, so the turn ends
+	 * with an answer from what it already read. Off by default (the turn stops at the limit).
+	 */
+	closingAnswer?: boolean;
 };
 
-const LIMIT_TEXT: Record<string, string> = {
-	tool_limit: `Stopped: this turn reached the limit of ${MAX_TOOL_CALLS} tool calls.`,
-	deadline: 'Stopped: this turn ran longer than 3 minutes.',
-	aborted: 'Stopped.'
-};
+function durationText(ms: number): string {
+	const seconds = Math.round(ms / 1000);
+	return seconds >= 120 && seconds % 60 === 0 ? `${seconds / 60} minutes` : `${seconds} seconds`;
+}
+
+/** Why a turn stopped, with this turn's own limits. */
+export function limitTexts(maxToolCalls: number, deadlineMs: number): Record<string, string> {
+	return {
+		tool_limit: `Stopped: this turn reached the limit of ${maxToolCalls} tool calls.`,
+		deadline: `Stopped: this turn ran longer than ${durationText(deadlineMs)}.`,
+		aborted: 'Stopped.'
+	};
+}
 const PENDING_TEXT = 'waiting for the user to approve an earlier action in this turn. Call it again after that if it is still needed.';
 
-export async function runTurn(o: LoopOptions): Promise<{ stopReason: StopReason; toolCalls: number; costMicros: number; usage: Usage }> {
+export type TurnResult = {
+	stopReason: StopReason;
+	toolCalls: number;
+	costMicros: number;
+	usage: Usage;
+	/** #882: the model asked for more tool calls than allowed (also when a closing answer followed). */
+	hitToolLimit: boolean;
+};
+
+export async function runTurn(o: LoopOptions): Promise<TurnResult> {
 	const maxToolCalls = o.maxToolCalls ?? MAX_TOOL_CALLS;
+	const deadlineMs = o.deadlineMs ?? TURN_DEADLINE_MS;
+	const LIMIT_TEXT = limitTexts(maxToolCalls, deadlineMs);
+	let closing = false;
+	let hitToolLimit = false;
 	const controller = new AbortController();
 	let deadlineHit = false;
 	const onAbort = () => controller.abort();
@@ -66,7 +92,7 @@ export async function runTurn(o: LoopOptions): Promise<{ stopReason: StopReason;
 	const timer = setTimeout(() => {
 		deadlineHit = true;
 		controller.abort();
-	}, o.deadlineMs ?? TURN_DEADLINE_MS);
+	}, deadlineMs);
 
 	const messages = [...o.messages];
 	const defs = toolDefinitions(o.tools);
@@ -77,7 +103,7 @@ export async function runTurn(o: LoopOptions): Promise<{ stopReason: StopReason;
 	const finish = (stopReason: StopReason) => {
 		if (LIMIT_TEXT[stopReason] && stopReason !== 'aborted') o.emit({ type: 'error', message: LIMIT_TEXT[stopReason] });
 		o.emit({ type: 'done', stopReason, toolCalls, costMicros: cost, usage: total });
-		return { stopReason, toolCalls, costMicros: cost, usage: total };
+		return { stopReason, toolCalls, costMicros: cost, usage: total, hitToolLimit };
 	};
 
 	try {
@@ -93,6 +119,7 @@ export async function runTurn(o: LoopOptions): Promise<{ stopReason: StopReason;
 				messages,
 				tools: defs,
 				maxTokens: o.maxTokens,
+				...(closing ? { noToolCalls: true } : {}),
 				signal: controller.signal
 			})) {
 				if (ev.type === 'text') {
@@ -163,6 +190,14 @@ export async function runTurn(o: LoopOptions): Promise<{ stopReason: StopReason;
 			if (results.length) {
 				await o.persist({ role: 'tool', content: results });
 				messages.push({ role: 'user', content: results });
+			}
+			if (stop === 'tool_limit') {
+				hitToolLimit = true;
+				// #882: once only, so a model that keeps asking for tools still stops here.
+				if (o.closingAnswer && !closing) {
+					closing = true;
+					continue;
+				}
 			}
 			if (stop) return finish(stop);
 		}

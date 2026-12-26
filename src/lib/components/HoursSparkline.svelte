@@ -10,7 +10,9 @@
 	const MAX_PX = 32;
 	const heights = $derived(sparkHeights(weeks.map((w) => w.hours), MAX_PX));
 	const label = (w: string) => new Date(`${w}T00:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
-	const text = (w: WeekHours) => (w.hours == null ? 'no snapshot' : `${fmtHours(w.hours)} tracked`);
+	// #888: each bar is the week's newest daily snapshot of "hours in the last 7 days", so the
+	// current week's bar is the last 7 days so far, not the calendar week.
+	const text = (w: WeekHours) => (w.hours == null ? 'no snapshot' : `${fmtHours(w.hours)} tracked in the 7 days before its latest snapshot`);
 </script>
 
 <div class="hs">
@@ -29,7 +31,7 @@
 	</div>
 	<div class="hs-axis muted" aria-hidden="true">
 		<span>{label(weeks[0]?.week ?? '')}</span>
-		<span>this week</span>
+		<span>last 7 days</span>
 	</div>
 </div>
 

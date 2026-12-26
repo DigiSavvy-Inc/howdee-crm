@@ -3,15 +3,17 @@
 	// a shared scale, one hue family told apart by dash pattern + a legend (never colour alone).
 	// Hover or keyboard-focus a bucket (arrow keys move between them) for every series' numbers.
 	// Math in $lib/trend-chart. See CLAUDE.md "Charts (#161)".
-	import { trendEmpty, trendLine, trendPeak, trendPointText, trendTotals, trendX, type TrendPoint, type TrendSeries } from '$lib/trend-chart';
+	import { markSoFar, trendEmpty, trendLine, trendPeak, trendPointText, trendTotals, trendX, type TrendPoint, type TrendSeries } from '$lib/trend-chart';
 
 	let {
-		points,
+		points: given,
 		series,
 		unit,
 		label,
 		empty = 'Nothing to show yet.'
 	}: { points: TrendPoint[]; series: TrendSeries[]; unit: 'day' | 'week' | 'month'; label: string; empty?: string } = $props();
+
+	const points = $derived(markSoFar(given)); // #888
 
 	const W = 360;
 	const H = 140;

@@ -150,6 +150,18 @@ describe('Pipeline summary', () => {
 			.prepare('INSERT INTO pipeline_cards (contact_id, stage_id, value, entered_stage_at) VALUES (?, ?, ?, ?)')
 			.bind(c!.id, stageId, value, entered)
 			.run();
+		// #888: Won this month reads the pipeline history (Win rate's rule): add the card's moves.
+		const open = await stageOf('open');
+		const move = (from: number | null, to: number, at: string) =>
+			db
+				.prepare(`INSERT INTO pipeline_history (contact_id, from_stage_id, to_stage_id, actor_kind, created_at) VALUES (?, ?, ?, 'user', ?)`)
+				.bind(c!.id, from, to, at)
+				.run();
+		if (stageId === open) await move(null, stageId, entered);
+		else {
+			await move(null, open, '2029-01-01 00:00:00');
+			await move(open, stageId, entered);
+		}
 	}
 
 	beforeEach(async () => {
@@ -175,8 +187,10 @@ describe('Pipeline summary', () => {
 		expect(s.open_value).toBe(350);
 	});
 
-	it('one source with the Sales Dashboard: active contacts only, won = current UTC month', async () => {
+	it('one source with the Sales Dashboard: open deals of active contacts, won = the month in Settings → Timezone', async () => {
 		const now = new Date('2030-03-01T00:30:00Z');
+		// #888: Won this month uses the local month; UTC here so the first second of March is March.
+		await db.prepare(`INSERT OR REPLACE INTO app_state (key, value) VALUES ('timezone', 'UTC')`).run();
 		const open = await stageOf('open');
 		const won = await stageOf('won');
 		await card('open', open, '2030-02-27 00:00:00', 100);
@@ -184,11 +198,12 @@ describe('Pipeline summary', () => {
 		await card('arch-open', open, '2029-01-01 00:00:00', 70, true); // archived: not open, not stalled
 		await card('won-this', won, '2030-03-01 00:00:00', 300); // first second of the UTC month
 		await card('won-last', won, '2030-02-28 23:59:59', 400); // last month
-		await card('arch-won', won, '2030-03-01 00:10:00', 900, true); // archived
+		await card('arch-won', won, '2030-03-01 00:10:00', 900, true); // archived: a closed deal still counts (#888)
 		const s = await loadPipelineSummary(db, now);
-		// #788 added weighted_value / weighted_excluded (tests/pipeline-deal-fields-788.test.ts).
-		expect(s).toMatchObject({ open_count: 2, open_value: 120, won_month_count: 1, won_month_value: 300, stalled_count: 1 });
 		const sales = await salesDashboardFor(db, 'sales', now);
+		await db.prepare(`DELETE FROM app_state WHERE key = 'timezone'`).run();
+		// #788 added weighted_value / weighted_excluded (tests/pipeline-deal-fields-788.test.ts).
+		expect(s).toMatchObject({ open_count: 2, open_value: 120, won_month_count: 2, won_month_value: 1200, stalled_count: 1 });
 		expect(sales?.summary).toEqual(s);
 		expect(sales?.stalled).toBe(s.stalled_count);
 	});

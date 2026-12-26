@@ -9,6 +9,7 @@ import { daysSince, dealDatesFor, STALLED_DAYS, type DealDates } from '$lib/pipe
 import { parseWorkspaceMode, type WorkspaceMode } from '$lib/workspace-mode';
 import { localParts } from './businessdays';
 import { getTimezone } from './settings';
+import { wonThisMonth } from './won-this-month';
 
 export { STALLED_DAYS };
 /**
@@ -64,7 +65,8 @@ export type PipelineSummary = {
 	/** Cards in an open stage. */
 	open_count: number;
 	/** Their total value. */
-	open_value: number;
+	/** Null when no open deal has a value (#888): unknown, shown as a dash, never 0. */
+	open_value: number | null;
 	/** Cards sitting in a won stage whose `entered_stage_at` is in the current UTC month. */
 	won_month_count: number;
 	won_month_value: number;
@@ -95,11 +97,10 @@ function sqlTime(d: Date): string {
 
 /**
  * Open deals, Open value, Won this month and Stalled deals in one read, over cards whose contact
- * is active (#782: also behind the Email / CRM Pipeline tile, `loadPipelineTile`). "Won this month" is the #207 rule: a
- * card in a won stage whose `entered_stage_at` is on or after the first of the current UTC month
- * (`strftime('%Y-%m-01 00:00:00', …)`), taken from `now` instead of SQLite's clock so both rules
- * use one clock. Stalled = `stalledCardSql` (#788: the stage's `stale_days`, else STALLED_DAYS;
- * exactly the limit is not stalled). Weighted value / excluded = `weightedValueSql` over open
+ * is active (#782: also behind the Email / CRM Pipeline tile, `loadPipelineTile`). "Won this month"
+ * (#888) is Win rate's rule over the current month in Settings → Timezone (`wonThisMonth`): each
+ * deal once by its final outcome, archived contacts' closed deals included. Stalled = `stalledCardSql` (#788: the stage's `stale_days`, else STALLED_DAYS;
+ * exactly the limit is not stalled). Open value is null when no open deal has a value (#888). Weighted value / excluded = `weightedValueSql` over open
  * cards. Covers the whole pipeline (no owner / search).
  */
 export async function loadPipelineSummary(db: D1Database, now: Date = new Date()): Promise<PipelineSummary> {
@@ -109,9 +110,7 @@ export async function loadPipelineSummary(db: D1Database, now: Date = new Date()
 		.prepare(
 			`SELECT
 			   COALESCE(SUM(s.kind = 'open'), 0) AS open_count,
-			   COALESCE(SUM(CASE WHEN s.kind = 'open' THEN pc.value END), 0) AS open_value,
-			   COALESCE(SUM(s.kind = 'won' AND pc.entered_stage_at >= strftime('%Y-%m-01 00:00:00', ?)), 0) AS won_month_count,
-			   COALESCE(SUM(CASE WHEN s.kind = 'won' AND pc.entered_stage_at >= strftime('%Y-%m-01 00:00:00', ?) THEN pc.value END), 0) AS won_month_value,
+			   SUM(CASE WHEN s.kind = 'open' THEN pc.value END) AS open_value,
 			   COALESCE(SUM(${stalledCardSql('pc', 's', '?')}), 0) AS stalled_count,
 			   COALESCE(SUM(CASE WHEN s.kind = 'open' THEN ${weighted} END), 0) AS weighted_value,
 			   COALESCE(SUM(s.kind = 'open' AND ${weighted} IS NULL), 0) AS weighted_excluded
@@ -119,11 +118,15 @@ export async function loadPipelineSummary(db: D1Database, now: Date = new Date()
 			 JOIN pipeline_stages s ON s.id = pc.stage_id
 			 JOIN contacts c ON c.id = pc.contact_id AND c.archived_at IS NULL`
 		)
-		.bind(at, at, at)
-		.first<PipelineSummary>();
-	return (
-		row ?? { open_count: 0, open_value: 0, won_month_count: 0, won_month_value: 0, stalled_count: 0, weighted_value: 0, weighted_excluded: 0 }
-	);
+		.bind(at)
+		.first<Omit<PipelineSummary, 'won_month_count' | 'won_month_value'>>();
+	// #888: Won this month = Win rate's rule over the local month (won-this-month.ts).
+	const won = await wonThisMonth(db, now);
+	return {
+		...(row ?? { open_count: 0, open_value: null, stalled_count: 0, weighted_value: 0, weighted_excluded: 0 }),
+		won_month_count: won.count,
+		won_month_value: won.value ?? 0
+	};
 }
 
 /** Every open stage in board order with its active cards' count and total value. */

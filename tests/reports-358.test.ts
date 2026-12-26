@@ -163,8 +163,9 @@ describe('time-series bucketing', () => {
 		const def = builtInByKey('list-growth')!;
 		const res = await runBuiltIn(db, def, resolveParams(def, new URLSearchParams('p_by=month&p_measure=subscribed')), member, new Date('2026-10-20T00:00:00Z'));
 		expect(res.rows).toEqual([
-			{ period: '2026-09', total: 8, [`id_${f.news}`]: 8 },
-			{ period: '2026-10', total: 9, [`id_${f.news}`]: 9 }
+			// #888: no total column (groups share members).
+			{ period: '2026-09', [`id_${f.news}`]: 8 },
+			{ period: '2026-10', [`id_${f.news}`]: 9 }
 		]);
 	});
 });
@@ -303,7 +304,10 @@ describe('/api/v1/reports', () => {
 
 		await db.prepare('INSERT INTO list_size_daily (day, list_id, members, subscribed) VALUES (?, ?, 3, 2)').bind(new Date().toISOString().slice(0, 10), f.news).run();
 		const growth = await runRefGET(ev('/api/v1/reports/builtin:list-growth/run?by=day&p_measure=subscribed', key, { params: { ref: 'builtin:list-growth' } }));
-		expect((await growth.json<any>()).data.rows[0]).toMatchObject({ total: 2 });
+		// #888: no total column; the group's own series holds today's size.
+		const growthRows = (await growth.json<any>()).data.rows;
+		expect(growthRows.at(-1)).toMatchObject({ [`id_${f.news}`]: 2 });
+		expect(growthRows.at(-1)).not.toHaveProperty('total');
 
 		const blocked = await runRefGET(ev(`/api/v1/reports/${hoursReport.id}/run`, key, { params: { ref: String(hoursReport.id) } }));
 		expect(blocked.status).toBe(403);

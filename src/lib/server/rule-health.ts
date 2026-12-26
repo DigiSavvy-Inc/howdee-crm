@@ -29,7 +29,8 @@
 // A snapshot (`loadRuleHealth`, 4 reads) is complete: callers load one per request or tick and
 // pass it down. Reads only. Nothing here sends, schedules, activates or enrolls.
 
-import { ruleScoreId, UNREADABLE_RULE } from '$lib/condition-rules';
+import { DELETED_BAND, ruleScoreId, UNREADABLE_RULE } from '$lib/condition-rules';
+import { parseBands } from '$lib/scoring';
 import type { BrokenCause, DeadKind } from '$lib/broken-segment';
 import { parseRules, ruleUncompilable, ruleValueUnreadable, type SegmentRule } from './segment-query';
 
@@ -91,7 +92,7 @@ export type RuleRef = { field: string; op?: string; value?: string; value2?: str
 export type RuleCtx = 'segment' | 'condition';
 
 /** What a delete is about to remove: used to see what WOULD break, before anything is written. */
-export type Gone = { groupIds?: number[]; scoreIds?: number[]; tagNames?: string[]; stageIds?: number[] };
+export type Gone = { groupIds?: number[]; scoreIds?: number[]; tagNames?: string[]; stageIds?: number[]; companyIds?: number[] };
 
 /** #870: a stored rule carrying a deleted mark (`invalid`) that is not text. Every compiler reads any
  *  truthy mark as "matches nobody", but `deadRule` only knows text marks. */
@@ -123,6 +124,18 @@ export function ruleStageId(r: RuleRef): number | null {
 	return r.field === 'pipeline_stage' && (r.op === 'is' || r.op === 'not') ? positiveId(r.value) : null;
 }
 
+/** #886: the company id a `company_id` "is" rule names, or null. */
+export function ruleCompanyId(r: RuleRef): number | null {
+	return r.field === 'company_id' && r.op === 'is' ? positiveId(r.value) : null;
+}
+
+/** #886: the band label (lower case) a `score_band` rule names, or null. */
+function bandLabelOf(r: RuleRef): string | null {
+	if (r.field !== 'score_band' || typeof r.value !== 'string') return null;
+	const v = r.value.trim().toLowerCase();
+	return v || null;
+}
+
 /** #839: the email step id an "opened / clicked step" rule names, or null. */
 export function ruleStepId(r: RuleRef): number | null {
 	return r.field === 'step_opened' || r.field === 'step_clicked' ? positiveId(r.value) : null;
@@ -136,7 +149,7 @@ function scoreIdOf(r: RuleRef): number | null {
 /** True when a rule names something by reference (so its health needs the database). */
 export function ruleHasRef(r: RuleRef): boolean {
 	// #867: the run-time stand-in for a stored entry that is not a rule is undecidable (see ruleUnknown).
-	return r.field === UNREADABLE_RULE || !!r.invalid || ruleGroupId(r) !== null || ruleStageId(r) !== null || scoreIdOf(r) !== null || ruleStepId(r) !== null;
+	return r.field === UNREADABLE_RULE || !!r.invalid || ruleGroupId(r) !== null || ruleStageId(r) !== null || scoreIdOf(r) !== null || ruleStepId(r) !== null || ruleCompanyId(r) !== null;
 }
 
 /** A NEGATIVE use: true for people OUTSIDE the thing it names ("not in", "does not have", "not in
@@ -186,6 +199,8 @@ export type RuleHealth = {
 	stageMissing(id: number): boolean;
 	/** #839: true when no email step has this id. */
 	stepMissing(id: number): boolean;
+	/** #886: true when no company has this id. */
+	companyMissing(id: number): boolean;
 	/** A rule set has a dead rule, or names (by a `list` rule) a broken segment. */
 	ruleSetDead(rules: readonly RuleRef[], ctx?: RuleCtx): boolean;
 	/** Every broken rule-based segment. */
@@ -204,13 +219,17 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 	const goneGroups = new Set(opts.gone?.groupIds ?? []);
 	const goneScores = new Set(opts.gone?.scoreIds ?? []);
 	const goneStages = new Set(opts.gone?.stageIds ?? []);
-	const [groupRows, segRows, scoreRows, stageRows, stepRows] = await db.batch([
+	const goneCompanies = new Set(opts.gone?.companyIds ?? []);
+	const [groupRows, segRows, scoreRows, stageRows, stepRows, companyRows] = await db.batch([
 		db.prepare('SELECT id FROM lists'),
 		db.prepare("SELECT id, name, rules FROM lists WHERE kind = 'segment' AND rules IS NOT NULL"),
-		db.prepare('SELECT id FROM score_defs'),
+		// #886: with their bands, for "band is / is not X" rules naming a band that was removed.
+		db.prepare('SELECT id, bands FROM score_defs'),
 		db.prepare('SELECT id FROM pipeline_stages'),
 		// #839: email steps, for "opened / clicked step X" rules naming a step that is gone.
-		db.prepare("SELECT id FROM automation_steps WHERE type = 'email'")
+		db.prepare("SELECT id FROM automation_steps WHERE type = 'email'"),
+		// #886: companies, for "company is X" rules naming a company that was deleted.
+		db.prepare('SELECT id FROM companies')
 	]);
 	const groups = new Set<number>();
 	for (const r of groupRows.results as { id: number }[]) if (!goneGroups.has(r.id)) groups.add(r.id);
@@ -220,7 +239,14 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 		if (parsed && !goneGroups.has(s.id)) segments.set(s.id, { id: s.id, name: s.name, rules: parsed.rules as RuleRef[], match: parsed.match });
 	}
 	const scores = new Set<number>();
-	for (const r of scoreRows.results as { id: number }[]) if (!goneScores.has(r.id)) scores.add(r.id);
+	const bands = new Map<number, Set<string>>();
+	for (const r of scoreRows.results as { id: number; bands: string | null }[]) {
+		if (goneScores.has(r.id)) continue;
+		scores.add(r.id);
+		bands.set(r.id, new Set(parseBands(r.bands).map((b) => b.label.trim().toLowerCase())));
+	}
+	const companies = new Set<number>();
+	for (const r of companyRows.results as { id: number }[]) if (!goneCompanies.has(r.id)) companies.add(r.id);
 	const stages = new Set<number>();
 	for (const r of stageRows.results as { id: number }[]) if (!goneStages.has(r.id)) stages.add(r.id);
 	const emailSteps = new Set<number>();
@@ -234,13 +260,22 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 	};
 	const deadRule = (r: RuleRef, ctx: RuleCtx = 'segment'): boolean => {
 		if (!r || typeof r !== 'object') return false;
-		if (typeof r.invalid === 'string' && r.invalid) return true; // DELETED_LIST / _SCORE / _TAG / _STAGE
+		// DELETED_LIST / _SCORE / _TAG / _STAGE / _BAND / _COMPANY. #886 / #878: any mark, text or not
+		// (every compiler reads a truthy mark as "matches nobody").
+		if (r.invalid) return true;
 		const g = ruleGroupId(r);
 		if (g !== null) return missingGroup(g) || (ctx === 'segment' && namedRuleSegment(r) !== null);
 		const st = ruleStageId(r);
 		if (st !== null) return !stages.has(st);
 		const sc = scoreIdOf(r);
-		if (sc !== null) return !scores.has(sc);
+		if (sc !== null) {
+			if (!scores.has(sc)) return true;
+			// #886: a band that is no longer on its score.
+			const band = bandLabelOf(r);
+			return band !== null && !(bands.get(sc)?.has(band) ?? false);
+		}
+		const co = ruleCompanyId(r);
+		if (co !== null) return !companies.has(co);
 		const step = ruleStepId(r);
 		if (step !== null) return !emailSteps.has(step);
 		return false;
@@ -290,6 +325,7 @@ export async function loadRuleHealth(db: D1Database, opts: { gone?: Gone } = {})
 		scoreMissing: (id) => !scores.has(id),
 		stageMissing: (id) => !stages.has(id),
 		stepMissing: (id) => !emailSteps.has(id),
+		companyMissing: (id) => !companies.has(id),
 		brokenGroup: (id) => missingGroup(id) || broken.has(id),
 		brokenSegments: broken,
 		segments,
@@ -347,7 +383,21 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 			continue;
 		}
 		if (health.deadRule(r)) {
-			own.add(r.field === 'tag' ? 'tag' : r.field === 'pipeline_stage' ? 'stage' : r.field === 'score_value' || r.field === 'score_band' ? 'score' : 'list');
+			// #886: a band removed from a score that still exists reads as a deleted band.
+			const bandGone = r.field === 'score_band' && (r.invalid === DELETED_BAND || (!r.invalid && !health.scoreMissing(scoreIdOf(r) ?? 0)));
+			own.add(
+				r.field === 'tag'
+					? 'tag'
+					: r.field === 'pipeline_stage'
+						? 'stage'
+						: bandGone
+							? 'band'
+							: r.field === 'score_value' || r.field === 'score_band'
+								? 'score'
+								: r.field === 'company_id'
+									? 'company'
+									: 'list'
+			);
 			continue;
 		}
 		if (ruleValueUnreadable(r as SegmentRule)) {
@@ -361,6 +411,6 @@ export function brokenCause(health: RuleHealth, id: number): BrokenCause | null 
 		const g = r.field === 'list' ? positiveId(r.value) : null;
 		if (g !== null && health.brokenSegments.has(g)) via.set(g, { id: g, name: health.segments.get(g)?.name ?? `segment #${g}` });
 	}
-	const order: DeadKind[] = ['list', 'tag', 'score', 'stage'];
+	const order: DeadKind[] = ['list', 'tag', 'score', 'band', 'stage', 'company'];
 	return { own: order.filter((k) => own.has(k)), via: [...via.values()], ruleBased: [...ruleBased.values()], ...(unreadable ? { unreadable } : {}), ...(uncompilable ? { uncompilable } : {}), matchAll: seg.match !== 'any' };
 }

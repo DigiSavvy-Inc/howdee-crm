@@ -138,20 +138,8 @@ export async function unsuppress(
 	stream: string,
 	email: string
 ): Promise<{ ok: boolean; message?: string }> {
-	const res = await postmarkFetch(`${API}/message-streams/${encodeURIComponent(stream)}/suppressions/delete`, {
-		method: 'POST',
-		headers: {
-			Accept: 'application/json',
-			'Content-Type': 'application/json',
-			'X-Postmark-Server-Token': token
-		},
-		body: JSON.stringify({ Suppressions: [{ EmailAddress: email }] })
-	});
-	if (!res.ok) {
-		const text = await res.text().catch(() => '');
-		return { ok: false, message: text || `Postmark error ${res.status}` };
-	}
-	return { ok: true };
+	const { removed } = await unsuppressMany(token, stream, [email]);
+	return removed.length ? { ok: true } : { ok: false, message: 'Postmark did not remove the suppression.' };
 }
 
 const SUPPRESS_BATCH = 50; // Postmark's per-request limit for the suppressions endpoint
@@ -194,6 +182,53 @@ export async function suppressMany(
 	return { suppressed, failed };
 }
 
+/** Failed requests in a row after which `unsuppressMany` stops asking (the provider is down). */
+const UNSUPPRESS_GIVE_UP = 3;
+
+/**
+ * Lift many suppressions on a stream (#884, an operator's resubscribe): 50 per request, at most
+ * `maxRequests`, never throws. Postmark answers 200 with a `Status` per address, so only an
+ * address it reports as `Deleted` counts as removed; everything else (a failed request, an address
+ * it refused, addresses past the limit) is simply not in `removed`.
+ */
+export async function unsuppressMany(
+	token: string,
+	stream: string,
+	emails: string[],
+	maxRequests = Number.POSITIVE_INFINITY
+): Promise<{ removed: string[]; requests: number }> {
+	const removed: string[] = [];
+	let requests = 0;
+	let failedInARow = 0;
+	for (const part of chunk(emails, SUPPRESS_BATCH)) {
+		if (requests >= maxRequests || failedInARow >= UNSUPPRESS_GIVE_UP) break;
+		requests++;
+		try {
+			const res = await postmarkFetch(`${API}/message-streams/${encodeURIComponent(stream)}/suppressions/delete`, {
+				method: 'POST',
+				headers: {
+					Accept: 'application/json',
+					'Content-Type': 'application/json',
+					'X-Postmark-Server-Token': token
+				},
+				body: JSON.stringify({ Suppressions: part.map((EmailAddress) => ({ EmailAddress })) })
+			});
+			if (!res.ok) {
+				failedInARow++;
+				continue;
+			}
+			failedInARow = 0;
+			const body = (await res.json().catch(() => null)) as { Suppressions?: { EmailAddress?: unknown; Status?: unknown }[] } | null;
+			for (const r of Array.isArray(body?.Suppressions) ? body.Suppressions : []) {
+				if (r?.Status === 'Deleted' && typeof r.EmailAddress === 'string') removed.push(r.EmailAddress.trim().toLowerCase());
+			}
+		} catch {
+			failedInARow++;
+		}
+	}
+	return { removed, requests };
+}
+
 export type PostmarkSuppression = {
 	EmailAddress: string;
 	SuppressionReason: string; // HardBounce | SpamComplaint | ManualSuppression
@@ -228,7 +263,15 @@ export function suppressionStreams(stream?: string, txStream?: string): string[]
 	return [...new Set([stream, txStream || 'outbound'].map((s) => (s ?? '').trim()).filter(Boolean))];
 }
 
-export type SuppressionMap = Map<string, { reason: string; stream: string }>;
+/** `manualStreams` (#884): every stream that holds a manual suppression of the address (`stream`
+ *  is only the first, or the one with the bounce / complaint). */
+export type SuppressionMap = Map<string, { reason: string; stream: string; manualStreams?: string[] }>;
+
+/** The streams to lift a manual suppression from: none for a bounce or a spam complaint. */
+export function manualStreamsOf(s: { reason: string; stream: string; manualStreams?: string[] } | undefined): string[] {
+	if (!s || isHardSuppression(s.reason)) return [];
+	return s.manualStreams?.length ? s.manualStreams : [s.stream];
+}
 
 /** A bounce or spam-complaint suppression — one an operator must not resubscribe over. */
 export function isHardSuppression(reason: string): boolean {
@@ -258,7 +301,9 @@ export async function suppressionsByEmail(
 			const email = s.EmailAddress.trim().toLowerCase();
 			const reason = String(s.SuppressionReason || 'Unknown');
 			const seen = map.get(email);
-			if (!seen || (!isHardSuppression(seen.reason) && isHardSuppression(reason))) map.set(email, { reason, stream });
+			const manualStreams = [...(seen?.manualStreams ?? []), ...(isHardSuppression(reason) ? [] : [stream])];
+			if (!seen || (!isHardSuppression(seen.reason) && isHardSuppression(reason))) map.set(email, { reason, stream, manualStreams });
+			else seen.manualStreams = manualStreams;
 		}
 	}
 	return { map, errors, read };

@@ -1,5 +1,9 @@
+import { loadRuleRetention } from '$lib/server/rule-retention';
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
 import { triggerConfigForOutput } from '$lib/engagement-trigger';
+import { fromPreviousStats } from '$lib/server/automation-from-previous';
+import { maybeSentSql } from '$lib/server/email-outcome';
+import { lastEnrollmentId, pendingTriggerCampaigns, stampPendingFires } from '$lib/server/pending-trigger-fires';
 import { isValidKey } from '$lib/server/crypto-box';
 import { WEBHOOK_CLEARED_NOTE } from '$lib/automation-actions';
 import { SITE_CHOICE_REQUIRED, parseSiteChoice } from '$lib/site-trigger';
@@ -35,6 +39,7 @@ import {
 import { publicBaseUrlFor } from '$lib/server/public-url';
 import { bodyIsEmpty, readComposeBody } from '$lib/server/compose-body';
 import { sendTestEmail } from '$lib/server/test-send';
+import { BILLING_TAGS_BLANKED_NOTE } from '$lib/server/billing-merge';
 import { saveStepUndo, takeStepUndo } from '$lib/server/step-undo';
 import { isEmail } from '$lib/csv';
 import { parseApprovedSenders } from '$lib/approved-senders';
@@ -49,7 +54,7 @@ import {
 	logStatusChanges,
 	pendingTriggerCount,
 	pendingTriggerGroups,
-	clearPendingTriggerContacts,
+	clearPendingTriggerContacts, pendingOptedOut,
 	predecessors,
 	statusHistory,
 	timelineFor
@@ -186,6 +191,16 @@ export const load: PageServerLoad = async (event) => {
 	const steps = await automationStepRows(db, id);
 
 	const counts = await enrollmentCounts(db, id);
+	// #887: failed passes whose email may have been sent, and that Retry could send again.
+	const maybeSent =
+		counts.failed > 0
+			? ((
+					await db
+						.prepare(`SELECT COUNT(*) AS n FROM automation_enrollments e WHERE e.automation_id = ? AND e.status = 'failed' AND ${maybeSentSql('e')}`)
+						.bind(id)
+						.first<{ n: number }>()
+				)?.n ?? 0)
+			: 0;
 
 	const listRows = await db
 		.prepare(`SELECT id, name, kind, archived_at, (kind = 'segment' AND rules IS NOT NULL) AS dynamic FROM lists ORDER BY kind, name`)
@@ -193,11 +208,11 @@ export const load: PageServerLoad = async (event) => {
 	// #472: archived groups only where this automation already uses them (labelled "(archived)").
 	const lists = { results: forPicker(listRows.results, automationListRefs(automation, triggers, steps)) };
 
-	// Per-step funnel (#14) + branch yes/no counts.
-	const stepStats = await automationStepStats(db, id);
-
 	// #396: the inspector filters + pages in SQL (?insp_q, ?insp_status, ?insp_step, ?insp_page).
 	const sp = event.url.searchParams;
+
+	// Per-step funnel (#14) + branch yes/no counts, over all time: the canvas pills and the Activity tile.
+	const stepStats = await automationStepStats(db, id);
 	const inspFilter = {
 		q: (sp.get('insp_q') ?? '').slice(0, 200),
 		status: sp.get('insp_status') ?? '',
@@ -228,6 +243,10 @@ export const load: PageServerLoad = async (event) => {
 	// #397: Performance funnel (reached / exited by goal per step) in the picked date range.
 	const perfRange = { from: cleanDay(sp.get('perf_from')), to: cleanDay(sp.get('perf_to')) };
 	const funnel = await funnelStats(db, id, perfRange);
+	// #888: the Performance tab's own counts. Only that tab shows them (once anyone has been in the
+	// automation), and only a picked range needs a second read: without one they are the counts above.
+	const showPerformance = steps.length > 0 && counts.active + counts.completed + counts.cancelled + counts.restarted + counts.failed > 0;
+	const perfStats = showPerformance && (perfRange.from || perfRange.to) ? await automationStepStats(db, id, perfRange) : stepStats;
 
 	// #396 status strip: the next due step of a live flow.
 	const nextRun = await db
@@ -279,7 +298,9 @@ export const load: PageServerLoad = async (event) => {
 		// #254: blocks parsed + sanitised for the editor (NULL = a markdown step).
 		steps: steps.map((s) => ({ ...s, body_blocks: storedBlocks(s.body_blocks) })),
 		counts,
+		maybeSent,
 		stepStats,
+		perfStats,
 		lists: lists.results,
 		// #414: the optional topic picker (public label; a hidden one says so).
 		topics: (await topicRows(db)).map((t) => ({ id: t.id, label: topicDisplay(t)?.label ?? `${t.name} (hidden: no label)` })),
@@ -303,13 +324,21 @@ export const load: PageServerLoad = async (event) => {
 		branchHits: branchHits.results,
 		// #397
 		timeline: Object.fromEntries(timeline),
-		funnel: { ...funnel, predecessors: Object.fromEntries(predecessors(steps)), range: perfRange },
+		funnel: {
+			...funnel,
+			predecessors: Object.fromEntries(predecessors(steps)),
+			// #888: From previous over the same passes (of those that reached the step before in the range).
+			fromPrevious: showPerformance ? await fromPreviousStats(db, id, predecessors(steps), perfRange) : {},
+			range: perfRange
+		},
 		exitRules: parseExitRules(automation.exit_rules),
 		// #812: exit goals whose tag was deleted (inert): named on the goals tile.
 		goalTagsMissing: await deletedGoalTags(db, automation.exit_rules),
 		// #412: titles of the emails the trigger names; the entry conditions.
 		triggerEmails: await triggerEmailNames(db, triggers),
 		entryRules: parseGateRules(automation.entry_rules),
+		// #886: how far back form submissions and site activity go (beside "did not" rules).
+		retention: await loadRuleRetention(db),
 		statusHistory: await statusHistory(db, id),
 		pendingTriggers: await pendingTriggerCount(db, id),
 		// #398: A/B tests on email steps (variant B + per-variant stats), keyed by step id.
@@ -635,40 +664,70 @@ export const actions: Actions = {
 		const id = Number(event.params.id);
 		const automation = await getAutomation(db, id);
 		if (automation.status !== 'active') return fail(403, { error: 'Resume the automation before enrolling these contacts.' });
-		const groups = await pendingTriggerGroups(db, id);
-		if (String((await event.request.formData()).get('confirm') ?? '') !== '1') {
-			const { total, eligible } = await enrollPreviewCount(db, id, groups.flatMap((g) => g.contactIds));
-			return { pendingPreview: { total, eligible } };
-		}
-		// #805: each group as started by the trigger that fired (when it is still there).
-		// #444: "Subscription changes" contacts are often unsubscribed — let them in like the trigger does.
-		const triggers = await triggersOf(db, id);
+		const confirmed = String((await event.request.formData()).get('confirm') ?? '') === '1';
 		let enrolled = 0;
 		let skipped = 0;
-		const done: number[] = [];
-		for (const g of groups) {
-			const t = triggers.find((x) => x.id === g.triggerId) ?? null;
-			const subscription = t ? t.trigger_type === 'subscription_changed' : triggers.some((x) => x.trigger_type === 'subscription_changed');
-			const r = await enrollContactsInAutomation(db, id, g.contactIds, {
-				allowUnsubscribed: subscription,
-				trigger: t ? { id: t.id, type: t.trigger_type } : null,
-				source: { kind: 'pending' },
-				// #806: the live restart rules, kept on each recorded start; the restart limit is
-				// measured now, at resume time.
-				restartable: g.restartable,
-				ownChangeIds: g.ownChangeIds
-			});
-			if (!r.ok) {
-				// The groups already enrolled leave the list, so a retry never offers them again.
-				await clearPendingTriggerContacts(db, id, done);
-				return fail(400, { error: r.error });
+		let unread = 0;
+		let optedOut = 0; // #884: left out, off the list
+		// #886: a read that fails is a plain message, never an error page. What was enrolled before it has
+		// left the list already, group by group; everyone else is still on it.
+		try {
+			const groups = await pendingTriggerGroups(db, id);
+			// #805: each group as started by the trigger that fired (when it is still there).
+			// #444: "Subscription changes" contacts are often unsubscribed — let them in like the trigger does.
+			const triggers = await triggersOf(db, id);
+			// #884: who opted out of the start's own list or topic since they were recorded.
+			const outOf = (g: (typeof groups)[number]) => {
+				const t = triggers.find((x) => x.id === g.triggerId);
+				return pendingOptedOut(db, id, g.contactIds, t ? [t] : triggers);
+			};
+			if (!confirmed) {
+				const all = groups.flatMap((g) => g.contactIds);
+				const out = new Set<number>();
+				for (const g of groups) for (const c of await outOf(g)) out.add(c);
+				const { eligible } = await enrollPreviewCount(db, id, all.filter((c) => !out.has(c)));
+				return { pendingPreview: { total: all.length, eligible, ...(out.size ? { optedOut: out.size } : {}) } };
 			}
-			done.push(...g.contactIds);
-			enrolled += r.enrolled;
-			skipped += r.skipped;
+			// #887: the email each opens / clicks start fired on, for its "once per email" record.
+			const campaigns = await pendingTriggerCampaigns(db, id);
+			for (const g of groups) {
+				const out = await outOf(g);
+				if (out.size) {
+					await clearPendingTriggerContacts(db, id, [...out]);
+					optedOut += out.size;
+					g.contactIds = g.contactIds.filter((c) => !out.has(c));
+					if (!g.contactIds.length) continue;
+				}
+				const t = triggers.find((x) => x.id === g.triggerId) ?? null;
+				const subscription = t ? t.trigger_type === 'subscription_changed' : triggers.some((x) => x.trigger_type === 'subscription_changed');
+				const afterId = await lastEnrollmentId(db);
+				const r = await enrollContactsInAutomation(db, id, g.contactIds, {
+					allowUnsubscribed: subscription,
+					trigger: t ? { id: t.id, type: t.trigger_type } : null,
+					source: { kind: 'pending' },
+					// #806: the live restart rules, kept on each recorded start; the restart limit is
+					// measured now, at resume time.
+					restartable: g.restartable,
+					ownChangeIds: g.ownChangeIds
+				});
+				// (The groups already enrolled have left the list, so a retry never offers them again.)
+				if (!r.ok) return fail(400, { error: r.error });
+				// #887: "once per email" and visit cooldowns count for these starts, as for live ones.
+				await stampPendingFires(db, { automationId: id, trigger: t, contactIds: g.contactIds, afterId, campaigns, now: new Date() });
+				// #886: only who was decided leaves the list; a contact who could not be read stays on it.
+				const undecided = new Set(r.undecided ?? []);
+				await clearPendingTriggerContacts(db, id, g.contactIds.filter((c) => !undecided.has(c)));
+				enrolled += r.enrolled;
+				skipped += r.skipped - undecided.size;
+				unread += undecided.size;
+			}
+		} catch (e) {
+			console.error(`enroll pending: automation ${id} failed:`, e instanceof Error ? e.message : e);
+			return fail(503, {
+				error: `Some data could not be read just now.${enrolled ? ` ${enrolled} contact${enrolled === 1 ? ' was' : 's were'} enrolled; the rest` : ' The contacts'} are still listed here. Try again in a minute.`
+			});
 		}
-		await clearPendingTriggers(db, id);
-		return { enrolled, skipped, enrollDone: true, pendingDone: true };
+		return { enrolled, skipped, enrollDone: true, pendingDone: true, ...(unread ? { pendingUnread: unread } : {}), ...(optedOut ? { pendingOptedOut: optedOut } : {}) };
 	},
 
 	// #807: the admin has seen the chain-limit warning; it comes back with the next stop.
@@ -1081,34 +1140,38 @@ export const actions: Actions = {
 				secret: env(event, 'SESSION_SECRET'),
 				baseUrl: await publicBaseUrlFor(event)
 			},
-			{ from, to, subject, body, preheader }
+			{ from, to, subject, body, preheader, viewer: event.locals?.user ?? null }
 		);
 		if (!sent.ok) return fail(400, { testError: sent.error, testStepId: stepId });
-		return { testSuccess: true, testTo: to, testStepId: stepId };
+		// #885: billing tags left blank for someone who may not see billing, and said so.
+		return { testSuccess: true, testTo: to, testStepId: stepId, ...(sent.billingBlanked ? { testNote: BILLING_TAGS_BLANKED_NOTE } : {}) };
 	},
 
 	// --- Enrollment inspector actions (#80) ----------------------------------------
 
 	// #396: every failed pass back to active — the newest per contact, and none for a contact
 	// that already has an active pass (one active pass per contact per automation).
+	// #887: a pass whose email may have been sent is left out (a retry can send a second copy); only
+	// `maybe_sent=1`, its own button with its own warning, retries those, and only those.
 	retryAllFailed: async (event) => {
 		const db = getDB(event);
 		const id = Number(event.params.id);
+		const wantMaybe = String((await event.request.formData()).get('maybe_sent') ?? '') === '1';
 		const failed = await db
 			.prepare(
-				`SELECT e.id, e.contact_id FROM automation_enrollments e
+				`SELECT e.id, e.contact_id, ${maybeSentSql('e')} AS maybe FROM automation_enrollments e
 				 WHERE e.automation_id = ? AND e.status = 'failed' AND e.current_step_id IS NOT NULL
 				   AND NOT EXISTS (SELECT 1 FROM automation_enrollments o WHERE o.automation_id = e.automation_id AND o.contact_id = e.contact_id AND o.status = 'active')
 				 ORDER BY e.id DESC`
 			)
 			.bind(id)
-			.all<{ id: number; contact_id: number }>();
+			.all<{ id: number; contact_id: number; maybe: number }>();
 		const seen = new Set<number>();
 		const ids: number[] = [];
 		for (const f of failed.results) {
 			if (seen.has(f.contact_id)) continue;
 			seen.add(f.contact_id);
-			ids.push(f.id);
+			if (!!f.maybe === wantMaybe) ids.push(f.id);
 		}
 		for (let i = 0; i < ids.length; i += 40) {
 			const part = ids.slice(i, i + 40);
@@ -1123,31 +1186,38 @@ export const actions: Actions = {
 					.bind(...part),
 				db
 					.prepare(
-						`UPDATE automation_enrollments SET status = 'active', attempts = 0, next_run_at = datetime('now'), ended_at = NULL
+						`UPDATE automation_enrollments AS e SET status = 'active', attempts = 0, next_run_at = datetime('now'), ended_at = NULL,
+						   last_error = CASE WHEN ${maybeSentSql('e')} THEN NULL ELSE last_error END
 						 WHERE id IN (${part.map(() => '?').join(', ')}) AND status = 'failed'`
 					)
 					.bind(...part)
 			]);
 		}
 		const left = await db
-			.prepare(`SELECT COUNT(*) AS n FROM automation_enrollments WHERE automation_id = ? AND status = 'failed'`)
+			.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(${maybeSentSql('e')}), 0) AS maybe FROM automation_enrollments e WHERE automation_id = ? AND status = 'failed'`)
 			.bind(id)
-			.first<{ n: number }>();
-		return { retried: ids.length, stillFailed: left?.n ?? 0 };
+			.first<{ n: number; maybe: number }>();
+		const maybeLeft = left?.maybe ?? 0;
+		return { retried: ids.length, stillFailed: (left?.n ?? 0) - maybeLeft, ...(maybeLeft ? { stillMaybeSent: maybeLeft } : {}) };
 	},
 
 	retryEnrollment: async (event) => {
 		const db = getDB(event);
 		const id = Number(event.params.id);
-		const enrollmentId = Number((await event.request.formData()).get('enrollment_id'));
+		const fd = await event.request.formData();
+		const enrollmentId = Number(fd.get('enrollment_id'));
 		if (!enrollmentId) return fail(400, { error: 'Missing enrollment_id.' });
 
 		const enr = await db
-			.prepare(`SELECT status, current_step_id, contact_id FROM automation_enrollments WHERE id = ? AND automation_id = ?`)
+			.prepare(`SELECT e.status, e.current_step_id, e.contact_id, ${maybeSentSql('e')} AS maybe FROM automation_enrollments e WHERE e.id = ? AND e.automation_id = ?`)
 			.bind(enrollmentId, id)
-			.first<{ status: string; current_step_id: number | null; contact_id: number }>();
+			.first<{ status: string; current_step_id: number | null; contact_id: number; maybe: number }>();
 		if (!enr || enr.status !== 'failed' || enr.current_step_id === null) {
 			return fail(400, { error: 'Cannot retry: enrollment must be failed with a step pointer.' });
+		}
+		// #887: only after the warning (the button posts `maybe_sent=1` once it was confirmed).
+		if (enr.maybe && String(fd.get('maybe_sent') ?? '') !== '1') {
+			return fail(409, { error: 'This email may already have been sent, so a retry can send a second copy. Reload the page, then press Retry and confirm.' });
 		}
 		// Re-entry ('multiple') can start a NEWER pass while this failed one sits in
 		// history — reactivating would then violate ux_enrollments_active (one active
@@ -1171,7 +1241,11 @@ export const actions: Actions = {
 				)
 				.bind(enrollmentId),
 			db
-				.prepare(`UPDATE automation_enrollments SET status='active', attempts=0, next_run_at=datetime('now'), ended_at=NULL WHERE id=? AND status = 'failed'`)
+				.prepare(
+					`UPDATE automation_enrollments AS e SET status='active', attempts=0, next_run_at=datetime('now'), ended_at=NULL,
+					   last_error = CASE WHEN ${maybeSentSql('e')} THEN NULL ELSE last_error END
+					 WHERE id=? AND status = 'failed'`
+				)
 				.bind(enrollmentId)
 		]);
 		if (!reopened.meta?.changes) return fail(409, { error: 'Cannot retry: this pass is no longer failed.' });

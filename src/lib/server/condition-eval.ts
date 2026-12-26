@@ -7,7 +7,9 @@
 // db.batch. A rule that can't be compiled (unknown kind, incomplete, deleted list) counts as
 // false and is logged once per step id.
 
-import { formAnswerOp, formAnswerRef, isDeletedListRule, isDeletedScoreRule, isDeletedTagRule, ruleScoreId, ruleSetProblem, type ConditionRule, type ConditionRuleSet } from '$lib/condition-rules';
+import { DELETED_BAND, DELETED_COMPANY, formAnswerOp, formAnswerRef, isDeletedListRule, isDeletedScoreRule, isDeletedTagRule, ruleScoreId, ruleSetProblem, type ConditionRule, type ConditionRuleSet } from '$lib/condition-rules';
+import { parseBands } from '$lib/scoring';
+import { retentionProblemIn } from './rule-retention';
 import { evaluateRule } from '$lib/form-logic';
 import { normalizeFormSpec } from '$lib/forms';
 import { compileRule, compileSegment, parseRules } from './segment-query';
@@ -150,9 +152,10 @@ export async function conditionRulesProblem(
 	set: ConditionRuleSet | null,
 	// #345: a whole-flow spec names email steps by local ref, not id — the caller checks the
 	// value instead of the DB (and the compile check uses a stand-in id).
-	opts: { emailStepRef?: (value: string) => boolean } = {}
+	// #886: `stored` = checking rules already saved (before turning an automation on), not a save.
+	opts: { emailStepRef?: (value: string) => boolean; stored?: boolean } = {}
 ): Promise<string | null> {
-	const shape = ruleSetProblem(set);
+	const shape = ruleSetProblem(set, { stored: opts.stored });
 	if (shape || !set) return shape ?? 'Add at least one rule.';
 	const lists = await loadRuleLists(db, set);
 	for (const [i, r] of set.rules.entries()) {
@@ -178,8 +181,23 @@ export async function conditionRulesProblem(
 		// #836: a score rule must name a score that still exists.
 		if (isDeletedScoreRule(r)) return `Rule ${n}: its score was deleted. Pick another score or remove the rule.`;
 		const scoreId = ruleScoreId(r);
-		if (scoreId && !(await db.prepare('SELECT 1 FROM score_defs WHERE id = ?').bind(scoreId).first())) {
+		const score = scoreId ? await db.prepare('SELECT bands FROM score_defs WHERE id = ?').bind(scoreId).first<{ bands: string | null }>() : null;
+		if (scoreId && !score) {
 			return `Rule ${n}: that score no longer exists.`;
+		}
+		// #886: a band removed from its score (marked, or never marked).
+		if (r.field === 'score_band' && score) {
+			const label = (r.value ?? '').trim().toLowerCase();
+			if (r.invalid === DELETED_BAND || (label && !parseBands(score.bands).some((b) => b.label.trim().toLowerCase() === label))) {
+				return `Rule ${n}: that band is no longer on its score. Pick another band or remove the rule.`;
+			}
+		}
+		// #886: a deleted company.
+		if (r.field === 'company_id' && r.op === 'is') {
+			const co = positiveId(r.value);
+			if (r.invalid === DELETED_COMPANY || (co && !(await db.prepare('SELECT 1 FROM companies WHERE id = ?').bind(co).first()))) {
+				return `Rule ${n}: that company no longer exists. Pick another company or remove the rule.`;
+			}
 		}
 		if (r.field === 'list') {
 			const list = lists.get(positiveId(r.value) ?? 0);
@@ -205,42 +223,86 @@ export async function conditionRulesProblem(
 		const compiled = stepRule && opts.emailStepRef ? { ...r, value: '1' } : r;
 		if (!compileConditionRule(compiled, lists)) return `Rule ${n} isn't a valid condition — check its operator and value.`;
 	}
-	return null;
+	// #886: a "did not" window longer than the records behind it go back. Only refused when saving: for
+	// rules already stored a shorter window reads the very same records, so it is no reason to keep an
+	// automation from being resumed.
+	return opts.stored ? null : retentionProblemIn(db, set.rules, 'Rule');
 }
 
 /**
  * #412: which of these contacts match a rule set (an automation's entry conditions). Same
  * compile rules as `evaluateRules` — a rule that can't be compiled counts as false — but one
- * query per 500 ids instead of one per contact. Order of `contactIds` is kept.
+ * statement per rule per 500 ids instead of one per contact. Order of `contactIds` is kept.
+ * #886: throws when nothing could be read at all; contacts whose own read failed are left out (see
+ * `contactsMatchingRulesDetail`, which names them).
  */
 export async function contactsMatchingRules(db: D1Database, set: ConditionRuleSet, contactIds: number[], health?: RuleHealth): Promise<number[]> {
-	if (contactIds.length === 0) return [];
+	const r = await contactsMatchingRulesDetail(db, set, contactIds, health);
+	if (r.undecided.length && r.undecided.length === new Set(contactIds).size) throw r.error;
+	return r.matched;
+}
+
+/** #886: after this many contacts in a row can't be read, the rest are not tried (the database is
+ *  down, and every try costs a request). */
+export const READ_FAILURES_IN_A_ROW = 3;
+
+/**
+ * #886: `contactsMatchingRules` with the contacts it could not decide. One statement PER RULE
+ * (combined here), so two large segments named in the conditions never add up past D1's 100 bound
+ * values in one statement (that failed, and nobody got in). A failed read is not "does not match":
+ * a chunk that fails is read again in halves, and those in halves, down to the contacts whose own
+ * read fails (a few reads for one bad contact in 500, not 500). Such a contact is `undecided`, as is every contact not read after `READ_FAILURES_IN_A_ROW` failures in a row.
+ * `error` = the last failure. Both lists keep the order of `contactIds`.
+ */
+export async function contactsMatchingRulesDetail(
+	db: D1Database,
+	set: ConditionRuleSet,
+	contactIds: number[],
+	health?: RuleHealth
+): Promise<{ matched: number[]; undecided: number[]; error: unknown }> {
+	const out = (matched: number[]) => ({ matched, undecided: [], error: null });
+	if (contactIds.length === 0) return out([]);
 	const lists = await loadRuleLists(db, set, health);
-	const parts: string[] = [];
-	const binds: unknown[] = [];
-	for (const r of set.rules) {
-		const c = compileConditionRule(r, lists);
-		if (!c) {
-			parts.push('0');
-			continue;
-		}
-		parts.push(`(${c.clause})`);
-		binds.push(...c.binds);
-	}
-	const where = parts.length ? parts.join(set.match === 'any' ? ' OR ' : ' AND ') : set.match === 'any' ? '0' : '1';
+	const compiled = set.rules.map((r) => compileConditionRule(r, lists));
+	if (compiled.length === 0) return out(set.match === 'any' ? [] : [...contactIds]);
+	const live = compiled.filter((c): c is CompiledRule => c !== null);
+	// A rule that can't compile is false: an `all` set then matches nobody (no read needed).
+	if (!live.length || (set.match !== 'any' && live.length < compiled.length)) return out([]);
+	const read = async (ids: number[]): Promise<number[]> => {
+		const results = await db.batch<{ id: number }>(
+			live.map((c) => db.prepare(`SELECT c.id FROM contacts c WHERE c.id IN (SELECT value FROM json_each(?)) AND (${c.clause})`).bind(JSON.stringify(ids), ...c.binds))
+		);
+		const hits = results.map((r) => new Set(r.results.map((x) => x.id)));
+		return ids.filter((id) => (set.match === 'any' ? hits.some((h) => h.has(id)) : hits.every((h) => h.has(id))));
+	};
 	const hit = new Set<number>();
-	for (let i = 0; i < contactIds.length; i += 500) {
-		try {
-			const rows = await db
-				.prepare(`SELECT c.id FROM contacts c WHERE c.id IN (SELECT value FROM json_each(?)) AND (${where})`)
-				.bind(JSON.stringify(contactIds.slice(i, i + 500)), ...binds)
-				.all<{ id: number }>();
-			for (const r of rows.results) hit.add(r.id);
-		} catch (err) {
-			console.warn(`entry conditions failed (${err instanceof Error ? err.message : String(err)}) — nobody matches`);
+	const undecided = new Set<number>();
+	let error: unknown = null;
+	// Failures of single contacts, in a row; a read that works starts the count again.
+	let inARow = 0;
+	const decide = async (ids: number[]): Promise<void> => {
+		if (inARow >= READ_FAILURES_IN_A_ROW) {
+			for (const id of ids) undecided.add(id);
+			return;
 		}
-	}
-	return contactIds.filter((id) => hit.has(id));
+		try {
+			for (const id of await read(ids)) hit.add(id);
+			inARow = 0;
+		} catch (e) {
+			error = e;
+			if (ids.length === 1) {
+				undecided.add(ids[0]);
+				inARow++;
+				return;
+			}
+			const half = Math.ceil(ids.length / 2);
+			await decide(ids.slice(0, half));
+			await decide(ids.slice(half));
+		}
+	};
+	for (let i = 0; i < contactIds.length; i += 500) await decide(contactIds.slice(i, i + 500));
+	if (undecided.size) console.warn(`contact conditions could not be read for ${undecided.size} contact(s) (${error instanceof Error ? error.message : String(error)}): not decided`);
+	return { matched: contactIds.filter((id) => hit.has(id)), undecided: contactIds.filter((id) => undecided.has(id)), error };
 }
 
 const warned = new Set<string>();
@@ -270,11 +332,8 @@ export async function evaluateRules(
 		if (r.field !== 'form_answer') continue;
 		// #851: a marked rule counts as false, as every other marked rule does here (compileConditionRule).
 		if (r.invalid) continue;
-		try {
-			results[i] = await evaluateFormAnswer(db, contactId, r, opts.enrollmentId);
-		} catch (err) {
-			warnOnce(opts.stepId, i, r, `failed (${err instanceof Error ? err.message : String(err)})`);
-		}
+		// #886: a failed read is thrown (retried later), never read as false.
+		results[i] = await evaluateFormAnswer(db, contactId, r, opts.enrollmentId);
 	}
 	set.rules.forEach((r, i) => {
 		if (r.field === 'form_answer') return;
@@ -290,19 +349,10 @@ export async function evaluateRules(
 	});
 
 	if (stmts.length) {
-		try {
-			const res = await db.batch<{ hit: number }>(stmts.map((s) => s.stmt));
-			res.forEach((r, j) => (results[stmts[j].index] = r.results.length > 0));
-		} catch {
-			// One bad statement fails the batch — run them one by one so only it counts false.
-			for (const s of stmts) {
-				try {
-					results[s.index] = !!(await s.stmt.first<{ hit: number }>());
-				} catch (err) {
-					warnOnce(opts.stepId, s.index, set.rules[s.index], `failed (${err instanceof Error ? err.message : String(err)})`);
-				}
-			}
-		}
+		// #886: a failed read is not "does not match". It is thrown, so the engine's per-pass catch
+		// retries this pass later (counting toward its attempts) while the other passes go on.
+		const res = await db.batch<{ hit: number }>(stmts.map((s) => s.stmt));
+		res.forEach((r, j) => (results[stmts[j].index] = r.results.length > 0));
 	}
 
 	const pass = set.match === 'any' ? results.some(Boolean) : results.every(Boolean);

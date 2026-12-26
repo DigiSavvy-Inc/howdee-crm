@@ -2,9 +2,8 @@
 // instead of the engine's per-recipient-row subqueries, so a built-in can
 //  - count **per contact** (a contact who got the original and the resend is one
 //    recipient; an opener on either pass is one opener),
-//  - limit a campaign to the recipients sent in a range (recipients have no timestamp: a
-//    row's send time is its first delivery / bounce event, else the campaign's send time —
-//    the same stand-in the deliverability checks use), and
+//  - limit a campaign to the recipients sent in a range (a row's send time is its own `sent_at`;
+//    a row from before that column: its first delivery / bounce event, else the campaign's), and
 //  - split a step's sends by A/B variant (`recipients.ab_variant`).
 // Openers follow the engine's rule (#453): a click, or an open `classifyProxyOpen` doesn't
 // flag — checked against the delivery of the same recipient row (the same pass).
@@ -13,6 +12,10 @@ import { hardBounceSql } from '$lib/server/bounce-filter';
 import { classifyProxyOpen } from '$lib/server/engagement';
 import { visibleCampaignSql } from '$lib/server/system-mail';
 import { reportPct } from '$lib/report-metrics';
+import { campaignUnsubSql, personKeySql } from '$lib/unsubscribe-reasons';
+// #888: Unsubscribes come from the campaign's `unsubscribes` rows (the app's page, one-click,
+// preferences, the provider), not from unsubscribe events: the rule and the person key are the
+// SQL of unsubscribe-reasons.ts, so this count equals `campaignUnsubCountSql` on every page.
 
 export type CampaignCounts = {
 	recipients: number;
@@ -20,7 +23,10 @@ export type CampaignCounts = {
 	delivered: number;
 	opens: number;
 	clicks: number;
+	/** #888: people, each once, whatever `perContact` says. */
 	unsubs: number;
+	/** #888: what the unsubscribe rate divides by (`campaignPeopleSql`): people, a resend included. */
+	people: number;
 	bounces: number;
 	/** #862: hard bounces only (`hardBounceSql`, the Deliverability rule). Not a report column. */
 	hard_bounces: number;
@@ -52,10 +58,15 @@ type RecipientRow = {
 	id: number;
 	campaign_id: number;
 	contact_id: number | null;
+	person: string;
+	/** 1 = sent inside the range (always 1 without one). */
+	in_range: number;
 	status: string;
 	send_pass: string | null;
 	ab_variant: string | null;
 };
+
+type UnsubRow = { campaign_id: number; person: string; created_at: string };
 
 type EventRow = {
 	campaign_id: number;
@@ -67,7 +78,7 @@ type EventRow = {
 	hard: number;
 };
 
-const SEND_TIME = `COALESCE(
+const SEND_TIME = `COALESCE(r.sent_at,
 	(SELECT MIN(se.recorded_at) FROM events se WHERE se.recipient_id = r.id AND se.type IN ('delivery', 'bounce')),
 	cp.sent_at, cp.created_at)`;
 
@@ -78,6 +89,8 @@ type Sets = {
 	opens: Set<string>;
 	clicks: Set<string>;
 	unsubs: Set<string>;
+	/** Person keys of the accepted recipients. */
+	people: Set<string>;
 	bounces: Set<string>;
 	hardBounces: Set<string>;
 	spam: Set<string>;
@@ -92,6 +105,7 @@ function emptySets(): Sets {
 		opens: new Set(),
 		clicks: new Set(),
 		unsubs: new Set(),
+		people: new Set(),
 		bounces: new Set(),
 		hardBounces: new Set(),
 		spam: new Set(),
@@ -101,18 +115,21 @@ function emptySets(): Sets {
 
 export async function campaignCounts(db: D1Database, ids: number[], opts: CountOpts = {}): Promise<CountsResult> {
 	const recipients: RecipientRow[] = [];
+	// #888: everyone with a send of the campaign, in the range or not (`<campaign>:<person>`).
+	const known = new Set<string>();
 	const events: EventRow[] = [];
 	const replies: { campaign_id: number; contact_id: number | null }[] = [];
+	const unsubRows: UnsubRow[] = [];
 	for (const slice of chunks(ids, 80)) {
 		const m = marks(slice.length);
-		const since = (opts.since ? ` AND ${SEND_TIME} >= ?` : '') + (opts.until ? ` AND ${SEND_TIME} <= ?` : '');
-		const binds: unknown[] = [...slice, ...(opts.since ? [opts.since] : []), ...(opts.until ? [opts.until] : [])];
-		const [r, e, rp] = await db.batch([
+		const range = [opts.since ? `${SEND_TIME} >= ?` : '', opts.until ? `${SEND_TIME} <= ?` : ''].filter(Boolean).join(' AND ') || '1';
+		const binds: unknown[] = [...(opts.since ? [opts.since] : []), ...(opts.until ? [opts.until] : []), ...slice];
+		const [r, e, rp, us] = await db.batch([
 			db
 				.prepare(
-					`SELECT r.id, r.campaign_id, r.contact_id, r.status, r.send_pass, r.ab_variant
+					`SELECT r.id, r.campaign_id, r.contact_id, ${personKeySql('r')} AS person, (${range}) AS in_range, r.status, r.send_pass, r.ab_variant
 					 FROM recipients r JOIN campaigns cp ON cp.id = r.campaign_id
-					 WHERE r.campaign_id IN (${m}) AND r.status IN ('accepted', 'error')${since}`
+					 WHERE r.campaign_id IN (${m}) AND r.status IN ('accepted', 'error')`
 				)
 				.bind(...binds),
 			db
@@ -121,14 +138,25 @@ export async function campaignCounts(db: D1Database, ids: number[], opts: CountO
 					        CASE WHEN e.type = 'open' THEN e.detail END AS detail, e.recorded_at,
 					        CASE WHEN e.type = 'bounce' AND ${hardBounceSql('e')} THEN 1 ELSE 0 END AS hard
 					 FROM events e
-					 WHERE e.campaign_id IN (${m}) AND e.type IN ('delivery', 'open', 'click', 'unsubscribe', 'bounce', 'spam')`
+					 WHERE e.campaign_id IN (${m}) AND e.type IN ('delivery', 'open', 'click', 'bounce', 'spam')`
 				)
 				.bind(...slice),
-			db.prepare(`SELECT campaign_id, contact_id FROM replies WHERE campaign_id IN (${m})`).bind(...slice)
+			// #888: an automatic reply (out of office, an auto-responder) is not a reply.
+			db.prepare(`SELECT campaign_id, contact_id FROM replies WHERE campaign_id IN (${m}) AND COALESCE(auto_reply, 0) = 0`).bind(...slice),
+			db
+				.prepare(
+					`SELECT u.campaign_id, ${personKeySql('u')} AS person, u.created_at FROM unsubscribes u
+					 WHERE u.campaign_id IN (${m}) AND ${campaignUnsubSql('u')}`
+				)
+				.bind(...slice)
 		]);
-		recipients.push(...((r.results ?? []) as RecipientRow[]));
+		for (const row of (r.results ?? []) as RecipientRow[]) {
+			known.add(`${row.campaign_id}:${row.person}`);
+			if (row.in_range) recipients.push(row);
+		}
 		events.push(...((e.results ?? []) as EventRow[]));
 		replies.push(...((rp.results ?? []) as { campaign_id: number; contact_id: number | null }[]));
+		unsubRows.push(...((us.results ?? []) as UnsubRow[]));
 	}
 
 	const byId = new Map<number, RecipientRow>();
@@ -149,20 +177,22 @@ export async function campaignCounts(db: D1Database, ids: number[], opts: CountO
 	}
 
 	const sets = new Map<string, Sets>();
+	const groupOf = (key: string): Sets => {
+		let s = sets.get(key);
+		if (!s) sets.set(key, (s = emptySets()));
+		return s;
+	};
 	const groupsOf = (row: RecipientRow): Sets[] => {
 		const keys = [String(row.campaign_id)];
 		if (opts.byVariant && row.ab_variant) keys.push(`${row.campaign_id}:${row.ab_variant}`);
-		return keys.map((key) => {
-			let s = sets.get(key);
-			if (!s) sets.set(key, (s = emptySets()));
-			return s;
-		});
+		return keys.map(groupOf);
 	};
 	const who = (row: RecipientRow) => (opts.perContact && row.contact_id != null ? `c${row.contact_id}` : `r${row.id}`);
 
 	for (const row of recipients) {
 		for (const s of groupsOf(row)) {
 			(row.status === 'accepted' ? s.accepted : s.errored).add(who(row));
+			if (row.status === 'accepted') s.people.add(row.person);
 			if (row.contact_id != null) s.contacts.add(row.contact_id);
 		}
 	}
@@ -193,9 +223,6 @@ export async function campaignCounts(db: D1Database, ids: number[], opts: CountO
 				case 'open':
 					if (!isProxy(ev, deliveredAt.get(row.id) ?? null)) s.opens.add(id);
 					break;
-				case 'unsubscribe':
-					s.unsubs.add(id);
-					break;
 				case 'bounce':
 					s.bounces.add(id);
 					if (Number(ev.hard) === 1) s.hardBounces.add(id);
@@ -204,6 +231,24 @@ export async function campaignCounts(db: D1Database, ids: number[], opts: CountO
 					s.spam.add(id);
 					break;
 			}
+		}
+	}
+
+	// #888: an unsubscribe belongs to its person's sends, so a range or a variant keeps only its own
+	// recipients' unsubscribes. Deleting a contact deletes their send records but keeps the
+	// unsubscribe: it still counts for the campaign, in a range by the day it was recorded (the send
+	// time is gone), and in no variant.
+	const byPerson = new Map<string, RecipientRow>();
+	for (const row of recipients) {
+		const key = `${row.campaign_id}:${row.person}`;
+		if (!byPerson.has(key)) byPerson.set(key, row);
+	}
+	for (const u of unsubRows) {
+		const key = `${u.campaign_id}:${u.person}`;
+		const row = byPerson.get(key);
+		if (row) for (const s of groupsOf(row)) s.unsubs.add(u.person);
+		else if (!known.has(key) && (!opts.since || u.created_at >= opts.since) && (!opts.until || u.created_at <= opts.until)) {
+			groupOf(String(u.campaign_id)).unsubs.add(u.person);
 		}
 	}
 
@@ -225,6 +270,7 @@ export async function campaignCounts(db: D1Database, ids: number[], opts: CountO
 			opens: s.opens.size,
 			clicks: s.clicks.size,
 			unsubs: s.unsubs.size,
+			people: new Set([...s.people, ...s.unsubs]).size,
 			bounces: s.bounces.size,
 			hard_bounces: s.hardBounces.size,
 			spam: s.spam.size,
@@ -244,7 +290,7 @@ export function applyCounts(row: Record<string, unknown>, c: CampaignCounts): vo
 	row.open_rate = reportPct(c.opens, c.recipients);
 	row.click_rate = reportPct(c.clicks, c.recipients);
 	row.ctor = reportPct(c.clicks, c.opens);
-	row.unsub_rate = reportPct(c.unsubs, c.recipients, true);
+	row.unsub_rate = reportPct(c.unsubs, c.people, true); // #888: people, not emails
 	row.bounce_rate = reportPct(c.bounces, c.recipients, true);
 	row.complaint_rate = reportPct(c.spam, c.recipients, true);
 }

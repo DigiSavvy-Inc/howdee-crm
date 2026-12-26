@@ -41,9 +41,9 @@ beforeEach(async () => {
 	]);
 });
 
-function ev(aid: number) {
+function ev(aid: number, confirm = true) {
 	const fd = new FormData();
-	fd.append('confirm', '1');
+	if (confirm) fd.append('confirm', '1');
 	return {
 		platform: { env },
 		params: { id: String(aid) },
@@ -83,5 +83,51 @@ describe('enroll pending (#805)', () => {
 		const again: any = await actions.enrollPending(ev(aid));
 		expect(again.enrolled).toBe(1);
 		expect((await db.prepare('SELECT COUNT(*) AS n FROM automation_pending_triggers').first<{ n: number }>())!.n).toBe(0);
+	});
+});
+
+describe('enroll pending leaves out who opted out meanwhile (#884)', () => {
+	const contact = async (email: string) => (await one<{ id: number }>('INSERT INTO contacts (email, subscribed) VALUES (?, 1) RETURNING id', email)).id;
+	const optOut = (c: number, l: number, at: string) => db.prepare('INSERT INTO topic_optouts (contact_id, list_id, created_at) VALUES (?, ?, ?)').bind(c, l, at).run();
+	async function flow(triggers: any[]) {
+		const made = await createAutomation(db, { name: 'Flow', triggers }, { kind: 'user', id: 1 });
+		if (!made.ok) throw new Error(made.error);
+		const aid = made.data.automation_id;
+		await db.prepare("INSERT INTO automation_steps (automation_id, position, type, tag_action, tag_name, subject, body_md, from_email, delay_before_seconds) VALUES (?, 0, 'tag', 'add', 'x', '', '', '', 3600)").bind(aid).run();
+		await db.prepare("UPDATE automations SET status = 'active' WHERE id = ?").bind(aid).run();
+		return { aid, triggers: await triggersOf(db, aid) };
+	}
+	const topic = async (name: string) => (await one<{ id: number }>("INSERT INTO lists (name, kind, public_topic) VALUES (?, 'list', 1) RETURNING id", name)).id;
+	const enrolled = async (aid: number) => (await db.prepare('SELECT contact_id FROM automation_enrollments WHERE automation_id = ? ORDER BY contact_id').bind(aid).all<{ contact_id: number }>()).results.map((r) => r.contact_id);
+	const pending = async () => (await one<{ n: number }>('SELECT COUNT(*) AS n FROM automation_pending_triggers')).n;
+
+	it('added to a list: the preview and the enroll say how many, and their rows go', async () => {
+		const l = await topic('News');
+		const other = await topic('Other');
+		const { aid, triggers } = await flow([{ type: 'list_added', list_id: l }]);
+		const stays = await contact('stays@ourco.example');
+		const left = await contact('left@ourco.example');
+		await recordPendingTriggers(db, aid, [stays, left], 'list_added', triggers[0].id);
+		await optOut(left, l, '2099-01-01 00:00:00');
+		await optOut(stays, other, '2099-01-01 00:00:00');
+		expect(await actions.enrollPending(ev(aid, false))).toEqual({ pendingPreview: { total: 2, eligible: 1, optedOut: 1 } });
+		expect(await pending()).toBe(2);
+		expect(await actions.enrollPending(ev(aid))).toMatchObject({ enrolled: 1, skipped: 0, pendingOptedOut: 1 });
+		expect(await enrolled(aid)).toEqual([stays]);
+		expect(await pending()).toBe(0);
+	});
+
+	it('a topic start: an opt-in taken back since is left out, a start fired by the opt-out is not', async () => {
+		const l = await topic('News');
+		const { aid, triggers } = await flow([{ type: 'subscription_changed', events: ['topic_optin', 'topic_optout'], topic_list_id: l }]);
+		const inThenOut = await contact('in-then-out@ourco.example');
+		const byOptOut = await contact('by-opt-out@ourco.example');
+		await recordPendingTriggers(db, aid, [inThenOut], 'subscription:topic_optin', triggers[0].id);
+		await recordPendingTriggers(db, aid, [byOptOut], 'subscription:topic_optout', triggers[0].id);
+		await optOut(inThenOut, l, '2099-01-01 00:00:00');
+		await optOut(byOptOut, l, '2099-01-01 00:00:00');
+		expect(await actions.enrollPending(ev(aid))).toMatchObject({ enrolled: 1, pendingOptedOut: 1 });
+		expect(await enrolled(aid)).toEqual([byOptOut]);
+		expect(await pending()).toBe(0);
 	});
 });

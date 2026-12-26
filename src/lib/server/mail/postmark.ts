@@ -5,6 +5,7 @@
 
 import {
 	isHardSuppression,
+	manualStreamsOf,
 	sendBatch as pmSendBatch,
 	suppress as pmSuppress,
 	suppressionDump,
@@ -12,6 +13,7 @@ import {
 	suppressionStreams,
 	suppressMany as pmSuppressMany,
 	unsuppress as pmUnsuppress,
+	unsuppressMany as pmUnsuppressMany,
 	type PostmarkMessage,
 	type PostmarkResult
 } from '../postmark';
@@ -32,7 +34,7 @@ import {
 	type SendResult
 } from './provider';
 
-export { isHardSuppression, suppressionStreams };
+export { isHardSuppression, manualStreamsOf, suppressionStreams };
 export type { PostmarkMessage, PostmarkResult };
 
 export type PostmarkProviderOptions = {
@@ -348,6 +350,11 @@ export function postmarkProvider(opts: PostmarkProviderOptions): MailProvider {
 				const stream = scope || streams.broadcast;
 				if (!stream) return { ok: false, message: 'No broadcast stream configured.' };
 				return pmUnsuppress(token, stream, email);
+			},
+			async removeMany(emails, scope, maxRequests) {
+				const stream = scope || streams.broadcast;
+				if (!stream) return { removed: [], requests: 0 };
+				return pmUnsuppressMany(token, stream, emails, maxRequests);
 			},
 			async addMany(emails, reason) {
 				if (reason !== 'unsubscribe') return { suppressed: emails.length, failed: 0 };

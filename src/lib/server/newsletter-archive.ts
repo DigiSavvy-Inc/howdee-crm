@@ -297,11 +297,6 @@ export async function unpublishIssue(db: D1Database, id: number): Promise<boolea
 	return res.meta.changes > 0;
 }
 
-/** Compose's "Publish to newsletter archive after sending". */
-export async function setArchiveAfterSend(db: D1Database, id: number, on: boolean): Promise<void> {
-	await db.prepare('UPDATE campaigns SET archive_after_send = ? WHERE id = ?').bind(on ? 1 : 0, id).run();
-}
-
 /** Called when a campaign becomes 'sent' (compose send, scheduler, best-time drain). Publishes
  *  when Compose's checkbox was ticked or the audience / topic is an auto-publish group.
  *  Best-effort: never throws (a send must never fail on the archive). */

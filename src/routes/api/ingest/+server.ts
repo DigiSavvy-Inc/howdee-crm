@@ -6,7 +6,8 @@ import { safeEqual } from '$lib/server/auth';
 import { checkAddress, recordHygiene } from '$lib/server/hygiene';
 import { autoEnroll, addTag } from '$lib/server/automations';
 import { syncCompanyMembership } from '$lib/server/companies';
-import { safeMetaJson } from '$lib/server/meta';
+import { droppedFieldsNote, fitMeta, parseStoredMeta } from '$lib/server/meta';
+import { hasPriorOptOut } from '$lib/server/prior-optout';
 import { guardReportUrl } from '$lib/server/report-url';
 import { snapshot } from '$lib/server/snapshot';
 import { findSiteByKey } from '$lib/server/site-tracking';
@@ -317,6 +318,8 @@ export const POST: RequestHandler = async (event) => {
 		.prepare('SELECT id, company FROM contacts WHERE email = ?')
 		.bind(email)
 		.first<{ id: number; company: string | null }>();
+	// #884: a new contact whose address opted out before (and was deleted) is created unsubscribed.
+	const keptUnsubscribed = !existing && (await hasPriorOptOut(db, email));
 	// #808: an existing contact's watched values before this write ("Field changes", the date
 	// recheck mark).
 	const before: WatchValues = existing ? await watchSnapshot(db, existing.id) : {};
@@ -324,8 +327,8 @@ export const POST: RequestHandler = async (event) => {
 	await db
 		.prepare(
 			trusted
-				? `INSERT INTO contacts (email, name, first_name, last_name, company, source, added_via)
-				   VALUES (?, ?, ?, ?, ?, ?, 'form')
+				? `INSERT INTO contacts (email, name, first_name, last_name, company, source, added_via, subscribed)
+				   VALUES (?, ?, ?, ?, ?, ?, 'form', ?)
 				   ON CONFLICT(email) DO UPDATE SET
 				     name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
 				     first_name = COALESCE(NULLIF(excluded.first_name, ''), contacts.first_name),
@@ -333,15 +336,15 @@ export const POST: RequestHandler = async (event) => {
 				     company = COALESCE(NULLIF(excluded.company, ''), contacts.company),
 				     archived_at = NULL` // #280: arriving again = re-engaged → restore
 				: // #742: body not trusted — fill blank fields only, never overwrite, never restore.
-					`INSERT INTO contacts (email, name, first_name, last_name, company, source, added_via)
-				   VALUES (?, ?, ?, ?, ?, ?, 'form')
+					`INSERT INTO contacts (email, name, first_name, last_name, company, source, added_via, subscribed)
+				   VALUES (?, ?, ?, ?, ?, ?, 'form', ?)
 				   ON CONFLICT(email) DO UPDATE SET
 				     name = COALESCE(NULLIF(contacts.name, ''), NULLIF(excluded.name, ''), contacts.name),
 				     first_name = COALESCE(NULLIF(contacts.first_name, ''), NULLIF(excluded.first_name, ''), contacts.first_name),
 				     last_name = COALESCE(NULLIF(contacts.last_name, ''), NULLIF(excluded.last_name, ''), contacts.last_name),
 				     company = COALESCE(NULLIF(contacts.company, ''), NULLIF(excluded.company, ''), contacts.company)`
 		)
-		.bind(email, fullName, first, last, company || null, source)
+		.bind(email, fullName, first, last, company || null, source, keptUnsubscribed ? 0 : 1)
 		.run();
 	// The company text only changed when it was written: always when trusted, else only when blank.
 	const companyApplied = !!company && (trusted || !existing || !String(existing.company ?? '').trim());
@@ -357,6 +360,7 @@ export const POST: RequestHandler = async (event) => {
 
 	// Extra payload fields → contacts.meta (see extraFields).
 	const extras = extraFields(body);
+	let droppedFields: string[] = []; // #884: what did not fit, for the log row
 
 	// Auto-enroll into any active list_added automation on this list (best-effort),
 	// and sync the company group (#47) when a company was supplied.
@@ -365,20 +369,22 @@ export const POST: RequestHandler = async (event) => {
 		if (c) {
 			if (Object.keys(extras).length) {
 				const prev = await db.prepare('SELECT meta FROM contacts WHERE id = ?').bind(c.id).first<{ meta: string | null }>();
-				let merged: Record<string, unknown> = {};
-				try {
-					merged = prev?.meta ? JSON.parse(prev.meta) : {};
-				} catch {
-					merged = {};
-				}
-				if (trusted) Object.assign(merged, extras);
-				// #742: body not trusted — add only keys the contact doesn't have yet.
-				else for (const [k, v] of Object.entries(extras)) if (merged[k] === undefined) merged[k] = v;
-				guardReportUrl(merged);
-				await db
-					.prepare('UPDATE contacts SET meta = ? WHERE id = ?')
-					.bind(safeMetaJson(merged), c.id)
-					.run();
+				// #884: stored fields that can't be read are left alone (never overwritten), and over
+				// the size limit only incoming values are left out.
+				const stored = parseStoredMeta(prev?.meta);
+				if (stored) {
+					const merged: Record<string, unknown> = { ...stored };
+					if (trusted) Object.assign(merged, extras);
+					// #742: body not trusted — add only keys the contact doesn't have yet.
+					else for (const [k, v] of Object.entries(extras)) if (merged[k] === undefined) merged[k] = v;
+					guardReportUrl(merged);
+					const fit = fitMeta(stored, merged);
+					droppedFields = fit.dropped;
+					await db
+						.prepare('UPDATE contacts SET meta = ? WHERE id = ?')
+						.bind(fit.json, c.id)
+						.run();
+				} else droppedFields = Object.keys(extras);
 			}
 			await fireWatchedChange(db, c.id, before, { created: !existing });
 			await autoEnroll(db, list.id, [c.id], { added: joinedList ? [c.id] : [] });
@@ -398,7 +404,7 @@ export const POST: RequestHandler = async (event) => {
 			for (const tn of tagNames) {
 				const tagged = await addTag(db, tn.slice(0, 60), c.id);
 				const tag = await db
-					.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'tag'")
+					.prepare("SELECT id FROM lists WHERE name = ? COLLATE NOCASE AND kind = 'tag'") // #884: any capitals
 					.bind(tn.slice(0, 60))
 					.first<{ id: number }>();
 				if (tag) await autoEnroll(db, tag.id, [c.id], { added: tagged ? [c.id] : [] });
@@ -409,7 +415,9 @@ export const POST: RequestHandler = async (event) => {
 	}
 
 	const flagged = hygiene.disposable ? 'accepted — disposable domain' : mxOk ? null : 'accepted — no MX on domain';
-	await logEvent(existing ? 'updated' : 'added', flagged);
+	const kept = keptUnsubscribed ? 'kept unsubscribed: was unsubscribed before' : null; // #884
+	const dropped = droppedFields.length ? droppedFieldsNote(droppedFields) : null;
+	await logEvent(existing ? 'updated' : 'added', [flagged, kept, dropped].filter(Boolean).join(' · ') || null);
 
 	const dsv_id = await visitorIdFor(db, event.platform?.env, body.site_key, email, {
 		created: !existing,
@@ -419,7 +427,13 @@ export const POST: RequestHandler = async (event) => {
 	// #742: the same answer for a new and an existing address (with confirmation asked for,
 	// the same answer the double opt-in branch gives).
 	if (!trusted) return json({ ok: true, status: wantConfirm ? 'pending_confirmation' : 'accepted', ...(dsv_id ? { dsv_id } : {}) });
-	return json({ ok: true, status: existing ? 'updated' : 'added', list: listName, ...(dsv_id ? { dsv_id } : {}) });
+	return json({
+		ok: true,
+		status: existing ? 'updated' : 'added',
+		list: listName,
+		...(keptUnsubscribed ? { kept_unsubscribed: true } : {}),
+		...(dsv_id ? { dsv_id } : {})
+	});
 };
 
 // Keep any extra payload fields (project_type, details, tier, score, ...) as JSON on the

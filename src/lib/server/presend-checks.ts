@@ -31,7 +31,7 @@ import { UNSUB_PLACEHOLDER, personalize } from './email';
 import { renderBody, renderBodyInTemplate, storedBlocks, type ComposeBody } from './compose-body';
 import type { TemplateRow } from './templates';
 import { type SendableRow } from './segments';
-import { includedMemberIds, readAudience, recipientsForAudience, type Audience } from './campaign-audience';
+import { audienceTooBig, includedMemberIds, readAudience, recipientsForAudience, type Audience } from './campaign-audience';
 import { audienceProblem, loadRuleHealth, type RuleHealth } from './rule-health';
 import { companyMergeFields } from './company-metrics';
 import { getSettings } from './settings';
@@ -269,7 +269,8 @@ export async function runPresendChecks(db: D1Database, input: PresendInput, deps
 	// #836: a missing group or a broken segment (a deleted list or score in its rules), included or
 	// excluded, blocks: the audience is not resolved at all (never with the exclusion dropped).
 	const health = deps.health ?? (audience.include.length || audience.exclude.length ? await loadRuleHealth(db) : undefined);
-	const dead = await audienceProblem(db, audience, health);
+	// #883: more than 20 included or left-out groups is refused (never cut), like a deleted one.
+	const dead = audienceTooBig(audience) ?? (await audienceProblem(db, audience, health));
 	const usable = audience.include.length > 0 && !dead;
 	const topicId = usable ? await resolveTopicId(db, input.topicId, audience) : null;
 	const recipients = usable ? (deps.recipients ?? (await recipientsForAudience(db, audience, { topicId, health }))) : null;

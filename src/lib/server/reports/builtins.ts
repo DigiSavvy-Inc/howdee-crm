@@ -101,6 +101,7 @@ import {
 	type TierWindowCounts
 } from '$lib/server/tier-history';
 import { RESTART_PRUNE_DAYS } from '$lib/server/restart-prune';
+import { SALES_CYCLE_REPORTS } from '$lib/server/reports/sales-cycle-reports';
 import {
 	creditBeforeSiteHistory,
 	firstTouchCredit,
@@ -115,11 +116,13 @@ import {
 	UNKNOWN_SOURCE_LABEL,
 	type AttributionRow
 } from '$lib/server/reports/attribution';
+import { returnOnSpendResult, spendCompareDirection } from '$lib/server/reports/spend-report';
 import { localDayOf, localMidnightMs } from '$lib/contacts-overview';
 import { compareOverrides, comparisonWindows, SITE_RETENTION_DAYS, widensContacts, type CompareCell, type CompareWindows } from '$lib/report-compare';
 import { getTimezone } from '$lib/server/settings';
 import { resendPassBreakdown } from '$lib/server/resend-read';
 import { applyCounts, campaignCounts } from '$lib/server/reports/campaign-counts';
+import { PERIOD_REPORTS, withCurrentPeriod } from '$lib/server/reports/current-period';
 import { MANUAL_LABEL, pickScore, scoreDistribution, scoreMovers, scoreRuleActivity } from '$lib/server/scoring/reports';
 import {
 	companyHistory,
@@ -528,12 +531,15 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				};
 				const row: Record<string, unknown> = { ...source, subject, automation, variant: null };
 				if (c) applyCounts(row, c);
+				// #888: a rejected email has no send time, so with a range it can't be dated: blank.
+				if (since || until) row.rejected = null;
 				items.push({ row, ...base });
 				for (const v of id != null ? (variants.get(id) ?? []) : []) {
 					const vc = counts.get(`${id}:${v}`);
 					if (!vc) continue;
 					const vrow: Record<string, unknown> = { ...source, subject: `${subject} (variant ${v})`, automation, variant: v };
 					applyCounts(vrow, vc);
+					if (since || until) vrow.rejected = null;
 					items.push({ row: vrow, ...base });
 				}
 			});
@@ -552,7 +558,11 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 					...(hasVariants
 						? [col('variant', 'A/B variant', 'text', 'The A/B variant (recipients.ab_variant) of the sends on this row; blank = every send of the step.')]
 						: []),
-					...rest
+					...rest.map((column) =>
+						column.key === 'rejected' && (since || until)
+							? { ...column, definition: `${column.definition} Blank for a range other than All time: a rejected email has no send time, so it can't be dated.` }
+							: column
+					)
 				],
 				page.map((item) => item.row),
 				{
@@ -678,7 +688,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		key: 'below-open-rate',
 		question: 'Which contacts open less than they should?',
 		name: 'Below an open-rate threshold',
-		description: 'Contacts whose open rate is under X% after at least N sends.',
+		description: 'Contacts whose open rate is under X% after at least N sends. Someone sent only one-to-one email has no open rate and is not listed.',
 		folder: 'Contacts',
 		chart: 'table',
 		duplicable: true,
@@ -696,14 +706,16 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		run: async ({ db, viewer, params }, spec) => {
 			const all = await runReport(db, { ...spec, limit: FETCH_ALL }, viewer);
 			const rate = Number(params.rate);
-			return refine(all, spec, { keep: (row) => exactRate(row.unique_opens, row.sent) < rate });
+			// #888: the Open rate column's own figure (human opens ÷ campaigns), not opens ÷ emails. No
+			// rate (only one-to-one mail, or not worked out yet) is not a low rate: never listed.
+			return refine(all, spec, { keep: (row) => row.open_rate != null && num(row.open_rate) < rate });
 		}
 	},
 	{
 		key: 'clients-not-opening',
 		question: 'Which clients have stopped opening our emails?',
 		name: 'Clients not opening',
-		description: 'Contacts linked to a company or tagged Client whose open rate is under X%, or who haven\'t opened in N days.',
+		description: 'Contacts linked to a company or tagged Client whose open rate is under X%, or who haven\'t opened in N days. Only people sent a campaign or automation email count: someone sent only one-to-one email has no open rate.',
 		folder: 'Contacts',
 		chart: 'table',
 		duplicable: true,
@@ -733,7 +745,9 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			const days = Number(params.days);
 			const result = refine(all, spec, {
 				keep: (row) => {
-					if (exactRate(row.unique_opens, row.sent) < rate) return true;
+					// #888: no rate (only one-to-one mail, or not worked out yet) says nothing about opening.
+					if (row.open_rate == null) return false;
+					if (num(row.open_rate) < rate) return true;
 					const age = ageDays(row.last_open, now);
 					return age == null || age > days;
 				}
@@ -752,7 +766,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		key: 'never-opened',
 		question: 'Who has never opened an email from us?',
 		name: 'Never opened',
-		description: 'Contacts sent at least 3 emails with no real opens (proxy opens don\'t count).',
+		description: 'Contacts sent at least 3 emails with no real opens and no clicks (automatic opens don\'t count; a click proves an open).',
 		folder: 'Contacts',
 		chart: 'table',
 		duplicable: true,
@@ -768,7 +782,8 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			}),
 		run: async ({ db, viewer }, spec) => {
 			const all = await runReport(db, { ...spec, limit: FETCH_ALL }, viewer);
-			return refine(all, spec, { keep: (row) => num(row.opens) <= 0 });
+			// #888: a click proves an open, so someone who clicked has opened.
+			return refine(all, spec, { keep: (row) => num(row.opens) <= 0 && num(row.clicks) <= 0 });
 		}
 	},
 	{
@@ -814,7 +829,8 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		key: 'tier-mix',
 		question: 'How is engagement across our audience changing?',
 		name: 'Engagement tier mix over time',
-		description: 'Contacts per engagement tier from the daily snapshots. The trend starts with the first snapshot.',
+		description:
+			'Contacts per engagement tier from the daily snapshots, unsubscribed and archived people included (so it adds up to more than your subscribers). The trend starts with the first snapshot.',
 		folder: 'Contacts',
 		chart: 'line',
 		duplicable: false,
@@ -852,7 +868,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			return makeResult(
 				[
 					col('day', 'Day', 'text', 'The UTC day of the snapshot.'),
-					...TIERS.map((tier) => col(tier, TIER_LABELS[tier], 'count', `Contacts in the ${TIER_LABELS[tier]} tier that day (engagement_tier_daily).`))
+					...TIERS.map((tier) => col(tier, TIER_LABELS[tier], 'count', `Contacts in the ${TIER_LABELS[tier]} tier that day (engagement_tier_daily), unsubscribed and archived people included.`))
 				],
 				rows,
 				{ chart: 'line', xKey: 'day', yKey }
@@ -1041,7 +1057,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				[
 					col('value', 'Value', 'text', 'The custom field value.'),
 					col('contacts', 'Contacts', 'count', 'How many contacts have that value.'),
-					col('open_rate', 'Open rate', 'pct', 'Unique campaigns opened ÷ campaigns sent, pooled over the contacts with that value.')
+					col('open_rate', 'Open rate', 'pct', 'Campaigns opened (a human open or a click) ÷ campaigns sent (broadcasts and automation emails, a resend counted once), pooled over the contacts with that value.')
 				],
 				[],
 				{ chart: 'bar' }
@@ -1224,7 +1240,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 					lost('lost_other', 'Other suppression', 'Another Postmark suppression the sync recorded.'),
 					lost('lost_total', 'Lost (total)', 'Everyone lost in the period, once each: the causes can add up to more when one person has two.'),
 					{
-						...col('net', 'Net', 'count', 'Added as subscribers − Lost (total), people: can be below zero.'),
+						...col('net', 'Net', 'count', 'Added as subscribers − Lost (total), people: can be below zero. It does not count people who came back: a resubscribe is not an add.'),
 						windowed: false,
 						notComparable: NET_NOT_COMPARED
 					},
@@ -1401,7 +1417,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		key: 'visiting-not-opening',
 		question: 'Who visits the site but ignores our emails?',
 		name: 'Visiting but not opening',
-		description: 'Contacts with site visits in the last 30 days and no email open in 60 days.',
+		description: 'Contacts sent at least one email, with site visits in the last 30 days and no real open or click in 60 days (an automatic open doesn\'t count).',
 		folder: 'Site',
 		chart: 'table',
 		params: [
@@ -1413,13 +1429,15 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				entity: 'contacts',
 				filters: {
 					match: 'all',
-					rules: [
-						{ field: 'visited', op: 'contains', value: '/', value2: p.visit_days },
-						{ field: 'last_open_within_days', op: 'not', value: p.open_days }
-					]
+					rules: [{ field: 'visited', op: 'contains', value: '/', value2: p.visit_days }]
 				},
+				// #888: the human rule the Last open column shows. The `last_open_within_days` rule that
+				// segments and automations read counts every open, automatic ones too, and stays as it is.
+				entityFilters: [{ field: 'last_human_open', op: 'not_within', value: p.open_days }],
 				columns: ['email', 'name', 'site_visits', 'last_site_visit', 'last_open', 'engagement_tier'],
 				sort: { key: 'last_site_visit', dir: 'desc' },
+				// #888: "not opening" needs at least one email sent; someone never emailed isn't ignoring us.
+				thresholds: { minSent: 1 },
 				limit: 100,
 				chart: 'table'
 			})
@@ -1703,7 +1721,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		compareKey: 'group',
 		name: 'Unsubscribe reasons',
 		description:
-			'People who unsubscribed in the range, once per email address, by the reason recorded or by the campaign they unsubscribed from. Hard bounces, spam complaints and other Postmark suppressions also take people off the list but are not unsubscribes: they have their own column and rows, outside the unsubscribe count. More of either is worse.',
+			'People who unsubscribed in the range, once each, by the reason recorded or by the campaign they unsubscribed from. Hard bounces, spam complaints and other Postmark suppressions also take people off the list but are not unsubscribes: they have their own column and rows, outside the unsubscribe count. More of either is worse.',
 		folder: 'Email',
 		chart: 'bar',
 		duplicable: false,
@@ -1731,7 +1749,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 								'group',
 								'Campaign',
 								'text',
-								'The campaign the unsubscribe came from. Opens its page. System mail (a confirmation, a notification) is never named and counts under No campaign. The campaign page’s Unsubscribes tile counts the unsubscribe events Postmark reported for the campaign, over all time and once per event, so it can differ from this count of people in the range.'
+								'The campaign the unsubscribe came from. Opens its page. System mail (a confirmation, a notification) is never named and counts under No campaign, and so does an unsubscribe the campaign didn’t cause (by hand, the API). The campaign page counts the same people over all time, so it can be higher than this count for the range.'
 							)
 						: col(
 								'group',
@@ -1739,11 +1757,11 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 								'text',
 								'The reason recorded: the unsubscribe page’s choices, one-click, preferences, Postmark’s own unsubscribe, an operator or bulk action. Hard bounce, Spam complaint and Other Postmark suppression rows are removals, not unsubscribes.'
 							),
-					periodCol('unsubs', 'People who unsubscribed', 'Distinct email addresses that unsubscribed in the range. A person with two reasons counts under each. Hard bounces, spam complaints and other Postmark suppressions are never counted here.'),
+					periodCol('unsubs', 'People who unsubscribed', 'People who unsubscribed in the range, each once (an old and a new address of one contact are one person). A person with two reasons counts under each. Hard bounces, spam complaints and other Postmark suppressions are never counted here.'),
 					periodCol(
 						'bounced_spam',
 						'Bounced, spam or other removal',
-						'Distinct email addresses taken off the list in the range by a hard bounce, a spam complaint or another Postmark suppression (reported by Postmark or found by the suppression sync). Not unsubscribes, and not part of that count.'
+						'People taken off the list in the range by a hard bounce, a spam complaint or another Postmark suppression (reported by Postmark or found by the suppression sync). Not unsubscribes, and not part of that count.'
 					)
 				],
 				counts.rows.map((row) => ({
@@ -1909,11 +1927,14 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				}),
 				viewer
 			);
+			// #888: per person, as Campaign performance counts (a resend is the same people).
+			const sentIds = (sent.recordIds ?? []).filter((id): id is number => id != null);
+			const perPerson = (await campaignCounts(db, sentIds, { perContact: true })).counts;
 			const byCampaign = new Map<number, { recipients: number; opens: number }>();
-			sent.rows.forEach((row, index) => {
-				const id = sent.recordIds?.[index];
-				if (id != null) byCampaign.set(id, { recipients: num(row.recipients), opens: num(row.opens) });
-			});
+			for (const id of sentIds) {
+				const c = perPerson.get(String(id));
+				byCampaign.set(id, { recipients: c?.recipients ?? 0, opens: c?.opens ?? 0 });
+			}
 			const pooled = new Map<number, { campaigns: number; recipients: number; opens: number }>();
 			for (const slice of chunks([...byCampaign.keys()], 80)) {
 				const rows = await db
@@ -1954,7 +1975,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 		question: 'Are our lists and segments growing?',
 		name: 'List and segment growth',
 		description:
-			'Members (or subscribed members) of each list, segment and tag over time, from the daily snapshots (the size on the last snapshot of each period). Largest 10 plus the total.',
+			'Members (or subscribed members) of each list, segment and tag over time, from the daily snapshots (the size on the last snapshot of each period). Largest 10; no total, since groups share members.',
 		folder: 'Segments',
 		chart: 'line',
 		duplicable: false,
@@ -1983,7 +2004,8 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			return historyResult(pivot, names, {
 				bucket,
 				format: 'count',
-				totalLabel: 'All groups',
+				// #888: no total: groups share members, so a sum would count a person more than once.
+				totalLabel: null,
 				definition: `${measure === 'subscribed' ? 'Subscribed members' : 'Members'} on the last snapshot of the period (list_size_daily). Archived contacts are never members.`
 			});
 		}
@@ -2076,7 +2098,10 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 					`SELECT ps.id AS stage_id, ps.name AS stage, ps.kind AS kind, COUNT(*) AS moves, COUNT(DISTINCT h.contact_id) AS contacts,
 					        (SELECT SUM(pc.value) FROM pipeline_cards pc
 					          WHERE pc.contact_id IN (SELECT h2.contact_id FROM pipeline_history h2
-					                                  WHERE h2.to_stage_id = ps.id AND h2.created_at >= ? AND h2.created_at <= ?)) AS value
+					                                  WHERE h2.to_stage_id = ps.id AND h2.created_at >= ? AND h2.created_at <= ?
+					                                    AND (h2.from_stage_id IS NULL OR h2.from_stage_id != h2.to_stage_id)
+					                                    AND h2.id >= COALESCE((SELECT MAX(d.id) FROM pipeline_history d WHERE d.contact_id = h2.contact_id
+					                                                             AND d.from_stage_id IS NULL AND d.to_stage_id IS NOT NULL), 0))) AS value
 					 FROM pipeline_history h JOIN pipeline_stages ps ON ps.id = h.to_stage_id
 					 WHERE h.created_at >= ? AND h.created_at <= ?
 					   AND (h.from_stage_id IS NULL OR h.from_stage_id != h.to_stage_id)
@@ -2093,7 +2118,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			];
 			if (admin) {
 				columns.push({
-					...col('value', 'Value', 'currency', 'Current card value of those contacts, in whole currency units.'),
+					...col('value', 'Value', 'currency', 'Current card value of those contacts whose move belongs to their current deal (the Recently won and lost rule), in whole currency units. Blank when none has a value.'),
 					windowed: false,
 					notComparable: 'The cards’ value today, not their value when they moved, so it is not compared.'
 				});
@@ -2315,6 +2340,30 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			return attributionResult(credit, { kind: 'last', admin: viewer.role === 'admin', spec, pass, memo, from, now });
 		}
 	},
+	// #880: marketing spend against first touch's figures (reads in spend-report.ts). Admins only.
+	{
+		key: 'return-on-spend',
+		question: 'Is our marketing spend paying off?',
+		compare: 'on',
+		compareKey: 'channel',
+		compareDirection: spendCompareDirection,
+		// Spend is entered by local day, so a custom range is local days for contacts and wins too.
+		compareZone: true,
+		name: 'Return on spend',
+		description:
+			'Marketing spend per channel (Reports → Marketing spend) set against what the channel brought in the range: new contacts, won deals and the value won, with the cost per new contact, the cost per won deal and the return. The figures are Revenue by first touch’s. Admins only.',
+		folder: 'Pipeline',
+		chart: 'bar',
+		adminOnly: true,
+		duplicable: false,
+		audience: false,
+		params: rangeParams('90d', ['30d', '90d', '12m'], { local: true }),
+		spec: (p) => pipelineSpec('bar', { range: timeRangeFor(p) }),
+		run: async ({ db, now, memo, pass, zone }, spec) => {
+			const { from, to } = boundsOf(spec.timeRange, now);
+			return await returnOnSpendResult(db, { from, to, zone: zone ?? (await getTimezone(db)), now, memo, pass });
+		}
+	},
 	{
 		key: 'stage-conversion',
 		question: 'Where do deals stall?',
@@ -2334,7 +2383,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			const result = makeResult(
 				[
 					col('stage', 'Stage', 'text', 'An open stage, in board order.'),
-					windowed(col('entered', 'Entered', 'count', 'Contacts whose card moved into the stage in the range (an add to the board counts).')),
+					windowed(col('entered', 'Entered', 'count', 'Contacts whose card moved into the stage in the range (an add to the board counts), archived since or not.')),
 					windowed(col('moved_on', 'Moved forward', 'count', 'Of those, how many moved to a later open stage or a won stage by the end of the range, skipped stages included.')),
 					windowed(col('lost', 'Lost', 'count', 'Of those not moved forward, how many were moved into a lost stage by the end of the range.')),
 					{
@@ -2342,7 +2391,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 							'still_there',
 							'Still there today',
 							'count',
-							'Of the rest, how many have their card in this stage today (not at the end of the range). For a past range, a card that moved forward or was lost after the range ended is in none of Moved forward, Lost and this column.'
+							'Of the rest, how many have their card in this stage today (not at the end of the range), archived contacts left out. For a past range, a card that moved forward or was lost after the range ended is in none of Moved forward, Lost and this column.'
 						),
 						windowed: false,
 						notComparable: 'Where the cards are today, not a figure for the period.'
@@ -2440,11 +2489,11 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			const admin = viewer.role === 'admin';
 			const { from, to } = boundsOf(spec.timeRange, now);
 			const [open, closed] = await Promise.all([openDealsByOwner(db), closedDealsBetween(db, from, to)]);
-			type Row = { owner: number; open_deals: number; open_value: number; won: number; lost: number };
+			type Row = { owner: number; open_deals: number; open_value: number | null; won: number; lost: number };
 			const rows = new Map<number, Row>();
 			const row = (owner: number): Row => {
 				let r = rows.get(owner);
-				if (!r) rows.set(owner, (r = { owner, open_deals: 0, open_value: 0, won: 0, lost: 0 }));
+				if (!r) rows.set(owner, (r = { owner, open_deals: 0, open_value: null, won: 0, lost: 0 }));
 				return r;
 			};
 			for (const o of open) Object.assign(row(o.owner ?? NO_OWNER), { open_deals: o.open_deals, open_value: o.open_value });
@@ -2456,7 +2505,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				col('owner', 'Owner', 'text', 'The owner on the contact’s card today.'),
 				col('open_deals', 'Open deals today', 'count', 'Cards in an open stage today, active contacts only.')
 			];
-			if (admin) columns.push(col('open_value', 'Open value today', 'currency', 'Sum of those cards’ values today, in whole currency units.'));
+			if (admin) columns.push(col('open_value', 'Open value today', 'currency', 'Sum of those cards’ values today, in whole currency units. Blank when none of them has a value.'));
 			columns.push(
 				col('won', 'Won in range', 'count', 'Deals whose final outcome in the range is a win, under the owner on the card today.'),
 				col('lost', 'Lost in range', 'count', 'Deals whose final outcome in the range is a loss, under the owner on the card today.')
@@ -2562,6 +2611,8 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			return result;
 		}
 	},
+	// #881: Sales cycle, Pipeline velocity, Expected value by month, Stuck deals (sales-cycle-reports.ts).
+	...SALES_CYCLE_REPORTS,
 
 	// Clients & integrations
 	{
@@ -3196,6 +3247,20 @@ export async function runBuiltIn(
 	now: Date = new Date(),
 	opts: { limit?: number | null } = {}
 ): Promise<ReportResult> {
+	const result = await runBuiltInWindows(db, def, params, viewer, now, opts);
+	// #888: rows by week or month mark the one still running.
+	const calendar = PERIOD_REPORTS[def.key];
+	return calendar ? withCurrentPeriod(result, now, calendar === 'local' ? await getTimezone(db) : undefined) : result;
+}
+
+async function runBuiltInWindows(
+	db: D1Database,
+	def: BuiltInDef,
+	params: ParamValues,
+	viewer: ReportViewer,
+	now: Date,
+	opts: { limit?: number | null }
+): Promise<ReportResult> {
 	if (def.adminOnly && viewer.role !== 'admin') throw new ReportError(adminOnlyMessage([def.name]));
 	// #834: after the admin check, so only a viewer allowed to see the report learns whether Zoho is connected.
 	if (def.requires === 'zoho' && !(await zohoConnected(db))) return zohoSetupResult();
@@ -3338,16 +3403,16 @@ function daysBetweenDates(from: string, to: string): number {
 }
 
 /** #834: open deals per owner today (cards in an open stage, active contacts). */
-async function openDealsByOwner(db: D1Database): Promise<{ owner: number | null; open_deals: number; open_value: number }[]> {
+async function openDealsByOwner(db: D1Database): Promise<{ owner: number | null; open_deals: number; open_value: number | null }[]> {
 	const rows = await db
 		.prepare(
-			`SELECT pc.owner_user_id AS owner, COUNT(*) AS open_deals, COALESCE(SUM(pc.value), 0) AS open_value
+			`SELECT pc.owner_user_id AS owner, COUNT(*) AS open_deals, SUM(pc.value) AS open_value
 			 FROM pipeline_cards pc
 			 JOIN pipeline_stages s ON s.id = pc.stage_id AND s.kind = 'open'
 			 JOIN contacts c ON c.id = pc.contact_id AND c.archived_at IS NULL
 			 GROUP BY pc.owner_user_id`
 		)
-		.all<{ owner: number | null; open_deals: number; open_value: number }>();
+		.all<{ owner: number | null; open_deals: number; open_value: number | null }>();
 	return rows.results ?? [];
 }
 
@@ -3907,7 +3972,7 @@ function attributionResult(
 					'new_won',
 					'Of them, won a deal',
 					'count',
-					'Of the new contacts in range, how many have a deal won after they arrived that counts in Won deals: its final outcome at the end of the range is a win (the Win rate rule), so a deal won and then lost is not counted. A conversion figure for those contacts, not the period’s wins: a win by someone who arrived earlier is in Won deals only. An archived contact’s deals are never counted (Win rate leaves them out).'
+					'Of the new contacts in range, how many have a deal won after they arrived that counts in Won deals: its final outcome at the end of the range is a win (the Win rate rule), so a deal won and then lost is not counted. A conversion figure for those contacts, not the period’s wins: a win by someone who arrived earlier is in Won deals only. A deal counts whether or not the contact was archived later (Win rate counts closed deals as history).'
 				)
 			),
 			windowed(col('new_rate', '% of them won', 'pct', 'Of them, won a deal ÷ New contacts in range. Blank when no contact arrived.'))
@@ -4010,6 +4075,11 @@ async function perContactCampaigns(
 		recordIds: result.recordIds
 	});
 	out.rowLabel = CAMPAIGN_ROW_LABEL;
+	// #888: the pooled unsubscribe rate divides by people, over every campaign listed.
+	if (columns.some((column) => column.key === 'unsub_rate')) {
+		const listed = ids.flatMap((id) => counts.get(String(id)) ?? []);
+		out.rateTotals = { unsub_rate: { num: listed.reduce((n, c) => n + c.unsubs, 0), den: listed.reduce((n, c) => n + c.people, 0) } };
+	}
 	return out;
 }
 
@@ -4109,6 +4179,7 @@ function refine(
 		{ chart: spec.chart ?? 'table', xKey: spec.groupBy, total: items.length, recordIds: page.map((item) => item.id) }
 	);
 	result.truncated = items.length > page.length || all.truncated;
+	if (all.warnings?.length) result.warnings = all.warnings; // #888: opens still being worked out
 	return result;
 }
 
@@ -4211,23 +4282,28 @@ async function listNamesById(db: D1Database, ids: number[]): Promise<Map<number,
 function historyResult(
 	pivot: Pivot,
 	names: Map<number, string>,
-	opts: { bucket: HistoryBucket; format: MetricFormat; totalLabel: string; definition: string }
+	// #888: `totalLabel: null` = no total column (series that overlap, like groups sharing members).
+	opts: { bucket: HistoryBucket; format: MetricFormat; totalLabel: string | null; definition: string }
 ): ReportResult {
 	const top = pivot.ids.slice(0, HISTORY_TOP);
 	const periodLabel = opts.bucket === 'day' ? 'Day' : opts.bucket === 'week' ? 'Week (UTC Monday)' : 'Month';
 	const columns: ReportColumn[] = [
 		col('period', periodLabel, 'text', 'The UTC period the snapshots fall in.'),
-		col('total', opts.totalLabel, opts.format, `Sum over every series. ${opts.definition}`),
+		...(opts.totalLabel != null ? [col('total', opts.totalLabel, opts.format, `Sum over every series. ${opts.definition}`)] : []),
 		...top.map((id) => col(`id_${id}`, names.get(id) ?? `#${id}`, opts.format, opts.definition))
 	];
 	const rows = pivot.periods.map((period) => {
 		const values = pivot.values.get(period)!;
 		let total = 0;
 		for (const value of values.values()) total += value ?? 0;
-		const row: Record<string, unknown> = { period, total: Math.round(total * 100) / 100 };
+		const row: Record<string, unknown> = opts.totalLabel != null ? { period, total: Math.round(total * 100) / 100 } : { period };
 		for (const id of top) row[`id_${id}`] = values.has(id) ? values.get(id) : null;
 		return row;
 	});
+	if (opts.totalLabel == null) {
+		const series = top.slice(0, 4).map((id) => `id_${id}`);
+		return makeResult(columns, rows, { chart: 'line', xKey: 'period', yKey: series[0], yKeys: series.length > 1 ? series : undefined });
+	}
 	return makeResult(columns, rows, { chart: 'line', xKey: 'period', yKey: 'total' });
 }
 
@@ -4245,13 +4321,6 @@ async function contactLabels(db: D1Database, ids: number[]): Promise<Map<number,
 		for (const row of rows.results ?? []) out.set(row.id, { email: row.email, name: row.name });
 	}
 	return out;
-}
-
-/** Exact unique-opens ÷ sent as a percentage (not the rounded display rate). */
-function exactRate(opens: unknown, sent: unknown): number {
-	const d = num(sent);
-	if (d <= 0) return 0;
-	return (num(opens) / d) * 100;
 }
 
 function ageDays(value: unknown, now: Date): number | null {

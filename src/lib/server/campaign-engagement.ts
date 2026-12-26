@@ -14,6 +14,8 @@
 // surfaced as "incl. N auto-opens" in the legend tooltip; the bar itself doesn't change.
 import { classifyProxyOpen } from './engagement';
 import type { EngagementCounts } from '$lib/engagement-bar';
+// #888: the unsubscribed note counts the campaign's Unsubscribes (its unsubscribes rows).
+import { campaignUnsubCountSql } from '$lib/unsubscribe-reasons';
 
 export type EngagementBreakdown = EngagementCounts;
 
@@ -40,9 +42,9 @@ export async function engagementBreakdown(db: D1Database, campaignId: number): P
 			        COALESCE(SUM(CASE WHEN ${segmentWhere('opened')} THEN 1 ELSE 0 END), 0) AS opened_only,
 			        COALESCE(SUM(CASE WHEN ${segmentWhere('none')} THEN 1 ELSE 0 END), 0) AS none,
 			        COALESCE(SUM(CASE WHEN ${HAS('bounce')} THEN 1 ELSE 0 END), 0) AS bounced,
-			        COALESCE(SUM(CASE WHEN ${HAS('unsubscribe')} THEN 1 ELSE 0 END), 0) AS unsubscribed
+			        ${campaignUnsubCountSql('?1')} AS unsubscribed
 			 FROM recipients r
-			 WHERE r.campaign_id = ? AND r.status = 'accepted'`
+			 WHERE r.campaign_id = ?1 AND r.status = 'accepted'`
 		)
 		.bind(campaignId)
 		.first<{ sent: number; clicked: number; opened_only: number; none: number; bounced: number; unsubscribed: number }>();

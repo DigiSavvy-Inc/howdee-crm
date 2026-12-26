@@ -38,6 +38,9 @@ import { campaignSendRows, type CampaignCounts } from '$lib/server/reports/campa
 import { CAMPAIGN_FETCH_CAP, type ReportResult } from '$lib/server/reports/engine';
 import { NO_CLICK_LABEL } from '$lib/server/reports/outcomes';
 import { addDays, type TierHistoryState } from '$lib/server/tier-history';
+import { hasSpendBetween } from '$lib/server/marketing-spend';
+import { spendFinding } from '$lib/server/reports/spend-review';
+import { stuckDealsRule } from '$lib/server/reports/sales-cycle-review';
 
 // --- thresholds -----------------------------------------------------------------------------
 
@@ -368,7 +371,7 @@ export async function buildBusinessReview(db: D1Database, input: ReviewInput): P
 		return { cur: c ?? null, prev: p ?? null };
 	};
 	const both = { from: prev.from, to: cur.to };
-	const [growth, email, reasons, formsCur, formsPrev, autoCur, autoPrev, winCur, winPrev, creditCur, creditPrev, owed, attention, alerts] =
+	const [growth, email, reasons, formsCur, formsPrev, autoCur, autoPrev, winCur, winPrev, creditCur, creditPrev, owed, attention, alerts, spend, stuck] =
 		await Promise.all([
 			// One daily run covers both periods: each day's row is the same whatever the window. Its run
 			// also reads today's cool or cold share and the tier record's state once, into its memo.
@@ -395,7 +398,20 @@ export async function buildBusinessReview(db: D1Database, input: ReviewInput): P
 			getAlertConfig(db).catch((err: unknown) => {
 				console.error('Business review: Deliverability alert settings could not be read; using the defaults', err);
 				return normalizeAlertConfig(null);
-			})
+			}),
+			// #880: Return on spend, admins only, and only when spend overlaps the period (one cheap read first).
+			admin
+				? hasSpendBetween(db, cur.fromDay, cur.toDay).then(
+						(has): Promise<Settled | null> => (has ? run('return-on-spend', cur) : Promise.resolve(null)),
+						(err: unknown) => {
+							console.error('Business review: marketing spend could not be read', err);
+							unreadable++;
+							return { ok: false } as Settled;
+						}
+					)
+				: Promise.resolve(null),
+			// #881: open deals stuck today (no period).
+			run('stuck-deals', cur)
 		]);
 
 	const findings: ReviewFinding[] = [];
@@ -454,7 +470,7 @@ export async function buildBusinessReview(db: D1Database, input: ReviewInput): P
 			findings.push({
 				key: 'unsub_reason',
 				level: 'info',
-				headline: `The most common unsubscribe reason was “${top.label}”, given by ${plural(top.n, 'email address', 'email addresses')}.`,
+				headline: `The most common unsubscribe reason was “${top.label}”, given by ${plural(top.n, 'person', 'people')}.`,
 				detail: 'The reason people give is the clearest hint at what to change: how often you send, or what you send.',
 				figure: top.n,
 				previous: null,
@@ -473,8 +489,36 @@ export async function buildBusinessReview(db: D1Database, input: ReviewInput): P
 	automationRules(findings, skip, failed, autoCur, autoPrev, cur, attention);
 	// Pipeline: deals won and win rate; wins credited to email.
 	pipelineRules(findings, skip, failed, winCur, winPrev, creditCur, creditPrev, cur);
+	// #881: open deals stuck today (Stuck deals); value for admins only.
+	stuckDealsRule(findings, skip, failed, stuck, admin);
 	// Money owed (admins only).
 	if (admin && owed) moneyRule(findings, skip, failed, owed);
+	// #880: marketing spend (admins only; nothing at all when no spend overlaps the period).
+	if (admin && spend) {
+		if (!spend.ok) failed('spend', 'Return on spend');
+		else {
+			const f = spendFinding(spend.result, reportHref('return-on-spend', cur));
+			if (f && 'skip' in f) skip('spend', f.skip);
+			else if (f) {
+				findings.push({
+					key: f.key,
+					level: f.level,
+					headline: f.headline,
+					detail: f.detail,
+					figureText: f.figureText,
+					figure: f.figure,
+					previous: null,
+					change: null,
+					format: f.format,
+					changeUnit: null,
+					today: false,
+					report: { href: f.reportHref, label: 'Return on spend' },
+					action: { href: '/reports/spend', label: 'Open marketing spend' },
+					adminOnly: true
+				});
+			}
+		}
+	}
 
 	// #872: each finding's next steps, from the same reads (no extra query).
 	const actx: ActionContext = {
@@ -837,7 +881,9 @@ function asPct(fraction: number): number {
 
 /** A rate pooled over a report's rows exactly as its summary line pools it; null when nothing was sent. */
 function summaryRate(result: ReportResult, key: string, fine: boolean): number | null {
-	return pooled(result.rows, key, 'recipients', fine);
+	// #888: the unsubscribe rate's own counts (people), as the summary uses them.
+	const totals = result.rateTotals?.[key];
+	return totals ? reportPct(totals.num, totals.den, fine) : pooled(result.rows, key, 'recipients', fine);
 }
 
 /** A count's change in percent as the report's summary computes it; null for "new" or nothing to compare. */
@@ -1147,9 +1193,10 @@ function formRules(findings: ReviewFinding[], skip: Skip, failed: Failed, formsC
 		skip('form_submissions', `Form submissions can’t be counted for this period: ${r.warnings[0]}`);
 		return;
 	}
-	const subs = sum(r, 'submissions');
+	// #888: accepted submissions only: Form results' Submissions minus its Spam or rejected column.
+	const subs = sum(r, 'submissions') - sum(r, 'spam');
 	if (subs < MIN_FORM_SUBMISSIONS) {
-		skip('form_submissions', `Not enough form submissions to judge: ${count(subs)} in this period, ${MIN_FORM_SUBMISSIONS} needed.`);
+		skip('form_submissions', `Not enough accepted form submissions to judge: ${count(subs)} in this period, ${MIN_FORM_SUBMISSIONS} needed.`);
 		return;
 	}
 	if (!formsPrev.ok) {
@@ -1161,14 +1208,14 @@ function formRules(findings: ReviewFinding[], skip: Skip, failed: Failed, formsC
 		skip('form_submissions', `Form submissions can’t be compared with the previous period: ${why}`);
 		return;
 	}
-	const prevSubs = sum(formsPrev.result, 'submissions');
+	const prevSubs = sum(formsPrev.result, 'submissions') - sum(formsPrev.result, 'spam');
 	// The previous period needs the same minimum before it is compared (never "up from none").
 	const prevOk = prevSubs >= MIN_FORM_SUBMISSIONS;
 	const change = prevOk ? pctChange(subs, prevSubs) : null;
 	const level: ReviewLevel = change != null && change <= -FORM_MOVE_PCT ? 'watch' : change != null && change >= FORM_MOVE_PCT ? 'good' : 'info';
 	let top: { name: string; n: number } | null = null;
 	for (const row of r.rows) {
-		const n = num(row.submissions);
+		const n = num(row.submissions) - num(row.spam);
 		if (!top || n > top.n) top = { name: String(row.form ?? ''), n };
 	}
 	const topText = top ? ` “${top.name}” got the most: ${count(top.n)}.` : '';
@@ -1176,16 +1223,16 @@ function formRules(findings: ReviewFinding[], skip: Skip, failed: Failed, formsC
 		key: 'form_submissions',
 		level,
 		headline: prevOk
-			? `Your forms got ${plural(subs, 'submission', 'submissions')}, against ${count(prevSubs)} before.`
-			: `Your forms got ${plural(subs, 'submission', 'submissions')}.`,
+			? `Your forms got ${plural(subs, 'accepted submission', 'accepted submissions')}, against ${count(prevSubs)} before.`
+			: `Your forms got ${plural(subs, 'accepted submission', 'accepted submissions')}.`,
 		detail:
 			(level === 'watch'
-				? 'Your forms got fewer submissions. Check that the pages carrying them still get visits and still work.'
+				? 'Your forms got fewer accepted submissions. Check that the pages carrying them still get visits and still work.'
 				: level === 'good'
-					? 'Your forms got more submissions.'
+					? 'Your forms got more accepted submissions.'
 					: prevOk
-						? 'About as many submissions as before.'
-						: 'Submissions in this period.') + topText,
+						? 'About as many accepted submissions as before.'
+						: 'Submissions in this period, spam and rejected ones left out.') + topText,
 		...(prevOk ? {} : { note: TOO_LITTLE_BEFORE }),
 		figure: subs,
 		previous: prevOk ? prevSubs : null,

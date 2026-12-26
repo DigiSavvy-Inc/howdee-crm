@@ -83,7 +83,8 @@ async function ctx(): Promise<ToolContext> {
 	const threadId = await createThread(db, userId, modelInfo('claude-sonnet-5-5')!.id, 'medium', 'test');
 	return {
 		db,
-		user: { id: userId, github_login: `${T}-u`, role: 'member', name: null, avatar_url: null, tourSeen: true, navLayout: 'top', passwordSetAt: null, mustChangePassword: false } as any,
+		// #885: add_score_points is admin-only, as on the contact page.
+		user: { id: userId, github_login: `${T}-u`, role: 'admin', name: null, avatar_url: null, tourSeen: true, navLayout: 'top', passwordSetAt: null, mustChangePassword: false } as any,
 		baseUrl: 'https://app.test',
 		now: new Date(),
 		threadId,

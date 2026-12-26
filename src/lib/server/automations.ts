@@ -30,7 +30,18 @@ import { renderBody, storedBlocks } from './compose-body';
 import { getSignature } from './email-signature';
 import type { EmailSignature } from '$lib/signature';
 import { sendCampaignEmail, type SendableRecipient } from './send';
-import type { MailProvider } from './mail';
+import {
+	claimedProvider,
+	claimEmailVisit,
+	emailClaimDone,
+	emailClaimRelease,
+	emailClaimStopped,
+	neverCalledOut,
+	outcomeUnknown
+} from './automation-send-claim';
+import { EMAIL_MAYBE_SENT, EMAIL_MAYBE_SENT_MOVED, EMAIL_NOT_STARTED, EMAIL_SEND_UNFINISHED } from './email-outcome';
+import { countQueries, PASS_QUERY_RESERVE, POLL_QUERY_RESERVE, TICK_QUERY_BUDGET } from './query-budget';
+import { postmarkProvider, type MailProvider } from './mail';
 import { buildCondCtx, checkCondition, formatTagCondition } from '$lib/conditionals';
 import {
 	ACTION_RATE_HOLDS,
@@ -74,7 +85,7 @@ import {
 } from '$lib/automation-action-labels';
 import { compileSegment, parseRules } from './segment-query';
 import { parseGateRules } from '$lib/condition-rules';
-import { contactsMatchingRules, evaluateRules } from './condition-eval';
+import { contactsMatchingRulesDetail, evaluateRules } from './condition-eval';
 import { CONDITION_DEAD_REF, CONDITION_UNREADABLE, DEAD_REF_LABEL, ENTRY_DEAD_REF, ENTRY_UNREADABLE, GOAL_DEAD_REF, loadRuleHealth, ruleHasRef, rulesHaveUnreadable, ruleSetUnknownRef, UNREADABLE_LABEL, type RuleHealth } from './rule-health';
 import { addLabel } from './automation-labels';
 import { addToPipeline, moveCard, removeFromPipeline } from './pipeline';
@@ -103,7 +114,7 @@ import { HELD_TIMELINE_TEXT, isHeldMessageId } from '$lib/recipient-allowlist';
 import { FINISH_SETUP_FROM, FINISH_SETUP_SENDING, isFinishSetupMessage } from '$lib/finish-setup';
 import { abVariantFor } from '$lib/automation-ab';
 import { applyWeekdayOnly, sqliteUtc } from './businessdays';
-import { contactOptedOut } from './topics';
+import { contactOptedOut, optedOutIds } from './topics';
 import { SKIPPED_EMAIL_UNSUBSCRIBED, SUBSCRIPTION_KIND } from '$lib/subscription-trigger';
 import { startedByText, type StartSource } from '$lib/automation-trigger';
 import { liveTriggersOfType, startedByOf } from './automation-triggers';
@@ -178,6 +189,8 @@ export type EngineConfig = {
 		notifyPerDay: number;
 		notifyPerTick: number;
 	}>;
+	/** #887: D1 queries one tick may use (default TICK_QUERY_BUDGET, query-budget.ts). */
+	queryBudget?: number;
 };
 
 // Postmark recipient-level error codes that won't succeed on retry → fail the
@@ -190,6 +203,17 @@ const RETRY_DELAY_SECONDS = 600; // 10 min between transient retries
 const LEASE_SECONDS = 3600; // claim marker: a crashed mid-step re-arms after 1h
 const DEFAULT_BATCH = 50;
 const MAX_BATCH = 200;
+// #887: a pass at a wait step that checks again and again (until an event, a rule set or an activity)
+// and is still waiting is only a re-check (a poll). Everything else is a due step: the other steps, a
+// delay / date / date field / send window wait (a due date field wait may have reached its date), a
+// wait past its time limit and a skipped wait. Due steps take the tick's batch first; polls then get what is left of it, and
+// never fewer than POLL_SHARE. (`?1` is the tick's clock, bound by `dueSql`.)
+export const POLL_SHARE = 10;
+const POLL_DUE = `(e.wait_started_at IS NOT NULL AND e.wait_skip_by IS NULL
+			     AND COALESCE(e.wait_length_seconds <= 0 OR datetime(e.wait_started_at, '+' || e.wait_length_seconds || ' seconds') > MAX(datetime('now'), ?1), 1)
+			     AND EXISTS (SELECT 1 FROM automation_steps s WHERE s.id = e.current_step_id AND s.type = 'wait'
+			       AND CASE WHEN json_valid(s.wait_config) THEN json_extract(s.wait_config, '$.mode') END IN ('event', 'rules', 'activity')))`;
+const STEP_DUE = `NOT ${POLL_DUE}`;
 
 // #146 goto_step loop guards: jumps per enrollment per tick, and per pass (jump_count).
 const MAX_JUMPS_PER_TICK = 3;
@@ -262,12 +286,17 @@ type DueRow = {
 	trigger_type?: string | null; // #444: `subscription_changed` passes may run for unsubscribed contacts (#805: the pass's trigger)
 	reentry?: string | null; // #806: the automation's re-entry choice
 	resend_guard_days?: number | null; // #806: restart only, "Do not send the same email again within"
+	next_run_at?: string; // #887: when it was due (put back when its email is held)
+	step_type?: string | null; // #887: its step's type when the tick read it
 };
 
-/** The tick's due passes (#836: `extra` narrows it, e.g. to leave out passes already seen). */
+/** The tick's due passes (#836: `extra` narrows it, e.g. to leave out passes already seen).
+ *  ?1 = the tick's clock, ?2 = the limit; for the refill, ?3 = the seen pass ids and ?4 = the held
+ *  step ids. */
 function dueSql(extra: string): string {
 	return `SELECT e.id, e.automation_id, e.contact_id, e.current_step_id, e.attempts, e.jump_count, e.chain_hops, e.chain_started_at,
-			        e.enrolled_at, e.last_error, e.wait_started_at, e.wait_length_seconds, e.wait_skip_by, e.wait_skip_at, a.exit_rules, a.reentry, a.resend_guard_days,
+			        e.enrolled_at, e.last_error, e.wait_started_at, e.wait_length_seconds, e.wait_skip_by, e.wait_skip_at, a.exit_rules, a.reentry, a.resend_guard_days, e.next_run_at,
+			        (SELECT st.type FROM automation_steps st WHERE st.id = e.current_step_id) AS step_type,
 			        COALESCE(e.trigger_type, CASE WHEN e.trigger_id IS NULL AND EXISTS (
 			          SELECT 1 FROM automation_triggers t WHERE t.automation_id = a.id AND t.trigger_type = 'subscription_changed')
 			          THEN 'subscription_changed' END) AS trigger_type
@@ -275,11 +304,15 @@ function dueSql(extra: string): string {
 			 JOIN automations a ON a.id = e.automation_id
 			 WHERE e.status = 'active'
 			   AND e.next_run_at IS NOT NULL
-			   AND e.next_run_at <= MAX(datetime('now'), ?)
+			   AND e.next_run_at <= MAX(datetime('now'), ?1)
 			   AND a.status = 'active'${extra}
 			 ORDER BY e.next_run_at
-			 LIMIT ?`;
+			 LIMIT ?2`;
 }
+
+/** #887: the tick's two reads (due steps, re-checked waits), for the query plan test. */
+export const DUE_STEPS_SQL = dueSql(` AND ${STEP_DUE}`);
+export const DUE_POLLS_SQL = dueSql(` AND ${POLL_DUE}`);
 
 /** #397: per-tick state shared by every enrollment processed in one tick. */
 type TickCtx = {
@@ -303,7 +336,18 @@ type TickCtx = {
 	health?: Promise<RuleHealth>;
 	/** #836: automations this tick paused for an undecidable rule (their other due passes are skipped). */
 	paused: Set<number>;
+	/** #887: the email steps that had a send with no clear outcome in this tick. The other contacts at
+	 *  such a step wait for the next heartbeat; from the second step on, every email step does (an
+	 *  outage). So an outage stops two passes at most, not a whole batch. */
+	unclearSteps: Set<number>;
+	/** #887: the runtime takes no more requests in this run: every email step waits. */
+	noMoreSends: boolean;
 };
+
+/** #887: every email step of this tick waits for the next heartbeat. */
+const holdsAllSends = (ctx: TickCtx) => ctx.noMoreSends || ctx.unclearSteps.size > 1;
+/** #887: this pass's email waits for the next heartbeat. */
+const holdsSend = (ctx: TickCtx, e: DueRow) => e.step_type === 'email' && (holdsAllSends(ctx) || ctx.unclearSteps.has(e.current_step_id ?? 0));
 
 /** #836: the tick's one rule-health snapshot (read once, on first use). */
 function tickHealth(db: D1Database, ctx: TickCtx): Promise<RuleHealth> {
@@ -399,6 +443,9 @@ export async function enroll(
 		// `nextChain` for how a caller gets them.
 		chainHops?: number;
 		chainStartedAt?: string | null;
+		// #887: the email an "Opens an email" / "Clicks a link" start fired on, kept when the start is
+		// recorded as pending (see `recordPendingTriggers`).
+		campaignId?: number | null;
 	} = {}
 ): Promise<{
 	enrolled: number;
@@ -408,6 +455,7 @@ export async function enroll(
 	restarted?: number;
 	restartsIgnored?: number;
 	ignored?: Record<IgnoredReason, number>;
+	undecided?: number[]; // #886: contacts whose conditions could not be read, kept as pending starts
 }> {
 	if (contactIds.length === 0) return { enrolled: 0, skipped: 0, created: [], entryBlocked: 0 };
 
@@ -432,6 +480,7 @@ export async function enroll(
 	// them) only takes the contacts that match.
 	let ids = [...new Set(contactIds)];
 	let entryBlocked = 0;
+	let unread: { undecided?: number[] } = {}; // #886
 	const entry = opts.ignoreEntryRules ? null : parseGateRules(auto?.entry_rules, { keepUnreadable: true }); // #867: an unreadable entry is false
 	if (entry) {
 		// #836: one snapshot for the check and the rules (read only when a rule names something).
@@ -451,15 +500,30 @@ export async function enroll(
 				await recordPendingTriggers(db, automationId, ids, await pendingSourceFor(db, opts), opts.trigger?.id ?? null, {
 					restartable: opts.restartable,
 					actorAutomationId: opts.actorAutomationId ?? null,
-					ownChangeIds: opts.ownChangeIds
+					ownChangeIds: opts.ownChangeIds,
+					campaignId: opts.campaignId ?? null
 				});
 			}
-			return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked: ids.length };
+			// #886: starts being enrolled from the pending list stay on it (nothing was decided).
+			return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked: ids.length, ...(opts.source?.kind === 'pending' ? { undecided: ids } : {}) };
 		}
-		const keep = await contactsMatchingRules(db, entry, ids, health);
+		const { matched: keep, undecided, error } = await contactsMatchingRulesDetail(db, entry, ids, health);
+		// #886: a failed read is not "does not match". An automatic start is kept as a pending start; by
+		// hand, nothing could be read = an error the person sees (else those are left out, as before);
+		// from the pending list they are named in `undecided` and stay on it.
+		if (undecided.length && isAutomaticStart(opts)) {
+			await recordPendingTriggers(db, automationId, undecided, await pendingSourceFor(db, opts), opts.trigger?.id ?? null, {
+				restartable: opts.restartable,
+				actorAutomationId: opts.actorAutomationId ?? null,
+				ownChangeIds: opts.ownChangeIds,
+				campaignId: opts.campaignId ?? null
+			});
+			unread = { undecided };
+		} else if (undecided.length === ids.length && opts.source?.kind !== 'pending') throw error;
+		else if (undecided.length) unread = { undecided };
 		entryBlocked = ids.length - keep.length;
 		ids = keep;
-		if (ids.length === 0) return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked };
+		if (ids.length === 0) return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked, ...unread };
 	}
 
 	// #807: a start that isn't by hand is held by the daily backstop (see overDailyLimit), checked
@@ -501,7 +565,7 @@ export async function enroll(
 	if (auto?.reentry === 'restart' && source?.kind === 'trigger') {
 		// #806: due on this call's clock (the weekday rule's own value when it moved it).
 		const now = opts.now ?? new Date();
-		return enrollRestartMode(db, automationId, contactIds.length, ids, entryBlocked, {
+		const res = await enrollRestartMode(db, automationId, contactIds.length, ids, entryBlocked, {
 			firstStepId: first.id,
 			dueExpr: '?',
 			dueParam: dueLiteral ?? sqliteUtc(new Date(now.getTime() + Math.max(0, first.delay_before_seconds) * 1000)),
@@ -516,6 +580,7 @@ export async function enroll(
 			chainStartedAt,
 			dailyLimit: automatic
 		});
+		return { ...res, ...unread };
 	}
 
 	// #807: the daily limit, only for contacts this INSERT would really give a pass (eligible, no
@@ -526,7 +591,7 @@ export async function enroll(
 		if (over.size) {
 			ids = ids.filter((id) => !over.has(id));
 			await noteDailyLimit(db, automationId, [...over], opts.now ?? new Date(), { count: true });
-			if (ids.length === 0) return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked };
+			if (ids.length === 0) return { enrolled: 0, skipped: contactIds.length, created: [], entryBlocked, ...unread };
 		}
 	}
 
@@ -554,7 +619,7 @@ export async function enroll(
 	const startedBy = created.length ? await stampStartedBy(db, source, created) : null;
 	// #397: each new pass starts its timeline at the entry step.
 	await logEnrolled(db, created, startedByText(startedBy));
-	return { enrolled, skipped: contactIds.length - enrolled, created, entryBlocked };
+	return { enrolled, skipped: contactIds.length - enrolled, created, entryBlocked, ...unread };
 }
 
 /** #395: the fresh INSERT OR IGNORE, one statement per ENROLL_BATCH ids. #806: a restart-mode
@@ -581,33 +646,51 @@ async function insertFreshPasses(
 	const atCol = o.enrolledAt ? ', enrolled_at' : '';
 	const atVal = o.enrolledAt ? ', ?' : '';
 	const created: number[] = [];
-	for (const part of chunkArr(ids, ENROLL_BATCH)) {
-		const res = await db
-			.prepare(
-				`INSERT OR IGNORE INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, start_source, trigger_id, trigger_type, chain_hops, chain_started_at${atCol})
-				 SELECT ?, c.id, ?, ${o.dueExpr}, 'active', ?, ?, ?, ?, ?${atVal}
-				 FROM contacts c
-				 WHERE c.id IN (${part.map(() => '?').join(', ')}) ${o.subscribedSql} AND c.archived_at IS NULL
-				   ${o.once}
-				 RETURNING id`
-			)
-			.bind(
-				automationId,
-				o.firstStepId,
-				o.dueParam,
-				o.source?.kind ?? null,
-				triggerId,
-				triggerType,
-				o.chainHops,
-				o.chainStartedAt,
-				...(o.enrolledAt ? [o.enrolledAt] : []),
-				...part,
-				...(o.multiple ? [] : [automationId])
-			)
-			.all<{ id: number }>();
-		created.push(...res.results.map((r) => r.id));
+	try {
+		for (const part of chunkArr(ids, ENROLL_BATCH)) {
+			const res = await db
+				.prepare(
+					`INSERT OR IGNORE INTO automation_enrollments (automation_id, contact_id, current_step_id, next_run_at, status, start_source, trigger_id, trigger_type, chain_hops, chain_started_at${atCol})
+					 SELECT ?, c.id, ?, ${o.dueExpr}, 'active', ?, ?, ?, ?, ?${atVal}
+					 FROM contacts c
+					 WHERE c.id IN (${part.map(() => '?').join(', ')}) ${o.subscribedSql} AND c.archived_at IS NULL
+					   ${o.once}
+					 RETURNING id`
+				)
+				.bind(
+					automationId,
+					o.firstStepId,
+					o.dueParam,
+					o.source?.kind ?? null,
+					triggerId,
+					triggerType,
+					o.chainHops,
+					o.chainStartedAt,
+					...(o.enrolledAt ? [o.enrolledAt] : []),
+					...part,
+					...(o.multiple ? [] : [automationId])
+				)
+				.all<{ id: number }>();
+			created.push(...res.results.map((r) => r.id));
+		}
+	} finally {
+		await dropPendingOf(db, automationId, created);
 	}
 	return created;
+}
+
+/** #886: a contact who got a pass is no longer a pending start of that automation, so "Enroll
+ *  pending" never starts them a second time. Best-effort: the passes already exist. */
+async function dropPendingOf(db: D1Database, automationId: number, passIds: number[]): Promise<void> {
+	if (!passIds.length) return;
+	try {
+		await db
+			.prepare('DELETE FROM automation_pending_triggers WHERE automation_id = ? AND contact_id IN (SELECT contact_id FROM automation_enrollments WHERE id IN (SELECT value FROM json_each(?)))')
+			.bind(automationId, JSON.stringify(passIds))
+			.run();
+	} catch (e) {
+		console.error(`automation ${automationId}: pending starts were not cleared:`, e instanceof Error ? e.message : e);
+	}
 }
 
 /** #805: store "what started it" on new passes. Best-effort; returns the words (or null). */
@@ -785,6 +868,7 @@ async function enrollRestartMode(
 	try {
 		const r = await restartSweep(db, automationId, batch, { ...o, nowSql, cutoff, startedBy });
 		restarted = r.created;
+		await dropPendingOf(db, automationId, restarted);
 		ignored.lost += r.lost;
 		// A pass that ended on its own between the read and the write: enroll them afresh.
 		if (r.untouched.length) {
@@ -1147,7 +1231,7 @@ export async function markOwnChange(db: D1Database, automationId: number, contac
 export const ENROLL_BATCH = 80; // #807: 80 ids + up to 10 other bound values = 90
 
 export type EnrollResult =
-	| { ok: true; enrolled: number; skipped: number; entryBlocked: number; skips: EnrollSkips; automationName: string }
+	| { ok: true; enrolled: number; skipped: number; entryBlocked: number; skips: EnrollSkips; automationName: string; undecided?: number[] } // #886: could not be read
 	| { ok: false; error: string };
 
 /**
@@ -1198,7 +1282,7 @@ export async function enrollContactsInAutomation(
 
 	// #705: why contacts will be skipped, counted before enrolling (read-only; enroll() decides).
 	const skips = await enrollSkipBreakdown(db, automationId, ids, opts);
-	const { enrolled, skipped, entryBlocked } = await enroll(db, automationId, ids, {
+	const { enrolled, skipped, entryBlocked, undecided } = await enroll(db, automationId, ids, {
 		ignoreEntryRules: opts.ignoreEntryRules,
 		ignoreReentry: opts.ignoreReentry,
 		allowUnsubscribed: opts.allowUnsubscribed,
@@ -1215,7 +1299,8 @@ export async function enrollContactsInAutomation(
 		skipped,
 		entryBlocked,
 		skips: { ...skips, entry: Math.min(entryOnly, entryBlocked) },
-		automationName: automation.name
+		automationName: automation.name,
+		...(undecided?.length ? { undecided } : {})
 	};
 }
 
@@ -1293,11 +1378,14 @@ export async function listActiveAutomations(db: D1Database): Promise<{ id: numbe
  * external heartbeat Worker (#7) hitting the tick endpoint (#5).
  */
 export async function tick(
-	db: D1Database,
+	database: D1Database,
 	cfg: EngineConfig,
 	opts: { batchSize?: number; actionEnrollGuard?: Map<number, number>; jumpGuard?: Map<number, number>; now?: Date } = {}
 ): Promise<TickSummary> {
 	const batchSize = Math.min(Math.max(1, opts.batchSize ?? DEFAULT_BATCH), MAX_BATCH);
+	// #887: every query of this tick is counted; see query-budget.ts.
+	const { db, used } = countQueries(database);
+	const budget = cfg.queryBudget ?? TICK_QUERY_BUDGET;
 	const summary: TickSummary = {
 		processed: 0,
 		sent: 0,
@@ -1331,33 +1419,52 @@ export async function tick(
 	// before #805) counts as a "Subscription changes" pass when the automation has that trigger.
 	// #806: the tick's clock (default: the real one). A pass is due by it or by the real clock.
 	const tickNow = opts.now ?? new Date();
+	// #887: due steps first, then passes that are only re-checked in a wait (POLL_DUE), with their
+	// own share of the tick. A crowd of waiting contacts can
+	// no longer push due steps back; the polls still get at least POLL_SHARE slots every tick.
 	const due = await db
-		.prepare(dueSql(''))
+		.prepare(DUE_STEPS_SQL)
 		.bind(sqliteUtc(tickNow), batchSize)
+		.all<DueRow>();
+	const pollLimit = Math.max(POLL_SHARE, batchSize - due.results.length);
+	const polls = await db
+		.prepare(DUE_POLLS_SQL)
+		.bind(sqliteUtc(tickNow), pollLimit)
 		.all<DueRow>();
 
 	// #397: the frequency cap is read once per tick (only when something is due).
 	const ctx: TickCtx = {
 		actionEnrollGuard,
 		jumpGuard,
-		cap: due.results.length ? await getFrequencyCap(db) : { per_day: null, per_week: null },
+		cap: due.results.length || polls.results.length ? await getFrequencyCap(db) : { per_day: null, per_week: null },
 		tz: null,
 		now: tickNow,
 		fixedNow: opts.now ?? null,
 		webhookCalls: 0,
 		webhookMs: 0,
 		notifySends: 0,
-		paused: new Set<number>()
+		paused: new Set<number>(),
+		unclearSteps: new Set<number>(),
+		noMoreSends: false
 	};
 
 	// #836: a pass whose automation this tick paused (an undecidable rule) is skipped; the slots
 	// it frees are refilled once from passes of automations still active, so a paused automation
 	// never holds up healthy ones.
-	const run = async (rows: DueRow[]): Promise<number> => {
+	// #887: it stops before a pass it might not have the queries to finish: that pass and the rest
+	// are left untouched (still due), and the next heartbeat takes them.
+	const run = async (rows: DueRow[], keep: number): Promise<number> => {
 		let skipped = 0;
 		for (const e of rows) {
+			if (used() + PASS_QUERY_RESERVE + keep > budget) return 0;
 			if (ctx.paused.has(e.automation_id)) {
 				skipped++;
+				continue;
+			}
+			// #887: not touched at all, so it keeps its place; its slot goes to a pass that can run.
+			if (holdsSend(ctx, e)) {
+				skipped++;
+				summary.held++;
 				continue;
 			}
 			await runOne(e);
@@ -1381,15 +1488,23 @@ export async function tick(
 			summary[await failTransient(db, e, String(err).slice(0, 300))]++;
 		}
 	};
-	const freed = await run(due.results);
-	if (freed > 0) {
-		const seen = due.results.map((r) => r.id);
-		const more = await db
-			.prepare(dueSql(' AND e.id NOT IN (SELECT value FROM json_each(?))'))
-			.bind(sqliteUtc(tickNow), JSON.stringify(seen), freed)
-			.all<DueRow>();
-		await run(more.results);
-	}
+	// Each share refills the slots a paused automation or a held email freed, from its own kind of
+	// pass (#887: never with another email that would be held).
+	const runShare = async (rows: DueRow[], kind: string, keep = 0) => {
+		const freed = await run(rows, keep);
+		if (freed > 0) {
+			const seen = rows.map((r) => r.id);
+			const more = await db
+				.prepare(dueSql(` AND ${kind} AND e.id NOT IN (SELECT value FROM json_each(?3)) AND e.current_step_id NOT IN (SELECT value FROM json_each(?4))${
+						holdsAllSends(ctx) ? ` AND NOT EXISTS (SELECT 1 FROM automation_steps h WHERE h.id = e.current_step_id AND h.type = 'email')` : ''
+					}`))
+				.bind(sqliteUtc(tickNow), freed, JSON.stringify(seen), JSON.stringify([...ctx.unclearSteps]))
+				.all<DueRow>();
+			await run(more.results, keep);
+		}
+	};
+	await runShare(due.results, STEP_DUE, polls.results.length ? POLL_QUERY_RESERVE : 0);
+	await runShare(polls.results, POLL_DUE);
 
 	// Persist a summary row for this tick when any work was done. Best-effort:
 	// a logging failure must never fail the tick itself.
@@ -1475,10 +1590,11 @@ async function processEnrollment(
 		.first<StepRow>();
 	if (!step) {
 		// The step was deleted out from under the pointer (builder re-points on delete,
-		// but defend anyway) → nothing left to do here.
+		// but defend anyway) → nothing left to do here. #887: only while the pointer still names
+		// that step: a delete that already moved the pass on (between the claim and this read) wins.
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
-			.bind(e.id);
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='completed', next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active' AND current_step_id IS ?`)
+			.bind(e.id, e.current_step_id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, null, 'completed');
 		return { outcome: 'completed', sent: false };
@@ -1684,10 +1800,12 @@ async function processEnrollment(
 	//    holds, so a send that already went out is advanced, never held. A step with no
 	//    campaign row yet has no recipients, so there is nothing to check.
 	const visit = e.jump_count ?? 0;
-	const existingCampaign = await db
-		.prepare(`SELECT id FROM campaigns WHERE automation_step_id = ? LIMIT 1`)
-		.bind(step.id)
-		.first<{ id: number }>();
+	//    (#887: one read with the automation's topic, used in 5b, to spare a query per email.)
+	const about = await db
+		.prepare(`SELECT (SELECT id FROM campaigns WHERE automation_step_id = ?1 LIMIT 1) AS campaign_id, topic_list_id FROM automations WHERE id = ?2`)
+		.bind(step.id, e.automation_id)
+		.first<{ campaign_id: number | null; topic_list_id: number | null }>();
+	const existingCampaign = about?.campaign_id ? { id: about.campaign_id } : null;
 	if (existingCampaign) {
 		const alreadySent = await db
 			.prepare(
@@ -1800,8 +1918,7 @@ async function processEnrollment(
 
 	// 5b. #414: the automation's topic — a contact who opted out of it on the preference page
 	//     skips the email (no send) and the flow continues.
-	const topic = await db.prepare('SELECT topic_list_id FROM automations WHERE id = ?').bind(e.automation_id).first<{ topic_list_id: number | null }>();
-	if (topic?.topic_list_id && (await contactOptedOut(db, contact.id, topic.topic_list_id))) {
+	if (about?.topic_list_id && (await contactOptedOut(db, contact.id, about.topic_list_id))) {
 		await db.prepare('UPDATE automation_enrollments SET last_error = ? WHERE id = ?').bind(TOPIC_OPTED_OUT, e.id).run();
 		return { outcome: await advance(db, e, step), sent: false };
 	}
@@ -1837,34 +1954,89 @@ async function processEnrollment(
 	// #836: right before the provider call, the automation must still be active (a delete or an
 	// undecidable rule may have paused it during this tick). Paused → the pass is released, due
 	// again at once, and runs when the automation is resumed.
-	if (!(await db.prepare("SELECT 1 AS ok FROM automations WHERE id = ? AND status = 'active'").bind(e.automation_id).first())) {
+	// #887: the same read says whether an earlier try already claimed this visit.
+	const claimKey = { enrollmentId: e.id, stepId: step.id, visit };
+	const live = await db
+		.prepare(
+			`SELECT (SELECT done FROM automation_step_runs WHERE enrollment_id = ?1 AND step_id = ?2 AND visit = ?3) AS claim
+			 FROM automations WHERE id = ?4 AND status = 'active'`
+		)
+		.bind(e.id, step.id, visit, e.automation_id)
+		.first<{ claim: number | null }>();
+	if (!live) {
 		await db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = datetime('now') WHERE id = ? AND status = 'active'`).bind(e.id).run();
 		ctx.paused.add(e.automation_id); // its other due passes this tick are skipped, their slots refilled
 		return { outcome: 'held', sent: false };
 	}
-	const res = await sendCampaignEmail(db, {
-		token: cfg.token,
-		provider: cfg.provider,
-		secret: cfg.secret,
-		baseUrl: cfg.baseUrl,
-		campaignId,
-		recipients: [recipient],
-		subject,
-		htmlTemplate: html,
-		textTemplate: text,
-		from,
-		stream: cfg.stream,
-		trackOpens: true,
-		trackLinks: 'HtmlAndText',
-		unsubscribe: true,
-		replyToInbound: cfg.inboundAddress,
-		enrollment: { id: e.id, visit },
-		abVariant: variant ?? undefined,
-		...(ctx.fixedNow ? { sentAt: sqliteUtc(ctx.fixedNow) } : {}) // #806: else send.ts stamps the real time
-	});
+	// #887: an earlier try that sent it and saved that moves on; one that never finished, or stopped
+	// on an unknown outcome, stops the pass (it may have been sent): the email is never sent again on
+	// its own.
+	if (live.claim === 1) return { outcome: await advance(db, e, step), sent: false };
+	if (live.claim !== null) return stopMaybeSent(db, e, claimKey, EMAIL_SEND_UNFINISHED);
+
+	// #887: the visit is claimed at the provider call itself (claimedProvider), so an error before the
+	// call leaves no claim. No provider = the Postmark adapter the send path would build.
+	const { provider, attempt } = claimedProvider(cfg.provider ?? postmarkProvider({ token: cfg.token, broadcast: cfg.stream, transactional: cfg.stream }), () =>
+		claimEmailVisit(db, { ...claimKey, automationId: e.automation_id, at: sqliteUtc(stepNow(ctx)) })
+	);
+	const dropErrorRow = () => db.prepare(`DELETE FROM recipients WHERE campaign_id = ? AND contact_id = ? AND status = 'error'`).bind(campaignId, contact.id);
+	let res: Pick<Awaited<ReturnType<typeof sendCampaignEmail>>, 'accepted' | 'results'>;
+	try {
+		res = await sendCampaignEmail(db, {
+			provider,
+			secret: cfg.secret,
+			baseUrl: cfg.baseUrl,
+			campaignId,
+			recipients: [recipient],
+			subject,
+			htmlTemplate: html,
+			textTemplate: text,
+			from,
+			stream: cfg.stream,
+			trackOpens: true,
+			trackLinks: 'HtmlAndText',
+			unsubscribe: true,
+			replyToInbound: cfg.inboundAddress,
+			enrollment: { id: e.id, visit },
+			abVariant: variant ?? undefined,
+			...(ctx.fixedNow ? { sentAt: sqliteUtc(ctx.fixedNow) } : {}) // #806: else send.ts stamps the real time
+		});
+	} catch (err) {
+		// #887: it threw before the provider was called: nothing was sent, retried like any error.
+		if (!attempt.called && !attempt.claimFailed) throw err;
+		console.error('automation email send threw:', String(err).slice(0, 200));
+		if (attempt.called) ctx.unclearSteps.add(step.id);
+		// The provider clearly refused it: nothing was sent, whatever failed after that.
+		const refused = attempt.result && attempt.result.ErrorCode !== 0 && !outcomeUnknown(attempt.result) ? attempt.result : null;
+		// It was accepted and that is saved: carry on as sent. Not saved, or that can't be read either:
+		// it may have been sent.
+		const saved = attempt.called && !refused && (await db
+			.prepare(
+				`SELECT 1 AS ok FROM recipients WHERE campaign_id = ? AND contact_id = ? AND status = 'accepted' AND enrollment_id = ? AND COALESCE(enrollment_visit, 0) = ? LIMIT 1`
+			)
+			.bind(campaignId, contact.id, e.id, visit)
+			.first()
+			.catch(() => null));
+		if (refused || attempt.claimFailed) res = { accepted: 0, results: refused ? [refused] : [] };
+		else if (saved) res = { accepted: 1, results: attempt.result ? [attempt.result] : [] };
+		else return stopMaybeSent(db, e, claimKey, EMAIL_MAYBE_SENT);
+	}
+
+	if (attempt.claimFailed) {
+		// Nothing was sent: retried like any error, with a reason that doesn't blame the provider.
+		await db.batch([dropErrorRow(), emailClaimRelease(db, claimKey)]).catch(() => null);
+		return { outcome: await failTransient(db, e, EMAIL_NOT_STARTED), sent: false };
+	}
+	if (attempt.claim !== null && attempt.claim !== 'claimed') {
+		// Another tick took this visit between the read above and the call: nothing was sent here.
+		await dropErrorRow().run();
+		if (attempt.claim === 'gone') return { outcome: 'lost', sent: false };
+		if (attempt.claim === 'done') return { outcome: await advance(db, e, step), sent: false };
+		return stopMaybeSent(db, e, claimKey, EMAIL_SEND_UNFINISHED);
+	}
 
 	if (res.accepted === 1) {
-		await bumpCampaignSent(db, campaignId);
+		await db.batch([emailClaimDone(db, claimKey), bumpCampaignSent(db, campaignId)]);
 		await logEvent(db, e, step.id, 'sent', variant ? `${subject} (variant ${variant.toUpperCase()})` : subject);
 		// #811: the test recipient allowlist held it back: recorded as sent, so the flow carries on.
 		if (isHeldMessageId(res.results?.[0]?.MessageID)) await logEvent(db, e, step.id, 'note', HELD_TIMELINE_TEXT);
@@ -1874,19 +2046,33 @@ async function processEnrollment(
 		return { outcome: await advance(db, e, step), sent: true };
 	}
 
+	// #887: the runtime takes no more requests in this run (nothing left the Worker): the claim is
+	// given back and this tick's email steps wait for the next heartbeat, no attempt used up.
+	if (attempt.called && neverCalledOut(res.results?.[0])) {
+		await db.batch([dropErrorRow(), emailClaimRelease(db, claimKey)]);
+		ctx.noMoreSends = true;
+		return releaseHeldSend(db, e);
+	}
+
+	// #887: not accepted, but not proven unsent either (a timeout, a dropped connection, a server
+	// error, "may have been sent"): the pass stops here, the error row stays as the record, nothing is
+	// sent again. (Provider not called: nothing was sent, handled like a refusal below.)
+	if (attempt.called && outcomeUnknown(res.results?.[0])) {
+		ctx.unclearSteps.add(step.id);
+		return stopMaybeSent(db, e, claimKey, EMAIL_MAYBE_SENT);
+	}
+
 	// 7. Failure. sendCampaignEmail inserted an 'error' recipient row; drop it so the
-	//    guard (step 5) and stats don't treat the failed attempt as a real send.
-	await db
-		.prepare(`DELETE FROM recipients WHERE campaign_id = ? AND contact_id = ? AND status = 'error'`)
-		.bind(campaignId, contact.id)
-		.run();
+	//    guard (step 5) and stats don't treat the failed attempt as a real send. The provider
+	//    refused it, so nothing went out: the claim is given back for the retry (#887).
+	await db.batch([dropErrorRow(), emailClaimRelease(db, claimKey)]);
 
 	const code = res.results[0]?.ErrorCode ?? -1;
 	if (HARD_ERROR_CODES.has(code) || res.results[0]?.Permanent === true) {
 		const errMsg = (res.results[0]?.Message ?? `Postmark error ${code}`).slice(0, 300);
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
-			.bind(errMsg, e.id);
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active' AND current_step_id = ?`)
+			.bind(errMsg, e.id, step.id);
 		if (!(await changedRow(write))) return { outcome: 'lost', sent: false };
 		await logEvent(db, e, step.id, 'failed', errMsg);
 		return { outcome: 'failed', sent: false };
@@ -1896,25 +2082,61 @@ async function processEnrollment(
 	return { outcome: await failTransient(db, e, postmarkMsg ?? undefined), sent: false };
 }
 
+/** #887: an email step whose outcome is unknown: the pass is failed with the reason (the owner
+ *  checks the sending service and may Retry), and its claim is kept as stopped, so no later tick
+ *  sends it again. Only while the pass is still at that step: a cancel, or a step delete that moved
+ *  it, wins, and the timeline then says the email may have been sent. */
+async function stopMaybeSent(
+	db: D1Database,
+	e: DueRow,
+	claimKey: { enrollmentId: number; stepId: number; visit: number },
+	reason: string
+): Promise<{ outcome: Outcome; sent: boolean }> {
+	const [w] = await db.batch([
+		db
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active' AND current_step_id = ?`)
+			.bind(reason, e.id, claimKey.stepId),
+		emailClaimStopped(db, claimKey)
+	]);
+	if (!w.meta?.changes) {
+		if (reason === EMAIL_MAYBE_SENT) await logEvent(db, e, claimKey.stepId, 'note', EMAIL_MAYBE_SENT_MOVED);
+		return { outcome: 'lost', sent: false };
+	}
+	await logEvent(db, e, claimKey.stepId, 'failed', reason);
+	return { outcome: 'failed', sent: false };
+}
+
+/** #887: give back a pass whose email could not be sent in this run (`TickCtx.noMoreSends`): due as it
+ *  was, so it keeps its place and still shows as late; attempts untouched. */
+async function releaseHeldSend(db: D1Database, e: DueRow): Promise<{ outcome: Outcome; sent: boolean }> {
+	const write = db
+		.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ? WHERE id = ? AND status = 'active' AND current_step_id IS ?`)
+		.bind(e.next_run_at ?? sqliteUtc(new Date()), e.id, e.current_step_id);
+	return { outcome: (await changedRow(write)) ? 'held' : 'lost', sent: false };
+}
+
 /**
  * Transient-failure handling: bump the attempts counter and re-arm the enrollment to
  * retry soon, or give up once the cap is hit. Shared by the in-band transient path
  * (Postmark returned a soft error) and the tick loop's catch (the send threw).
  * Optional `errMsg` is stored in last_error (truncated to 300 chars).
+ * #887: only while the pass is still at the step this tick claimed. An error just after a jump
+ * (or any move) leaves the pass at its new step with that step's own wait, never a 10 minute retry.
  */
 async function failTransient(db: D1Database, e: DueRow, errMsg?: string): Promise<Outcome> {
 	const attempts = e.attempts + 1;
 	const truncMsg = errMsg !== undefined ? errMsg.slice(0, 300) : undefined;
+	const at = `WHERE id=? AND status = 'active' AND current_step_id IS ?`;
 	if (attempts >= MAX_ATTEMPTS) {
 		if (truncMsg !== undefined) {
 			const write = db
-				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', attempts=?, next_run_at=NULL, last_error=?, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
-				.bind(attempts, truncMsg, e.id);
+				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', attempts=?, next_run_at=NULL, last_error=?, ended_at=datetime('now') ${at}`)
+				.bind(attempts, truncMsg, e.id, e.current_step_id);
 			if (!(await changedRow(write))) return 'lost';
 		} else {
 			const write = db
-				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', attempts=?, next_run_at=NULL, ended_at=datetime('now') WHERE id=? AND status = 'active'`)
-				.bind(attempts, e.id);
+				.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, status='failed', attempts=?, next_run_at=NULL, ended_at=datetime('now') ${at}`)
+				.bind(attempts, e.id, e.current_step_id);
 			if (!(await changedRow(write))) return 'lost';
 		}
 		await logEvent(db, e, e.current_step_id, 'failed', truncMsg ?? 'attempts exhausted');
@@ -1922,13 +2144,13 @@ async function failTransient(db: D1Database, e: DueRow, errMsg?: string): Promis
 	}
 	if (truncMsg !== undefined) {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, attempts=?, next_run_at=datetime('now', ?), last_error=? WHERE id=? AND status = 'active'`)
-			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, truncMsg, e.id);
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, attempts=?, next_run_at=datetime('now', ?), last_error=? ${at}`)
+			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, truncMsg, e.id, e.current_step_id);
 		if (!(await changedRow(write))) return 'lost';
 	} else {
 		const write = db
-			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, attempts=?, next_run_at=datetime('now', ?) WHERE id=? AND status = 'active'`)
-			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, e.id);
+			.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, attempts=?, next_run_at=datetime('now', ?) ${at}`)
+			.bind(attempts, `+${RETRY_DELAY_SECONDS} seconds`, e.id, e.current_step_id);
 		if (!(await changedRow(write))) return 'lost';
 	}
 	return 'retried';
@@ -1941,6 +2163,8 @@ async function failTransient(db: D1Database, e: DueRow, errMsg?: string): Promis
 async function goToStep(db: D1Database, e: DueRow, step: StepRow): Promise<boolean> {
 	// #397: moving the pointer ends any wait in progress and appends `reached` to the timeline.
 	// #802: only while the pass is still active — a cancel that landed mid-step sticks (false).
+	// #887: and only while it is still at the step this tick claimed: a step delete that moved it
+	// meanwhile wins (the pass stays where the delete put it).
 	const dueLiteral = await weekdayDueUtc(db, step.delay_before_seconds ?? 0, step.weekday_only);
 	let res: D1Result;
 	if (dueLiteral) {
@@ -1949,9 +2173,9 @@ async function goToStep(db: D1Database, e: DueRow, step: StepRow): Promise<boole
 				`UPDATE automation_enrollments
 				 SET claimed_until = NULL, current_step_id=?, next_run_at=?,
 				     last_step_at=datetime('now'), attempts=0, wait_started_at=NULL
-				 WHERE id=? AND status = 'active'`
+				 WHERE id=? AND status = 'active' AND current_step_id IS ?`
 			)
-			.bind(step.id, dueLiteral, e.id)
+			.bind(step.id, dueLiteral, e.id, e.current_step_id)
 			.run();
 	} else {
 		res = await db
@@ -1959,9 +2183,9 @@ async function goToStep(db: D1Database, e: DueRow, step: StepRow): Promise<boole
 				`UPDATE automation_enrollments
 				 SET claimed_until = NULL, current_step_id=?, next_run_at=datetime('now', ?),
 				     last_step_at=datetime('now'), attempts=0, wait_started_at=NULL
-				 WHERE id=? AND status = 'active'`
+				 WHERE id=? AND status = 'active' AND current_step_id IS ?`
 			)
-			.bind(step.id, `+${Math.max(0, step.delay_before_seconds ?? 0)} seconds`, e.id)
+			.bind(step.id, `+${Math.max(0, step.delay_before_seconds ?? 0)} seconds`, e.id, e.current_step_id)
 			.run();
 	}
 	if (!res.meta?.changes) return false;
@@ -2019,8 +2243,8 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 		started = sqliteUtc(now);
 		length = waitLengthSeconds(w);
 		const stamp = db
-			.prepare(`UPDATE automation_enrollments SET wait_started_at = ?, wait_length_seconds = ?, wait_skip_by = NULL, wait_skip_at = NULL WHERE id = ? AND status = 'active'`)
-			.bind(started, length, e.id);
+			.prepare(`UPDATE automation_enrollments SET wait_started_at = ?, wait_length_seconds = ?, wait_skip_by = NULL, wait_skip_at = NULL WHERE id = ? AND status = 'active' AND current_step_id = ?`)
+			.bind(started, length, e.id, step.id);
 		if (!(await changedRow(stamp))) return { outcome: 'lost', sent: false };
 	}
 	// #811: a "Skip this wait" pressed after the tick read this pass (before its claim) is seen here.
@@ -2032,14 +2256,16 @@ async function runWaitStep(db: D1Database, e: DueRow, step: StepRow, ctx: TickCt
 	// #811: parking never buries a skip: when the flag is set by the time this write runs, the
 	// pass is due now instead (decided inside the write, no read-then-write gap). `holdSkip` = the
 	// skip itself is holding the pass (a click still settling): keep the wake time.
+	// #886: parking follows a good read, so earlier passing read errors no longer count.
+	// #887: only while the pass is still at this wait: a step delete that moved it wins.
 	const park = async (until: Date, holdSkip = false) => {
 		const write = holdSkip
-			? db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = ? WHERE id = ? AND status = 'active'`).bind(sqliteUtc(until), e.id)
+			? db.prepare(`UPDATE automation_enrollments SET claimed_until = NULL, attempts = 0, next_run_at = ? WHERE id = ? AND status = 'active' AND current_step_id = ?`).bind(sqliteUtc(until), e.id, step.id)
 			: db
 					.prepare(
-						`UPDATE automation_enrollments SET claimed_until = NULL, next_run_at = CASE WHEN wait_skip_by IS NOT NULL THEN ?2 ELSE ?1 END WHERE id = ?3 AND status = 'active'`
+						`UPDATE automation_enrollments SET claimed_until = NULL, attempts = 0, next_run_at = CASE WHEN wait_skip_by IS NOT NULL THEN ?2 ELSE ?1 END WHERE id = ?3 AND status = 'active' AND current_step_id = ?4`
 					)
-					.bind(sqliteUtc(until), sqliteUtc(now), e.id);
+					.bind(sqliteUtc(until), sqliteUtc(now), e.id, step.id);
 		return { outcome: ((await changedRow(write)) ? 'waiting' : 'lost') as Outcome, sent: false };
 	};
 
@@ -2327,14 +2553,16 @@ async function advance(db: D1Database, e: DueRow, fromStep: StepRow): Promise<Ou
 	if (!next) {
 		// Done. The pointer keeps the last executed step's id; status carries the state.
 		// #802: only while still active — a pass cancelled mid-step stays cancelled ('lost').
+		// #887: and still at the step this tick claimed. When the step was deleted while the engine
+		// worked on it, the delete has already moved the pass on: it is not ended here.
 		const done = await db
 			.prepare(
 				`UPDATE automation_enrollments
 				 SET claimed_until = NULL, status='completed', next_run_at=NULL,
 				     last_step_at=datetime('now'), ended_at=datetime('now'), attempts=0
-				 WHERE id=? AND status = 'active'`
+				 WHERE id=? AND status = 'active' AND current_step_id IS ?`
 			)
-			.bind(e.id)
+			.bind(e.id, e.current_step_id)
 			.run();
 		if (!done.meta?.changes) return 'lost';
 		await logEvent(db, e, fromStep.id, 'completed');
@@ -2509,14 +2737,16 @@ async function runAdjustScoreStep(db: D1Database, step: StepRow, e: DueRow): Pro
 
 /** #810: housekeeping. Step-run rows older than 2 days whose pass is no longer active at that
  *  step (it moved on, ended or is gone) are not needed by the once-per-visit claim any more, and
- *  are past every rate-limit window. At most `max` (1,000) per tick. */
+ *  are past every rate-limit window. #887: an email claim with no clear outcome stays while its pass
+ *  is failed at that step (Retry must still know the email may have been sent). At most `max` (1,000) per tick. */
 export async function pruneStepRuns(db: D1Database, now: Date = new Date(), max = 1000): Promise<{ deleted: number; calls: number }> {
 	const res = await db
 		.prepare(
 			`DELETE FROM automation_step_runs WHERE rowid IN (
 			   SELECT r.rowid FROM automation_step_runs r
 			   WHERE r.ran_at < ?
-			     AND NOT EXISTS (SELECT 1 FROM automation_enrollments e WHERE e.id = r.enrollment_id AND e.status = 'active' AND e.current_step_id = r.step_id)
+			     AND NOT EXISTS (SELECT 1 FROM automation_enrollments e WHERE e.id = r.enrollment_id AND e.current_step_id = r.step_id
+			                       AND (e.status = 'active' OR (e.status = 'failed' AND r.kind = 'email' AND r.done != 1)))
 			   LIMIT CAST(? AS INTEGER))`
 		)
 		.bind(sqliteUtc(new Date(now.getTime() - 2 * 86400 * 1000)), max)
@@ -3354,6 +3584,10 @@ export async function autoEnroll(db: D1Database, listId: number, contactIds: num
 	if (!listId || contactIds.length === 0) return;
 	const autos = await listAddedAutomations(db, listId);
 	if (autos.length === 0) return;
+	// #884: nobody who opted out of this list (a topic) starts its automations by being put back on it.
+	const out = await optedOutIds(db, contactIds, listId);
+	if (out.size) contactIds = contactIds.filter((id) => !out.has(id));
+	if (contactIds.length === 0) return;
 	for (const a of autos) {
 		if (a.status === 'paused')
 			await recordPendingTriggers(db, a.id, contactIds, 'list_added', a.trigger_id, { restartable: add.added, actorAutomationId: add.actorAutomationId ?? null });
@@ -3383,14 +3617,18 @@ export async function autoEnrollByEmails(db: D1Database, listId: number, emails:
 			.all<{ id: number }>();
 		ids.push(...rows.results.map((r) => r.id));
 	}
+	// #884: skip whoever opted out of this list (a topic), as autoEnroll does.
+	const optedOut = await optedOutIds(db, ids, listId);
+	if (optedOut.size) ids.splice(0, ids.length, ...ids.filter((id) => !optedOut.has(id)));
+	if (ids.length === 0) return;
 	for (const a of autos) {
 		if (a.status === 'paused') await recordPendingTriggers(db, a.id, ids, 'list_added', a.trigger_id, { restartable: add.added });
 		else await enroll(db, a.id, ids, { trigger: { id: a.trigger_id, type: 'list_added' }, restartable: add.added });
 	}
 }
 
-async function bumpCampaignSent(db: D1Database, campaignId: number): Promise<void> {
-	await db
+function bumpCampaignSent(db: D1Database, campaignId: number): D1PreparedStatement {
+	return db
 		.prepare(
 			`UPDATE campaigns
 			 SET recipient_count = recipient_count + 1,
@@ -3398,6 +3636,5 @@ async function bumpCampaignSent(db: D1Database, campaignId: number): Promise<voi
 			     sent_at = COALESCE(sent_at, datetime('now'))
 			 WHERE id = ?`
 		)
-		.bind(campaignId)
-		.run();
+		.bind(campaignId);
 }

@@ -32,6 +32,7 @@
 import { safeEqual } from '../auth';
 import {
 	WebhookAuthError,
+	neverLeftWorker,
 	type DomainStatus,
 	type MailEvent,
 	type MailEventType,
@@ -155,6 +156,9 @@ export const RESEND_MAYBE_SENT_ERROR =
 /** A success whose `data` doesn't line up with the messages sent: no id is guessed. */
 export const RESEND_UNMATCHED_ERROR = 'Resend accepted the batch, but its answer could not be matched to the messages; they may have been sent.';
 
+/** A success that has no id for one message: Resend took the call, so it may have been sent. */
+export const RESEND_NO_ID_ERROR = 'Resend returned no id for this message.';
+
 /** #745: a part of a refused batch that wasn't sent because the batch used up its call limit. Not
  *  permanent: nothing was sent and the message itself may be fine. */
 export const RESEND_SPLIT_LIMIT_ERROR = 'Not sent: Resend refused this batch and the limit on resending its parts was reached.';
@@ -213,7 +217,7 @@ export function fromResendBatch(n: number, body: unknown): SendResult[] {
 	if (!data || data.length !== n) return failAll(n, RESEND_UNMATCHED_ERROR, { permanent: false });
 	return data.map((d): SendResult => {
 		const id = typeof d?.id === 'string' && d.id ? d.id : null;
-		return id ? { ok: true, messageId: id, code: 0, message: 'OK' } : { ok: false, error: 'Resend returned no id for this message.', permanent: false };
+		return id ? { ok: true, messageId: id, code: 0, message: 'OK' } : { ok: false, error: RESEND_NO_ID_ERROR, permanent: false };
 	});
 }
 
@@ -815,7 +819,11 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 		batch: OutboundMessage[],
 		idempotencyKey: string
 	): Promise<{ rows: SendResult[]; refused: boolean; waitMs?: number; quota?: SendResult }> {
-		const done = (rows: SendResult[], refused = false, waitMs?: number) => ({ rows, refused, ...(waitMs ? { waitMs } : {}) });
+		// #887: an earlier try of this call ended with no clear answer (timed out, dropped, a 5xx, still being processed): a
+		// later refusal doesn't prove the messages weren't sent, so its rows are marked.
+		let unclear = false;
+		const mark = (r: SendResult): SendResult => (!r.ok && unclear && (!r.transport || neverLeftWorker(r.error)) ? { ...r, maybeSent: true } : r);
+		const done = (rows: SendResult[], refused = false, waitMs?: number) => ({ rows: rows.map(mark), refused, ...(waitMs ? { waitMs } : {}) });
 		// #764: set when the last attempt's answer was the request rate limit (reset at the top of
 		// every attempt): the next call waits this long.
 		let rateWait = 0;
@@ -843,8 +851,9 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 				});
 			} catch (e) {
 				// #764: Resend may have accepted this attempt before the connection ended.
-				maybeSent = true;
 				const why = scrubKey((e instanceof Error ? e.message : String(e)).slice(0, 200), apiKey);
+				// #887: a request the runtime refused to start never reached Resend.
+				if (!neverLeftWorker(why)) maybeSent = unclear = true;
 				last = failAll(batch.length, `Resend request failed: ${why}`, { permanent: false, transport: true });
 				if (attempt < MAX_ATTEMPTS) await sleep(500);
 				continue;
@@ -858,7 +867,7 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 			const text = scrubKey(`Resend ${name}: ${message}`, apiKey).slice(0, 300);
 			if (res.status === 409 && name === 'concurrent_idempotent_requests') {
 				// An earlier attempt with this key is still being processed: wait, then ask again.
-				inFlight = true;
+				inFlight = unclear = true;
 				last = stillProcessing();
 				if (attempt < MAX_ATTEMPTS) await sleep(retryAfterMs(res));
 				continue;
@@ -880,6 +889,7 @@ export function resendProvider(opts: ResendProviderOptions): MailProvider {
 				continue;
 			}
 			if (res.status >= 500) {
+				unclear = true;
 				last = failAll(batch.length, text, { permanent: false, code: res.status, transport: true });
 				if (attempt < MAX_ATTEMPTS) await sleep(500);
 				continue;

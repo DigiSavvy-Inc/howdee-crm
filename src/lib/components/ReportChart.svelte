@@ -46,7 +46,7 @@
 
 	function valueText(value: number | null, i: number): string {
 		if (value == null) return view.noSends[i] || format === 'pct' ? 'no sends' : 'no data';
-		return formatCell(value, format);
+		return formatCell(value, format, undefined, view.cents);
 	}
 
 	function pointText(i: number): string {

@@ -509,7 +509,8 @@
 			<p class="muted sr-note">Membership is computed live from the rules. Filters narrow this view; bulk actions apply to the filtered contacts.</p>
 			{#if data.brokenWhy}
 				<!-- #836: one note per real cause (this segment's own rule, another segment, or both). -->
-				{@const ownText = ownCauseText(data.brokenWhy)}
+				<!-- While the rules are open, the editor marks each deleted thing in its own row. -->
+				{@const ownText = ownCauseText(rulesOpen ? { ...data.brokenWhy, own: [] } : data.brokenWhy)}
 				{#if ownText}
 					<p class="sr-deleted" role="status"><Icon name="alert" size={16} /> {ownText}</p>
 				{/if}
@@ -540,6 +541,7 @@
 					groups={data.groups.filter((x) => x.kind !== 'tag' && !x.dynamic && x.id !== g.id)}
 					metrics={visibleMetrics(data.billing)}
 					deadKeys={(data.deadKeys ?? []) as string[]}
+					retention={data.retention ?? null}
 				/>
 				<input type="hidden" name="rules" value={JSON.stringify(rules)} />
 				<!-- #826: counted like the member count above, so it doesn't change on save. -->

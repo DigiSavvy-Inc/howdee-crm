@@ -11,12 +11,12 @@ export const ACTIVITY_FILTERS = [
 
 export type ActivityFilter = (typeof ACTIVITY_FILTERS)[number]['key'];
 
-/** Event types per filter; `null` = every type except scanner_click (#518). */
-export const ACTIVITY_TYPES: Record<ActivityFilter, readonly string[] | null> = {
+/** Event types per filter; `null` = every type except scanner_click (#518). `unsubscribes` is not
+ *  an event filter: it lists the people the Unsubscribes tile counts ($lib/unsubscribe-reasons). */
+export const ACTIVITY_TYPES: Record<Exclude<ActivityFilter, 'unsubscribes'>, readonly string[] | null> = {
 	all: null,
 	opens: ['open'],
 	clicks: ['click'],
-	unsubscribes: ['unsubscribe', 'unsubscribe_click'],
 	bounces: ['bounce', 'spam']
 };
 

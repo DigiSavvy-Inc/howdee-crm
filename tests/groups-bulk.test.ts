@@ -112,6 +112,16 @@ describe('deleteGroups', () => {
 		expect(await exists(tag)).toBe(true);
 	});
 
+	it('a draft that only leaves the group out is described as that', async () => {
+		const main = await group('Main list', 'list');
+		const out = await group('Left out list', 'list');
+		const c = (await db.prepare("INSERT INTO campaigns (subject, body_md, body_html, list_id, from_email, status) VALUES ('D', 'b', 'b', ?, 'f@x.example.net', 'draft') RETURNING id").bind(main).first<{ id: number }>())!.id;
+		await db.prepare("INSERT INTO campaign_audiences (campaign_id, list_id, mode, position) VALUES (?1, ?2, 'include', 0), (?1, ?3, 'exclude', 0)").bind(c, main, out).run();
+		const r = await deleteGroups(db, [main, out], 'list');
+		expect(r.skipped.map((s) => s.reason)).toEqual(['sent to by 1 campaign', 'left out by 1 campaign']);
+		await db.prepare('DELETE FROM campaigns WHERE id = ?').bind(c).run();
+	});
+
 	it('deletes a dynamic segment with its rules', async () => {
 		const s = await group('Dyn', 'segment', JSON.stringify({ match: 'all', rules: [{ field: 'subscribed', op: 'yes' }] }));
 		const r = await deleteGroups(db, [s], 'segment');

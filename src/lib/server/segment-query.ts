@@ -12,7 +12,8 @@ import { proxyOpenSql } from './engagement';
 import { scoreBandClause, scoreValueClause } from './scoring/query';
 import { formSubmittedClause } from './form-reads';
 import { containsSql, notContainsSql } from './sql-match';
-import { RULE_KINDS } from '$lib/condition-rules';
+import { RULE_DAYS_READ_MAX, RULE_KINDS, ruleDateText, ruleDays, ruleDaysProblem } from '$lib/condition-rules';
+import { retentionProblemIn } from './rule-retention';
 
 export type SegmentRule = {
 	field: string; // 'tag' | 'field' | 'subscribed' | 'source' | 'company' | 'opened' | 'clicked' | 'created' | 'visited' | 'event'
@@ -267,7 +268,8 @@ function compileOne(r: SegmentRule, opts: { since?: string } = {}): { clause: st
 			return isTier(v) ? tierClause(v, 'c.id', r.op === 'not') : null;
 
 		case 'last_open_within_days':
-			if (days <= 0) return null;
+			// #886: past the longest count the database can work out, "NOT within" was true for everybody.
+			if (days <= 0 || days > RULE_DAYS_READ_MAX) return null;
 			return openedWithinClause(days, 'c.id', r.op === 'not', since);
 
 		case 'opens_last_90d': {
@@ -317,22 +319,32 @@ function compileOne(r: SegmentRule, opts: { since?: string } = {}): { clause: st
 		case 'spam_complaint':
 			return spamClause('c.id', r.op === 'no');
 
+		// #886: the day count must be a number, 1 or more ("2.5" reads as 2, as before). A blank, 0 or text
+		// was read as 0 days ("in the last 0 days" = nobody, "NOT in the last 0 days" = everyone). Now it is not
+		// finished (null): it matches nobody and its segment is broken (#867).
 		case 'opened':
-			return eventInWindow('open', r.op === 'not', days, since);
-
-		case 'clicked':
-			return eventInWindow('click', r.op === 'not', days, since);
+		case 'clicked': {
+			const n = ruleDays(v);
+			return n === null ? null : eventInWindow(r.field === 'opened' ? 'open' : 'click', r.op === 'not', n, since);
+		}
 
 		case 'created':
-			if (r.op === 'within') return { clause: "c.created_at >= datetime('now', ?)", binds: [`-${days} days`] };
-			if (r.op === 'before') return { clause: 'c.created_at < ?', binds: [v] };
-			if (r.op === 'after') return { clause: 'c.created_at > ?', binds: [v] };
-			return null;
+			if (r.op === 'within') {
+				const n = ruleDays(v);
+				return n === null ? null : { clause: "c.created_at >= datetime('now', ?)", binds: [`-${n} days`] };
+			}
+			if (r.op !== 'before' && r.op !== 'after') return null;
+			// #886: a real date (a value like "soon" compared as text and matched nearly everyone or nobody).
+			{
+				const at = ruleDateText(v);
+				return at === null ? null : { clause: `c.created_at ${r.op === 'before' ? '<' : '>'} ?`, binds: [at] };
+			}
 
 		case 'visited':
 		case 'event': {
 			if (!v) return null;
 			const n = Math.floor(Number(storedText(r.value2).trim()) || 0);
+			if (n > RULE_DAYS_READ_MAX) return null; // #886: as last_open_within_days
 			const act = siteActivity(r.field === 'visited' ? 'pageview' : 'event', r.op === 'not', n > 0 ? n : 0, since);
 			return { clause: act.sql, binds: [v, ...act.binds] };
 		}
@@ -354,23 +366,63 @@ function compileOne(r: SegmentRule, opts: { since?: string } = {}): { clause: st
 		case 'field': {
 			const name = storedText(r.value2).trim();
 			if (!name) return null;
-			const expr = 'json_extract(c.meta, ?)';
 			const path = `$."${name.replaceAll('"', '')}"`;
-			if (r.op === 'exists') return { clause: `${expr} IS NOT NULL`, binds: [path] };
-			if (r.op === 'missing') return { clause: `${expr} IS NULL`, binds: [path] };
+			// #886: custom fields that can't be read (not JSON) used to fail the whole query. Such a contact
+			// matches neither "exists" nor "is empty" (nobody can say).
+			const meta = "json_extract(CASE WHEN json_valid(c.meta) THEN c.meta END, ?)";
+			if (r.op === 'exists') return { clause: `${meta} IS NOT NULL`, binds: [path] };
+			if (r.op === 'missing') return { clause: `(c.meta IS NULL OR json_valid(c.meta)) AND ${meta} IS NULL`, binds: [path] };
 			if (!v) return null;
-			// Numeric compare when the value is numeric; else string compare on the text form.
-			const numeric = v !== '' && Number.isFinite(Number(v));
-			const cast = numeric ? `CAST(${expr} AS REAL)` : `CAST(${expr} AS TEXT)`;
-			const bound = numeric ? Number(v) : v;
 			const opSql = { eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=' }[r.op];
 			if (!opSql) return null;
-			return { clause: `${cast} ${opSql} ?`, binds: [path, bound] };
+			// Numeric compare when the value is numeric; else string compare on the text form.
+			const numeric = v !== '' && Number.isFinite(Number(v));
+			// #886: a Yes / No custom field compares the way it is shown (custom-fields.ts `displayValue`):
+			// yes, true, 1 and on (any case) are Yes; no, false, 0 and off are No.
+			// One stored value, read once per contact (`je.value`, so the key is bound once): the field's
+			// text, NULL when missing or null (as json_extract read it). Malformed meta has no fields.
+			const key = name.replaceAll('"', '');
+			const t = 'CAST(je.value AS TEXT)';
+			// #886: a number compare only reads a stored value that is a number. CAST read "n/a" as 0 and
+			// "100 Main St" as 100; such a value now matches no number comparison.
+			const plain = numeric ? `(${isNumberSql(t)} AND CAST(je.value AS REAL) ${opSql} ?)` : `${t} ${opSql} ?`;
+			const yn = r.op === 'eq' || r.op === 'ne' ? yesNoWord(v) : null;
+			const isYesNo = "EXISTS (SELECT 1 FROM custom_fields cf WHERE cf.key = je.key AND cf.type = 'yes_no')";
+			// Fixed words, written into the SQL: a rule binds the key and the value only (D1 allows 100
+			// bound values per statement, and a segment may hold 30 conditions).
+			const cond = yn ? `CASE WHEN ${isYesNo} THEN LOWER(TRIM(${t})) ${r.op === 'eq' ? 'IN' : 'NOT IN'} ${yn === 'yes' ? YES_SQL : NO_SQL} ELSE ${plain} END` : plain;
+			return {
+				clause: `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(c.meta) THEN c.meta ELSE '{}' END) je WHERE je.key = ? AND je.value IS NOT NULL AND ${cond})`,
+				binds: [key, numeric ? Number(v) : v]
+			};
 		}
 
 		default:
 			return null;
 	}
+}
+
+/** #886: the words a Yes / No custom field shows as Yes and as No (custom-fields.ts `displayValue`). */
+const YES_WORDS = ['yes', 'true', '1', 'on'];
+const NO_WORDS = ['no', 'false', '0', 'off'];
+
+/** #886: which side of a Yes / No field a rule value names, or null. */
+function yesNoWord(v: string): 'yes' | 'no' | null {
+	const t = v.trim().toLowerCase();
+	return YES_WORDS.includes(t) ? 'yes' : NO_WORDS.includes(t) ? 'no' : null;
+}
+
+const YES_SQL = `(${YES_WORDS.map((w) => `'${w}'`).join(', ')})`;
+const NO_SQL = `(${NO_WORDS.map((w) => `'${w}'`).join(', ')})`;
+
+/**
+ * #886: SQL true when the text `t` is a number as a whole: "42", " 42 ", "-3.5", "+7", ".5", "1e3".
+ * "n/a", "100 Main St", "1-2" and "" are not. SQLite compares text with a REAL value by first
+ * turning the text into a number, only when all of it is one; text that isn't stays text, and text
+ * sorts after every number, infinity included.
+ */
+function isNumberSql(t: string): string {
+	return `${t} <= CAST(9e999 AS REAL)`;
 }
 
 /**
@@ -453,7 +505,7 @@ export const SEGMENT_RULES_MAX_RAW = SEGMENT_RULES_MAX_CHARS * 4;
 
 /** `unreadable` (#870): the refusal is for a condition that could not be read (the live count says it
  *  can't count yet instead of failing). */
-export type SegmentRulesCheck = { ok: true; rules: SegmentRules; json: string } | { ok: false; error: string; unreadable?: true };
+export type SegmentRulesCheck = { ok: true; rules: SegmentRules; json: string } | { ok: false; error: string; unreadable?: true; allDeleted?: true };
 
 /** #867: a condition's kind in words, for a refusal that names it. */
 function ruleKindLabel(field: string): string {
@@ -601,7 +653,11 @@ export async function checkSegmentRulesIn(db: D1Database, raw: string, self?: { 
 	}
 	const named = await ruleSegmentNames(db, namedListIds(first.rules.rules));
 	if (self) named.set(self.id, self.name);
-	return named.size ? checkSegmentRules(raw, { ruleSegments: named }) : first;
+	const checked = named.size ? checkSegmentRules(raw, { ruleSegments: named }) : first;
+	if (!checked.ok) return checked;
+	// #886: a "did not" window longer than the records behind it go back.
+	const old = await retentionProblemIn(db, checked.rules.rules);
+	return old ? { ok: false, error: old } : checked;
 }
 
 export function checkSegmentRules(raw: string, opts: { ruleSegments?: ReadonlyMap<number, string> } = {}): SegmentRulesCheck {
@@ -645,12 +701,15 @@ export function checkSegmentRules(raw: string, opts: { ruleSegments?: ReadonlyMa
 		} else if (!compileRule(rule)) {
 			// #867: name the rule, so the owner can find it.
 			return { ok: false, error: `Condition ${n} is not finished (${ruleKindLabel(rule.field)}). Fill in every box, or remove it.` };
+		} else if (ruleDaysProblem(rule)) {
+			// #886: read when already stored, but not saved again.
+			return { ok: false, error: `Condition ${n} (${ruleKindLabel(rule.field)}): use ${ruleDaysProblem(rule)}.` };
 		} else {
 			working++;
 		}
 		rules.push(rule);
 	}
-	if (!working) return { ok: false, error: 'Every condition uses a deleted list or score. Pick another one or add a condition.' };
+	if (!working) return { ok: false, error: 'Every condition uses something that was deleted. Pick another one or add a condition.', allDeleted: true };
 	if (opts.ruleSegments?.size) {
 		const problem = namedRuleSegmentProblem(rules, opts.ruleSegments);
 		if (problem) return { ok: false, error: problem };
@@ -666,7 +725,10 @@ export function checkSegmentRules(raw: string, opts: { ruleSegments?: ReadonlyMa
 	return { ok: true, rules: out, json };
 }
 
-/** Parse stored rules JSON defensively. Returns null for non-dynamic segments. */
+/** Parse stored rules JSON defensively. Returns null for non-dynamic segments (no rules stored).
+ *  #886: stored rules that can't be read (not JSON, or not a rule set) used to read as null too, so
+ *  the segment was treated as hand-picked and sent to whatever members it had stored. Now they read
+ *  as one entry that can't be read (`null`, #864): the segment matches nobody and is broken. */
 export function parseRules(json: string | null | undefined): SegmentRules | null {
 	if (!json) return null;
 	try {
@@ -675,7 +737,7 @@ export function parseRules(json: string | null | undefined): SegmentRules | null
 			return { match: v.match === 'any' ? 'any' : 'all', rules: v.rules };
 		}
 	} catch {
-		/* malformed → treat as not-dynamic */
+		/* malformed: below */
 	}
-	return null;
+	return { match: 'all', rules: [null as unknown as SegmentRule] };
 }

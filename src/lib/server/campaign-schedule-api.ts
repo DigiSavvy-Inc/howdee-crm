@@ -7,6 +7,7 @@
 import { auditStatement, type ApiAuditCtx } from './api-audit';
 import { applyWeekdayOnly } from './businessdays';
 import { existingGroups } from './campaign-audience';
+import { heldGroups, heldGroupsMessage } from './campaign-hold';
 import { AUDIENCE_DEAD_MESSAGE } from './rule-health';
 import { prepareBroadcast, storeScheduled } from './campaign-schedule';
 import { sendingStatus } from './mail/configured';
@@ -110,24 +111,6 @@ const snapshotSql = (t: string) =>
 	            (SELECT json_group_array(a.mode || ':' || a.list_id)
 	             FROM (SELECT mode, list_id FROM campaign_audiences WHERE campaign_id = ${t}.id ORDER BY mode, list_id) a))`;
 
-/** Included groups that have a scheduled send held by a deliverability alert (#305). */
-async function heldGroups(db: D1Database, include: number[]): Promise<string[]> {
-	if (!include.length) return [];
-	const rows = await db
-		.prepare(
-			`SELECT l.name FROM lists l
-			 WHERE l.id IN (SELECT value FROM json_each(?1))
-			   AND EXISTS (SELECT 1 FROM campaigns c
-			       WHERE c.status = 'scheduled' AND c.held_at IS NOT NULL AND COALESCE(c.held_reason, 'deliverability') = 'deliverability'
-			         AND (c.list_id = l.id OR EXISTS (SELECT 1 FROM campaign_audiences ca
-			              WHERE ca.campaign_id = c.id AND ca.list_id = l.id AND ca.mode = 'include')))
-			 ORDER BY l.name`
-		)
-		.bind(JSON.stringify(include))
-		.all<{ name: string }>();
-	return rows.results.map((r) => r.name);
-}
-
 const refuse = (problems: string[]): ScheduleResult => ({
 	ok: false,
 	status: 409,
@@ -159,8 +142,8 @@ export async function scheduleDraft(
 	// #836: a group of the audience that no longer exists is never dropped (an exclusion dropped
 	// would widen the send); prepareBroadcast refuses a broken segment the same way.
 	if (missing.length) problems.push(AUDIENCE_DEAD_MESSAGE);
-	const held = await heldGroups(db, audience.include);
-	if (held.length) problems.push(`Deliverability hold on ${held.map((n) => `“${n}”`).join(', ')}: an admin releases it in Deliverability first.`);
+	const held = await heldGroups(db, audience.include, id);
+	if (held.length) problems.push(heldGroupsMessage(held));
 
 	// #119: "Weekdays only" moves a Sat/Sun time to Monday, as Compose does; the stored time is
 	// the real send time, so the 90 day limit applies to it (a shift only moves a time later, so
@@ -199,7 +182,7 @@ export async function scheduleDraft(
 		scheduledAt
 	};
 	// The same validation, pre-send checks and "is sending set up" as Compose; no "Send anyway".
-	const prepared = await prepareBroadcast(db, content, { env: ctx.env, media: ctx.media });
+	const prepared = await prepareBroadcast(db, content, { env: ctx.env, draftId: id, media: ctx.media });
 	if (!prepared.ok) {
 		const blocking = prepared.checks?.checks.filter((c) => c.level === 'block').map((c) => (c.detail ? `${c.title}: ${c.detail}` : c.title));
 		return { ok: false, status: 409, error: prepared.error, problems: blocking?.length ? blocking : [prepared.error] };

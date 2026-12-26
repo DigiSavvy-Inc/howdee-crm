@@ -32,7 +32,9 @@ export const RULE_OP_LABELS: Record<FormRuleOp, string> = {
 /** Ops that take no value. */
 export const UNARY_OPS: FormRuleOp[] = ['empty', 'not_empty', 'checked', 'unchecked'];
 
-export type FormRule = { field: string; op: FormRuleOp; value?: string | number | string[] };
+/** `invalid` (#886): set by a tag or list delete on a "contact has tag" / "is in list" rule naming it
+ *  (`deleted_tag` / `deleted_list`). A marked rule is false, whatever its operator. */
+export type FormRule = { field: string; op: FormRuleOp; value?: string | number | string[]; invalid?: string };
 export type FormRuleSet = { match: 'all' | 'any'; rules: FormRule[] };
 
 /** What a rule may read about the contact (when one is known, e.g. a signed prefill). */
@@ -71,6 +73,9 @@ export function normalizeRuleSet(raw: unknown): FormRuleSet | null {
 			else if (typeof o.value === 'string') rule.value = o.value.slice(0, 200);
 			else rule.value = '';
 		}
+		// #886: a deleted mark is kept (dropped, "does not have tag X" for a deleted X is true for all).
+		if (typeof o.invalid === 'string' && o.invalid) rule.invalid = o.invalid.slice(0, 40);
+		else if (o.invalid) rule.invalid = 'invalid_mark';
 		rules.push(rule);
 	}
 	if (!rules.length) return null;
@@ -102,6 +107,8 @@ const truthy = (v: Val) => v === true || v === 1 || ['on', '1', 'true', 'yes'].i
 
 /** One rule against the answers (and the contact, for `contact:` fields). */
 export function evaluateRule(rule: FormRule, answers: Record<string, AnswerValue>, contact?: RuleContact | null): boolean {
+	// #886: a rule marked as naming a deleted tag or list is false.
+	if (rule.invalid) return false;
 	// #514: no contact → every contact rule is false ("doesn't have tag X" included).
 	if (isContactRuleField(rule.field) && !contact) return false;
 	const v = readValue(rule.field, answers, contact);

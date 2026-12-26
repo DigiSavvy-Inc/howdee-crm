@@ -150,6 +150,81 @@ export function fitCatalog<T extends { description?: string | null }>(reports: T
 	};
 }
 
+/** #882: a report run's answer stays under this many characters (below `TOOL_RESULT_MAX`), so it is never cut mid-JSON. */
+export const REPORT_RESULT_MAX_CHARS = 22_000;
+/** A text cell longer than this is shortened, only when not even one full row fits. */
+const LONG_CELL_MAX = 200;
+
+function shortenText(value: unknown): unknown {
+	if (typeof value === 'string') return value.length > LONG_CELL_MAX ? `${value.slice(0, LONG_CELL_MAX - 1)}…` : value;
+	if (Array.isArray(value)) return value.map(shortenText);
+	if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, shortenText(v)]));
+	return value;
+}
+
+type RowsPayload = {
+	rows: unknown[];
+	total: number;
+	record_ids?: unknown[];
+	compare?: Record<string, unknown> | null;
+};
+
+/**
+ * #882: a report run as valid JSON within {@link REPORT_RESULT_MAX_CHARS} (the idea of `fitCatalog`).
+ * Rows are dropped from the end, the record ids and compared rows with them, until it fits, and
+ * `rows_left_out` and `note` say how many are missing. The total and the summary are kept as they are.
+ */
+export function fitRows<T extends RowsPayload>(payload: T): T | (T & { rows_left_out: number; note: string }) {
+	const fits = (o: unknown) => JSON.stringify(o).length <= REPORT_RESULT_MAX_CHARS;
+	if (fits(payload)) return payload;
+	const cut = (from: T, keep: number) => {
+		const onlyPrevious = Array.isArray(from.compare?.only_previous) ? (from.compare.only_previous as unknown[]) : [];
+		const left = Math.max(0, from.rows.length - keep);
+		const leftPrevious = Math.max(0, onlyPrevious.length - keep);
+		const missing = [
+			...(left ? [`${left} of the ${from.rows.length} rows this run returned`] : []),
+			...(leftPrevious ? [`${leftPrevious} groups found only in the previous period`] : [])
+		];
+		const note = missing.length
+			? `Left out to fit: ${missing.join(' and ')}. "total" (${from.total}) still counts every row. Do not describe the rows shown as all of them; use a narrower range, a group or fewer columns to see the rest.`
+			: 'Long text was shortened to fit.';
+		return {
+			...from,
+			rows: from.rows.slice(0, keep),
+			truncated: left > 0 || Boolean((from as { truncated?: unknown }).truncated),
+			...(from.record_ids ? { record_ids: from.record_ids.slice(0, keep) } : {}),
+			...(from.compare
+				? {
+						compare: {
+							...from.compare,
+							...(Array.isArray(from.compare.rows) ? { rows: from.compare.rows.slice(0, keep) } : {}),
+							...(onlyPrevious.length ? { only_previous: onlyPrevious.slice(0, keep) } : {})
+						}
+					}
+				: {}),
+			rows_left_out: left,
+			note
+		};
+	};
+	const best = (from: T) => {
+		let low = 0;
+		let high = Math.max(from.rows.length, Array.isArray(from.compare?.only_previous) ? from.compare.only_previous.length : 0);
+		while (low < high) {
+			const mid = Math.ceil((low + high) / 2);
+			if (fits(cut(from, mid))) low = mid;
+			else high = mid - 1;
+		}
+		return cut(from, low);
+	};
+	const out = best(payload);
+	if (fits(out) && (out.rows.length || !payload.rows.length)) return out;
+	return best({
+		...payload,
+		rows: payload.rows.map(shortenText),
+		...(payload.compare ? { compare: { ...payload.compare, only_previous: shortenText(payload.compare.only_previous) } } : {})
+	});
+}
+
 const suggestReport: ReadTool = {
 	name: 'suggest_report',
 	tier: 'read',
@@ -219,7 +294,7 @@ const getReportPreview: ReadTool = {
 			const asked = typeof raw.limit === 'number' && Number.isInteger(raw.limit) && raw.limit > 0 ? raw.limit : RUN_REPORT_MAX_ROWS;
 			const spec = parseReportSpec(withCompare({ ...raw, limit: Math.min(asked, RUN_REPORT_MAX_ROWS) }, input.compare));
 			const result = await runReport(ctx.db, spec, { role: ctx.user.role }, { now: ctx.now });
-			return {
+			return fitRows({
 				columns: result.columns.map((c) => ({ key: c.key, label: c.label, format: c.format })),
 				rows: result.rows,
 				total: result.total,
@@ -227,7 +302,7 @@ const getReportPreview: ReadTool = {
 				compare: compareJson(result.compare),
 				...(result.compareUnavailable ? { compare_unavailable: result.compareUnavailable } : {}),
 				url: `/reports/new?spec=${encodeSpec(spec)}`
-			};
+			});
 		} catch (e) {
 			if (e instanceof ReportError) throw new ToolInputError(e.message);
 			throw e;
@@ -347,12 +422,12 @@ const readTools: Tool[] = [
 				);
 				if (!ran) throw new ToolInputError(`No report "${String(input.report)}". Use list_reports.`);
 				const url = ref.kind === 'builtin' ? `${ctx.baseUrl}/reports/b/${ref.key}` : `${ctx.baseUrl}/reports/${ref.id}`;
-				return { report: ran.id, name: ran.name, url, ...rowsOut(ran.result, max) };
+				return fitRows({ report: ran.id, name: ran.name, url, ...rowsOut(ran.result, max) });
 			}
 			const raw = specArg(input);
 			const spec = raw && typeof raw === 'object' && !Array.isArray(raw) ? withCompare(raw as Record<string, unknown>, input.compare) : raw;
 			const result = await guarded(() => runAdHoc(ctx.db, spec, viewer));
-			return { report: null, ...rowsOut(result, max) };
+			return fitRows({ report: null, ...rowsOut(result, max) });
 		}
 	},
 	{

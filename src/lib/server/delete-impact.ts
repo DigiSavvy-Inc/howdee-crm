@@ -13,7 +13,7 @@ import { pausesOnImpact, type DeleteImpact, type ImpactAutomation, type ImpactCa
 import { parseRules } from './segment-query';
 import { listBuiltInPins } from './reports/store';
 import { builtInByKey } from './reports/builtins';
-import { brokenCause, loadRuleHealth, ruleGroupId, rulesHaveUnreadable, ruleStageId, ruleTagName, type Gone, type RuleRef, type RuleHealth } from './rule-health';
+import { brokenCause, loadRuleHealth, ruleCompanyId, ruleGroupId, rulesHaveUnreadable, ruleStageId, ruleTagName, type Gone, type RuleRef, type RuleHealth } from './rule-health';
 import { brokenCauseSummary } from '$lib/broken-segment';
 
 function parseJson(raw: string | null | undefined): unknown {
@@ -153,6 +153,8 @@ type World = {
 	pins: { key: string; scoreId: number }[];
 	scoreConds: { scoreId: number; scoreName: string; rules: RuleRef[] }[];
 	tags: { id: number; name: string }[];
+	/** #886: forms' contact rules ("contact has tag", "is in list"), by form. */
+	forms: { id: number; name: string; tags: string[]; lists: number[] }[];
 };
 
 async function loadWorld(db: D1Database, withPins: boolean): Promise<World> {
@@ -198,13 +200,54 @@ async function loadWorld(db: D1Database, withPins: boolean): Promise<World> {
 		if (rules?.length) scoreConds.push({ scoreId: c.score_id, scoreName: c.name, rules });
 	}
 	const tags = (await db.prepare("SELECT id, name FROM lists WHERE kind = 'tag'").all<{ id: number; name: string }>()).results;
-	return { segs, autos: await automationUses(db), audiences: audiences.results, reports, pins, scoreConds, tags };
+	return { segs, autos: await automationUses(db), audiences: audiences.results, reports, pins, scoreConds, tags, forms: await formContactRules(db) };
+}
+
+const FORM_TAG_FIELDS = new Set(['contact.has_tag', 'contact:has_tag', 'contact:tags']);
+const FORM_LIST_FIELDS = new Set(['contact.in_list', 'contact:in_list']);
+
+/** #886: every form's contact rules (outcome, question and page-jump rule sets) naming a tag or a list. */
+async function formContactRules(db: D1Database): Promise<World['forms']> {
+	const out: World['forms'] = [];
+	let rows: { id: number; name: string; spec: string }[] = [];
+	try {
+		rows = (await db.prepare('SELECT id, name, spec FROM forms ORDER BY name COLLATE NOCASE, id').all<{ id: number; name: string; spec: string }>()).results;
+	} catch {
+		return out; // before the forms tables exist
+	}
+	for (const f of rows) {
+		const spec = parseJson(f.spec) as Record<string, unknown> | null;
+		if (!spec || typeof spec !== 'object') continue;
+		const sets: unknown[] = [];
+		for (const o of Array.isArray(spec.outcomes) ? spec.outcomes : []) if (o && typeof o === 'object') sets.push((o as { when?: unknown }).when);
+		for (const x of Array.isArray(spec.fields) ? spec.fields : []) if (x && typeof x === 'object') sets.push((x as { show_when?: unknown }).show_when);
+		for (const p of Array.isArray(spec.pages) ? spec.pages : []) {
+			const next = p && typeof p === 'object' ? (p as { next?: unknown }).next : null;
+			for (const j of Array.isArray(next) ? next : []) if (j && typeof j === 'object') sets.push((j as { when?: unknown }).when);
+		}
+		const tags: string[] = [];
+		const lists: number[] = [];
+		for (const set of sets) {
+			const rules = set && typeof set === 'object' ? (set as { rules?: unknown }).rules : null;
+			for (const r of Array.isArray(rules) ? rules : []) {
+				if (!r || typeof r !== 'object') continue;
+				const o = r as { field?: unknown; op?: unknown; value?: unknown; invalid?: unknown };
+				if (o.invalid || typeof o.field !== 'string') continue;
+				const vals = Array.isArray(o.value) ? o.value.map(String) : typeof o.value === 'string' ? (o.op === 'in' ? o.value.split(',') : [o.value]) : typeof o.value === 'number' ? [String(o.value)] : [];
+				if (FORM_TAG_FIELDS.has(o.field)) tags.push(...vals.map((v) => v.trim().toLowerCase()).filter(Boolean));
+				if (FORM_LIST_FIELDS.has(o.field)) for (const v of vals) if (positiveInt(v.trim())) lists.push(Number(v.trim()));
+			}
+		}
+		if (tags.length || lists.length) out.push({ id: f.id, name: f.name, tags, lists });
+	}
+	return out;
 }
 
 function impactIn(w: World, target: Gone): DeleteImpact {
 	const gGroups = new Set(target.groupIds ?? []);
 	const gScores = new Set(target.scoreIds ?? []);
 	const gStages = new Set(target.stageIds ?? []);
+	const gCompanies = new Set(target.companyIds ?? []); // #886
 	// Tags are named by name. Segment and scoring rules compare exactly; automation rules, legacy
 	// gates and goals ignore case, so for them a name another surviving tag still answers (same name
 	// in another case) is not affected by this delete.
@@ -220,6 +263,8 @@ function impactIn(w: World, target: Gone): DeleteImpact {
 		if (t !== null && (ctx === 'segment' ? gTagsExact.has(t) : gTags.has(t.toLowerCase()))) return true;
 		const st = ruleStageId(r);
 		if (st !== null && gStages.has(st)) return true;
+		const co = ruleCompanyId(r);
+		if (co !== null && gCompanies.has(co)) return true;
 		const sc = ruleScoreId({ field: r.field, value2: r.value2 });
 		return sc !== null && gScores.has(sc);
 	};
@@ -277,6 +322,9 @@ function impactIn(w: World, target: Gone): DeleteImpact {
 	}
 	impact.campaigns = [...seen.values()].sort((x, y) => x.id - y.id);
 	for (const r of w.reports) if (hitsRules(r.rules)) impact.reports.push({ id: r.id, key: null, name: r.name });
+	// #886: forms whose contact rules name a deleted tag (ignoring case) or a deleted group.
+	const forms = w.forms.filter((f) => f.tags.some((t) => gTags.has(t)) || f.lists.some((id) => gGroups.has(id))).map((f) => ({ id: f.id, name: f.name }));
+	if (forms.length) impact.forms = forms;
 	for (const p of w.pins) if (gScores.has(p.scoreId)) impact.reports.push({ id: null, key: p.key, name: builtInByKey(p.key)?.name ?? p.key });
 	// Scores with a condition that uses it (frozen), and who reads each such score.
 	const frozen = new Map<number, string>();

@@ -20,12 +20,17 @@ async function id(sql: string, ...binds: unknown[]): Promise<number> {
 	return (await db.prepare(sql).bind(...binds).first<{ id: number }>())!.id;
 }
 
+// #888: Recent campaigns shows campaigns sent to a list, so these sends have one.
 async function campaign(subject: string, recipientCount: number): Promise<number> {
+	const list =
+		(await db.prepare(`SELECT id FROM lists WHERE name = 'rate-denominator'`).first<{ id: number }>())?.id ??
+		(await id(`INSERT INTO lists (name, kind) VALUES ('rate-denominator', 'list') RETURNING id`));
 	return id(
-		`INSERT INTO campaigns (subject, body_md, body_html, from_email, status, recipient_count, sent_at)
-		 VALUES (?, 'm', 'h', 'f@x.example.net', 'sent', ?, '2026-06-01 12:00:00') RETURNING id`,
+		`INSERT INTO campaigns (subject, body_md, body_html, from_email, status, recipient_count, sent_at, list_id)
+		 VALUES (?, 'm', 'h', 'f@x.example.net', 'sent', ?, '2026-06-01 12:00:00', ?) RETURNING id`,
 		subject,
-		recipientCount
+		recipientCount,
+		list
 	);
 }
 

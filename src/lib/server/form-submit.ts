@@ -27,10 +27,12 @@ import { insertRatings, ratingsFromAnswers, type RatingInput } from './contact-r
 import { enrollContactsInAutomation } from './automations';
 import { renderAssistantMarkdown } from '$lib/assistant-markdown';
 import { hygieneInvalid } from '$lib/email-hygiene';
+import { hasPriorOptOut } from './prior-optout';
 import type { FormRow, SubmissionStatus } from './forms';
 import { HELD_DETAIL, heldColumnsReady, heldSql, isPreMigrationHeldError, recordSubmission, releasableHeldSql } from './forms';
 import { limit, ipHash, clientHash } from './rate-limit';
 import { applyContactFields, applyContactMeta } from './contact-write';
+import { droppedFieldsNote } from './meta';
 import { addTagAndEnroll, autoEnroll, syncCompanyMembership } from './contacts';
 import { restoreIfArchived } from './contact-archive';
 import { checkAddress, recordHygiene, type MxLookup } from './hygiene';
@@ -254,7 +256,8 @@ async function hardSuppressed(db: D1Database, env: SubmitEnv, email: string): Pr
 /** Does this submission go through the confirmation email? Null = no; else the note to add. */
 async function confirmationRoute(db: D1Database, env: SubmitEnv, form: FormRow, email: string, plan: Plan): Promise<string | null> {
 	const row = await db.prepare('SELECT subscribed FROM contacts WHERE email = ?').bind(email).first<{ subscribed: number }>();
-	const unsubscribed = !!row && row.subscribed === 0;
+	// #884: an address that opted out before its contact was deleted counts as unsubscribed too.
+	const unsubscribed = row ? row.subscribed === 0 : await hasPriorOptOut(db, email);
 	const wantsResub = unsubscribed && plan.consent;
 	if (!form.spec.settings.double_optin && !wantsResub) return null;
 	if (form.spec.settings.double_optin && !(await needsConfirmation(db, email))) return null;
@@ -376,17 +379,20 @@ async function writeContact(
 	let created = false;
 	if (!existing) {
 		const c = plan.columns;
+		// #884: an address that opted out before (its contact was deleted) stays unsubscribed.
+		const keptOut = await hasPriorOptOut(db, email);
 		const row = await db
 			.prepare(
 				`INSERT INTO contacts (email, name, first_name, last_name, company, source, subscribed, added_via)
-				 VALUES (?, ?, ?, ?, ?, ?, 1, 'form')
+				 VALUES (?, ?, ?, ?, ?, ?, ?, 'form')
 				 ON CONFLICT(email) DO NOTHING RETURNING id`
 			)
-			.bind(email, c.name || null, c.first_name || null, c.last_name || null, c.company || null, plan.source.slice(0, 60))
+			.bind(email, c.name || null, c.first_name || null, c.last_name || null, c.company || null, plan.source.slice(0, 60), keptOut ? 0 : 1)
 			.first<{ id: number }>();
 		if (row) {
 			id = row.id;
 			created = true;
+			if (keptOut) notes.push(plan.consent ? 'kept unsubscribed: suppressed in Postmark' : 'kept unsubscribed: was unsubscribed before, no consent');
 			if (c.company) await syncCompanyMembership(db, id, c.company, { enroll });
 		} else {
 			// Lost a race with another write of the same address — update it instead.
@@ -408,7 +414,10 @@ async function writeContact(
 	}
 	const meta: Record<string, string> = {};
 	for (const [k, v] of Object.entries(plan.meta)) if (v !== '') meta[k] = v;
-	if (Object.keys(meta).length) await applyContactMeta(db, id, meta);
+	if (Object.keys(meta).length) {
+		const { dropped } = await applyContactMeta(db, id, meta);
+		if (dropped.length) notes.push(droppedFieldsNote(dropped)); // #884
+	}
 	await fireWatchedChange(db, id, before, { created });
 	for (const t of plan.tags) await addTagAndEnroll(db, t, id);
 	// #808: a tag really taken off fires "Tag is removed" (tags always fire triggers, like adds).

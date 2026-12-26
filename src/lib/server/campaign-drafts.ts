@@ -13,7 +13,9 @@ import { storedBlocks, renderBody } from '$lib/server/compose-body';
 import { getSignature } from '$lib/server/email-signature';
 import { getSettings, fromAllowed } from '$lib/server/settings';
 import { isEmail } from '$lib/csv';
-import { existingGroups, normalizeAudience, readAudience, writeAudience, MAX_AUDIENCE_GROUPS, type Audience } from '$lib/server/campaign-audience';
+import { audienceStatements, existingGroups, normalizeAudience, readAudience, MAX_AUDIENCE_GROUPS, type Audience } from '$lib/server/campaign-audience';
+import { deliverabilityHoldSql, HELD_ADMIN_ONLY, heldAudienceChange } from '$lib/server/campaign-hold';
+import { writeIfDraft, writeNewDraft } from '$lib/server/draft-write';
 import { visibleCampaignSql } from '$lib/server/system-mail';
 import { auditStatement, type ApiAuditCtx } from '$lib/server/api-audit';
 
@@ -52,14 +54,16 @@ export async function createDraft(db: D1Database, input: DraftInput, fallbackFro
 	return row!.id;
 }
 
-/** Delete a draft. Returns false if the row is not a zero-recipient draft. */
-export async function deleteDraft(db: D1Database, id: number): Promise<boolean> {
+/** Delete a draft. Returns false if the row is not a zero-recipient draft, or (#883) it is under a
+ *  deliverability hold and the caller is not an admin. */
+export async function deleteDraft(db: D1Database, id: number, opts: { admin?: boolean } = {}): Promise<boolean> {
 	const res = await db
 		.prepare(
 			`DELETE FROM campaigns WHERE id = ? AND status = 'draft' AND recipient_count = 0
-			 AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)`
+			 AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)
+			   AND (? = 1 OR NOT (${deliverabilityHoldSql('campaigns')}))`
 		)
-		.bind(id)
+		.bind(id, opts.admin ? 1 : 0)
 		.run();
 	return (res.meta?.changes ?? 0) > 0;
 }
@@ -136,31 +140,51 @@ export async function unscheduleCampaign(
 	return { ok: true };
 }
 
-/** #313: copy a campaign's content into a new draft (no schedule, no resend state, no recipients). */
+/**
+ * #313: copy a campaign's content into a new draft (no schedule, no resend state, no recipients).
+ * #883: the copy keeps the email's topic (`topic_list_id`, so its opt-outs stay left out), and its
+ * audience is written together with `list_id` in one batch: the copy is first inserted with no
+ * list at all (it can't be sent like that), so it never exists with the first list but without
+ * the groups it leaves out. A failed batch removes the copy.
+ * Columns left out on purpose (docs/campaign-sending.md): status / schedule / sent / counts /
+ * error (a new draft); resend_at, resend_status, resent_at, resend_recipients and a custom
+ * resend choice (the original's resend); preflight_* and a hold for failed checks or a broken
+ * audience (the original's send state; both are checked again). A deliverability hold IS copied:
+ * the copy goes to the same list, so an admin releases it like the original;
+ * archive_* incl. archive_after_send (a new issue: an admin turns publishing on); automation_*,
+ * in_reply_to_message_id, system_kind, post_send_sync_at (not a plain broadcast's). Child rows:
+ * only campaign_audiences is copied; recipients, events, unsubscribes, replies and
+ * deliverability checks are the original's history.
+ */
 export async function duplicateAsDraft(db: D1Database, id: number): Promise<number | null> {
 	const row = await db
 		.prepare(
 			`INSERT INTO campaigns (subject, body_md, body_blocks, body_html, body_text, list_id, from_email, preheader,
 			        template_id, resend_delay, resend_subject, tag_on_open, tag_on_click, weekday_only, best_time,
-			        status, recipient_count, scheduled_at, sent_at)
-			 SELECT subject, body_md, body_blocks, body_html, body_text, list_id, from_email, preheader,
+			        topic_list_id, status, recipient_count, scheduled_at, sent_at, held_at, held_reason, held_check_id)
+			 SELECT subject, body_md, body_blocks, body_html, body_text, NULL, from_email, preheader,
 			        template_id, CASE WHEN resend_delay IN ('24h', '3d') THEN resend_delay END, resend_subject,
 			        tag_on_open, tag_on_click, weekday_only, best_time,
-			        'draft', 0, NULL, NULL
+			        topic_list_id, 'draft', 0, NULL, NULL,
+			        CASE WHEN ${deliverabilityHoldSql('campaigns')} THEN held_at END,
+			        CASE WHEN ${deliverabilityHoldSql('campaigns')} THEN 'deliverability' END,
+			        CASE WHEN ${deliverabilityHoldSql('campaigns')} THEN held_check_id END
 			 FROM campaigns WHERE id = ? AND automation_step_id IS NULL
 			 RETURNING id`
 		)
 		.bind(id)
 		.first<{ id: number }>();
 	if (!row) return null;
-	// #332: the copy keeps every included / excluded group.
-	await db
-		.prepare(
-			`INSERT INTO campaign_audiences (campaign_id, list_id, mode, position)
-			 SELECT ?, list_id, mode, position FROM campaign_audiences WHERE campaign_id = ?`
-		)
-		.bind(row.id, id)
-		.run();
+	// #332: the copy keeps every included / excluded group; `list_id` in the same batch.
+	await writeNewDraft(db, row.id, [
+		db
+			.prepare(
+				`INSERT INTO campaign_audiences (campaign_id, list_id, mode, position)
+				 SELECT ?, list_id, mode, position FROM campaign_audiences WHERE campaign_id = ?`
+			)
+			.bind(row.id, id),
+		db.prepare('UPDATE campaigns SET list_id = (SELECT list_id FROM campaigns WHERE id = ?) WHERE id = ?').bind(id, row.id)
+	]);
 	return row.id;
 }
 
@@ -341,11 +365,13 @@ export async function updateDraft(db: D1Database, id: number, patch: DraftPatch)
 	if (patch.resend_delay !== undefined) set('resend_delay', patch.resend_delay);
 	if (!sets.length) return { ok: true };
 
-	const row = await db
-		.prepare(`UPDATE campaigns SET ${sets.join(', ')} WHERE id = ? AND status = 'draft' RETURNING id`)
-		.bind(...binds, id)
-		.first<{ id: number }>();
-	if (!row) return { ok: false, status: 409, error: NOT_A_DRAFT };
-	if (audience) await writeAudience(db, id, audience);
+	// #883: a held draft goes to the same people until an admin releases it; an API key is no admin.
+	if (audience && (await heldAudienceChange(db, id, audience))) return { ok: false, status: 409, error: HELD_ADMIN_ONLY };
+	// #883: the fields and the audience in one batch, only while it is still a draft.
+	const written = await writeIfDraft(db, id, [
+		db.prepare(`UPDATE campaigns SET ${sets.join(', ')} WHERE id = ? AND status = 'draft'`).bind(...binds, id),
+		...(audience ? audienceStatements(db, id, audience) : [])
+	]);
+	if (!written) return { ok: false, status: 409, error: NOT_A_DRAFT };
 	return { ok: true };
 }

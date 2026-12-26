@@ -10,6 +10,11 @@ const val = (p: TrendPoint, key: string): number => {
 	return typeof v === 'number' && Number.isFinite(v) ? v : 0;
 };
 
+/** #888: a trend's last bucket is the one still running, so its label says "(so far)". */
+export function markSoFar<P extends { label: string }>(points: P[]): P[] {
+	return points.map((p, i) => (i === points.length - 1 ? { ...p, label: `${p.label} (so far)` } : p));
+}
+
 /** Sum of each series over every point. */
 export function trendTotals(points: TrendPoint[], series: TrendSeries[]): Record<string, number> {
 	const out: Record<string, number> = {};

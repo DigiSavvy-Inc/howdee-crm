@@ -1,7 +1,8 @@
 import { error, fail, redirect, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
-import { deleteCompany, getCompany, updateCompany } from '$lib/server/companies';
+import { getCompany, updateCompany } from '$lib/server/companies';
+import { companyUsageLines, deleteCompanyWithRules } from '$lib/server/company-delete';
 import { contactsOrder } from '$lib/server/contacts-query';
 import { activeContactSql } from '$lib/server/active-audience';
 import {
@@ -96,6 +97,8 @@ export const load: PageServerLoad = async (event) => {
 
 	return {
 		company,
+		// #886: segments and automations naming it, for the delete confirmation.
+		deleteUses: await companyUsageLines(db, id),
 		tz,
 		// #564: the at-a-glance strip (billing figures only with billing access).
 		dashboard: await loadCompanyDashboard(db, id, { billing: seeBilling, tz }),
@@ -304,7 +307,9 @@ export const actions: Actions = {
 	// Delete (confirmed client-side). Contacts keep their company text; company_id is nulled.
 	delete: async (event) => {
 		const id = companyId(event.params.id);
-		await deleteCompany(getDB(event), id);
+		// #886: rules naming the company are marked in the same step (they match nobody).
+		const r = await deleteCompanyWithRules(getDB(event), id);
+		if (r.failed) return fail(409, { deleteError: r.failed });
 		throw redirect(303, '/companies');
 	}
 };

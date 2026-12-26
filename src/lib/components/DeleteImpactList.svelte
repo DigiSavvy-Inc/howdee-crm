@@ -48,6 +48,12 @@
 				{/each}
 			</ul>
 		{/if}
+		{#if impact.forms?.length}
+			<p class="head">Forms</p>
+			<ul>
+				{#each impact.forms as f (f.id)}<li><a href="/forms/{f.id}">{f.name}</a> <span class="muted">(a condition uses it and will count as false)</span></li>{/each}
+			</ul>
+		{/if}
 		{#if impact.reports.length}
 			<p class="head">Reports</p>
 			<ul>

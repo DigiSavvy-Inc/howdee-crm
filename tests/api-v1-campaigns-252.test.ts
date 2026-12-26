@@ -220,19 +220,13 @@ describe('PATCH /api/v1/campaigns/:id', () => {
 	it('409 when the draft is scheduled between the read and the UPDATE (race)', async () => {
 		const t = await makeKey('read_write');
 		const id = await newDraft(t);
-		// A db whose UPDATE first lets "the human" schedule the row, as a concurrent compose send would.
+		// A db whose write (one batch, #883) first lets "the human" schedule the row, as a concurrent
+		// compose send would.
 		const racing = {
-			prepare(sql: string) {
-				const stmt = db.prepare(sql);
-				if (!sql.startsWith('UPDATE campaigns SET')) return stmt;
-				return {
-					bind: (...args: unknown[]) => ({
-						first: async () => {
-							await db.prepare("UPDATE campaigns SET status = 'scheduled' WHERE id = ?").bind(id).run();
-							return stmt.bind(...args).first();
-						}
-					})
-				};
+			prepare: (sql: string) => db.prepare(sql),
+			async batch(stmts: D1PreparedStatement[]) {
+				await db.prepare("UPDATE campaigns SET status = 'scheduled' WHERE id = ?").bind(id).run();
+				return db.batch(stmts);
 			}
 		} as unknown as D1Database;
 		expect(await updateDraft(racing, id, { subject: 'late edit' })).toEqual({ ok: false, status: 409, error: NOT_A_DRAFT });

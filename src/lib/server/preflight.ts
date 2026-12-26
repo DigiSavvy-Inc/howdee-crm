@@ -31,11 +31,16 @@ import { getPresendPolicy } from './presend-policy';
 import { liveLinkChecks } from './presend-checks';
 import type { FetchBudget, Fetcher, Limiter } from './link-check';
 import type { SendableRow } from './segments';
-import { readAudience, recipientsForAudience } from './campaign-audience';
+import { AudienceTooBigError, readAudience, recipientsForAudience } from './campaign-audience';
+import { DeadAudienceError } from './rule-health';
 import { campaignTopicId } from './topics';
 import { getAlertConfig } from './deliverability-alerts';
 import { deliverWebhook, type Delivery } from './ai/jobs-webhook';
 import type { EmailMessage, JobEmailSender } from './ai/jobs-email';
+
+/** #883: Re-check now on a held send whose audience uses a deleted list or score. Still held. */
+export const RECHECK_AUDIENCE_DEAD_MESSAGE =
+	'Held, not sent: the audience uses a deleted list or score, so it can’t be checked. Edit the campaign, fix the audience, then schedule it again.';
 
 /** #479: the shortest "keep trying" window when links weren't checked yet (or the checker
  *  failed) under Strict: never an instant hold for "we ran out of time". */
@@ -257,7 +262,16 @@ export async function recheckHeld(db: D1Database, id: number, opts: PreflightOpt
 		return { ok: false, error: c?.held_at && c.held_reason !== 'preflight' ? DELIVERABILITY_HOLD_MESSAGE : NOT_PREFLIGHT_HOLD_MESSAGE };
 	}
 	const policy = opts.policy ?? (await getPresendPolicy(db));
-	const recipients = await recipientsForAudience(db, await readAudience(db, c.id, c.list_id), { topicId: await campaignTopicId(db, c.id) });
+	// #883: an audience that now uses a deleted list or score (or too many groups) can't be
+	// resolved: say why it can't be checked instead of failing the page. Nothing changes.
+	let recipients: SendableRow[];
+	try {
+		recipients = await recipientsForAudience(db, await readAudience(db, c.id, c.list_id), { topicId: await campaignTopicId(db, c.id) });
+	} catch (e) {
+		if (e instanceof DeadAudienceError) return { ok: false, error: RECHECK_AUDIENCE_DEAD_MESSAGE };
+		if (e instanceof AudienceTooBigError) return { ok: false, error: e.message };
+		throw e;
+	}
 	const now = opts.now ?? new Date();
 	const report = await preflightReport(c.body_html, recipients, policy, { ...opts, now });
 	// Only while it is still a pre-send hold: a deliverability alert may have taken it over

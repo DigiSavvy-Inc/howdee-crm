@@ -87,8 +87,9 @@ function roleSpec(title: string) {
 let published: number;
 
 beforeAll(async () => {
-	const id = (await one<{ id: number }>(`INSERT INTO users (github_login, role) VALUES (?, 'member') RETURNING id`, `${T}-m`)).id;
-	member = { id, github_login: `${T}-m`, role: 'member' };
+	// #885: drafting and changing forms is admin-only, as in the builder.
+	const id = (await one<{ id: number }>(`INSERT INTO users (github_login, role) VALUES (?, 'admin') RETURNING id`, `${T}-m`)).id;
+	member = { id, github_login: `${T}-m`, role: 'admin' };
 	await db
 		.prepare(
 			`INSERT INTO lists (name, kind) SELECT 'Newsletter', 'list'

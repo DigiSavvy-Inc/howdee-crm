@@ -111,11 +111,14 @@ async function engagement(
 	await run(
 		`INSERT INTO contact_engagement (
 		   contact_id, sent_count, open_count, proxy_open_count, unique_open_campaigns, click_count, unique_click_campaigns,
-		   reply_count, open_rate, click_rate, score, tier, prev_tier, tier_changed_at, last_open_at, last_click_at, last_reply_at
+		   reply_count, open_rate, click_rate, score, tier, prev_tier, tier_changed_at, last_open_at, last_click_at, last_reply_at,
+		   marketing_sent, human_open_campaigns, human_click_campaigns, human_open_rate, human_click_rate, last_human_open_at
 		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 		   CASE WHEN ? IS NULL THEN NULL ELSE datetime('now', ?) END,
 		   CASE WHEN ? IS NULL THEN NULL ELSE datetime('now', ?) END,
 		   CASE WHEN ? IS NULL THEN NULL ELSE datetime('now', ?) END,
+		   CASE WHEN ? IS NULL THEN NULL ELSE datetime('now', ?) END,
+		   ?, ?, ?, ?, ?,
 		   CASE WHEN ? IS NULL THEN NULL ELSE datetime('now', ?) END)`,
 		contactId,
 		e.sent,
@@ -136,6 +139,14 @@ async function engagement(
 		last,
 		last,
 		last,
+		last,
+		last,
+		// #888: the report open rate reads the human-open columns (here: one campaign per send).
+		e.sent,
+		e.unique,
+		e.clicks ? 1 : 0,
+		e.sent ? e.unique / e.sent : null,
+		e.sent && e.clicks ? 1 / e.sent : null,
 		last,
 		last
 	);
@@ -563,6 +574,8 @@ describe('site activity', () => {
 		const result = await report('visiting-not-opening');
 		expect(keys(result)).toEqual(['email', 'name', 'site_visits', 'last_site_visit', 'last_open', 'engagement_tier']);
 		expect(col(result, 'email')).toEqual(['cat@r357.test']);
+		// #888: the report reads the rollup's last human open (Bob's newest open event is 2 days old).
+		await run(`UPDATE contact_engagement SET last_human_open_at = datetime('now', '-2 days') WHERE contact_id = (SELECT id FROM contacts WHERE email = 'bob@r357.test')`);
 		const lenient = await report('visiting-not-opening', { open_days: '1' });
 		expect(col(lenient, 'email').sort()).toEqual(['bob@r357.test', 'cat@r357.test']);
 	});

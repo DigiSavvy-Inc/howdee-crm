@@ -80,6 +80,7 @@ export function openAiBody(req: StreamRequest, baseUrl: string): Record<string, 
 	body[isOpenAiHost(baseUrl) ? 'max_completion_tokens' : 'max_tokens'] = req.maxTokens ?? DEFAULT_MAX_TOKENS;
 	if (req.tools.length) {
 		body.tools = req.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } }));
+		if (req.noToolCalls) body.tool_choice = 'none'; // #882: a closing answer
 	}
 	// Effort is offered only for models marked `reasoning` (their efforts = REASONING_EFFORTS).
 	if (req.effort && (REASONING_EFFORTS as readonly string[]).includes(req.effort)) body.reasoning_effort = req.effort;

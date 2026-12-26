@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { ALWAYS_ON_TOKEN_WARN, SKILL_MODE_LABELS, alwaysOnSize, skillTitle } from '$lib/ai-skills';
 
@@ -78,11 +79,8 @@
 					<form
 						method="POST"
 						action="?/delete"
-						use:enhance
+						use:enhance={confirmed(() => `Delete the skill "${s.name}"? The assistant stops using it. This can't be undone.`)}
 						class="inline"
-						onsubmit={(e) => {
-							if (!confirm(`Delete the skill "${s.name}"? The assistant stops using it. This can't be undone.`)) e.preventDefault();
-						}}
 					>
 						<input type="hidden" name="id" value={s.id} />
 						<button type="submit" class="secondary sm danger-text">Delete</button>

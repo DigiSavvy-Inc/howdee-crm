@@ -32,6 +32,8 @@ export type StreamRequest = {
 	messages: ChatMessage[];
 	tools: ToolDefinition[];
 	maxTokens?: number;
+	/** #882: the tools stay defined (the history uses them) but the model may not call one. */
+	noToolCalls?: boolean;
 	/** #679: also emit `tool_input` events with each streamed piece of a tool's JSON input. */
 	toolInputDeltas?: boolean;
 	signal?: AbortSignal;

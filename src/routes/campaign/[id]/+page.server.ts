@@ -10,10 +10,23 @@ import { publicBaseUrlFor } from '$lib/server/public-url';
 import { getSettings, fromAllowed, getTimezone, DEFAULT_TIMEZONE } from '$lib/server/settings';
 import { applyWeekdayOnly, parseZonedLocal, formatLocal, toZonedLocalInput } from '$lib/server/businessdays';
 import { nonOpenerRecipients, nonOpenerCount, performResend, resendPassBreakdown } from '$lib/server/resend';
-import { claimScheduledResend } from '$lib/server/scheduled';
+import {
+	claimManualResend,
+	markResendFinished,
+	resendEndStatus,
+	settleThrownResend,
+	RESEND_CHANGED_MESSAGE,
+	RESEND_NOT_SENT_MESSAGE,
+	RESEND_NOT_STOPPED_MESSAGE,
+	RESEND_RUNNING_MESSAGE
+} from '$lib/server/resend-claim';
+import { resendRowsSql, resendStaleSql } from '$lib/server/resend-read';
+import { campaignHeld, deliverabilityHoldSql, HELD_ADMIN_ONLY } from '$lib/server/campaign-hold';
+import { STUCK_SENDING_MINUTES } from '$lib/server/dashboard';
 import { aiResendSubjectAvailable } from '$lib/server/ai-subject';
 import { loadAudience } from '$lib/server/audience';
 import { renderForRecipient, resolvePreviewTarget, type RenderedEmail } from '$lib/server/render-preview';
+import { canSeeBilling } from '$lib/server/integrations/zoho';
 import { withBaseTargetBlank } from '$lib/email-preview-html';
 import { engagementBreakdown, segmentWhere } from '$lib/server/campaign-engagement';
 import { campaignContactsHref, campaignWhoCount, type CampaignWho } from '$lib/server/bounce-filter';
@@ -24,8 +37,9 @@ import { releaseHeldCampaign } from '$lib/server/deliverability-alerts';
 import { preflightHoldRefusal, recheckHeld, sendAnywayHeld, NOT_PREFLIGHT_HOLD_MESSAGE } from '$lib/server/preflight';
 import { getPresendPolicy } from '$lib/server/presend-policy';
 import { canSendAnyway, heldSummary, parseReport } from '$lib/presend-policy';
-import { campaignActivity } from '$lib/server/campaign-activity';
+import { campaignActivity, campaignUnsubPeople } from '$lib/server/campaign-activity';
 import { parseActivityFilter, parseActivityRows } from '$lib/campaign-activity';
+import { campaignUnsubCountSql, campaignUnsubSql, personKeySql } from '$lib/unsubscribe-reasons';
 
 // Shared UTC-string format for resend_at (custom time) — 'YYYY-MM-DD HH:MM:SS',
 // directly comparable to SQLite's datetime('now'). Mirrors compose's toUtcString (#83).
@@ -91,7 +105,8 @@ export const load: PageServerLoad = async (event) => {
 		campaignId: id,
 		recipientId: previewTarget.recipientId,
 		secret,
-		baseUrl
+		baseUrl,
+		billing: await canSeeBilling(db, event.locals?.user ?? null) // #885
 	});
 	// Defensive fallback for type safety — should be unreachable in practice (the
 	// campaign row was just loaded above, so renderForRecipient can't return null).
@@ -108,17 +123,19 @@ export const load: PageServerLoad = async (event) => {
 			   (SELECT COUNT(*) FROM events WHERE campaign_id = ?1 AND type = 'open') AS total_opens,
 			   (SELECT COUNT(DISTINCT recipient_id) FROM events WHERE campaign_id = ?1 AND type = 'click') AS unique_clicks,
 			   (SELECT COUNT(*) FROM events WHERE campaign_id = ?1 AND type = 'click') AS total_clicks,
-			   (SELECT COUNT(*) FROM events WHERE campaign_id = ?1 AND type = 'unsubscribe') AS unsubs,
+			   ${campaignUnsubCountSql('?1')} AS unsubs,
 			   (SELECT COUNT(*) FROM events WHERE campaign_id = ?1 AND type = 'bounce') AS bounces,
 			   (SELECT COUNT(*) FROM events WHERE campaign_id = ?1 AND type = 'spam') AS spam`
 		)
 		.bind(id)
 		.first<Record<string, number>>();
 
+	// #888: the people the Unsubscribes tile counts, by the reason recorded (a person with two
+	// recorded reasons is under each).
 	const reasons = await db
 		.prepare(
-			`SELECT COALESCE(NULLIF(reason, ''), 'No reason given') AS reason, COUNT(*) AS count
-			 FROM unsubscribes WHERE campaign_id = ? GROUP BY reason ORDER BY count DESC`
+			`SELECT COALESCE(NULLIF(TRIM(u.reason), ''), 'No reason given') AS reason, COUNT(DISTINCT ${personKeySql('u')}) AS count
+			 FROM unsubscribes u WHERE u.campaign_id = ? AND ${campaignUnsubSql('u')} GROUP BY 1 ORDER BY count DESC, reason`
 		)
 		.bind(id)
 		.all();
@@ -201,23 +218,8 @@ export const load: PageServerLoad = async (event) => {
 			extra: r.cnt > 1 ? `${r.cnt}x` : null
 		}));
 	} else if (who === 'unsubs') {
-		const rows = await db
-			.prepare(
-				`SELECT COALESCE(r.email, e.message_id) AS email,
-				        COALESCE(e.contact_id, r.contact_id) AS contact_id,
-				        e.recipient_id AS recipient_id,
-				        e.recorded_at AS "when",
-				        u.reason AS extra
-				 FROM events e
-				 LEFT JOIN recipients r ON r.id = e.recipient_id
-				 LEFT JOIN unsubscribes u ON u.campaign_id = e.campaign_id AND u.email = r.email
-				 WHERE e.campaign_id = ? AND e.type = 'unsubscribe'
-				 ORDER BY e.recorded_at DESC
-				 LIMIT 500`
-			)
-			.bind(id)
-			.all<WhoRow>();
-		whoRows = rows.results;
+		// #888: the people the Unsubscribed tile counts: one row per person (their latest record).
+		whoRows = await campaignUnsubPeople(db, id, 500);
 	} else if (who === 'bounces') {
 		// The box sums bounce + spam (see +page.svelte), so the drill-down does too.
 		const rows = await db
@@ -269,8 +271,23 @@ export const load: PageServerLoad = async (event) => {
 	// #246: original vs resend, once a resend went out (the tiles stay combined).
 	const passes = campaign.resent_at ? await resendPassBreakdown(db, id) : null;
 
+	// #883: what the page says about a hold, a resend that stopped and a best-time queue that was
+	// never finished (either left behind, or failed while it was built).
+	const state = await db
+		.prepare(
+			`SELECT (${deliverabilityHoldSql('c')}) AS held, (${resendStaleSql('c')}) AS resend_stopped, ${resendRowsSql('c')} AS resend_recorded,
+			        (c.best_time = 1 AND c.best_time_queueing_since IS NOT NULL
+			         AND (c.status = 'failed' OR (c.status = 'sending' AND c.best_time_queueing_since < datetime('now', '-${STUCK_SENDING_MINUTES} minutes')))) AS queue_stopped
+			 FROM campaigns c WHERE c.id = ?`
+		)
+		.bind(id)
+		.first<{ held: number; resend_stopped: number | null; resend_recorded: number; queue_stopped: number | null }>();
+
 	return {
 		campaign,
+		deliverabilityHold: !!state?.held,
+		resendStopped: state?.resend_stopped ? { recorded: state.resend_recorded } : null,
+		queueStopped: !!state?.queue_stopped,
 		preview,
 		previewNotice: previewTarget.notice,
 		previewRecipientTotal,
@@ -361,7 +378,11 @@ export const actions: Actions = {
 	deleteDraft: async (event) => {
 		const db = getDB(event);
 		const id = Number(event.params.id);
-		if (!(await deleteDraft(db, id))) return fail(400, { error: 'Only an unsent draft can be deleted.' });
+		const admin = event.locals?.user?.role === 'admin';
+		if (!(await deleteDraft(db, id, { admin }))) {
+			if (!admin && (await campaignHeld(db, id))) return fail(403, { error: HELD_ADMIN_ONLY });
+			return fail(400, { error: 'Only an unsent draft can be deleted.' });
+		}
 		throw redirect(303, '/campaigns');
 	},
 
@@ -448,7 +469,11 @@ export const actions: Actions = {
 		// is guarded on resend_status = 'pending', so a resend that went out (or was
 		// cancelled) since the page loaded fails instead of scheduling a new one.
 		const editing = String(data.get('edit') ?? '') === '1';
-		const pendingGuard = editing ? ` AND resend_status = 'pending'` : '';
+		// #883: and never over a resend that is running (or stopped part-way): that one would be
+		// sent again by the tick.
+		// Nor from a page opened before the last resend went out: it posts the resent_at it shows.
+		const resentAt = String(data.get('resent_at') ?? '').trim() || null;
+		const pendingGuard = `${editing ? ` AND resend_status = 'pending'` : ` AND resend_status IS NOT 'sending'`} AND resent_at IS ?`;
 		const GONE = 'This resend already went out or was cancelled.';
 
 		const original = await db
@@ -488,19 +513,38 @@ export const actions: Actions = {
 			const secret = env(event, 'SESSION_SECRET');
 			const baseUrl = await publicBaseUrlFor(event);
 
-			// Editing a pending resend into "now": claim it (pending → sending) so the tick
-			// can't send it too, and mark it sent afterwards either way (never send twice).
-			if (editing && !(await claimScheduledResend(db, id))) return fail(400, { error: GONE });
+			// #883: claim the resend (→ 'sending') before anything is sent, so a double click, a
+			// second tab or the tick can't send it too. Edit → Now claims only the pending one; a
+			// plain Resend now uses up a pending one as well. While one runs, none is started.
+			const claim = await claimManualResend(db, id, { resentAt, pendingOnly: editing });
+			if (!claim.ok) {
+				if (claim.reason === 'not_pending') return fail(400, { error: GONE });
+				return fail(409, { error: claim.reason === 'running' ? RESEND_RUNNING_MESSAGE : RESEND_CHANGED_MESSAGE });
+			}
+			let providerCalled = false;
 			try {
 				await performResend(
 					db,
 					{ id, subject: original.subject, body_html: original.body_html, body_text: original.body_text, from_email: original.from_email },
 					subject,
 					recipients,
-					{ token, provider: mail, secret, baseUrl, stream, replyToInbound: event.platform?.env?.POSTMARK_INBOUND_ADDRESS || undefined }
+					{
+						token,
+						provider: mail,
+						secret,
+						baseUrl,
+						stream,
+						replyToInbound: event.platform?.env?.POSTMARK_INBOUND_ADDRESS || undefined,
+						onProviderCall: () => (providerCalled = true),
+						endStatus: resendEndStatus(claim.before)
+					}
 				);
-			} finally {
-				if (editing) await db.prepare(`UPDATE campaigns SET resend_status = 'sent' WHERE id = ?`).bind(id).run();
+			} catch (e) {
+				// Once the provider was asked, never back to a state that resends.
+				console.error(`resend of campaign ${id} failed:`, e instanceof Error ? e.message : String(e));
+				const end = await settleThrownResend(db, id, { before: claim.before, providerCalled }, e);
+				if (end.state === 'stopped') return fail(500, { error: end.message });
+				if (end.state === 'waiting') return fail(500, { error: RESEND_NOT_SENT_MESSAGE });
 			}
 
 			throw redirect(303, `/campaign/${id}`);
@@ -538,12 +582,12 @@ export const actions: Actions = {
 			if (weekdayOnly) {
 				res = await db
 					.prepare(`UPDATE campaigns SET resend_at = ?, resend_status = 'pending', resend_subject = ?, weekday_only = 1 WHERE id = ?${pendingGuard}`)
-					.bind(toUtcString(finalRt), resendSubjectRaw, id)
+					.bind(toUtcString(finalRt), resendSubjectRaw, id, resentAt)
 					.run();
 			} else {
 				res = await db
 					.prepare(`UPDATE campaigns SET resend_at = ?, resend_status = 'pending', resend_subject = ? WHERE id = ?${pendingGuard}`)
-					.bind(toUtcString(finalRt), resendSubjectRaw, id)
+					.bind(toUtcString(finalRt), resendSubjectRaw, id, resentAt)
 					.run();
 			}
 		} else if (weekdayOnly && tz) {
@@ -553,7 +597,7 @@ export const actions: Actions = {
 			resendMoved = shifted.getTime() !== baseMs;
 			res = await db
 				.prepare(`UPDATE campaigns SET resend_at = ?, resend_status = 'pending', resend_subject = ?, weekday_only = 1 WHERE id = ?${pendingGuard}`)
-				.bind(toUtcString(shifted), resendSubjectRaw, id)
+				.bind(toUtcString(shifted), resendSubjectRaw, id, resentAt)
 				.run();
 		} else {
 			// '24h' | '3d', no weekday shift — computed from now in SQL; no JS date math needed.
@@ -561,16 +605,28 @@ export const actions: Actions = {
 			const offset = resendWhen === '24h' ? '+1 day' : '+3 days';
 			res = await db
 				.prepare(`UPDATE campaigns SET resend_at = datetime('now', ?), resend_status = 'pending', resend_subject = ? WHERE id = ?${pendingGuard}`)
-				.bind(offset, resendSubjectRaw, id)
+				.bind(offset, resendSubjectRaw, id, resentAt)
 				.run();
 		}
-		if (!res.meta.changes) return fail(400, { error: editing ? GONE : 'This campaign has no sent email to resend.' });
+		if (!res.meta.changes) {
+			if (editing) return fail(400, { error: GONE });
+			const now = await db.prepare('SELECT resend_status FROM campaigns WHERE id = ?').bind(id).first<{ resend_status: string | null }>();
+			return fail(400, { error: now?.resend_status === 'sending' ? RESEND_RUNNING_MESSAGE : RESEND_CHANGED_MESSAGE });
+		}
 
 		// Overwrites any existing pending schedule (or flips a canceled/sent one back to
 		// pending) — that's the intended "replace" semantics; the pending banner + Cancel
 		// on the campaign page is the confirmation, same as the auto-resend from compose.
 		// #119: a one-time query-param flag for "(moved to Monday — weekdays only)".
 		throw redirect(303, `/campaign/${id}${resendMoved ? '?resend_moved=1' : ''}`);
+	},
+
+	// #883: close a resend that stopped part-way (admins, 30 minutes after it started). Sends nothing.
+	finishResend: async (event) => {
+		if (event.locals?.user?.role !== 'admin') return fail(403, { error: 'Only an admin can mark a resend as finished.' });
+		const ok = await markResendFinished(getDB(event), Number(event.params.id));
+		if (!ok) return fail(400, { error: RESEND_NOT_STOPPED_MESSAGE });
+		return { ok: true, resendFinished: true };
 	},
 
 	// Withdraw a pending auto-resend (#82). Only valid while still 'pending'.

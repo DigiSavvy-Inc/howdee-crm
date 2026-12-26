@@ -202,7 +202,8 @@ describe('POST /api/luma (integration)', () => {
 		expect(json.status).toBe('added');
 		expect(await listsFor('reg@x.example.net')).toEqual(['Newsletter']);
 		expect(await tagsFor('reg@x.example.net')).toEqual(
-			expect.arrayContaining(['AI', 'Luma: AI Night', 'Luma: Going', 'Robotics'])
+			// #884: a registrant's answer is namespaced, so it never matches another tag.
+			expect.arrayContaining(['Luma answer: AI', 'Luma: AI Night', 'Luma: Going', 'Luma answer: Robotics'])
 		);
 	});
 

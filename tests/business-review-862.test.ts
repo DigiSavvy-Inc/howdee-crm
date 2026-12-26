@@ -169,6 +169,17 @@ async function blast(subject: string, tag: string, n: number, sentAt: string, o:
 			offset,
 			detail
 		);
+		// #888: a campaign's Unsubscribes are its unsubscribes rows (what the app records), not events.
+		if (type === 'unsubscribe') {
+			await run(
+				`INSERT INTO unsubscribes (contact_id, campaign_id, email, reason, created_at)
+				 SELECT contact_id, campaign_id, email, 'one-click', ?2 FROM recipients WHERE campaign_id = ?1 ORDER BY id LIMIT ?3 OFFSET ?4`,
+				cid,
+				sentAt,
+				count,
+				offset
+			);
+		}
 		offset += count;
 	}
 	return cid;
@@ -798,7 +809,7 @@ describe('form findings', () => {
 		await subs(a, MIN_FORM_SUBMISSIONS - 1, '2026-06-01 10:00:00');
 		let r = await review();
 		expect(find(r, 'form_submissions')).toBeUndefined();
-		expect(skipText(r, 'form_submissions')).toBe('Not enough form submissions to judge: 9 in this period, 10 needed.');
+		expect(skipText(r, 'form_submissions')).toBe('Not enough accepted form submissions to judge: 9 in this period, 10 needed.');
 		await subs(a, 1, '2026-06-01 10:00:00');
 		r = await review();
 		expect(find(r, 'form_submissions')).toMatchObject({ figure: 10, previous: null, change: null, level: 'info' });
@@ -1056,9 +1067,15 @@ describe('the whole review', () => {
 		await review(admin, '30d', UTC, month.db);
 		const quarter = wrapped();
 		await review(admin, '90d', UTC, quarter.db);
-		// Measured at 41 (30 days) and 37 (90 days) with these sends: a guard against a read creeping in per row.
-		expect(month.count()).toBeLessThanOrEqual(45);
-		expect(quarter.count()).toBeLessThanOrEqual(45);
+		await run(`INSERT INTO marketing_spend (start_date, end_date, channel, amount_minor, label) VALUES ('2026-05-01', '2026-06-14', 'ads', 10000, '')`);
+		const withSpend = wrapped();
+		await review(admin, '30d', UTC, withSpend.db);
+		await run(`DELETE FROM marketing_spend`);
+		// Measured at 47 (30 days), 42 (90 days) and 50 (30 days, an admin with marketing spend) with
+		// these sends: a guard against a read creeping in per row.
+		expect(month.count()).toBeLessThanOrEqual(48);
+		expect(quarter.count()).toBeLessThanOrEqual(48);
+		expect(withSpend.count()).toBeLessThanOrEqual(51);
 	});
 
 	it('the page groups by level with text labels, folds the skipped list, and Reports links it first', () => {

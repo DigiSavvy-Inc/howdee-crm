@@ -235,10 +235,16 @@ describe('dashboard cards (#133)', () => {
 			.prepare("INSERT INTO campaigns (subject, body_md, body_html, from_email, status, automation_id, automation_step_id) VALUES ('step', 'm', 'h', 'f', 'sent', ?, ?)")
 			.bind(auto, step)
 			.run();
-		await db.prepare("INSERT INTO campaigns (subject, body_md, body_html, from_email, status, recipient_count) VALUES ('none', 'm', 'h', 'f', 'sent', 0)").run();
+		// #888: a one-to-one send (no list) is not a campaign; a broadcast to a list is.
+		await db.prepare("INSERT INTO campaigns (subject, body_md, body_html, from_email, status, recipient_count) VALUES ('direct', 'm', 'h', 'f', 'sent', 0)").run();
+		const list = await id("INSERT INTO lists (name, kind) VALUES ('dash-recent', 'list') RETURNING id");
+		await db
+			.prepare("INSERT INTO campaigns (subject, body_md, body_html, from_email, status, recipient_count, list_id) VALUES ('none', 'm', 'h', 'f', 'sent', 0, ?)")
+			.bind(list)
+			.run();
 		const rc = await recentCampaigns(db);
 		expect(rc.map((c) => c.subject)).toEqual(['none']);
-		expect(rc[0]).toMatchObject({ direct: 1, open_pct: null, click_pct: null });
+		expect(rc[0]).toMatchObject({ direct: 0, open_pct: null, click_pct: null });
 	});
 
 	it('recent unsubscribes link the contact by email', async () => {

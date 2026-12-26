@@ -84,7 +84,8 @@ describe('compileSegment (#66)', () => {
 
 	it('parseRules tolerates junk', () => {
 		expect(parseRules(null)).toBeNull();
-		expect(parseRules('not json')).toBeNull();
+		// #886: stored rules that can't be read are one unreadable entry (matches nobody), not "no rules".
+		expect(parseRules('not json')).toEqual({ match: 'all', rules: [null] });
 		expect(parseRules('{"match":"any","rules":[]}')).toEqual({ match: 'any', rules: [] });
 	});
 });

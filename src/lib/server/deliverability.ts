@@ -2,6 +2,7 @@
 // Moved verbatim out of src/routes/deliverability/+page.server.ts.
 
 import { bouncedClause } from './bounce-filter';
+import { campaignUnsubSql, personKeySql } from '../unsubscribe-reasons';
 
 export const BOUNCE_WARN = 0.05; // 5%
 export const COMPLAINT_WARN = 0.001; // 0.1%
@@ -11,6 +12,7 @@ export type DeliverabilityRates = {
 	sent: number;
 	bounces: number;
 	complaints: number;
+	/** #888: people who unsubscribed from an email in the window, each once (the campaign Unsubscribes rule). */
 	unsubs: number;
 	bounceRate: number;
 	complaintRate: number;
@@ -27,7 +29,8 @@ export async function deliverabilityRates(db: D1Database): Promise<Deliverabilit
 			      WHERE r.status = 'accepted' AND COALESCE(c.sent_at, c.created_at) >= datetime('now','-90 days')) AS sent,
 			   (SELECT COUNT(*) FROM events WHERE type = 'bounce' AND recorded_at >= datetime('now','-90 days')) AS bounces,
 			   (SELECT COUNT(*) FROM events WHERE type = 'spam' AND recorded_at >= datetime('now','-90 days')) AS complaints,
-			   (SELECT COUNT(*) FROM events WHERE type = 'unsubscribe' AND recorded_at >= datetime('now','-90 days')) AS unsubs`
+			   (SELECT COUNT(DISTINCT ${personKeySql('u')}) FROM unsubscribes u
+			      WHERE u.created_at >= datetime('now','-90 days') AND ${campaignUnsubSql('u')}) AS unsubs`
 		)
 		.first<{ sent: number; bounces: number; complaints: number; unsubs: number }>();
 

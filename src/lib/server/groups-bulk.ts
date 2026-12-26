@@ -38,7 +38,7 @@ import { snapshot } from './snapshot';
 import { cleanTagNames, legacyTagColumns, stepTagChanges } from '$lib/automation-tags';
 import { parseExitRules } from '$lib/automation-flow';
 import { deleteImpact } from './delete-impact';
-import { emptyImpact, impactNeedsTyped, TYPED_DELETE_ERROR, type DeleteImpact } from '$lib/delete-impact';
+import { campaignUseText, emptyImpact, impactNeedsTyped, TYPED_DELETE_ERROR, type DeleteImpact } from '$lib/delete-impact';
 import { DEAD_REF_LABEL, invalidNotText, loadRuleHealth, ruleIsNegative, type Gone, type RuleRef } from './rule-health';
 
 /** The snapshot feature's release tag (#608: via the feature seam; null when not installed). */
@@ -85,13 +85,20 @@ export type GroupInfo = {
 	kind: string;
 	rules: string | null;
 	members: number; // list_members rows (a dynamic segment has none)
-	campaigns: number; // campaigns sent/scheduled to it
+	campaigns: number; // campaigns whose audience names it (included or left out)
+	leftOut: number; // of those, the ones that only leave it out
 	dynamic: boolean;
 	/** #836: draft / scheduled / sending campaigns and automations whose email topic it is (names). */
 	topicUses: string | null;
 };
 
 export type TriggerAutomation = { id: number; name: string; status: string; trigger_list_id: number };
+
+/** SQL: how many campaigns only leave group `l` out of their audience (they don't send to it). */
+export const leftOutCampaignsSql = (l: string) =>
+	`(SELECT COUNT(*) FROM campaigns lc WHERE lc.list_id IS NOT ${l}.id
+	    AND EXISTS (SELECT 1 FROM campaign_audiences la WHERE la.campaign_id = lc.id AND la.list_id = ${l}.id AND la.mode = 'exclude')
+	    AND NOT EXISTS (SELECT 1 FROM campaign_audiences la WHERE la.campaign_id = lc.id AND la.list_id = ${l}.id AND la.mode = 'include'))`;
 
 /** The groups among `ids` (unknown ids don't come back), in id order. */
 export async function loadGroups(db: D1Database, rawIds: unknown[]): Promise<GroupInfo[]> {
@@ -103,6 +110,7 @@ export async function loadGroups(db: D1Database, rawIds: unknown[]): Promise<Gro
 				        (SELECT COUNT(*) FROM list_members lm WHERE lm.list_id = l.id) AS members,
 				        (SELECT COUNT(*) FROM campaigns c WHERE c.list_id = l.id
 				           OR EXISTS (SELECT 1 FROM campaign_audiences ca WHERE ca.campaign_id = c.id AND ca.list_id = l.id)) AS campaigns,
+				        ${leftOutCampaignsSql('l')} AS leftOut,
 				        (SELECT GROUP_CONCAT(n, ', ') FROM (
 				           SELECT '“' || COALESCE(NULLIF(c.subject, ''), 'no subject') || '”' AS n FROM campaigns c
 				            WHERE c.topic_list_id = l.id AND c.status IN ('draft', 'scheduled', 'sending')
@@ -150,9 +158,9 @@ export type DeleteResult = {
 };
 
 /** Why a group can't be deleted, or null. */
-export function deleteProblem(g: Pick<GroupInfo, 'kind' | 'campaigns'> & { topicUses?: string | null }): string | null {
+export function deleteProblem(g: Pick<GroupInfo, 'kind' | 'campaigns'> & { leftOut?: number; topicUses?: string | null }): string | null {
 	if (!isManageableKind(g.kind)) return 'derived from contacts';
-	if (g.campaigns > 0) return `sent to by ${g.campaigns} campaign${g.campaigns === 1 ? '' : 's'}`;
+	if (g.campaigns > 0) return campaignUseText(g.campaigns, g.leftOut);
 	// #836: deleting a topic drops its opt-outs, so a later send on that topic would reach people
 	// who unticked it.
 	if (g.topicUses) return `it is the email topic of ${g.topicUses}; pick another topic there first`;
@@ -333,7 +341,7 @@ export async function deleteGroups(db: D1Database, rawIds: unknown[], kind?: str
 			GROUP_DELETED_LABEL
 		);
 		const trig = await releaseTriggerStatements(db, ids);
-		const marks = await groupRuleMarks(db, ids, ok.filter((g) => g.kind === 'tag').map((g) => g.name));
+		const marks = await groupRuleMarks(db, ids, ok.filter((g) => g.kind === 'tag').map((g) => g.name), { forms: true });
 		const stale = impact.segments.map((sg) => sg.id).filter((id) => !marks.segmentIds.includes(id));
 		const pauses = joinPauses([dep, trig]);
 		const stmts: D1PreparedStatement[] = [...pauses.stmts, ...marks.stmts];
@@ -639,6 +647,8 @@ export type WalkExtras = {
 	reportEntity?: (f: StoredRule) => StoredRule | null;
 	/** A saved contact view's group id (In group, Not in group, topic opted out): the new id or null. */
 	viewGroup?: (id: number) => number | null;
+	/** #886: a form question's mapping (`fields[].map`: a tag, a list, a topic): the new map, or null. */
+	formMap?: (m: Record<string, unknown>) => Record<string, unknown> | null;
 };
 
 /** #839: one planned row write: the new text of each column, and the stored text it was computed
@@ -660,7 +670,7 @@ export const GUARD_CHUNK_CHARS = 200_000;
  * it the whole batch) fail. So an item saved between the read and the batch is never overwritten,
  * and the rename or merge it belongs to does not happen either.
  */
-function guardedWrites(db: D1Database, table: string, rows: Map<number, GuardedRow>, extra = ''): D1PreparedStatement[] {
+export function guardedWrites(db: D1Database, table: string, rows: Map<number, GuardedRow>, extra = ''): D1PreparedStatement[] {
 	const out: D1PreparedStatement[] = [];
 	let part: [number, GuardedRow][] = [];
 	let size = 0;
@@ -746,6 +756,8 @@ export async function ruleRewriteStatements(
 		skip?: (key: string) => boolean;
 		/** #851: rewrite only these rule sets (by `placeKey`); every set is still inspected. */
 		only?: (key: string) => boolean;
+		/** #886: also walk forms' rule sets without `all` (a delete marks forms' outcome rules). */
+		forms?: boolean;
 	} = {}
 ): Promise<RuleRewrites> {
 	const out: RuleRewrites = { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [], scoring: 0, automation: 0, reports: 0, forms: 0, views: 0, planned: [] };
@@ -788,6 +800,69 @@ export async function ruleRewriteStatements(
 	const ruleList = (set: unknown): unknown[] | null => {
 		const rules = set && typeof set === 'object' ? (set as { rules?: unknown }).rules : null;
 		return Array.isArray(rules) ? rules : null;
+	};
+
+	const walkForms = async () => {
+		// Forms: every rule set in the spec (outcome rules can read the contact's tags and lists;
+		// question and page rules are walked too) and the outcome actions.
+		const formRows = new Map<number, GuardedRow>();
+		const forms = await db.prepare('SELECT id, name, spec FROM forms').all<{ id: number; name: string; spec: string }>();
+		for (const f of forms.results) {
+			const spec = parseObject(f.spec);
+			if (!spec) continue;
+			let n = 0;
+			const where = `the form «${f.name}»`;
+			const set = (raw: unknown): unknown => {
+				const list = ruleList(raw);
+				if (!list) return raw;
+				const r = apply(list, 'form', where, placeKey('forms', 'spec', f.id));
+				if (!r.n) return raw;
+				n += r.n;
+				return { ...(raw as Record<string, unknown>), rules: r.rules };
+			};
+			const next: Record<string, unknown> = { ...spec };
+			if (Array.isArray(spec.outcomes)) {
+				next.outcomes = spec.outcomes.map((o) => {
+					if (!o || typeof o !== 'object') return o;
+					const oc = o as Record<string, unknown>;
+					const fa = opts.extras?.formAction;
+					const actions = Array.isArray(oc.actions)
+						? oc.actions.map((a) => {
+								const g = fa && a && typeof a === 'object' ? fa(a as Record<string, unknown>) : null;
+								if (!g) return a;
+								n++;
+								return g;
+							})
+						: oc.actions;
+					return { ...oc, when: set(oc.when), actions };
+				});
+			}
+			if (Array.isArray(spec.fields)) {
+				const fm = opts.extras?.formMap;
+				next.fields = spec.fields.map((x) => {
+					if (!x || typeof x !== 'object') return x;
+					let f = x as Record<string, unknown>;
+					if (f.show_when) f = { ...f, show_when: set(f.show_when) };
+					// #886: what a question adds the contact to (Maps to: a tag, a list, a topic).
+					const m = fm && f.map && typeof f.map === 'object' ? fm(f.map as Record<string, unknown>) : null;
+					if (m) {
+						n++;
+						f = { ...f, map: m };
+					}
+					return f;
+				});
+			}
+			if (Array.isArray(spec.pages)) {
+				next.pages = spec.pages.map((p) => {
+					if (!p || typeof p !== 'object' || !Array.isArray((p as Record<string, unknown>).next)) return p;
+					const pg = p as Record<string, unknown>;
+					return { ...pg, next: (pg.next as unknown[]).map((j) => (j && typeof j === 'object' ? { ...(j as Record<string, unknown>), when: set((j as Record<string, unknown>).when) } : j)) };
+				});
+			}
+			if (!n) continue;
+			if (put(formRows, 'forms', 'spec', f.id, JSON.stringify(next), f.spec, where)) out.forms++;
+		}
+		if (formRows.size) out.stmts.push(...guardedWrites(db, 'forms', formRows));
 	};
 
 	const segRows = new Map<number, GuardedRow>();
@@ -903,54 +978,7 @@ export async function ruleRewriteStatements(
 		}
 		if (reportRows.size) out.stmts.push(...guardedWrites(db, 'reports', reportRows));
 
-		// Forms: every rule set in the spec (outcome rules can read the contact's tags and lists;
-		// question and page rules are walked too) and the outcome actions.
-		const formRows = new Map<number, GuardedRow>();
-		const forms = await db.prepare('SELECT id, name, spec FROM forms').all<{ id: number; name: string; spec: string }>();
-		for (const f of forms.results) {
-			const spec = parseObject(f.spec);
-			if (!spec) continue;
-			let n = 0;
-			const where = `the form «${f.name}»`;
-			const set = (raw: unknown): unknown => {
-				const list = ruleList(raw);
-				if (!list) return raw;
-				const r = apply(list, 'form', where, placeKey('forms', 'spec', f.id));
-				if (!r.n) return raw;
-				n += r.n;
-				return { ...(raw as Record<string, unknown>), rules: r.rules };
-			};
-			const next: Record<string, unknown> = { ...spec };
-			if (Array.isArray(spec.outcomes)) {
-				next.outcomes = spec.outcomes.map((o) => {
-					if (!o || typeof o !== 'object') return o;
-					const oc = o as Record<string, unknown>;
-					const fa = opts.extras?.formAction;
-					const actions = Array.isArray(oc.actions)
-						? oc.actions.map((a) => {
-								const g = fa && a && typeof a === 'object' ? fa(a as Record<string, unknown>) : null;
-								if (!g) return a;
-								n++;
-								return g;
-							})
-						: oc.actions;
-					return { ...oc, when: set(oc.when), actions };
-				});
-			}
-			if (Array.isArray(spec.fields)) {
-				next.fields = spec.fields.map((x) => (x && typeof x === 'object' && (x as Record<string, unknown>).show_when ? { ...(x as Record<string, unknown>), show_when: set((x as Record<string, unknown>).show_when) } : x));
-			}
-			if (Array.isArray(spec.pages)) {
-				next.pages = spec.pages.map((p) => {
-					if (!p || typeof p !== 'object' || !Array.isArray((p as Record<string, unknown>).next)) return p;
-					const pg = p as Record<string, unknown>;
-					return { ...pg, next: (pg.next as unknown[]).map((j) => (j && typeof j === 'object' ? { ...(j as Record<string, unknown>), when: set((j as Record<string, unknown>).when) } : j)) };
-				});
-			}
-			if (!n) continue;
-			if (put(formRows, 'forms', 'spec', f.id, JSON.stringify(next), f.spec, where)) out.forms++;
-		}
-		if (formRows.size) out.stmts.push(...guardedWrites(db, 'forms', formRows));
+		await walkForms();
 
 		// Saved contact views name groups by id (In group, Not in group, topic opted out). Seen as rules
 		// so a merge can tell when one view names two of the groups.
@@ -984,6 +1012,9 @@ export async function ruleRewriteStatements(
 		}
 		if (viewRows.size) out.stmts.push(...guardedWrites(db, 'contact_views', viewRows));
 	}
+	// #886: a delete walks forms too (`forms`, without `all`), so a form condition naming a deleted tag
+	// or list is marked. With `all` they are walked in their usual place (between reports and views).
+	if (opts.forms && !opts.all) await walkForms();
 	out.conditions = out.scoring + out.automation;
 	return out;
 }
@@ -997,7 +1028,7 @@ export async function ruleMarkStatements(
 	db: D1Database,
 	hitsIn: (r: StoredRule, ctx: StoreCtx) => boolean,
 	marker: string | ((r: { field: string }) => string),
-	opts: { skip?: (key: string) => boolean; only?: (key: string) => boolean } = {}
+	opts: { skip?: (key: string) => boolean; only?: (key: string) => boolean; forms?: boolean } = {}
 ): Promise<RuleMarks> {
 	const markOf = typeof marker === 'string' ? () => marker : marker;
 	const r = await ruleRewriteStatements(db, (rule, ctx) => (hitsIn(rule, ctx) ? { ...rule, invalid: markOf(rule) } : null), opts);
@@ -1084,7 +1115,7 @@ export async function healDanglingScoreRules(db: D1Database, rules: SegmentRules
  * `list` rules and Condition rule-set `list` rules get `invalid: DELETED_LIST`; a legacy
  * list-member gate becomes a one-rule set carrying that mark (so it is held, never routed).
  */
-export async function groupRuleMarks(db: D1Database, rawIds: number[], tagNames: string[] = [], opts: { skip?: (key: string) => boolean } = {}): Promise<RuleMarks> {
+export async function groupRuleMarks(db: D1Database, rawIds: number[], tagNames: string[] = [], opts: { skip?: (key: string) => boolean; forms?: boolean } = {}): Promise<RuleMarks> {
 	const ids = new Set(rawIds);
 	// #851: a rename's leftovers mark tag names only (nothing is deleted).
 	if (ids.size === 0 && !tagNames.some((t) => t.trim())) return { stmts: [], segmentRules: 0, conditions: 0, segmentIds: [] };
@@ -1113,12 +1144,19 @@ export async function groupRuleMarks(db: D1Database, rawIds: number[], tagNames:
 	};
 	const out = await ruleMarkStatements(
 		db,
-		(r, ctx) =>
-			!r.invalid &&
+		(r, ctx) => {
+			if (r.invalid) return false;
+			// #886: a form's "contact has tag" / "is in list" (names ignoring case, ids; an `in` list by any value).
+			if (ctx === 'form') {
+				if (FORM_TAG_FIELDS.has(r.field)) return formRuleValues(r).some((v) => lower.has(v.trim().toLowerCase()));
+				if (FORM_LIST_FIELDS.has(r.field)) return formRuleValues(r).some((v) => ids.has(textId(v)));
+				return false;
+			}
 			// #836: `topic` rules name the topic list by id too.
-			(((r.field === 'list' || r.field === 'topic') && ids.has(textId(r.value))) || (r.field === 'tag' && tagHit(r.value, ctx))),
-		(r) => (r.field === 'tag' ? DELETED_TAG : DELETED_LIST),
-		{ skip: opts.skip }
+			return ((r.field === 'list' || r.field === 'topic') && ids.has(textId(r.value))) || (r.field === 'tag' && tagHit(r.value, ctx));
+		},
+		(r) => (r.field === 'tag' || FORM_TAG_FIELDS.has(r.field) ? DELETED_TAG : DELETED_LIST),
+		{ skip: opts.skip, forms: opts.forms }
 	);
 	const planned = out.planned ?? [];
 	// #851: a legacy gate becomes a marked one-rule set, only while it is still a legacy gate (never
@@ -1418,7 +1456,13 @@ export async function groupRewriteStatements(db: D1Database, spec: GroupRewrite)
 					return null;
 				},
 				reportEntity: (f) => (ids && f.field === 'audience' && idFrom.has(positiveIdOf(f.value) ?? 0) ? { ...f, value: toId } : null),
-				viewGroup: (id) => (ids && idFrom.has(id) ? ids.to : null)
+				viewGroup: (id) => (ids && idFrom.has(id) ? ids.to : null),
+				// #886: a form question that adds a tag (by name, ignoring case) or a list / topic (by id).
+				formMap: (m) => {
+					if (tags && m.to === 'tag' && typeof m.name === 'string' && m.name !== tags.toName && lower.has(m.name.trim().toLowerCase())) return { ...m, name: tags.toName };
+					if (ids && (m.to === 'list' || m.to === 'topic') && idFrom.has(positiveIdOf(m.list_id) ?? 0)) return { ...m, list_id: ids.to };
+					return null;
+				}
 			}
 		}
 	);
@@ -1572,6 +1616,77 @@ export async function groupRewriteStatements(db: D1Database, spec: GroupRewrite)
 			}
 			if (rows.size) stmts.push(...guardedWrites(db, table, rows));
 		}
+	}
+
+	// #886: a scoring rule "Added to a list, segment or tag" names its group by id (`filter.list_id`).
+	if (ids) {
+		const ruleRows = new Map<number, GuardedRow>();
+		const res = await db
+			.prepare("SELECT r.id, r.filter, d.name FROM score_rules r LEFT JOIN score_defs d ON d.id = r.score_id WHERE r.kind = 'event' AND r.filter IS NOT NULL")
+			.all<{ id: number; filter: string; name: string | null }>();
+		for (const r of res.results) {
+			const f = parseObject(r.filter);
+			const id = f ? positiveIdOf(f.list_id) : null;
+			if (!f || id === null || !idFrom.has(id)) continue;
+			plan(ruleRows, 'score_rules', r.id, { filter: JSON.stringify({ ...f, list_id: ids.to }) }, { filter: r.filter }, `a scoring rule of «${r.name ?? 'a score'}»`);
+		}
+		if (ruleRows.size) stmts.push(...guardedWrites(db, 'score_rules', ruleRows));
+	}
+
+	// #886: sign-ups waiting for their confirmation email to be clicked: the lists (by name and id),
+	// tags (by name) and topics (by id) they asked for are applied on confirm, so they follow too.
+	const listLower = new Set((spec.listNames?.from ?? []).map((n) => n.trim().toLowerCase()));
+	if (tags || ids || listLower.size) {
+		const intentRows = new Map<number, GuardedRow>();
+		let pending: { id: number; email: string; intent: string }[] = [];
+		try {
+			pending = (
+				await db
+					.prepare('SELECT id, email, intent FROM subscription_confirmations WHERE intent IS NOT NULL AND confirmed_at IS NULL AND cancelled_at IS NULL')
+					.all<{ id: number; email: string; intent: string }>()
+			).results;
+		} catch {
+			// before the double opt-in table exists
+		}
+		const uniq = (list: unknown[]) => {
+			const seen = new Set<string>();
+			return list.filter((v) => {
+				const k = typeof v === 'string' ? v.trim().toLowerCase() : String(v);
+				if (seen.has(k)) return false;
+				seen.add(k);
+				return true;
+			});
+		};
+		for (const c of pending) {
+			const it = parseObject(c.intent);
+			if (!it) continue;
+			const next: Record<string, unknown> = { ...it };
+			let n = 0;
+			const swap = (arr: unknown[], hit: (v: unknown) => boolean, to: unknown): unknown[] =>
+				uniq(
+					arr.map((v) => {
+						if (!hit(v)) return v;
+						n++;
+						return to;
+					})
+				);
+			if (tags && Array.isArray(it.tags)) {
+				next.tags = swap(it.tags, (v) => typeof v === 'string' && v !== tags.toName && lower.has(v.trim().toLowerCase()), tags.toName);
+			}
+			if (listLower.size && spec.listNames && Array.isArray(it.lists)) {
+				const toName = spec.listNames.toName;
+				next.lists = swap(it.lists, (v) => typeof v === 'string' && v !== toName && listLower.has(v.trim().toLowerCase()), toName);
+			}
+			if (ids) {
+				for (const key of ['list_ids', 'topics']) {
+					const arr = it[key];
+					if (Array.isArray(arr)) next[key] = swap(arr, (v) => idFrom.has(positiveIdOf(v) ?? 0), ids.to);
+				}
+			}
+			if (!n) continue;
+			plan(intentRows, 'subscription_confirmations', c.id, { intent: JSON.stringify(next) }, { intent: c.intent }, 'a sign-up waiting for confirmation');
+		}
+		if (intentRows.size) stmts.push(...guardedWrites(db, 'subscription_confirmations', intentRows));
 	}
 
 	if (spec.listNames?.from.length) {
@@ -2699,7 +2814,8 @@ export async function handPickedProblem(db: D1Database, id: number): Promise<str
 	if (!parsed) return null;
 	const health = await loadRuleHealth(db);
 	if (!health.brokenSegments.has(id)) return null;
-	const n = parsed.rules.findIndex((r) => health.deadRule(r as RuleRef));
+	// #886: `deadRule` is true for a mark that is not text too; that one "could not be read" (below).
+	const n = parsed.rules.findIndex((r) => !invalidNotText(r) && health.deadRule(r as RuleRef));
 	// #839: a condition naming a segment built from rules is broken too, for another reason.
 	const named = n >= 0 && !(parsed.rules[n] as RuleRef).invalid ? health.namedRuleSegment(parsed.rules[n] as RuleRef) : null;
 	// #870: a condition that could not be read (#864) or is not finished (#867) is worded as such.

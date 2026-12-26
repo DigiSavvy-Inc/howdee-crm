@@ -19,7 +19,15 @@ import { checkSegmentRulesIn, compileRule, parseRules, type SegmentRules } from 
 import { memberCount } from '../../segments';
 import { refreshSegmentCount } from '../../segment-counts';
 import { segmentRuleChange, segmentTriggerNotes } from './trigger-guard';
+import { segmentCampaignNotes } from './send-guard';
+import { activePassNotes } from './step-guard';
 import { ToolInputError, UndoRefused, intArg, strArg, type ToolContext, type WriteTool } from './types';
+
+/** #885: a scheduled campaign that uses this segment, and anyone in an automation at or just before a
+ *  step that names it (or a segment that names it). */
+async function segmentSendNotes(db: D1Database, listId: number, now: Date): Promise<string[]> {
+	return [...(await segmentCampaignNotes(db, listId, now)), ...(await activePassNotes(db, null, { listIds: [listId] }))];
+}
 
 const RULES_MAX = 20;
 const RULES_JSON_MAX = 8000; // what /lists/[id] saveRules stores at most
@@ -197,7 +205,7 @@ export const groupWriteTools: WriteTool[] = [
 	{
 		name: 'update_segment_rules',
 		tier: 'write',
-		description: `Replace a dynamic segment's rules (and ALL/ANY). Only for segments that already have rules — a hand-picked segment stays hand-picked. Waits for approval when over 25 contacts would enter or leave, or when the segment triggers an automation. ${RULES_DOC}`,
+		description: `Replace a dynamic segment's rules (and ALL/ANY). Only for segments that already have rules — a hand-picked segment stays hand-picked. Waits for approval when over 25 contacts would enter or leave, when the segment triggers an automation, when a scheduled campaign's audience uses it, or when someone in an automation is at or just before a step that names it. ${RULES_DOC}`,
 		input_schema: {
 			type: 'object',
 			properties: {
@@ -213,7 +221,10 @@ export const groupWriteTools: WriteTool[] = [
 			const rules = await storedRulesArg(ctx.db, input, { id: g.id, name: g.name });
 			// #535: the real membership change; a segment that triggers an automation always asks.
 			const change = await segmentRuleChange(ctx.db, parseRules(g.rules), rules);
-			const notes = await segmentTriggerNotes(ctx.db, g.id, change);
+			// #885: and a scheduled campaign whose audience uses it, or a wait whose rules name it.
+			// The same rules again change nothing.
+			const same = JSON.stringify(parseRules(g.rules)) === JSON.stringify(rules);
+			const notes = same ? [] : [...(await segmentTriggerNotes(ctx.db, g.id, change)), ...(await segmentSendNotes(ctx.db, g.id, ctx.now))];
 			const fmt = (n: number) => n.toLocaleString('en-US');
 			return {
 				count: change.entering + change.leaving,
@@ -247,6 +258,15 @@ export const groupWriteTools: WriteTool[] = [
 			if ((g.rules ?? null) !== a.rules) throw new UndoRefused(`The rules of “${g.name}” were changed since — nothing was undone.`);
 			await ctx.db.prepare('UPDATE lists SET rules = ?, member_count_at = NULL WHERE id = ?').bind(b.rules, g.id).run();
 			await refreshSegmentCount(ctx.db, g.id); // #825
+		},
+		// #885: undoing puts the old rules back: the same checks, the other way round.
+		undoGuard: async (ctx, before, after) => {
+			const b = before as { segment_id: number; rules: string | null } | null;
+			const a = after as { segment_id: number; rules: string } | null;
+			const old = parseRules(b?.rules ?? null);
+			if (!a?.segment_id || !old) return [];
+			const change = await segmentRuleChange(ctx.db, parseRules(a.rules), old);
+			return [...(await segmentTriggerNotes(ctx.db, a.segment_id, change)), ...(await segmentSendNotes(ctx.db, a.segment_id, ctx.now))];
 		}
 	},
 	createTool('tag'),

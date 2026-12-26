@@ -152,6 +152,11 @@ All paths are under `/api/v1`. Some notes:
   stored member rows, which a rule-based segment does not have. A filter that combines too many
   segment rules for one query is refused with a 400 and "This filter combines too many segment
   rules. Remove a filter and try again."
+- `POST /contacts/bulk` refuses (400) a `filter` it does not fully understand: an unknown key, a
+  list or object value, a value the filter does not accept or would ignore, or a filter that
+  narrows nothing. Send `"all_contacts": true` to act on every contact on purpose. A `list`
+  given as text made of digits is read as a list name first, then as an id; a JSON number is an
+  id. See [docs/contact-consent.md](contact-consent.md).
 
 - Campaign draft endpoints never send or schedule. `scheduled_at` on a draft records the intended
   time only; scheduling is its own endpoint (below).

@@ -89,8 +89,9 @@ export const PATCH: RequestHandler = async (event) => {
 	}
 
 	const before = await watchSnapshot(db, id); // #808: "Field changes" on the standard fields
+	let keptUnsubscribed = false; // #884: the new address was unsubscribed before
 	try {
-		await applyContactFields(db, id, body, { currentEmail: existing.email });
+		keptUnsubscribed = (await applyContactFields(db, id, body, { currentEmail: existing.email })).addressOptedOut;
 	} catch (e) {
 		// Pre-check race: a concurrent write claimed the new email between check and UPDATE.
 		if (String(e).includes('UNIQUE')) {
@@ -107,6 +108,7 @@ export const PATCH: RequestHandler = async (event) => {
 	for (const tagId of memberships.removedTagIds) await fireTagRemovedTriggers(db, tagId, [id]); // #808
 	if (tierReq?.ok) await setTierOverride(db, [id], { ...tierReq.value, source: `api:${gate.key.id}` });
 
+	if (keptUnsubscribed) return json({ data: (await loadContact(db, id))!, kept_unsubscribed: true });
 	return apiData((await loadContact(db, id))!);
 };
 

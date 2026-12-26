@@ -75,19 +75,22 @@ export async function fireSiteVisitTriggers(
 			scanner ??= await scannerVisit(db, ev.contactId, now);
 			if (scanner) continue;
 		}
+		// #887: the cooldown applies to a paused automation too (a visit inside it is not recorded).
+		const hours = a.trigger_cooldown_hours ?? DEFAULT_COOLDOWN_HOURS;
+		let cooling = false;
+		if (a.last_fired && hours > 0) {
+			const last = Date.parse(a.last_fired.replace(' ', 'T') + 'Z');
+			cooling = Number.isFinite(last) && now.getTime() - last < hours * 3_600_000;
+		}
 		// #397: a paused automation records the trigger (offered on resume), never enrolls.
 		if (a.status === 'paused') {
-			await recordPendingTriggers(db, a.id, [ev.contactId], 'site_visit', a.trigger_id);
+			if (!cooling) await recordPendingTriggers(db, a.id, [ev.contactId], 'site_visit', a.trigger_id);
 			continue;
 		}
 		summary.matched++;
-		const hours = a.trigger_cooldown_hours ?? DEFAULT_COOLDOWN_HOURS;
-		if (a.last_fired && hours > 0) {
-			const last = Date.parse(a.last_fired.replace(' ', 'T') + 'Z');
-			if (Number.isFinite(last) && now.getTime() - last < hours * 3_600_000) {
-				summary.cooling++;
-				continue;
-			}
+		if (cooling) {
+			summary.cooling++;
+			continue;
 		}
 		const res = await enroll(db, a.id, [ev.contactId], { now, trigger: { id: a.trigger_id, type: 'site_visit' } });
 		if (res.enrolled === 0) continue;

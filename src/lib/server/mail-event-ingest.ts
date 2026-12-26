@@ -8,6 +8,7 @@
 // UserAgent, Geo, …): every reader of `events.detail` (proxy-open rule, click links, client /
 // country) was built on those field names.
 
+import { clearPending } from './pending-clear';
 import { addTag, autoEnroll, markOwnChange } from './automations';
 import { classifyProxyOpen, clickTypeFor, getEngagementConfig, markDirty, reclassifyScannerClicks } from './engagement';
 import { emailMatches, fireEngagementTriggers } from './engagement-trigger';
@@ -225,10 +226,15 @@ export async function processEvent(
 				: type === 'bounce'
 					? 'HardBounce'
 					: String(payload.SuppressionReason ?? 'Unsubscribed via email client');
+		const address = email.trim().toLowerCase();
 		const campaignId = recipient?.campaign_id ?? null;
 		const detail = `via ${ctx.via || 'Postmark'}`;
 		const [flipped, inserted] = await db.batch<{ id: number }>([
-			db.prepare('UPDATE contacts SET subscribed = 0 WHERE email = ? AND subscribed = 1 RETURNING id').bind(email.toLowerCase()),
+			// #884: the contact the email was sent to (its address may have changed since), and anyone
+			// who has the address now.
+			db
+				.prepare('UPDATE contacts SET subscribed = 0 WHERE subscribed = 1 AND (email = ? OR id = ?) RETURNING id')
+				.bind(address, recipient?.contact_id ?? -1),
 			db
 				.prepare(
 					`INSERT INTO unsubscribes (contact_id, campaign_id, email, reason, detail)
@@ -236,26 +242,29 @@ export async function processEvent(
 					 WHERE NOT EXISTS (
 					   SELECT 1 FROM unsubscribes
 					   WHERE email = ? AND campaign_id IS ? AND reason = ? AND detail = ?
+					     AND resubscribed_at IS NULL
 					 )
 					 RETURNING id`
 				)
-				.bind(recipient?.contact_id ?? null, campaignId, email.toLowerCase(), reason, detail, email.toLowerCase(), campaignId, reason, detail)
+				.bind(recipient?.contact_id ?? null, campaignId, address, reason, detail, address, campaignId, reason, detail)
 		]);
 		const added = inserted.results.length > 0;
+		// #884: everyone this is about: the contact the email was sent to and whoever has the
+		// address now (two contacts when the address moved to another one since).
+		const holder = await db.prepare('SELECT id FROM contacts WHERE email = ?').bind(address).first<{ id: number }>();
+		const affected = [...new Set([...flipped.results.map((r) => r.id), recipient?.contact_id, holder?.id].filter((x): x is number => !!x))];
+		// A pending confirmation ends with the unsubscribe.
+		await clearPending(db, affected);
 
 		// #444: "Subscription changes" trigger — `unsubscribed` (source postmark) when it flipped
 		// `subscribed`, bounced / complained for a hard bounce / spam complaint. #570: those two
 		// fire only with a new audit row, so a reprocessed retry never fires them twice.
 		// Best-effort inside subscriptionChanged.
 		step.name = 'subscription triggers';
-		const contactId =
-			flipped.results[0]?.id ??
-			recipient?.contact_id ??
-			(await db.prepare('SELECT id FROM contacts WHERE email = ?').bind(email.toLowerCase()).first<{ id: number }>())?.id;
-		if (contactId) {
-			if (flipped.results.length) await subscriptionChanged(db, [contactId], 'unsubscribed', { source: 'postmark' });
-			if (added && type === 'bounce') await subscriptionChanged(db, [contactId], 'bounced', { source: 'postmark' });
-			if (added && type === 'spam') await subscriptionChanged(db, [contactId], 'complained', { source: 'postmark' });
+		if (affected.length) {
+			if (flipped.results.length) await subscriptionChanged(db, flipped.results.map((r) => r.id), 'unsubscribed', { source: 'postmark' });
+			if (added && type === 'bounce') await subscriptionChanged(db, affected, 'bounced', { source: 'postmark' });
+			if (added && type === 'spam') await subscriptionChanged(db, affected, 'complained', { source: 'postmark' });
 		}
 	}
 }
@@ -312,7 +321,8 @@ async function engagementTag(
 	// The marker only matters to a restart automation (the others never skip own starts).
 	if (actor && added && stepTags?.reentry === 'restart') await markOwnChange(db, actor, recipient.contact_id);
 	try {
-		const tag = await db.prepare("SELECT id FROM lists WHERE name = ? AND kind = 'tag'").bind(tagName.trim()).first<{ id: number }>();
+		// #884: the tag whatever its capitals (addTag matches it the same way).
+		const tag = await db.prepare("SELECT id FROM lists WHERE name = ? COLLATE NOCASE AND kind = 'tag'").bind(tagName.trim()).first<{ id: number }>();
 		if (tag) await autoEnroll(db, tag.id, [recipient.contact_id], { added: added ? [recipient.contact_id] : [], actorAutomationId: actor });
 	} catch (e) {
 		console.error('engagement auto-enroll failed:', e);

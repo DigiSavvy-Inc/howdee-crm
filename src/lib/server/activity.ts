@@ -27,6 +27,7 @@
 
 import { displayLinkText } from '$lib/link-display';
 import { linkOptions } from './link-display';
+import { realUnsubscribeSql } from './prior-optout';
 
 export type ActivityType =
 	| 'open'
@@ -299,7 +300,7 @@ export async function recentActivity(db: D1Database, opts: ActivityOptions = {})
 			        LEFT JOIN contacts c ON c.email = u.email
 			        LEFT JOIN campaigns cp ON cp.id = u.campaign_id
 			        LEFT JOIN automations a ON a.id = cp.automation_id
-			        WHERE 1 = 1${x.sql}
+			        WHERE ${realUnsubscribeSql()}${x.sql}
 			      ) WHERE type IN (${kinds.map((k) => `'${k}'`).join(', ')})
 			      ORDER BY at DESC, sort_id DESC LIMIT ${limit}`,
 			params: x.binds

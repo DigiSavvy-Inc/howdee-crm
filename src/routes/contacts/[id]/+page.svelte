@@ -3,6 +3,7 @@
 	import { SHIFT_UNITS, SIMULATED_EVENTS } from '$lib/test-tools';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import { viewEmailHref } from '$lib/view-email-href';
 	import ConversationThread from '$lib/components/ConversationThread.svelte';
 	import CompanyPicker from '$lib/components/CompanyPicker.svelte';
@@ -218,6 +219,7 @@
 {/snippet}
 
 {#snippet card_details()}
+{#if form && 'detailNote' in form && form.detailNote}<p class="notice warn" role="status">{form.detailNote}</p>{/if}
 {#if editingDetails}
 	<form
 		method="POST"
@@ -622,8 +624,7 @@
 				method="POST"
 				action="?/ageContact"
 				class="auto-test-form"
-				use:enhance
-				onsubmit={(ev) => { if (!confirm('Make everything that happened to this contact older by this amount? Test tools only.')) ev.preventDefault(); }}
+				use:enhance={confirmed('Make everything that happened to this contact older by this amount? Test tools only.')}
 			>
 				<span>Move time forward for this contact by</span>
 				<input type="number" name="amount" min="1" step="1" value="1" required aria-label="Amount" />

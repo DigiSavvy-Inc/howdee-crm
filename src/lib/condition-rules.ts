@@ -35,6 +35,16 @@ export const DELETED_TAG = 'deleted_tag';
 /** #836: `invalid` marker for a `pipeline_stage` "is" / "is not" rule whose stage was deleted. */
 export const DELETED_STAGE = 'deleted_stage';
 
+/** #886: `invalid` marker for a `score_band` rule whose band was removed from its score. */
+export const DELETED_BAND = 'deleted_band';
+
+/** #886: `invalid` marker for a `company_id` "is" rule whose company was deleted. */
+export const DELETED_COMPANY = 'deleted_company';
+
+/** #886 / #878: the text a stored deleted mark that is not text becomes when rules are read, so every
+ *  reader treats it as the text marks are treated (false; "not" uses undecidable in automations). */
+export const INVALID_NOT_TEXT = 'invalid_mark';
+
 /** True for a tag rule marked as naming a deleted tag (#836). */
 export function isDeletedTagRule(r: { field: string; invalid?: string }): boolean {
 	return r.field === 'tag' && r.invalid === DELETED_TAG;
@@ -188,7 +198,7 @@ function str(v: unknown): string | undefined {
 
 /** Untrusted input (form JSON, stored column) → a clean rule set, or null when it isn't
  *  one (not an object, no rules array, or zero rules). Extra keys are dropped. */
-export function normalizeRuleSet(raw: unknown, opts: { keepUnreadable?: boolean } = {}): ConditionRuleSet | null {
+export function normalizeRuleSet(raw: unknown, opts: { keepUnreadable?: boolean; stored?: boolean } = {}): ConditionRuleSet | null {
 	if (!raw || typeof raw !== 'object') return null;
 	const v = raw as { match?: unknown; rules?: unknown };
 	if (!Array.isArray(v.rules) || v.rules.length === 0) return null;
@@ -199,16 +209,25 @@ export function normalizeRuleSet(raw: unknown, opts: { keepUnreadable?: boolean 
 	const unreadable = () => {
 		if (opts.keepUnreadable) rules.push({ field: UNREADABLE_RULE, op: '' });
 	};
-	for (const r of v.rules.slice(0, MAX_CONDITION_RULES)) {
+	// #886: every reader of STORED rules (`keepUnreadable`, `stored`) keeps reading the first
+	// `MAX_CONDITION_RULES` entries, as before. The save paths read them all and, when there are too
+	// many, keep an entry they could not read as the stand-in too, so the count `ruleSetProblem`
+	// refuses is the count posted: more than 10 is refused, never cut to 10.
+	const stored = opts.keepUnreadable || opts.stored;
+	const tooMany = !stored && v.rules.length > MAX_CONDITION_RULES;
+	const entries = stored ? v.rules.slice(0, MAX_CONDITION_RULES) : v.rules;
+	for (const r of entries) {
 		if (!r || typeof r !== 'object') {
-			unreadable();
+			if (tooMany) rules.push({ field: UNREADABLE_RULE, op: '' });
+			else unreadable();
 			continue;
 		}
 		const o = r as Record<string, unknown>;
 		const field = str(o.field);
 		const op = str(o.op);
 		if (!field || op === undefined) {
-			unreadable();
+			if (tooMany) rules.push({ field: UNREADABLE_RULE, op: '' });
+			else unreadable();
 			continue;
 		}
 		const rule: ConditionRule = { field, op };
@@ -216,10 +235,11 @@ export function normalizeRuleSet(raw: unknown, opts: { keepUnreadable?: boolean 
 		const value2 = str(o.value2);
 		if (value !== undefined) rule.value = value;
 		if (value2 !== undefined) rule.value2 = value2;
-		if (o.invalid === DELETED_LIST) rule.invalid = DELETED_LIST;
-		else if (o.invalid === DELETED_SCORE) rule.invalid = DELETED_SCORE; // #836
-		else if (o.invalid === DELETED_TAG) rule.invalid = DELETED_TAG; // #836
-		else if (o.invalid === DELETED_STAGE) rule.invalid = DELETED_STAGE; // #836
+		// #836 marks, and #886 / #878: any other mark is kept too. A text mark as it is; a mark that is
+		// not text becomes `INVALID_NOT_TEXT`. Dropped, a marked "does not have tag X" for a deleted X
+		// would have matched everyone.
+		if (typeof o.invalid === 'string' && o.invalid) rule.invalid = o.invalid.slice(0, 40);
+		else if (o.invalid) rule.invalid = INVALID_NOT_TEXT;
 		rules.push(rule);
 	}
 	if (rules.length === 0) return null;
@@ -237,7 +257,7 @@ export function ruleSetHasUnreadable(raw: unknown): boolean {
 export function parseGateRules(json: string | null | undefined, opts: { keepUnreadable?: boolean } = {}): ConditionRuleSet | null {
 	if (!json) return null;
 	try {
-		return normalizeRuleSet(JSON.parse(json), opts);
+		return normalizeRuleSet(JSON.parse(json), { ...opts, stored: true });
 	} catch {
 		return null;
 	}
@@ -297,6 +317,108 @@ export function legacyGateToRules(s: LegacyGate): ConditionRuleSet | null {
 	}
 }
 
+/** #886: the longest day count a rule can be SAVED with (100 years). */
+export const RULE_DAYS_MAX = 36_500;
+/** #886: the longest stored day count that is still read. Further back the database can't work out a
+ *  date, and "NOT in the last N days" was then true for everybody. */
+export const RULE_DAYS_READ_MAX = 2_400_000;
+
+/** #886: a STORED rule's day count, or null when it is unfinished ("", "0", "soon") or past
+ *  `RULE_DAYS_READ_MAX`. Read as before: any way of writing the number ("30", "30.0", "+30", "3e1"),
+ *  and a fraction as its whole days ("2.5" = 2). */
+export function ruleDays(v: string): number | null {
+	const n = v.trim() === '' ? NaN : Math.floor(Number(v));
+	return n > 0 && n <= RULE_DAYS_READ_MAX ? n : null;
+}
+
+/** #886: a day count that can be SAVED: a whole number, 1 or more. */
+export function isWholeDays(v: string): boolean {
+	return ruleDays(v) !== null && Number.isInteger(Number(v));
+}
+
+/** #886: a day count that can be read but is too long to save. */
+export function daysTooLong(v: string): boolean {
+	return v.trim() !== '' && Number(v) > RULE_DAYS_MAX;
+}
+const TOO_LONG = `at most ${RULE_DAYS_MAX.toLocaleString('en-US')} days`;
+
+/** #886: the rules whose day count (or date) decides who matches, unfinished: a missing, malformed or
+ *  far too long day count, or no real date. A scoring condition holding one is frozen. */
+export function ruleDaysUnfinished(r: { field: string; op?: string; value?: unknown; value2?: unknown }): boolean {
+	const text = (x: unknown) => (typeof x === 'string' ? x : typeof x === 'number' ? String(x) : '');
+	switch (r.field) {
+		case 'opened':
+		case 'clicked':
+			return ruleDays(text(r.value)) === null;
+		case 'last_open_within_days':
+			return ruleDays(text(r.value)) === null;
+		case 'created':
+			return r.op === 'within' ? ruleDays(text(r.value)) === null : ruleDateText(text(r.value)) === null;
+		case 'visited':
+		case 'event':
+			return Number(text(r.value2)) > RULE_DAYS_READ_MAX;
+		default:
+			return false;
+	}
+}
+
+const two = (s: string) => s.padStart(2, '0');
+
+/**
+ * #886: a STORED rule's date as the text it is compared with (`contacts.created_at` = "YYYY-MM-DD
+ * HH:MM:SS", UTC), or null when it is not a real day of the calendar ("soon", "2026-02-30").
+ *  - A year or a month ("2026", "2026-01") compares as text, as before (not saved again: `isRuleDate`).
+ *  - "2026-01-15", "2026-01-15 09:30" and "2026-01-15 09:30:00" compare exactly as before (unchanged).
+ *  - Forms the old text comparison read wrongly are read as the moment they name: a "T" between date
+ *    and time, a time zone ("Z", "+02:00"), and single-digit parts ("2026-1-5"). No time zone = UTC.
+ */
+export function ruleDateText(v: string): string | null {
+	const t = v.trim();
+	if (/^\d{4}(-(0[1-9]|1[0-2]))?$/.test(t)) return t;
+	const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,9}))?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?)?$/i.exec(t);
+	if (!m) return null;
+	const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+	const day = new Date(Date.UTC(y, mo - 1, d));
+	if (y < 100 || day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d) return null;
+	if (m[4] === undefined) return `${m[1]}-${two(m[2])}-${two(m[3])}`;
+	const [h, mi, s] = [Number(m[4]), Number(m[5]), Number(m[6] ?? 0)];
+	if (h > 23 || mi > 59 || s > 59) return null;
+	if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(t)) return t;
+	let offset = 0;
+	if (m[8] && m[8].toUpperCase() !== 'Z') {
+		const digits = m[8].slice(1).replace(':', '');
+		const [oh, om] = [Number(digits.slice(0, 2)), Number(digits.slice(2) || 0)];
+		if (oh > 14 || om > 59) return null;
+		offset = (m[8][0] === '-' ? -1 : 1) * (oh * 60 + om);
+	}
+	const at = new Date(Date.UTC(y, mo - 1, d, h, mi, s) - offset * 60_000).toISOString().slice(0, 19).replace('T', ' ');
+	const frac = (m[7] ?? '').replace(/0+$/, '');
+	return frac ? `${at}.${frac}` : at;
+}
+
+/** #886: a date that can be SAVED: a full one. */
+export function isRuleDate(v: string): boolean {
+	return ruleDateText(v) !== null && v.trim().length > 7;
+}
+
+const WHOLE_DAYS = 'a whole number of days, 1 or more';
+const FULL_DATE = 'a full date (YYYY-MM-DD)';
+
+/** #886: what a rule's day count or date still needs before it can be saved, or null. A stored one
+ *  that is read all the same ("2.5", "2026", more than `RULE_DAYS_MAX` days) is refused here too. */
+export function ruleDaysProblem(r: { field: string; op?: string; value?: string; value2?: string }): string | null {
+	if (r.field === 'opened' || r.field === 'clicked' || (r.field === 'created' && r.op === 'within')) {
+		if (!isWholeDays(r.value ?? '')) return WHOLE_DAYS;
+	} else if (r.field === 'created' && !isRuleDate(r.value ?? '')) return FULL_DATE;
+	return ruleDaysTooLong(r);
+}
+
+/** A day count past `RULE_DAYS_MAX`. */
+function ruleDaysTooLong(r: { field: string; op?: string; value?: string; value2?: string }): string | null {
+	const days = r.field === 'opened' || r.field === 'clicked' || r.field === 'last_open_within_days' || (r.field === 'created' && r.op === 'within') ? r.value : r.field === 'visited' || r.field === 'event' ? r.value2 : undefined;
+	return typeof days === 'string' && daysTooLong(days) ? TOO_LONG : null;
+}
+
 /** Fields a rule must fill before it can be saved (a structural check the builder runs
  *  inline; the server also compiles each rule). Null = complete. */
 export function ruleIncomplete(r: ConditionRule): string | null {
@@ -350,8 +472,13 @@ export function ruleIncomplete(r: ConditionRule): string | null {
 		case 'score_band':
 			if (!v2) return 'a score';
 			return v ? null : 'a band';
+		// #886: missing or unreadable (blank and 0 used to read as 0 days). `ruleDaysProblem` is stricter.
 		case 'opened':
 		case 'clicked':
+			return ruleDays(v) === null ? WHOLE_DAYS : null;
+		case 'created':
+			if (r.op === 'within') return ruleDays(v) === null ? WHOLE_DAYS : null;
+			return ruleDateText(v) === null ? FULL_DATE : null;
 		case 'last_open_within_days':
 		case 'opens_last_90d':
 			return v ? null : 'a number';
@@ -360,13 +487,16 @@ export function ruleIncomplete(r: ConditionRule): string | null {
 	}
 }
 
-/** First problem with a rule set for the editor, or null. */
-export function ruleSetProblem(set: ConditionRuleSet | null): string | null {
+/** First problem with a rule set for the editor, or null. `stored` (#886) = rules already saved, being
+ *  checked before an automation is turned on: a day count or date that still works is no problem. */
+export function ruleSetProblem(set: ConditionRuleSet | null, opts: { stored?: boolean } = {}): string | null {
 	if (!set || set.rules.length === 0) return 'Add at least one rule.';
 	if (set.rules.length > MAX_CONDITION_RULES) return `At most ${MAX_CONDITION_RULES} rules per condition.`;
 	for (const [i, r] of set.rules.entries()) {
 		const missing = ruleIncomplete(r);
 		if (missing) return `Rule ${i + 1} needs ${missing}.`;
+		const days = opts.stored ? null : ruleDaysProblem(r);
+		if (days) return `Rule ${i + 1}: use ${days}.`;
 	}
 	return null;
 }

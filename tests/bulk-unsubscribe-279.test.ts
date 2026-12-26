@@ -263,6 +263,11 @@ describe('deliverability filters', () => {
 		await event(c, rids.opener, ids.opener, 'open');
 		await event(c, rids.bouncer, ids.bouncer, 'bounce', { Type: 'HardBounce' });
 		await event(c, rids.unsub, ids.unsub, 'unsubscribe');
+		// #888: the provider's unsubscribe is recorded as an unsubscribes row too; that row is what counts.
+		await db
+			.prepare("INSERT INTO unsubscribes (contact_id, campaign_id, email, reason, detail) VALUES (?, ?, 'unsub@b.test', 'Unsubscribed via email client', 'via Postmark')")
+			.bind(ids.unsub, c)
+			.run();
 		await db
 			.prepare("INSERT INTO unsubscribes (contact_id, campaign_id, email, reason) VALUES (?, ?, 'unsubpage@b.test', 'Too many emails')")
 			.bind(ids.unsubpage, c)

@@ -177,7 +177,7 @@ describe('winRate', () => {
 		expect(await winRate(db, NOW)).toEqual({ days: 90, won: 0, lost: 0, rate: null, avg_days_to_close: null });
 	});
 
-	it('counts wins and losses in the window, days to close from the latest add, archived left out', async () => {
+	it('counts wins and losses in the window, days to close from the latest add, archived included (#888)', async () => {
 		const ann = await contact('ann');
 		await hist(ann, null, stage.lead, 20);
 		await hist(ann, stage.lead, stage.won, 10); // 10 days
@@ -203,9 +203,10 @@ describe('winRate', () => {
 		await hist(arch, stage.lead, stage.won, 2);
 
 		const w = await winRate(db, NOW);
-		expect(w).toEqual({ days: 90, won: 3, lost: 1, rate: 75, avg_days_to_close: 16.3 });
+		// #888: a closed deal is history, so the archived contact's win (8 days to close) counts.
+		expect(w).toEqual({ days: 90, won: 4, lost: 1, rate: 80, avg_days_to_close: 14.3 });
 		// A shorter window only sees the newer closes.
-		expect(await winRate(db, NOW, 7)).toMatchObject({ won: 1, lost: 1, rate: 50, avg_days_to_close: 29 });
+		expect(await winRate(db, NOW, 7)).toMatchObject({ won: 2, lost: 1, rate: 67, avg_days_to_close: 18.5 });
 	});
 });
 
@@ -407,8 +408,9 @@ describe('stageConversion', () => {
 
 		const rows = await stageConversion(db, NOW);
 		expect(rows.map((r) => [r.name, r.entered, r.moved_on, r.rate])).toEqual([
-			['Lead', 2, 1, 50],
-			['Qualified', 0, 0, null],
+			// #888: a contact archived later stays in these figures (arch: Lead, then Qualified).
+			['Lead', 3, 2, 67],
+			['Qualified', 1, 0, 0],
 			['Proposal', 1, 1, 100]
 		]);
 	});
@@ -510,7 +512,7 @@ describe('newDeals', () => {
 });
 
 describe('recentlyClosed', () => {
-	it('the last wins and losses, newest first, active contacts, nothing after now', async () => {
+	it('the last wins and losses, newest first, archived contacts included (#888), nothing after now', async () => {
 		const a = await contact('a');
 		await card(a, stage.won, 700);
 		await hist(a, null, stage.lead, 5);
@@ -528,7 +530,9 @@ describe('recentlyClosed', () => {
 		const later = await contact('later');
 		await hist(later, stage.lead, stage.won, -1);
 		const r = await recentlyClosed(db, NOW);
+		// arch ties b on time but was recorded later; it has no card, so no value.
 		expect(r.won.map((x) => [x.contact_id, x.value])).toEqual([
+			[arch, null],
 			[b, 200],
 			[a, 700]
 		]);

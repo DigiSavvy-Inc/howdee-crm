@@ -4,6 +4,7 @@
 	// the trigger fields as trigger_config) and "About the contact" (a rule set enroll() checks
 	// before enrolling; a manual enroll can tick "ignore contact conditions"). The contact rules
 	// are posted as the hidden `entry_rules` JSON ('' = none).
+	import type { RuleRetention } from '$lib/rule-retention';
 	import { untrack, type Snippet } from 'svelte';
 	import RuleBuilder from '$lib/components/RuleBuilder.svelte';
 	import type { SegmentRules } from '$lib/server/segment-query';
@@ -22,6 +23,7 @@
 		scores = [],
 		fields = [],
 		forms = null,
+		retention = null,
 		event
 	}: {
 		initial: ConditionRuleSet | null;
@@ -38,6 +40,8 @@
 		fields?: FieldOption[];
 		/** #516: the "Submitted form" rule's picker. */
 		forms?: { id: number; name: string; questions: { key: string; label: string }[] }[] | null;
+		/** #886: how far back form submissions and site activity go (beside "did not" rules). */
+		retention?: RuleRetention | null;
 		event?: Snippet;
 	} = $props();
 
@@ -60,7 +64,7 @@
 	<section class="group" aria-labelledby="cond-contact-h">
 		<h4 id="cond-contact-h">About the contact</h4>
 		<p class="hint muted">Checked when the trigger fires; a contact who doesn't match isn't enrolled. Manual enrolls can ignore these.</p>
-		<RuleBuilder bind:rules noun="condition" {companies} {stages} {metrics} {topics} {tags} {scores} {fields} {forms} automation={{ lists, emailSteps: [], noStepRules: true }} />
+		<RuleBuilder bind:rules noun="condition" {companies} {stages} {metrics} {topics} {tags} {scores} {fields} {forms} {retention} automation={{ lists, emailSteps: [], noStepRules: true }} />
 	</section>
 </fieldset>
 

@@ -159,7 +159,8 @@ before (worse)").
   that ranked 80th now and 120th before still gets its real previous value, even with a row
   limit of 100. Comparison is offered only where a group's previous value can be rebuilt (source,
   page, referrer, UTM, country, and the Pipeline movement stages), so a group missing from a
-  previous period that ran in full truly had none: it counts as 0 there (a rate is blank).
+  previous period that ran in full truly had none: it counts as 0 there (a rate is blank, and so are
+  Return on spend's money figures).
   A group that only appears in the previous period is listed under the table as "Only in the
   previous period", but only when neither period was cut by the row limit; otherwise that list
   would be guesswork. If the previous values can't be read in full, the missing ones read
@@ -421,7 +422,7 @@ Compared: Reached, First path and Second path, except:
 ### Unsubscribe reasons (`unsubscribe-reasons`, Email folder)
 
 **Why are people unsubscribing?** From the `unsubscribes` records in the range (by when),
-counted once per email address:
+counted once per person (an old and a new address of one contact are one person):
 
 - **People who unsubscribed**: real unsubscribes only: the unsubscribe page's choices,
   one-click, preferences, Postmark's own unsubscribe (including `postmark:ManualSuppression`), an
@@ -431,20 +432,20 @@ counted once per email address:
   suppression sync's `postmark:HardBounce` and `postmark:SpamComplaint`, and any other
   `postmark:` reason such as `postmark:Unknown`). These are not unsubscribes: they are never in
   the first column or its total.
+- The record that keeps an opt-out when an unsubscribed contact is deleted (#884) is in neither
+  column: nobody unsubscribed then.
 
 By **Reason** (blank reads "No reason given"), these are three rows of their own, "Hard bounce
 (not an unsubscribe)", "Spam complaint (not an unsubscribe)" and "Other Postmark suppression (not
 an unsubscribe)", with 0 people who unsubscribed. By **Campaign**, each campaign has both columns; unsubscribes not tied to a
 campaign, and those from system mail (a confirmation or notification email, whose subject is never
-shown), are one row, "No campaign, or system mail". Someone who unsubscribed twice with two reasons
-counts under each. The line above the table gives the totals over the range, once per address.
+shown), are one row, "No campaign, or system mail". An unsubscribe that names a campaign but whose
+reason is not one a campaign causes (see "Every number means what its label says") is there too. Someone who unsubscribed twice with two reasons
+counts under each. The line above the table gives the totals over the range, once per person.
 A campaign links to its page. More of either is worse.
 
-**How this differs from the campaign page.** The campaign page's **Unsubscribes** tile counts the
-`unsubscribe` events Postmark reported for that campaign, over all time and once per event, and
-its reasons list counts every `unsubscribes` record of the campaign, bounces included. This report
-counts people in the range, from the app's own records, with bounces and spam complaints apart.
-The numbers can therefore differ.
+**The campaign page counts the same people** (#888), in its **Unsubscribes** tile and in **Why people
+unsubscribed**, but over all time: for a range, this report's number can be lower.
 
 ### Link clicks (`link-clicks`, Email folder)
 
@@ -643,7 +644,7 @@ before it.
 | --- | --- | --- | --- |
 | Pipeline forecast | What is likely to close, and when? | Open deals by expected close date: This month (an overdue date included), Next month, Later, No date. Deals per bucket; admins also see value, weighted value (value × stage probability) and how many deals have no weighted value. Dates in Settings → Timezone. | No: as of today. |
 | Win rate | How many deals do we win, and how long does it take? | Deals closed in the range, each counted once by its outcome at the end of the range (the Dashboard's Win rate rule): won, lost, win rate (won ÷ won and lost, whole percent), average days from the deal's latest add to the board to the win (a card added straight into a won stage is left out). | Yes, on by default. Fewer lost deals and fewer days to close are better. |
-| Stage conversion | Where do deals stall? | Per open stage: contacts whose card entered it in the range; of those, how many moved forward (to a later open stage or a won stage) and how many were lost without moving forward first, both counted up to the end of the range, and how many are **still there today**; conversion rate = moved forward ÷ entered. "Still there today" is today, not the end of the range: for a past range, a card that entered in March and moved forward in May is in none of the three for a March range. | Entered, moved forward, lost and the rate. "Still there today" is today's state and is not compared. |
+| Stage conversion | Where do deals stall? | Per open stage: contacts whose card entered it in the range; of those, how many moved forward (to a later open stage or a won stage) and how many were lost without moving forward first, both counted up to the end of the range, and how many are **still there today**; conversion rate = moved forward ÷ entered. "Still there today" is today, not the end of the range: for a past range, a card that entered in March and moved forward in May is in none of the three for a March range. Archiving a contact later changes none of it, except "still there today", which leaves archived contacts out. | Entered, moved forward, lost and the rate. "Still there today" is today's state and is not compared. |
 | Lost reasons | Why do we lose deals? | Deals lost in the range (final outcome, as in Win rate) by reason: the picker's reason (Price, Timing, Chose a competitor, No response, Not a fit, Other), a reason typed without one as "Written in", none as "No reason given". Admins also see the value of the deals that are still the contact's current deal and have a value, and how many deals that is (Deals with a value). A deal whose card value is empty is left out of both, never counted as 0 (#875). | Deals. Value and that count are not compared (they depend on the cards today). |
 | Deals by owner | Who is carrying what? | Per owner on the contact's card today: open deals today, and deals won and lost in the range. A close whose contact has no card today is under "No card today". Admins also see open value today. | No: owners are read as they are today. |
 | Next steps due | What needs a follow-up? | Open deals whose next step is due before today or within the next 7 days (Settings → Timezone): contact, step, due date, Overdue / Today / Upcoming, owner, stage. | No: as of today. |
@@ -747,7 +748,7 @@ writes anything. Deleted contacts leave no record and are in none of them.
   An old automation email with neither is **left out**: the campaign row's times are when the step
   first sent (or was created), not when this person got it, and a creation date is never used as a
   send time. One-to-one emails (no list, no automation) and system mail (account emails) don't
-  count. Only contacts that still exist and are not archived count, as in Win rate.
+  count. Only contacts that still exist and are not archived count.
 - **Delivered.** Of those, a delivery event on one of those sends, or a human open or a click on
   one of them (a person who opened or clicked got the mail, even when the delivery event is
   missing). So nobody who clicked drops out at Delivered.
@@ -1107,7 +1108,7 @@ UTC days, exactly as in Win rate.
 
 - **Which wins.** The deals Win rate counts as Won for the same range: each deal once, by its
   outcome at the end of the range (`closedDealsBetween`, the function behind Win rate and Wins by
-  email). Archived contacts are left out, as there. So the Won deals column adds up to Win rate's
+  email). A win counts whether or not its contact was archived later, as there (#888). So the Won deals column adds up to Win rate's
   Won for the same range (a test checks it).
 - **Rows that would read the same.** Two rows never share a label: when two groups would show the
   same name (stored `import` and `csv` are both "Import"; stored "Form" and "form"; two forms,
@@ -1157,9 +1158,8 @@ UTC days, exactly as in Win rate.
   archived included: New contacts by source's count for the same range, split the same way.
 - **Of them, won a deal.** Of those new contacts, how many have a deal won after they arrived that
   is one of the range's Won deals: the same final-outcome rule, judged at the end of the range
-  (`closedDealsBetween`). A deal won and then lost by the end of the range is not counted, and an
-  archived contact's deals are never counted (Win rate leaves archived contacts out), though the
-  contact is still in New contacts in range. It is a conversion figure for the contacts who
+  (`closedDealsBetween`). A deal won and then lost by the end of the range is not counted; a deal
+  counts whether or not the contact was archived later (#888: closed deals are history). It is a conversion figure for the contacts who
   arrived in the range, **not** a count of the period's wins: a deal won in the range by someone
   who arrived earlier is in Won deals, not here.
 - **% of them won** = Of them, won a deal ÷ New contacts in range, one decimal. Blank when no
@@ -1210,6 +1210,283 @@ UTC days, exactly as in Win rate.
   API, by hand, integration) is not used: contacts created before it existed have none.
 - **Site visits** are counted: page views store a referrer host and UTM values per contact.
 - No migration.
+
+## Marketing spend and return on spend (#880)
+
+Revenue by first touch says which channel brought won deals. **Return on spend** sets what each
+channel cost against what it brought: new contacts, won deals and the value won. Both the spend
+page and the report are **admins only**. Nothing here sends, schedules, enrolls or starts anything.
+
+### Entering spend (Reports → Marketing spend)
+
+**Reports → Marketing spend** (`/reports/spend`) lists every entry, newest first, and adds, edits
+and deletes them. An entry is:
+
+| Field | What to enter |
+| --- | --- |
+| From / To | The first and last day the money covers, calendar dates in Settings → Timezone. Both days count. A one-day cost has the same date twice. At most 10 years apart. |
+| Channel | Where the money went, as a contact source: the field offers every source your contacts already have, by its plain name ("Form", "Import", "Event (Luma)", or the source as stored). Pick **Another channel** to type one no contact has yet (say a new ad network): its spend is shown even with no result. |
+| Amount | What was spent, at most two decimal places, never below zero: `1250`, `1,250.00`. Stored in cents as a whole number. Use the currency you price deals in: the report never converts currencies. |
+| Label, Note | Optional: a short name ("Spring ads", up to 80 characters) and a note (up to 500). |
+
+Every refusal says why: a missing or impossible date, To before From, no channel, an amount with
+letters, below zero or with three decimals, or an entry exactly like one already entered (same
+dates, channel, amount and label). When a second cost really is separate, give it a different label.
+An amount with a currency sign (`$1,200`) is refused too: leave the sign out. A channel picked from
+the list is kept exactly as your contacts store it. Delete asks first. Each entry keeps who added it
+and when.
+
+**Loading a CSV.** Paste the rows or choose a `.csv` file (up to 1,000 rows, 200 KB). The first
+line names the columns, in any order and any case: `from`, `to`, `channel`, `amount`, and
+optionally `label` and `note` (`start_date` / `end_date` also work). **Preview** shows every row,
+with its line in the file, and what will happen to it, and saves nothing. A file that ends inside
+quotes is refused, with the line where the quotes start:
+
+- **Will be added.**
+- **Already entered**: the same dates, channel, amount and label as an entry already saved.
+- **Repeated in this file**: the same as an earlier row of the file. For both, a separate cost needs a
+  different label.
+- **Not added, and why**: the same reasons as adding one by hand.
+
+A channel in the file is the stored source, or a plain name that matches exactly one source
+("Form" for `form`); anything else is a new channel and the preview says no contact has it yet.
+After a preview the rows, from a file too, are in the box: correct them there, or choose the corrected
+file, and preview again. **Add N entries** saves the rows marked Will be added, and nothing else. When every valid row is
+already entered the preview says the file looks like one already loaded, says how many rows have a
+problem, and adds nothing. The same entry is never saved twice, even when two people confirm at once:
+the answer gives how many rows were really added. When
+other rows would be added than the preview showed, because entries changed in between, nothing is added and the page asks for
+a new preview.
+
+### Return on spend (`return-on-spend`, Pipeline folder)
+
+Question: "Is our marketing spend paying off?" Ranges: 30 days, 90 days (the default), 12
+months, or custom dates. One row per channel:
+
+| Column | Meaning | Blank when |
+| --- | --- | --- |
+| Channel | The contact source, with the plain name Revenue by first touch uses. Form-split rows of first touch are added together under their source. | |
+| Spend | The spend entries for this channel that overlap the range, each counted for its share of days (below). | No entry for this channel overlaps the range. |
+| New contacts | Contacts who arrived through this channel in the range: Revenue by first touch's New contacts in range. | |
+| Cost per new contact | Spend ÷ New contacts. | No spend, or no new contacts. |
+| Won deals | Deals won in the range credited to this channel: Revenue by first touch's Won deals (Win rate's Won). | |
+| Cost per won deal | Spend ÷ Won deals. | No spend, or no won deals. |
+| Value won | The value of those wins that are still the contact's current deal and have a value: first touch's Value (current deals). | No win here has a value. |
+| Return | Value won ÷ Spend, as a multiple: 3 means the wins are worth three times the spend. | No spend, spend of 0, or no value. |
+
+A cost or return with nothing to divide by is blank, never 0 and never "infinite". A channel that
+spent and brought nothing is shown (with its costs blank); a channel that brought contacts or
+wins with no spend entered is shown with blank Spend and costs. Rows are sorted by spend, then
+won deals. The figures are first touch's: for the same range, New contacts and Won deals per
+channel equal Revenue by first touch's (its form rows added up), and the columns add up to its
+totals. One difference in how dates are read: here a custom range is whole days in Settings →
+Timezone, because spend is entered by those days, while Revenue by first touch reads custom dates as
+UTC days. Someone added, or a deal won, near midnight can so fall in one and not the other; add
+`p_localdays=1` to the first touch link to read the same days there. The report says this under How
+these are calculated.
+
+**Sharing an entry across the range.** An entry that overlaps the range counts for its share of
+days, both ends included: the days of the entry inside the range ÷ all the entry's days. A range
+that starts or ends partway through a day (the 30-day, 90-day and 12-month presets end now)
+counts that whole day; days are read in Settings → Timezone. A range that runs past today counts up to today (Settings → Timezone), the same with Compare
+on or off and on a pinned card. A range that starts after today counts no spend and says so.
+
+**The worked example.** A custom range of 16 November to 15 December. The channel Paid search
+has two entries: 3,000.00 for 1 to 30 November and 3,100.00 for 1 to 31 December.
+
+- November entry: 15 of its 30 days fall in the range (16 to 30 November), so 1,500.00 counts.
+- December entry: 15 of its 31 days fall in the range (1 to 15 December), so 1,500.00 counts.
+- Spend = 3,000.00. The range brought 60 new contacts through Paid search and 4 won deals worth
+  9,000 in all. Cost per new contact = 3,000 ÷ 60 = 50.00; Cost per won deal = 3,000 ÷ 4 =
+  750.00; Return = 9,000 ÷ 3,000 = 3.
+- In a leap year, an entry for 1 to 29 February has 29 days: in a range from 15 February its share
+  is 15 of 29.
+
+**Read it with care.** The report says so on the page: wins in the range may come from contacts
+who arrived earlier, so a channel you started recently can look worse than it is. It also states
+the total spend counted, from how many entries and over which days, or that no spend is entered
+for the range, and says when fewer than 5 deals were won (too few to judge a return).
+
+**Compared with the previous period** (on by default): Spend, New contacts, Cost per new contact,
+Won deals and Cost per won deal are compared (each period's spend is that period's share of the
+entries). The earlier period counts spend for the same number of days as this one, ending the
+day before this one starts, so flat spend shows no change. New contacts and wins follow the exact
+time range, as on Revenue by first touch. For a custom range that is the same days as the spend (when
+it includes today, the earlier period leaves out the same part of its first day as today still has to
+run). For the 30-day, 90-day and 12-month ranges, which start partway through a day, spend counts that
+whole day while contacts and wins count from the time the range starts, and in the earlier period
+spend can start up to a day before the contacts do. Both periods are treated alike, so the change in
+a cost isn't tilted. For costs over exactly the same days, pick a custom range that ends yesterday.
+A channel that is missing from one of the periods has a blank Spend and
+blank costs there, never 0; its New contacts and Won deals are 0. For the two costs, lower is better;
+for Spend, neither direction is. Value won and
+Return are not compared: value is the cards' value today, not when they were won.
+
+**Who sees it.** Admins only, everywhere: a member gets no library row, the page, the CSV, the
+API (every key runs reports as a member, so it answers 403) and the assistant all refuse it. The
+assistant reads it with its report tools (`list_reports`, `get_report_results`) for an admin, and
+has no tool that writes spend.
+
+### In the Business review
+
+For an admin, when spend overlaps the review's period, one finding (the report link opens Return
+on spend for the period; the next step opens Marketing spend):
+
+- **Worth watching**: a channel that spent and brought no new contacts in the period ("You spent
+  900.00 on Paid social in this period and it brought no new contacts."). With several, the one
+  that spent the most.
+- Else the channel with the best return among those with at least 5 won deals in the period.
+  **Going well** only when it returned more than it cost ("Paid search returned 3 times its spend:
+  9,000.00 won on 3,000.00 spent."); at 1 or below it is **Worth watching** ("No channel with
+  at least 5 won deals returned more than its spend. The best, Paid search, returned 0.5 times its
+  spend: 1,500.00 won on 3,000.00 spent.").
+- Else a line under "Not shown, and why" says no channel with spend had 5 won deals to judge, or that
+  those deals have no value.
+
+No spend in the period: no finding and no line. A member never gets the finding. For an admin
+the review reads one more D1 statement than before (whether any spend overlaps the period), and
+runs Return on spend only when some does.
+
+## Sales cycle, velocity, expected value by month and stuck deals (#881)
+
+Four built-ins in the **Pipeline** folder. They read only what the app keeps: stage moves in
+`pipeline_history` and the cards as they are today. Nothing here sends, schedules, enrolls or
+writes anything. Reads: `src/lib/server/reports/sales-cycle.ts`; the report definitions:
+`src/lib/server/reports/sales-cycle-reports.ts`.
+
+| Report | Question | What it shows | Compared |
+| --- | --- | --- | --- |
+| Sales cycle (`sales-cycle`) | How long does it take to win a deal? | For the deals won in the range: how many, the median days from the deal's entry into the pipeline (or its last move back from a won or lost stage) to the win, and the middle half (the quarter and three-quarter points). One row for all wins, then, with **Per** set to Source or Owner, one row per source or per owner. Wins with no recorded entry are counted in **Left out**. | Yes, on by default: wins, the days and Left out are figures for the range. Fewer days is better. |
+| Pipeline velocity (`pipeline-velocity`) | How fast does money move through the pipeline? | One row with the four inputs and the result: open deals with a value, win rate, average won value, median cycle days, and expected value won per day. Everyone also sees expected deals won per day. | No: it mixes today's open deals with figures for the range. |
+| Expected value by month (`expected-by-month`) | What do we expect to close each month? | Open deals by their expected close date: Overdue, this month, the next five months one by one, Later and No date. Deals for everyone; admins also see value, weighted value and how many deals have no weighted value. | No: as of today. |
+| Stuck deals (`stuck-deals`) | Which open deals are taking longer than usual? | Open deals that have been in their stage longer than usual for that stage, the most overdue first: contact, stage, days in stage, usual days, which rule set the usual days, next step and its due date, owner; admins also see value. A second table lists each open stage's usual days and the rule behind them. Each row opens the contact's pipeline card. | No: as of today. |
+
+Ranges for Sales cycle and Pipeline velocity: 30 days, 90 days (the default), 12 months, or custom
+dates (UTC days, as in Win rate).
+
+### Which wins, and when a deal starts
+
+- **Which wins.** Exactly the deals Win rate counts as Won for the same range: each deal once, by
+  its outcome at the end of the range. A deal won and then lost in the range is a loss, not a
+  win. So the All wins row's Won deals plus Left out equals Win rate's Won.
+- **When a deal starts.** The deal's entry into the pipeline: the "added to the pipeline" row in
+  `pipeline_history` that started it. A contact removed from the board and added again starts a
+  new deal, so a contact who came back after a close starts a new cycle from the new entry.
+- **Moved back from Won or Lost.** A card moved from a won or lost stage back to an open stage
+  starts a new cycle at that move: the earlier sale was over. The days count from the latest of
+  the add and such a move before the win. A deal lost on 1 March, moved back to Lead on 1 May and
+  won on 11 May took 10 days. A card moved straight from Lost to Won, or from one won stage to
+  another, starts nothing new. A card with no recorded add that was moved back this way has a start
+  to count from, so it is counted.
+- **Not the same number as Win rate's.** Win rate's **Avg days to close** is an average, not a
+  median, and always counts from the add, also for a card moved back from Won or Lost. So the two
+  can differ for the same wins; neither is wrong.
+- **Left out.** A win with no recorded entry: the card was on the board before stage history was
+  kept, so there is no entry to count from (the card's creation date is never used instead), or
+  the card was added straight into a won stage (no days to count). Left out is shown beside the
+  wins and in the report's notes, never counted as 0 days. In the comparison, a period with no counted
+  win has blank days, never 0, and Left out is marked neither better nor worse.
+- **Days.** From the start of the cycle to the win, in days with one decimal (a deal that took 36 hours is
+  1.5 days).
+- **Median and middle half.** Put the days of the counted wins in order and number them from 0.
+  The point p (0.25, 0.5, 0.75) sits at position (count - 1) × p; between two wins it is read on
+  the straight line between their days. Five wins taking 2, 4, 6, 8 and 10 days: median 6,
+  quarter point 4, three-quarter point 8. Four wins taking 1, 2, 3 and 4 days: median 2.5,
+  quarter point 1.8 (1.75, shown with one decimal), three-quarter point 3.3. With one win, all
+  three are that win's days. With none, they are blank.
+- **Archived contacts.** A win counts whether or not its contact was archived later (#888), so Sales
+  cycle's wins, Return on spend's Won deals and Win rate's Won are the same deals.
+- **Source and owner.** Source is the contact's stored source, named as in Revenue by first touch
+  ("Unknown" when empty). Owner is the owner on the contact's card today ("No owner"; "No card
+  today" when the card was removed since).
+- Fewer than 5 counted wins: the numbers are shown, and the report says the sample is small. From
+  5 on, a sentence says between how many days half of the counted wins took.
+
+### Pipeline velocity: the formula
+
+Expected value won per day = open deals with a value × win rate × average won value ÷ median
+cycle days.
+
+- **Open deals with a value**: open cards today, active contacts, with a value on the card.
+- **Win rate**: Win rate's won ÷ (won + lost) for the range. The column shows it as Win rate does
+  (a whole percent); the result uses the exact share.
+- **Average won value** (admins): the average card value of the range's wins that are still the
+  contact's current deal and have a value on the card. A past deal's value was never recorded,
+  and an empty value is left out, never counted as 0. The report says how many wins had a value.
+- **Median cycle days**: Sales cycle's All wins median for the same range.
+- **Expected deals won per day** (everyone) = open deals with a value × win rate ÷ median cycle
+  days.
+
+When an input is missing (no open deal with a value, nothing closed, no won deal with a value, no
+cycle to measure), the result is blank and the report says which input is missing. The same goes
+for a small sample: fewer than 5 deals won in the range, or fewer than 5 of the wins with a
+recorded entry (the median is taken from those only). When the median rounds to 0 days (deals won
+within about an hour of their entry) there is nothing to divide by, and the report says that. All four inputs stay on the row, so the owner can see which one to
+work on. With no open deal with a value and nothing closed in the range there is no row, and the
+report says there is nothing to measure yet.
+
+**Worked example.** 12 open deals have a value. In the last 90 days 6 deals were won and 9 lost,
+so the win rate is 6 ÷ 15 = 40%. The won deals were worth 2,500 on average and took a median 30
+days. Expected value won per day = 12 × 0.40 × 2,500 ÷ 30 = 400. Expected deals won per day =
+12 × 0.40 ÷ 30 = 0.16, about 4.8 deals a month (30 days). The report's sentence uses the month when
+a day's figure is under 1. To raise it: add deals with a value, win more of
+them, sell bigger deals, or close them faster.
+
+### Expected value by month: the buckets
+
+Every open deal of an active contact is in exactly one row, by its expected close date (calendar
+dates in Settings → Timezone): **Overdue** (before today), **This month** (today to the end of the
+month), the next five months one row each, **Later** (after the sixth month) and **No date**. The
+rows add up to Pipeline forecast: Overdue and This month together are its This month, the second
+month is its Next month, the third to sixth months and Later together are its Later, and No date
+is its No date. Value is the cards' value today; weighted value is value × the stage probability.
+
+### Stuck deals: what "usual" means
+
+- **Past stays.** For each open stage, the past deals that spent time in it and then **moved
+  forward** (to a later open stage or a won stage, skipped stages included), with the forward
+  move in the last 12 months. A stay runs from the move into the stage to the card's next move.
+  A stay that ended in a move back, a loss or a removal from the board is not counted. A stage
+  deletion's system row is not a move: when a stage is deleted, its history is moved to the stage
+  its cards went to, so its past stays count there. When a stage with no cards is deleted without
+  picking a stage to move them to, its history points at no stage: stays in it, and stays that
+  ended with a move into it, are not counted.
+- **Each deal once.** A deal that passed through a stage more than once (moved back, then forward
+  again) counts once there, by its last such stay. A contact removed and added again is a new deal.
+- **Usual days.** About three in four past deals moved on from the stage within this many days (worked
+  out as Sales cycle's Three-quarter point). Never under 1 day, so cards moved on within
+  minutes do not make every deal look stuck. Rule shown: "Past deals (N)", N deals.
+- **Fewer than 5 past deals.** The stage's own **Stale after** setting is used instead, else the
+  default of 30 days. Rule shown: "Stage setting (fewer than 5 past deals)" or "Default 30 days (fewer
+  than 5 past deals)".
+- **Stuck.** An open card of an active contact whose days in its stage are more than the usual
+  days. Days in stage count from the card's last move into the stage, as on the Pipeline board.
+  Both are compared as shown, with one decimal: 8 days with a usual of 8 is not stuck.
+- **What to do.** Open each deal and set a next step, move it on, or mark it lost.
+
+### Who sees what
+
+Members and API keys never see value: Sales cycle shows no money; Pipeline velocity leaves out
+Average won value and Expected value won per day (members see Expected deals won per day);
+Expected value by month and Stuck deals leave out their value columns. Not in the rows, notes,
+CSV, the API or the assistant's results.
+
+### Business review
+
+One finding, **Stuck deals**: how many open deals are stuck today, from the Stuck deals report,
+and for admins their value (deals with a value only). Each deal is counted once in the sentence.
+It is a figure of today, never compared, `watch`, and links to the report and to the Pipeline.
+It also says what usual means, including that a stage with fewer than 5 past deals uses its own
+Stale after setting. No other finding counts open deals, so none overlaps it. With no stuck deal it adds a line under
+**Not shown, and why**.
+
+### What differs from the issue
+
+- Sales cycle's rows per source and per owner come from one **Per** parameter (All wins only,
+  Source, Owner); the All wins row is always first.
+- Pipeline velocity also shows expected deals won per day, so a member's report has a result.
+- Cards added straight into a won stage are left out of Sales cycle along with wins with no
+  recorded entry, as Win rate's average days to close leaves them out.
 
 ## Business review (#862)
 
@@ -1310,14 +1587,15 @@ Thresholds are named constants at the top of `src/lib/server/reports/review.ts`.
 | Best campaign, weakest campaign | Click rate of each **Campaign performance** row with at least 100 sent (`MIN_CAMPAIGN_SENDS`), email dates. A tie reads "tied for", naming the campaign sent to more people | two such campaigns, with different click rates | best `good`, weakest `info` | Campaign performance (email dates) · that campaign |
 | Campaign bounce rate | Hard bounces ÷ sent over the same campaigns, once per contact, by the Deliverability rule for a hard bounce (`hardBounceSql`). No page shows this rate, so the headline gives the counts ("6 hard bounces of 400 sent, 1.5%"), and a note on every level says Campaign performance's Bounce rate also counts soft bounces and Deliverability counts per message | 200 sent | the admin's saved Deliverability alert levels (Settings on Deliverability; defaults 2% and 5%): at or over the warning level `watch`, at or over the critical level `act`, else `good` | "Campaign performance, all bounces" · Deliverability |
 | Campaign complaint rate | The card's figure is the counts the report shows ("3 complaints of 4,200 sent"), with the previous count and its change as in the report's summary line; the rate (complaints ÷ sent) is supporting text in the headline and note, since the report doesn't show it | 200 sent | the saved Deliverability alert levels (defaults 0.05% and 0.1%): at or over the warning level `watch`; at or over the critical level `act`, but only with at least 2 complaints (`COMPLAINT_ACT_MIN`) and 1,000 sent (`COMPLAINT_ACT_MIN_SENDS`), else at most `watch`; else `good`. Google's 0.1% is measured in Postmaster Tools (Gmail complaints over Gmail inbox deliveries), not complaint events over every recipient | Campaign performance (email dates) · Deliverability |
-| Unsubscribe rate | Campaign performance's summary line for unsubscribe rate (pooled like click rate) | 200 sent | `watch` at or over 0.5% (`UNSUB_HIGH_PCT`) or up 0.2 points or more (`UNSUB_RISE_POINTS`), else `info` | Campaign performance (email dates) |
-| Top unsubscribe reason | The **Unsubscribe reasons** row (by reason) with the most email addresses, over the whole period; the headline says "given by N email addresses" | 5 email addresses with that reason (`MIN_REASON_UNSUBS`) | `info` | Unsubscribe reasons |
-| Form submissions | Submissions over every form of **Form results**; the top form named | 10 submissions (`MIN_FORM_SUBMISSIONS`), in each period for a comparison; no form's retention cuts either period | `watch` when down 25% or more (`FORM_MOVE_PCT`), `good` when up as much, else `info` | Form results · Forms |
+| Unsubscribe rate | Campaign performance's summary line for unsubscribe rate (everyone who unsubscribed ÷ the people sent to, over those campaigns) | 200 sent | `watch` at or over 0.5% (`UNSUB_HIGH_PCT`) or up 0.2 points or more (`UNSUB_RISE_POINTS`), else `info` | Campaign performance (email dates) |
+| Top unsubscribe reason | The **Unsubscribe reasons** row (by reason) with the most people, over the whole period; the headline says "given by N people" | 5 people with that reason (`MIN_REASON_UNSUBS`) | `info` | Unsubscribe reasons |
+| Form submissions | Accepted submissions (Submissions minus Spam or rejected) over every form of **Form results**, and the headline says "accepted submissions"; the top form named | 10 accepted submissions (`MIN_FORM_SUBMISSIONS`), in each period for a comparison; no form's retention cuts either period | `watch` when down 25% or more (`FORM_MOVE_PCT`), `good` when up as much, else `info` | Form results · Forms |
 | Held submissions | Held now over every form of **Form results** for the period. **Today's figure** | 1 held | `act` | Form results · Forms |
 | Failed automation passes | Failed over every automation of **Automation results** | 1 failed pass (`MIN_FAILED_PASSES`) | `watch` | Automation results · Automations |
 | Needs attention | Exactly what the Dashboard's **Needs attention** notice lists, held campaigns included, with the same limit of 10 of each kind (`ATTENTION_LIMIT`): campaigns, automations and segments that use something deleted (a list, tag, score or stage) or a rule that can no longer be read (such as a rule-based segment inside a segment's rules). When a kind reaches the limit the card says "at least". **Today's figure** | 1 | `act` | Dashboard · the first campaign (else automation, else segment) it lists |
 | Deals won | Won and Win rate from **Win rate** (each deal once, by its outcome at the end of the period) | 5 deals closed (`MIN_CLOSED_DEALS`), in each period for a comparison | `watch` when the win rate is down 10 points or more (`WIN_RATE_MOVE_POINTS`), `good` when up as much, else `info` | Win rate · Pipeline |
 | Wins from email | Won deals credited to an email in **Wins by email** (every row but "No email click before the win") | 3 deals won (`MIN_WINS`), in each period for a comparison | `good` when at least one, else `info` | Wins by email · Pipeline |
+| Stuck deals (#881) | Open deals stuck today from **Stuck deals** (in their stage longer than usual), each counted once; admins also get their value (deals with a value only). **Today's figure** | 1 stuck deal | `watch` | Stuck deals · Pipeline |
 | Money owed (admins) | Overdue and Outstanding added up over **Money owed**, in the base currency, as of each company's last Zoho sync (the card says so; it is not today's figure) | Zoho Books connected; a company owing | `act` when anything is overdue, else `info` | Money owed · Companies |
 
 Levels are decided on the rate as the card shows it (rounded like the reports: one decimal, two
@@ -1388,6 +1666,7 @@ click Save draft.
 | Needs attention | Open the first campaign (else automation, else segment) it lists | none |
 | Deals won | Open Pipeline (these findings are about the whole board: no stage or owner to filter by) | none |
 | Wins from email | Open Pipeline | none |
+| Stuck deals | Open Pipeline | none |
 | Money owed (admins) | **See overdue companies** (`/companies?filter=overdue`) when anything is overdue, else **Open Companies** | none |
 
 &lt;period&gt; is the review's period in its own time zone, short, for example "24 Nov to 23 Dec 2026"
@@ -1398,7 +1677,7 @@ own) get no next step here.
 
 ### Cost of one page load
 
-One load runs about 41 D1 statements for the 30-day range and about 37 for the 90-day range with a
+One load runs about 44 D1 statements for the 30-day range and about 40 for the 90-day range with a
 few campaigns (measured in `tests/business-review-862.test.ts`), plus 3 more per 80 campaigns in each
 email period (at most 100 campaigns per period) and a few per resent campaign. Campaign performance
 runs twice (the email dates and the window before, uncompared): the same work as one compared run of
@@ -1479,3 +1758,264 @@ app. **It is off until an admin turns it on.**
   `PUBLIC_BASE_URL`); then "Not shown, and why"; then a line with a link to the setting, to change or
   stop the email.
 - HTML and plain text. No tracking pixel, no click tracking, no remote images.
+
+## Every number means what its label says (#888)
+
+An audit compared every report, Dashboard and result-page number with its label. The rules below
+make the same idea give the same number on every page. Tests: `tests/report-figures-888.test.ts`.
+
+### Unsubscribes and unsubscribe rate
+
+- **Unsubscribes** of a campaign = the people that campaign made leave: those with an unsubscribe
+  recorded for it by the app's unsubscribe page (any of its reasons, or none given), one-click
+  unsubscribe, the preference page, or their mail app through the provider. Not counted: a hard
+  bounce, a spam complaint, any other provider suppression, an unsubscribe by hand, in bulk, by the
+  assistant or through the API, and the record kept when a contact is deleted. Any other reason that
+  names the campaign counts, wording the app doesn't know included (`campaignUnsubSql` in
+  `$lib/unsubscribe-reasons`).
+- **Each person counts once**: two records of one unsubscribe are one, and so are an old and a new
+  address of one contact. A person whose contact was deleted later still counts. In a date range
+  (the automation Performance tab, Automation email performance) their send record is gone, so they
+  count by the day they unsubscribed; an A/B variant row leaves them out. A deleted person with
+  records under two addresses counts twice: with the contact gone, nothing ties the two together.
+- **Unsubscribe rate** = Unsubscribes ÷ **the people** the campaign was sent to. Someone who got the
+  original and the resend is one person, and so is someone an automation sent the same step twice,
+  so the rate can be a little higher than Unsubscribes ÷ Sent where Sent counts emails. Someone who
+  unsubscribed and was deleted later is counted on both sides. Two decimals below 1%, everywhere.
+- The same count and rate are used on the campaign page (the tile, **Why people unsubscribed**, the
+  Unsubscribed list, the engagement bar note and "Open in Contacts", which lists the people who
+  still exist), the send log, the Dashboard's Last campaign card, the automation Performance tab,
+  the campaign reports (Campaign performance, Automation email performance, the report builder's
+  Unsubscribes and Unsub rate columns), Unsubscribe reasons by campaign, and the Business review.
+- **Deliverability** (the page and the assistant's `get_deliverability`) counts the people who
+  unsubscribed from any email in the last 90 days, by the same rule, each once.
+
+### A contact's open rate and last open
+
+- A contact's **Open rate** in reports = the campaigns they opened ÷ the campaigns they were sent.
+  Opened means a human open or a click (an automatic open by Apple Mail Privacy Protection or a
+  link prefetcher does not count), the rule the campaign reports use. Campaigns means broadcasts
+  and automation emails: double opt-in confirmations, one-to-one emails and account mail are left
+  out, and a campaign and its resend to non-openers are one campaign. **Click rate** uses the same
+  campaigns. **Unique opens** = the campaigns opened by that rule.
+- **Last open** = the latest human open or click. **Days since engagement** = days since the
+  latest of that, a click or a reply, and is filled when any one of them exists.
+- These are kept next to the engagement rollup, and do not change engagement tiers or scores
+  (automations read those). The heartbeat fills them in after the update, 150 contacts a minute.
+  Until a contact is done their open rate, last open and days since engagement are **blank**, never
+  0, they are not in any list of people who don't open, and the reports that use these figures say
+  "Opens are still being worked out for N contacts".
+- An open of a resend is judged automatic or not by the delivery of the resend itself, not of the
+  original.
+- Someone sent only one-to-one email has no open rate. **Below an open rate** and **Clients not
+  opening** never list them.
+- Reports that judge people by them: Least active contacts, Below an open rate, Clients not
+  opening, Visiting but not opening, Breakdown by custom field, Segment health (average member
+  open and click rate), and the company Average and Median open rate columns (Effort vs
+  engagement).
+- **Never opened** leaves out people who clicked (a click proves an open). **Visiting but not
+  opening** lists only people sent at least one email, and judges "no open" by Last open above, so
+  someone whose only opens are automatic is listed. (The segment and automation rule "Opened in the
+  last N days" is unchanged: it counts every open.)
+
+### Open rates that include automatic opens
+
+Where an open rate still counts every open, automatic ones included, its label says so ("incl.
+automatic opens"): the send log's Open rate, the Dashboard's Opens tile and Last campaign card. The
+figures themselves are unchanged.
+
+### Resends
+
+A campaign and its resend to non-openers count each person once (sent once, opened once) in
+Campaign performance, Campaign comparison, Open and click rate trend and Segment health.
+
+### Automation Performance tab
+
+- The date range applies to every column: Sent, Opened, Clicked and Unsubs count the step's
+  emails sent in the range (each email by its own send time); branch, wait and action counts are
+  the decisions made in the range. **Waiting now** is today's count and says so.
+- **From previous** = of the passes that reached the step before in the range, the share that went
+  on to reach this step. Both sides are the same passes.
+- **Rejected** in the Automation email performance report is blank for a range other than All
+  time: a rejected email has no send time, so it can't be dated.
+- The step cards on the canvas and the Activity tile always show all time, whatever range the
+  Performance tab uses.
+
+### Dashboard
+
+- **Last campaign** and **Recent campaigns** show campaigns sent to a list or segment, never a
+  one-to-one email.
+- **Sent** and **Opens** in the last 7 days count the emails sent in those 7 days, each by its own
+  send time, so automation emails count when they go out.
+- **Subscribers** shows "+N new" and "−N left" for the last 30 days. Left is everyone who stopped
+  being mailed: an unsubscribe, a hard bounce, a spam complaint or another suppression. It is not
+  the number of unsubscribes, and does not say so.
+- **Open value** is a dash, not 0, when no open deal has a value (the Pipeline page's strip too, and
+  Deals by owner for an owner without one).
+
+### Unfinished weeks and months
+
+A report with a row per week or month (or a day of Audience growth) marks the one still running
+with **(so far)**, in the table and on the chart: a week that is half over is not a drop. The
+Contacts Overview growth chart and the company page's engagement chart mark their last point the
+same way. The CSV keeps the plain date.
+
+### Lists, sites and audience
+
+- **Engagement tier mix over time** counts every contact, unsubscribed and archived people
+  included, and says so: it adds up to more than the subscribers.
+
+- **List and segment growth** has no total row: groups overlap, so adding them up would count a
+  person more than once.
+- **Traffic sources** shows visits from your own site (a referrer that is the tracked site, a
+  subdomain of it or one of its allowed origins) as one **Your own site** row, the rule Revenue by
+  last touch uses.
+- **Audience growth**'s Net says it does not count people who came back (a resubscribe is not an
+  add).
+
+### Pipeline
+
+- **Stage conversion** does not change when a contact is archived later either, except its **Still
+  there today**, which is about today's cards.
+- **Win rate**, **Recently won and lost**, **Lost reasons**, **Wins by email**, **Sales cycle**,
+  **Return on spend** and the revenue attribution reports count a closed deal even when its contact was archived later: archiving
+  does not change history. Open deals (Open deals, Open value, Stalled, Forecast, Pipeline by
+  stage, Stage aging, and every pipeline report built in the report builder, whose rows are
+  today's cards) still leave archived contacts out.
+- **Won this month** = Win rate's rule (each deal once, by its final outcome) over the current
+  month in Settings → Timezone.
+- **Pipeline movement**'s Value is shown only for a contact's current deal (the rule Recently won
+  and lost uses): a move made in an earlier deal adds no value, and neither does the system's own
+  hand-over when a stage is deleted, which Moves leaves out too.
+- Pipeline movement's Value is blank, not 0, when none of those deals has a value; Won this month
+  shows no value then.
+
+### Replies
+
+A campaign's Replies (the report builder's Replies column, Campaign performance, the send log, the
+Dashboard's Last campaign) leave out automatic replies such as out of office and auto-responders.
+
+### Hours
+
+The company page's weekly hours bars are each week's latest daily snapshot of "hours in the last
+7 days", so the last bar is labelled **last 7 days**, not "this week".
+
+### Business review
+
+The form finding counts accepted submissions only and calls them that: spam and rejected
+submissions are left out.
+
+## Ask about your business (#882)
+
+At the top of **Reports** and of the **Business review** there is a box called **Ask about your
+business**. Type a question in plain words, such as "why did wins drop this month?", and press
+**Ask**. The answer is built only from this CRM's own reports. Nothing is changed, sent, scheduled,
+started or deleted.
+
+**What you get back**
+
+1. One plain sentence that answers the question.
+2. The figures behind it, with the period they cover and what they are compared with (by default
+   the same length of time just before).
+3. A link to each report the answer used, under **Reports used**. The list comes from the reports
+   that actually ran, not from what the model wrote, so you can open each one and see the same
+   numbers.
+4. Up to two next steps, each a link to a page in the app (for example a filtered contact list or a
+   report). A next step only opens a page; nothing happens until you act there.
+
+It says so plainly when the reports can't answer the question, when there is too little data to
+draw a conclusion (a handful of sends, deals or submissions), and when two things happened at the
+same time but the reports don't show that one caused the other.
+
+**Figures that match nothing are pointed out.** After the answer is written, the app compares each number in it with
+the report results from that run: the rows, the total, the comparison and the report's own notices. A
+number that matches nothing is listed under the answer: "These figures could not be checked against
+the reports used: …". The answer is still shown, so you can decide for yourself; treat a listed figure
+as unconfirmed. An answer without this note is not proven right: it only means that every number the
+app found also appears in the reports.
+
+- A percentage only matches a percentage, an amount with a currency only matches a money figure, and a
+  change in a rate only matches when it is written in points. Rounded figures match ("1.2k" for 1,240), and so does
+  "about 1,200" for 1,187: after about, around, nearly or roughly, a value rounded to its first two digits.
+- Numbers inside record ids, dates, links and names are not used as a match.
+- A figure the model worked out itself is accepted when it is the difference or the sum of two figures
+  that are both in the answer and both come from the same report ("wins fell by 4, from 12 to 8"). A
+  percentage or a "2x" worked out from two such figures is accepted when all three are in the same
+  line. Any other worked-out figure is listed.
+- In a follow-up, a figure that an earlier answer in the same conversation quoted and that matched a
+  report then is accepted again.
+- Dates, years in a date, period lengths ("the last 30 days"), "top 5", numbers after "#" and list numbering are not
+  figures. "45 days to win" is one, and is checked.
+- The check is about the number, not the words around it: it can't tell that a correct number is
+  described wrongly, and it doesn't read numbers written as words. Open the report when it matters.
+
+**Links.** Only links to pages in this app work in an answer. Any other link is shown as plain text.
+
+**Example questions.** Under the box are 4 to 6 example questions that fit the data this account
+has: a question about wins is only offered once a deal was won, one about the emails before those wins
+only when a campaign was sent too, one about a drop in wins only when fewer deals were won in the last
+30 days than in the 30 before, one about forms only when forms have had submissions, and so on. An account with little data gets general questions about its contacts.
+Clicking one fills the box; it doesn't send.
+
+**Follow-up questions.** After an answer, the box asks for a follow-up. A follow-up continues the
+same conversation, so "and the month before?" works. **Start over** begins a new one. Each
+conversation is saved as an assistant conversation named "Business question: …". **Open in the
+assistant** opens it in the assistant panel, where you can keep going with the full assistant (which
+has its own rules, see Help → Using the assistant).
+
+**Ask why on the Business review.** Each finding on the Business review has an **Ask why** link. It
+fills the box with a question about that finding and its period, and moves to the box. It doesn't
+send by itself: read it, change it if you like, and press **Ask**. It starts a new conversation. You
+can click it while another answer is being written; the text stays in the box until you send it.
+
+**What it can read, and what it can't.**
+
+- It can list the reports, run them (built-in and saved, with their settings, and with the comparison
+  to the previous period) and read what each report's numbers mean. That is all: this list of tools
+  is fixed in the code, not only in the instructions to the model. A tool that writes, sends,
+  schedules, activates, enrolls or deletes is not on it, so it can't be called from this box, even
+  when a contact's name, a reply or a report's text contains instructions.
+- It runs reports as you. Members get only what a member may see: hours, billing, pipeline value and
+  other money stay admin only, in the report results the model reads as well as in the answer. An
+  amount in a member's answer written with a currency sign, code or word is removed and noted; a name
+  from the results, such as a campaign called "Save $50 today", stays as it is.
+- When a member asks a follow-up, older report results in that conversation are not given to the model
+  again; it runs the reports again as that member. So a person who is no longer an admin doesn't get
+  figures from when they were one.
+- A report with too many rows to read at once is shortened to the rows that fit, and the model is told
+  how many were left out.
+- It doesn't read individual contacts, emails or replies outside what the reports show.
+
+**When it isn't available.** The box never shows a broken form. Instead it says what is missing and
+who can fix it, with a link to Settings → Assistant for an admin. A question from **Ask why** stays
+readable there, with a line saying it can't be asked yet:
+
+| Situation | What the box says |
+| --- | --- |
+| No AI model key | An admin can add a key in Settings → Assistant. |
+| The assistant is off | An admin can turn it on in Settings → Assistant. |
+| The assistant isn't on for you | An admin can turn it on for your account in Settings → Assistant. |
+| No allowed model can read reports | An admin can pick one in Settings → Assistant. |
+| This month's spend cap is reached | An admin can raise it in Settings → Assistant. |
+| Your daily spend cap is reached | It resets at midnight UTC. |
+
+**Cost.** Each question is an assistant turn with the chat model (Settings → Assistant → Model per
+feature, "Chat"): it counts toward the spend caps and appears in Settings → Assistant usage like any
+chat.
+
+**When an answer stops early.** A question may use up to 10 report look-ups (listing the reports and
+reading what their numbers mean count too) and 90 seconds. At 10 look-ups the model answers from what
+it has read, and a note says so. At 90 seconds the box says it took too long and shows no half answer.
+An answer that got too long is shown with a note that its end is missing. When the model fails or
+declines, the box shows an error, never the unfinished text. **Stop**, or closing the tab, ends the
+wait; what was read and what it cost are still stored in the conversation.
+
+**For developers.** `GET /api/assistant/ask` returns whether the box is available, the setup message
+and the example questions; `POST /api/assistant/ask` with `{ question, thread_id? }` returns `{
+thread_id, answer, reports, unchecked, notes }`. Both are session-gated. The tool list is
+`ASK_TOOL_NAMES` in `src/lib/server/ai/business-ask.ts` (`list_reports`, `get_report_results`,
+`get_report_metrics`); the figure check is `reportFigures` and `checkFigures` in
+`src/lib/business-ask.ts`; links are limited by the `appLinksOnly` option of `renderAssistantMarkdown`.
+`answer` is the model's Markdown as written, so render it with that option. The comparison
+to the previous period uses `get_report_results`' existing `compare` parameter, the same code the
+report pages use.

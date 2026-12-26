@@ -10,6 +10,7 @@ import { saveTopicChoicesAndFire } from '$lib/server/subscription-trigger';
 import { unsubscribeCsp } from '$lib/unsubscribe-page';
 import { PREFERENCES_REASON } from '$lib/topics';
 import { recordUnsubscribePageView } from '$lib/server/crm-tracking-events';
+import { unsubContact, UNSUB_NOT_DONE } from '$lib/server/unsub-contact';
 
 /**
  * The footer (#54, #414): the campaign's topic label when it has one, and the consent note
@@ -80,10 +81,8 @@ export const load: PageServerLoad = async (event) => {
 	let subscribed = true;
 	try {
 		const db = getDB(event);
-		const contact = await db
-			.prepare('SELECT id, subscribed FROM contacts WHERE email = ?')
-			.bind(payload.e.toLowerCase())
-			.first<{ id: number; subscribed: number }>();
+		// #884: the address in the link, else the contact the link was sent to (address changed since).
+		const contact = await unsubContact(db, payload);
 		subscribed = contact ? contact.subscribed === 1 : true;
 		topics = await publicTopics(db, contact?.id ?? null);
 	} catch {
@@ -107,10 +106,7 @@ export const actions: Actions = {
 		if (!verified) return fail(400, { error: 'This link is invalid or expired.' });
 		const payload = verified.payload;
 		const email = payload.e.toLowerCase();
-		const contact = await db
-			.prepare('SELECT id, subscribed FROM contacts WHERE email = ?')
-			.bind(email)
-			.first<{ id: number; subscribed: number }>();
+		const contact = await unsubContact(db, payload); // #884
 		if (!contact) return fail(400, { error: 'Contact not found.' });
 
 		const topics = await publicTopics(db, contact.id);
@@ -121,9 +117,10 @@ export const actions: Actions = {
 
 		if (ids.length && !keep.size) {
 			await saveTopicChoicesAndFire(db, contact.id, ids, keep);
-			await unsubscribeAll(db, await getMailProvider(db, pm), payload, PREFERENCES_REASON, null, {
+			const done = await unsubscribeAll(db, await getMailProvider(db, pm), payload, PREFERENCES_REASON, null, {
 				source: 'preference_center'
 			});
+			if (!done.unsubscribed) return fail(500, { error: UNSUB_NOT_DONE });
 			return { success: true as const, email };
 		}
 
@@ -159,13 +156,15 @@ export const actions: Actions = {
 		if (!payload) return fail(400, { error: 'This unsubscribe link is invalid or expired.' });
 
 		const email = payload.e.toLowerCase();
-		await unsubscribeAll(
+		const done = await unsubscribeAll(
 			db,
 			await getMailProvider(db, event.platform?.env),
 			payload,
 			reason || null,
 			detail || null
 		);
+		// #884: never "you are unsubscribed" unless nobody is left to mail.
+		if (!done.unsubscribed) return fail(500, { error: UNSUB_NOT_DONE });
 
 		return { success: true as const, email };
 	},

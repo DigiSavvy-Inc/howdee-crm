@@ -1,5 +1,5 @@
 import { readOpening } from '$lib/suggestions-panel';
-import { autoPublishOnSent, setArchiveAfterSend } from '$lib/server/newsletter-archive';
+import { autoPublishOnSent } from '$lib/server/newsletter-archive';
 import { fail, redirect, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB, env, FINISH_SETUP_SENDING, mailToken, sendingUnconfigured } from '$lib/server/db';
@@ -7,19 +7,23 @@ import { publicBaseUrlFor } from '$lib/server/public-url';
 import { MERGE_TAGS } from '$lib/server/email';
 import { readComposeBody, storedBlocks, bodyIsEmpty, bodyBlocksColumn, renderBody } from '$lib/server/compose-body';
 import { getSignature } from '$lib/server/email-signature';
-import { sendCampaignEmail } from '$lib/server/send';
+import { sendCampaignEmail, withUnconfirmed } from '$lib/server/send';
+import { finishStoppedSend, twice } from '$lib/server/send-outcome';
+import { DRAFT_HELD_MESSAGE, HELD_ADMIN_ONLY, heldAudienceChange, type HeldBy } from '$lib/server/campaign-hold';
+import { writeIfDraft, writeNewDraft } from '$lib/server/draft-write';
 import { mailSetup } from '$lib/server/mail';
 import { isEmail } from '$lib/csv';
 import { getSettings, fromAllowed, getTimezone, DEFAULT_TIMEZONE } from '$lib/server/settings';
 import { aiResendSubjectAvailable } from '$lib/server/ai-subject';
 import { applyWeekdayOnly, parseZonedLocal, localParts } from '$lib/server/businessdays';
 import { memberCount } from '$lib/server/segments';
-import { audienceFromForm, existingGroups, readAudience, writeAudience } from '$lib/server/campaign-audience';
+import { audienceFromForm, audienceStatements, audienceTooBig, existingGroups, readAudience, DRAFT_AUDIENCE_MISSING_MESSAGE } from '$lib/server/campaign-audience';
 import { topicRows } from '$lib/server/topics';
 import { parseTopicChoice, topicDisplay } from '$lib/topics';
 import { sendTestEmail } from '$lib/server/test-send';
+import { BILLING_TAGS_BLANKED_NOTE } from '$lib/server/billing-merge';
 import { forPicker } from '$lib/server/group-archive';
-import { prepareBroadcast, storeScheduled, writeTopic } from '$lib/server/campaign-schedule';
+import { prepareBroadcast, storeScheduled } from '$lib/server/campaign-schedule';
 import { AUDIENCE_DEAD_MESSAGE } from '$lib/server/rule-health';
 
 // Shared UTC-string format for scheduled_at / resend_at — 'YYYY-MM-DD HH:MM:SS',
@@ -48,6 +52,7 @@ type DraftRow = {
 	template_id: number | null;
 	topic_list_id: number | null;
 	archive_after_send: number;
+	held_at: string | null;
 };
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
@@ -92,8 +97,41 @@ async function draftForCompose(db: D1Database, d: DraftRow, templates: { id: num
 		preheader: d.preheader ?? '',
 		template_id: templateId,
 		topic_id: topicValue(d.topic_list_id),
-		archive_after_send: !!d.archive_after_send
+		archive_after_send: !!d.archive_after_send,
+		// #883: under a hold (deliverability, or one with no reason): Send now is refused until an admin
+		// releases it.
+		held_at: d.held_at
 	};
+}
+
+/** #883: Send now failed before the provider was asked. */
+const NOTHING_SENT_MESSAGE = 'Not sent: something failed before any email was handed over, so nobody was sent this email. Try again.';
+/** #883: the same, and the campaign's state could not be put back (it still reads 'sending'). */
+const NOTHING_SENT_OPEN_MESSAGE =
+	'Not sent: something failed before any email was handed over, so nobody was sent this email. The campaign could not be put back as it was. Open the campaign.';
+
+/** #883: why a draft couldn't be saved, scheduled or sent: deleted, or no longer a draft. */
+async function notADraftMessage(db: D1Database, id: number): Promise<string> {
+	const row = await db.prepare('SELECT 1 AS ok FROM campaigns WHERE id = ?').bind(id).first();
+	return row ? 'This draft was already sent or scheduled.' : 'This draft was deleted, so nothing was saved or sent. Copy what you need into a new campaign.';
+}
+
+/** #883: take back a claim that never reached the provider: a draft is a draft again, a new
+ *  campaign row is removed. Only while it has no recipients rows. When this fails too, the row
+ *  stays 'sending', which nothing sends, and the Dashboard lists it. True when it was undone. */
+async function undoUnsentClaim(db: D1Database, id: number, wasDraft: boolean): Promise<boolean> {
+	const unsent = `WHERE id = ? AND status = 'sending' AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)`;
+	const sql = wasDraft ? `UPDATE campaigns SET status = 'draft', sent_at = NULL ${unsent}` : `DELETE FROM campaigns ${unsent}`;
+	try {
+		const res = await twice(() => db.prepare(sql).bind(id).run());
+		if (res.meta.changes) return true;
+		// A first try whose answer was lost may have landed: read what is there.
+		const now = await db.prepare('SELECT status FROM campaigns WHERE id = ?').bind(id).first<{ status: string }>();
+		return now ? wasDraft && now.status === 'draft' : !wasDraft;
+	} catch (e) {
+		console.error(`campaign ${id}: could not undo an unsent claim:`, e instanceof Error ? e.message : String(e));
+		return false;
+	}
 }
 
 /** #240: Save draft — subject only is required; never sends, schedules or creates recipients.
@@ -120,6 +158,7 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, i
 	const topic = parseTopicChoice(data.get('topic_id'));
 
 	const values = {
+		draft_id: draftId, // #883: a refused save keeps editing this draft
 		subject,
 		from,
 		body_md: bodyMd,
@@ -137,10 +176,20 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, i
 		best_time: bestTime
 	};
 	if (!subject) return fail(400, { error: 'Add a subject to save a draft.', values });
+	// #883: more than 20 included or left-out groups is refused, never cut.
+	const tooBig = audienceTooBig(audienceRaw);
+	if (tooBig) return fail(400, { error: tooBig, values });
 
 	// Optional fields are kept only when they still point at something real.
-	const { audience } = await existingGroups(db, audienceRaw);
-	const listId = audience.include[0] ?? null;
+	// #883: except the audience: a group deleted meanwhile is never dropped quietly (a dropped
+	// exclusion widens the send). Refused; the form comes back without it and with everything else.
+	const { audience, missing } = await existingGroups(db, audienceRaw);
+	if (missing.length) {
+		return fail(400, {
+			error: DRAFT_AUDIENCE_MISSING_MESSAGE,
+			values: { ...values, list_id: audience.include[0] ?? 0, include_ids: audience.include, exclude_ids: audience.exclude }
+		});
+	}
 	const templateId = templateIdRaw
 		? ((await db.prepare("SELECT id FROM templates WHERE id = ? AND kind != 'web'").bind(templateIdRaw).first<{ id: number }>())?.id ?? null)
 		: null;
@@ -161,40 +210,46 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, i
 	// The stored HTML/text only feed the campaign page's "View email" preview.
 	const { html: bodyHtml, text: bodyText } = renderBody(body, { preheader: preheader || undefined, signature: await getSignature(db) });
 	const fields = [
-		subject, bodyMd, bodyBlocksColumn(body), bodyHtml, bodyText, listId, from, scheduledAt, tagOnOpen, tagOnClick,
+		subject, bodyMd, bodyBlocksColumn(body), bodyHtml, bodyText, from, scheduledAt, tagOnOpen, tagOnClick,
 		weekdayOnly ? 1 : 0, bestTime ? 1 : 0, resendDelay, resendAt, resendSubject, preheader || null, templateId
 	];
 
+	// #883: the audience (with list_id), the topic and the archive flag (#481) go in one batch with the
+	// content, so a campaign scheduled meanwhile is never changed and nothing is half saved.
+	const withAudience = (id: number) => [
+		...audienceStatements(db, id, audience),
+		db.prepare('UPDATE campaigns SET topic_list_id = ? WHERE id = ?').bind(topic, id),
+		...(isAdmin ? [db.prepare('UPDATE campaigns SET archive_after_send = ? WHERE id = ?').bind(data.get('archive_after_send') === '1' ? 1 : 0, id)] : [])
+	];
+
 	if (draftId) {
-		const row = await db
-			.prepare(
-				`UPDATE campaigns SET subject = ?, body_md = ?, body_blocks = ?, body_html = ?, body_text = ?, list_id = ?, from_email = ?,
-				        scheduled_at = ?, tag_on_open = ?, tag_on_click = ?, weekday_only = ?, best_time = ?,
-				        resend_delay = ?, resend_at = ?, resend_subject = ?, preheader = ?, template_id = ?
-				 WHERE id = ? AND status = 'draft'
-				 RETURNING id`
-			)
-			.bind(...fields, draftId)
-			.first<{ id: number }>();
-		if (!row) return fail(400, { error: 'This draft was already sent or scheduled.', values });
-		await writeAudience(db, row.id, audience);
-		await writeTopic(db, row.id, topic);
-		if (isAdmin) await setArchiveAfterSend(db, row.id, data.get('archive_after_send') === '1'); // #481
-		return { id: row.id };
+		// #883: a held draft goes to the same people until an admin says otherwise.
+		if (!isAdmin && (await heldAudienceChange(db, draftId, audience))) return fail(403, { error: HELD_ADMIN_ONLY, values, hold: [] as HeldBy[] });
+		const saved = await writeIfDraft(db, draftId, [
+			db
+				.prepare(
+					`UPDATE campaigns SET subject = ?, body_md = ?, body_blocks = ?, body_html = ?, body_text = ?, from_email = ?,
+					        scheduled_at = ?, tag_on_open = ?, tag_on_click = ?, weekday_only = ?, best_time = ?,
+					        resend_delay = ?, resend_at = ?, resend_subject = ?, preheader = ?, template_id = ?
+					 WHERE id = ? AND status = 'draft'`
+				)
+				.bind(...fields, draftId),
+			...withAudience(draftId)
+		]);
+		if (!saved) return fail(400, { error: await notADraftMessage(db, draftId), values });
+		return { id: draftId };
 	}
 	const row = await db
 		.prepare(
-			`INSERT INTO campaigns (subject, body_md, body_blocks, body_html, body_text, list_id, from_email, scheduled_at,
+			`INSERT INTO campaigns (subject, body_md, body_blocks, body_html, body_text, from_email, scheduled_at,
 			        tag_on_open, tag_on_click, weekday_only, best_time, resend_delay, resend_at, resend_subject,
 			        preheader, template_id, status, recipient_count)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0)
 			 RETURNING id`
 		)
 		.bind(...fields)
 		.first<{ id: number }>();
-	await writeAudience(db, row!.id, audience);
-	await writeTopic(db, row!.id, topic);
-	if (isAdmin) await setArchiveAfterSend(db, row!.id, data.get('archive_after_send') === '1'); // #481
+	await writeNewDraft(db, row!.id, withAudience(row!.id));
 	return { id: row!.id };
 }
 
@@ -249,7 +304,7 @@ export const load: PageServerLoad = async (event) => {
 		? await db
 				.prepare(
 					`SELECT id, subject, body_md, body_blocks, from_email, list_id, scheduled_at, tag_on_open, tag_on_click,
-					        weekday_only, best_time, resend_delay, resend_at, resend_subject, preheader, template_id, topic_list_id, archive_after_send
+					        weekday_only, best_time, resend_delay, resend_at, resend_subject, preheader, template_id, topic_list_id, archive_after_send, held_at
 					 FROM campaigns WHERE id = ? AND status = 'draft'`
 				)
 				.bind(draftId)
@@ -345,10 +400,11 @@ export const actions: Actions = {
 				secret: env(event, 'SESSION_SECRET'),
 				baseUrl: await publicBaseUrlFor(event)
 			},
-			{ from, to: testTo, subject, body, preheader, templateId, direct: isDirect }
+			{ from, to: testTo, subject, body, preheader, templateId, direct: isDirect, viewer: event.locals?.user ?? null }
 		);
 		if (!sent.ok) return fail(400, { testError: sent.error });
-		return { testSuccess: true, testTo };
+		// #885: billing tags left blank for someone who may not see billing, and said so.
+		return { testSuccess: true, testTo, ...(sent.billingBlanked ? { testNote: BILLING_TAGS_BLANKED_NOTE } : {}) };
 	},
 
 	send: async (event) => {
@@ -392,6 +448,7 @@ export const actions: Actions = {
 		const bestTime = String(data.get('best_time') ?? '') === '1';
 
 		const values = {
+			draft_id: draftId,
 			subject,
 			from,
 			body_md: bodyMd,
@@ -474,12 +531,14 @@ export const actions: Actions = {
 		const content = { subject, from, body, preheader, audience, topic, templateId, bestTime, scheduledAt };
 		const prepared = await prepareBroadcast(db, content, {
 			env: event.platform?.env,
+			draftId: draftId || null,
 			media: event.platform?.env?.MEDIA,
 			sendAnyway: String(data.get('send_anyway') ?? '') === '1',
 			role: event.locals?.user?.role
 		});
 		// #731: no sending provider → 409 FINISH_SETUP_SENDING (checked in the shared helper, #802).
 		if (!prepared.ok) {
+			if (prepared.hold) return fail(400, { error: prepared.error, values, hold: prepared.hold });
 			if (prepared.setup) return fail(409, { error: prepared.error, values });
 			return fail(400, prepared.checks ? { error: prepared.error, values, checks: prepared.checks } : { error: prepared.error, values });
 		}
@@ -513,7 +572,7 @@ export const actions: Actions = {
 				weekdayOnly,
 				archiveAfterSend
 			});
-			if (!scheduledId) return fail(400, { error: 'This draft was already sent or scheduled.', values });
+			if (!scheduledId) return fail(400, { error: await notADraftMessage(db, draftId), values });
 			// #119: one-time query-param flags so the campaign page can show "(moved to
 			// Monday — weekdays only)" right after scheduling — not persisted beyond this redirect.
 			const movedParams = new URLSearchParams();
@@ -532,8 +591,8 @@ export const actions: Actions = {
 						`UPDATE campaigns SET subject = ?, body_md = ?, body_blocks = ?, body_html = ?, body_text = NULL, list_id = ?, from_email = ?,
 						        status = 'sending', sent_at = datetime('now'), scheduled_at = NULL, tag_on_open = ?, tag_on_click = ?,
 						        weekday_only = ?, best_time = 0, resend_at = NULL, resend_status = NULL, resend_subject = NULL,
-						        preheader = ?, template_id = ?, resend_delay = ?, error = NULL
-						 WHERE id = ? AND status = 'draft'
+						        preheader = ?, template_id = ?, resend_delay = ?, error = NULL, best_time_queueing_since = NULL
+						 WHERE id = ? AND status = 'draft' AND held_at IS NULL
 						 RETURNING id`
 					)
 					.bind(subject, bodyMd, bodyBlocks, htmlTemplate, listId, from, tagOnOpen, tagOnClick, weekdayOnly ? 1 : 0, preheader || null, templateId || null, resendDelay || null, draftId)
@@ -546,56 +605,80 @@ export const actions: Actions = {
 					)
 					.bind(subject, bodyMd, bodyBlocks, htmlTemplate, listId, from, tagOnOpen, tagOnClick, weekdayOnly ? 1 : 0)
 					.first<{ id: number }>();
-		if (!campaign) return fail(400, { error: 'This draft was already sent or scheduled.', values });
-		const campaignId = campaign.id;
-		await writeAudience(db, campaignId, audience);
-		await writeTopic(db, campaignId, topic);
-		// #481: the archive reads the preheader (teaser) and template kind (raw-HTML fallback),
-		// which a fresh send row doesn't otherwise store.
-		await db
-			.prepare('UPDATE campaigns SET archive_after_send = COALESCE(?, archive_after_send), preheader = COALESCE(preheader, ?), template_id = COALESCE(template_id, ?) WHERE id = ?')
-			.bind(archiveAfterSend === null ? null : archiveAfterSend ? 1 : 0, preheader || null, templateId || null, campaignId)
-			.run();
-
-		const { accepted, failed, firstError } = await sendCampaignEmail(db, {
-			token,
-			provider: mail,
-			secret,
-			baseUrl,
-			campaignId,
-			recipients: recipients.results,
-			subject,
-			htmlTemplate,
-			textTemplate,
-			from,
-			stream,
-			replyToInbound: event.platform?.env?.POSTMARK_INBOUND_ADDRESS || undefined
-		});
-
-		const sentOk = accepted > 0;
-		await db
-			.prepare(
-				`UPDATE campaigns
-				 SET status = ?, recipient_count = ?, error = ?
-				 WHERE id = ?`
-			)
-			.bind(
-				sentOk ? 'sent' : 'failed',
-				accepted,
-				failed > 0 ? `${failed} failed. First error: ${firstError}` : null,
-				campaignId
-			)
-			.run();
-
-		if (sentOk) await autoPublishOnSent(db, campaignId); // #481: best-effort
-
-		// Auto-resend to non-openers (#82): only set up once the send actually landed.
-		if (resendAt && sentOk) {
-			await db
-				.prepare(`UPDATE campaigns SET resend_at = ?, resend_status = 'pending', resend_subject = ? WHERE id = ?`)
-				.bind(resendAt, resendSubjectRaw, campaignId)
-				.run();
+		if (!campaign) {
+			// #883: still a draft but held meanwhile (or left held): say so.
+			const held = await db.prepare(`SELECT 1 AS ok FROM campaigns WHERE id = ? AND status = 'draft' AND held_at IS NOT NULL`).bind(draftId).first();
+			return fail(400, { error: held ? DRAFT_HELD_MESSAGE : await notADraftMessage(db, draftId), values, ...(held ? { hold: [] as HeldBy[] } : {}) });
 		}
+		const campaignId = campaign.id;
+
+		// #883: set right before the provider is asked. Until then nothing can have been sent.
+		let providerCalled = false;
+		let sentOk = false;
+		try {
+			// The audience, the topic and what the archive reads (#481: the preheader for the teaser, the
+			// template kind for the raw-HTML fallback, which a fresh send row doesn't otherwise store).
+			await db.batch([
+				...audienceStatements(db, campaignId, audience),
+				db.prepare('UPDATE campaigns SET topic_list_id = ? WHERE id = ?').bind(topic, campaignId),
+				db
+					.prepare('UPDATE campaigns SET archive_after_send = COALESCE(?, archive_after_send), preheader = COALESCE(preheader, ?), template_id = COALESCE(template_id, ?) WHERE id = ?')
+					.bind(archiveAfterSend === null ? null : archiveAfterSend ? 1 : 0, preheader || null, templateId || null, campaignId)
+			]);
+
+			const { accepted, failed, unknown, firstError } = await sendCampaignEmail(db, {
+				token,
+				provider: mail,
+				secret,
+				baseUrl,
+				campaignId,
+				recipients: recipients.results,
+				subject,
+				htmlTemplate,
+				textTemplate,
+				from,
+				stream,
+				replyToInbound: event.platform?.env?.POSTMARK_INBOUND_ADDRESS || undefined,
+				onProviderCall: () => (providerCalled = true)
+			});
+
+			// The result and the auto-resend to non-openers (#82, only once the send landed) together.
+			const ok = accepted > 0;
+			await twice(() =>
+				db
+					.prepare(
+						`UPDATE campaigns
+						 SET status = ?1, recipient_count = ?2, error = ?3,
+						     resend_at = COALESCE(?4, resend_at), resend_status = CASE WHEN ?4 IS NULL THEN resend_status ELSE 'pending' END,
+						     resend_subject = CASE WHEN ?4 IS NULL THEN resend_subject ELSE ?5 END
+						 WHERE id = ?6`
+					)
+					.bind(
+						ok ? 'sent' : 'failed',
+						accepted,
+						failed > 0 ? withUnconfirmed(`${failed} failed. First error: ${firstError}`, unknown) : null,
+						ok ? resendAt : null,
+						resendSubjectRaw,
+						campaignId
+					)
+					.run()
+			);
+			sentOk = ok;
+		} catch (e) {
+			console.error(`campaign ${campaignId}: send now failed:`, e instanceof Error ? e.message : String(e));
+			if (!providerCalled) {
+				// Nothing was handed over: the draft is a draft again (a new campaign is removed), so the
+				// owner can simply try again.
+				if (await undoUnsentClaim(db, campaignId, !!draftId)) return fail(500, { error: NOTHING_SENT_MESSAGE, values });
+				return fail(500, { error: NOTHING_SENT_OPEN_MESSAGE, values, openCampaign: campaignId });
+			}
+			// The provider was asked: the campaign says what is recorded, and the owner lands on it
+			// instead of on a form that offers to send it again.
+			await finishStoppedSend(db, campaignId, e, resendAt ? 'The auto-resend to non-openers was not set up.' : '');
+			throw redirect(303, `/campaign/${campaignId}`);
+		}
+
+		if (sentOk) await autoPublishOnSent(db, campaignId); // #481: best-effort, never throws
 
 		// #119: one-time query-param flag — see the scheduled branch above for why.
 		throw redirect(303, `/campaign/${campaignId}${resendMoved && sentOk ? '?resend_moved=1' : ''}`);
@@ -615,6 +698,7 @@ export const actions: Actions = {
 		const to = String(data.get('direct_to') ?? '').trim().toLowerCase();
 
 		const values = {
+			draft_id: Number(data.get('draft_id')) || 0,
 			subject,
 			from,
 			body_md: bodyMd,
@@ -675,27 +759,47 @@ export const actions: Actions = {
 		const campaignId = campaign!.id;
 
 		// 1:1 has no in-body unsubscribe footer; transactional stream.
-		const { accepted, firstError } = await sendCampaignEmail(db, {
-			token,
-			provider: mail,
-			secret,
-			baseUrl,
-			campaignId,
-			recipients: [r],
-			subject,
-			htmlTemplate,
-			textTemplate,
-			from,
-			stream: txStream,
-			unsubscribe: false,
-			replyToInbound: event.platform?.env?.POSTMARK_INBOUND_ADDRESS || undefined
-		});
-		const ok = accepted > 0;
-
-		await db
-			.prepare(`UPDATE campaigns SET status = ?, recipient_count = ?, error = ? WHERE id = ?`)
-			.bind(ok ? 'sent' : 'failed', accepted, ok ? null : firstError, campaignId)
-			.run();
+		// #883: as Send now: once the provider was asked, a failure ends on the campaign, never on a
+		// form that offers to send the email again.
+		let providerCalled = false;
+		let ok = false;
+		let firstError: string | null = null;
+		try {
+			const res = await sendCampaignEmail(db, {
+				token,
+				provider: mail,
+				secret,
+				baseUrl,
+				campaignId,
+				recipients: [r],
+				subject,
+				htmlTemplate,
+				textTemplate,
+				from,
+				stream: txStream,
+				unsubscribe: false,
+				replyToInbound: event.platform?.env?.POSTMARK_INBOUND_ADDRESS || undefined,
+				onProviderCall: () => (providerCalled = true)
+			});
+			ok = res.accepted > 0;
+			firstError = res.firstError;
+			await twice(() =>
+				db
+					.prepare(`UPDATE campaigns SET status = ?, recipient_count = ?, error = ? WHERE id = ?`)
+					.bind(ok ? 'sent' : 'failed', res.accepted, ok ? null : withUnconfirmed(firstError ?? 'Unknown error', res.unknown), campaignId)
+					.run()
+			);
+			// The provider never confirmed: it may have been sent, so this is not a plain failure.
+			if (res.unknown) ok = true;
+		} catch (e) {
+			console.error(`campaign ${campaignId}: one-to-one send failed:`, e instanceof Error ? e.message : String(e));
+			if (!providerCalled) {
+				if (await undoUnsentClaim(db, campaignId, false)) return fail(500, { error: NOTHING_SENT_MESSAGE, values, mode: 'direct' });
+				return fail(500, { error: NOTHING_SENT_OPEN_MESSAGE, values, mode: 'direct', openCampaign: campaignId });
+			}
+			await finishStoppedSend(db, campaignId, e);
+			throw redirect(303, `/campaign/${campaignId}`);
+		}
 
 		if (!ok) return fail(400, { error: `Postmark error: ${firstError}`, values, mode: 'direct' });
 		throw redirect(303, `/campaign/${campaignId}`);

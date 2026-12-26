@@ -5,6 +5,7 @@ import { buildCondCtx, hasConditionals } from '$lib/conditionals';
 import { RECIPIENT_COLS } from './segments';
 import { hasCompanyTags } from '$lib/merge-tags';
 import { companyMergeFields } from './company-metrics';
+import { BILLING_TAGS_BLANKED_NOTE, blankBillingFields, usesBillingTags } from './billing-merge';
 import { containsSql } from './sql-match';
 
 export type RenderedEmail = {
@@ -12,6 +13,8 @@ export type RenderedEmail = {
 	html: string;
 	text: string;
 	recipient: { id: number; email: string; contact_id: number | null; name: string | null } | null;
+	/** #885: the billing merge tags were left blank (the viewer may not see billing). */
+	billingNote?: string;
 };
 
 type CampaignRow = {
@@ -43,7 +46,14 @@ type ContactRow = {
  */
 export async function renderForRecipient(
 	db: D1Database,
-	opts: { campaignId: number; recipientId: number | null; secret: string; baseUrl: string }
+	opts: {
+		campaignId: number;
+		recipientId: number | null;
+		secret: string;
+		baseUrl: string;
+		/** #885: whether the viewer may see billing; anything but true blanks the billing tags. */
+		billing?: boolean;
+	}
 ): Promise<RenderedEmail | null> {
 	const { campaignId, recipientId, secret, baseUrl } = opts;
 
@@ -76,6 +86,13 @@ export async function renderForRecipient(
 			.first<ContactRow>();
 	}
 
+	const allFields =
+		usesCompanyTags(campaign) && recipientRow.contact_id !== null
+			? ((await companyMergeFields(db, [recipientRow.contact_id])).get(recipientRow.contact_id) ?? null)
+			: null;
+	// #885: exact billing figures only for a viewer who may see billing.
+	const blank = !!allFields && opts.billing !== true;
+	const billingBlanked = blank && usesBillingTags(campaign.subject, campaign.body_html, campaign.body_text);
 	const r = {
 		id: recipientRow.contact_id,
 		email: recipientRow.email,
@@ -85,10 +102,7 @@ export async function renderForRecipient(
 		company: contact?.company ?? null,
 		tags: contact?.tags ?? null,
 		meta: contact?.meta ?? null,
-		companyFields:
-			usesCompanyTags(campaign) && recipientRow.contact_id !== null
-				? ((await companyMergeFields(db, [recipientRow.contact_id])).get(recipientRow.contact_id) ?? null)
-				: null
+		companyFields: blank ? blankBillingFields(allFields) : allFields
 	};
 
 	const unsubUrl = `${baseUrl}/unsubscribe?t=${encodeURIComponent(
@@ -115,7 +129,8 @@ export async function renderForRecipient(
 			email: recipientRow.email,
 			contact_id: recipientRow.contact_id,
 			name: displayName(contact)
-		}
+		},
+		...(billingBlanked ? { billingNote: BILLING_TAGS_BLANKED_NOTE } : {})
 	};
 }
 

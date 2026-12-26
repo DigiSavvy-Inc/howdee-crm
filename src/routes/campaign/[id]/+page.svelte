@@ -60,6 +60,8 @@
 	let previewNotice = $state<string | null>(untrack(() => data.previewNotice));
 	let previewSubject = $state<string>(untrack(() => data.preview.subject));
 	let previewHtml = $state<string>(untrack(() => data.preview.html));
+	// #885: billing merge tags were left blank for this viewer.
+	let previewBilling = $state<string | null>(untrack(() => data.preview.billingNote ?? null));
 	let previewLoading = $state(false);
 	let previewError = $state<string | null>(null);
 
@@ -79,10 +81,11 @@
 		try {
 			const res = await fetch(`/campaign/${c.id}/render?as=${encodeURIComponent(as)}`);
 			if (!res.ok) throw new Error('request failed');
-			const body = (await res.json()) as { subject: string; html: string; recipient: Viewing };
+			const body = (await res.json()) as { subject: string; html: string; recipient: Viewing; billingNote?: string };
 			previewSubject = body.subject;
 			previewHtml = withBaseTargetBlank(body.html);
 			viewing = body.recipient;
+			previewBilling = body.billingNote ?? null;
 			previewNotice = null;
 			// Shareable: the URL now says who this is, and #email reopens the dialog.
 			const url = new URL(page.url.href);
@@ -234,7 +237,7 @@
 	<h1>{c.subject}</h1>
 	<span class="badge {c.status}">{c.status}</span>
 	<button class="view-btn" onclick={() => dialog?.showModal()}>View email</button>
-	{#if c.status === 'sent' && data.nonOpeners > 0 && c.resend_status !== 'pending'}
+	{#if c.status === 'sent' && data.nonOpeners > 0 && c.resend_status !== 'pending' && c.resend_status !== 'sending'}
 		<button class="secondary view-btn" onclick={openResend}>
 			Resend to non-openers ({data.nonOpeners})
 		</button>
@@ -278,6 +281,63 @@
 		{#if data.archive.edited}<span class="badge type" title="The archive page uses a web-only version">edited for web</span>{/if}
 		<a href="/campaign/{c.id}/archive">Edit archive version</a>
 	</div>
+{/if}
+
+{#if form?.resendFinished}<p class="ok">Marked as finished. Nothing was sent.</p>{/if}
+{#if data.resendStopped}
+	<!-- #883: a resend that never finished is not retried; an admin closes it. -->
+	<div class="notice warn" role="status">
+		<p>
+			A resend to non-openers was left unfinished{#if c.resend_claimed_at}{' '}(started {c.resend_claimed_at} UTC; {data.resendStopped.recorded} email{data.resendStopped.recorded === 1 ? '' : 's'} recorded as sent){:else}{' '}(when it started isn't known){/if}. It
+			is not started again, and some people may have received it.
+		</p>
+		<p>
+			Marking it as finished sends nothing. Resend to non-openers is then available again, and would include people who may
+			already have received this one.{#if data.user?.role !== 'admin'}{' '}Only an admin can mark it as finished.{/if}
+		</p>
+		{#if data.user?.role === 'admin'}
+			<form method="POST" action="?/finishResend" use:enhance class="inline">
+				<button type="submit" class="secondary small">Mark as finished</button>
+			</form>
+		{/if}
+	</div>
+{:else if c.resend_status === 'sending'}
+	<!-- #883: a resend is claimed: Resend is off until it finishes. -->
+	<p class="notice warn" role="status">
+		A resend to non-openers is running{#if c.resend_claimed_at}{' '}(started {c.resend_claimed_at} UTC){/if}. Resend is off until it
+		finishes. If it stops part-way, it is not started again, and this page and the Dashboard say so after 30 minutes.
+	</p>
+{/if}
+
+{#if data.queueStopped}
+	<!-- #883: nobody in an unfinished best-time queue is sent; Duplicate is the way out. -->
+	<div class="notice warn" role="status">
+		<p>
+			The best-time queue stopped while it was being built, so nobody in it has been sent this email, and it will not finish on
+			its own. To send it, duplicate the campaign and schedule the copy.
+		</p>
+		<form method="POST" action="?/duplicate" use:enhance class="inline">
+			<button type="submit" class="secondary small">Duplicate as new draft</button>
+		</form>
+	</div>
+{/if}
+
+{#if data.deliverabilityHold && (c.status === 'draft' || c.status === 'canceled')}
+	<!-- #883: the hold stays with a campaign taken back to a draft, canceled or duplicated. -->
+	<div class="notice warn" role="status">
+		<p>
+			<strong><Icon name="pause" size={16} /> Held</strong> since {c.held_at} UTC after a critical deliverability alert. It can't be sent,
+			and nothing else can be sent to its lists, until an admin releases it in <a href="/deliverability">Deliverability</a>.
+			{#if page.data.user?.role !== 'admin'}Only an admin can delete it or change who it goes to.{/if}
+		</p>
+		{#if page.data.user?.role === 'admin'}
+			<form method="POST" action="?/releaseHold" use:enhance class="inline">
+				<button type="submit" class="secondary small">Release</button>
+			</form>
+		{/if}
+	</div>
+{:else if form?.released && c.status !== 'scheduled'}
+	<p class="ok">Released. It can be sent or scheduled again.</p>
 {/if}
 
 {#if c.resend_status === 'pending'}
@@ -329,6 +389,8 @@
 		}}
 	>
 		{#if resendEditing}<input type="hidden" name="edit" value="1" />{/if}
+		<!-- #883: the last resend this page knows of; the server refuses when another went out since. -->
+		<input type="hidden" name="resent_at" value={c.resent_at ?? ''} />
 		<label class="resend-label">
 			Subject
 			<input type="text" name="subject" bind:value={resendSubject} maxlength="500" required />
@@ -442,9 +504,9 @@
 					every minute until {c.preflight_retry_until} UTC, then held.
 				</p>
 			{/if}
-			<p class="sched-note">
+			{#if !c.held_at}<p class="sched-note">
 				{#if c.best_time}Each contact then gets it at their best time within 24 hours. {/if}Fires on the next heartbeat, within ~1 min. Links are checked again then.
-			</p>
+			</p>{/if}
 		</div>
 		<span class="sched-actions">
 			<form method="POST" action="?/editScheduled" use:enhance class="inline">
@@ -495,7 +557,7 @@
 	</div>
 {/if}
 
-{#if c.status === 'sending' && bt && waiting > 0}
+{#if c.status === 'sending' && bt && waiting > 0 && !c.best_time_queueing_since}
 	<div class="sched-banner">
 		<div class="sched-text">
 			<p>
@@ -565,6 +627,7 @@
 		</div>
 	{/if}
 	{#if previewNotice}<p class="muted small preview-note">{previewNotice}</p>{/if}
+	{#if previewBilling}<p class="muted small preview-note" role="status">{previewBilling}</p>{/if}
 	<p class="muted small preview-note">
 		Rendered with the contact's current data — per-recipient bodies aren't stored. Links open their
 		real destinations in a new tab, including the unsubscribe link — clicking it really unsubscribes
@@ -601,7 +664,9 @@
 		</dl>
 		<div class="draft-actions">
 			<a class="btn" href="/compose?draft={c.id}">Edit draft</a>
-			<button type="button" class="secondary danger-text" onclick={() => (deleteDraftOpen = true)}>Delete draft</button>
+			{#if !data.deliverabilityHold || data.user?.role === 'admin'}
+				<button type="button" class="secondary danger-text" onclick={() => (deleteDraftOpen = true)}>Delete draft</button>
+			{/if}
 		</div>
 	</section>
 
@@ -765,7 +830,7 @@
 		{:else}
 			<div class="table-wrap">
 				<table>
-					<thead><tr><th>Reason</th><th>Count</th></tr></thead>
+					<thead><tr><th>Reason</th><th>People</th></tr></thead>
 					<tbody>
 						{#each data.reasons as r (r.reason)}
 							<tr><td>{r.reason}</td><td>{r.count}</td></tr>
@@ -806,7 +871,7 @@
 				>
 			{/each}
 		</nav>
-		{#if act.counts.all === 0}
+		{#if act.counts.all === 0 && act.counts.unsubscribes === 0}
 			<p class="muted">No tracking events yet. Opens and clicks arrive via Postmark webhooks.</p>
 		{:else if act.rows.length === 0}
 			<p class="muted">No {activityEmptyNoun} yet.</p>

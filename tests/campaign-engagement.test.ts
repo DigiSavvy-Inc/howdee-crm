@@ -8,6 +8,7 @@ const db = (env as any).DB as D1Database;
 
 beforeEach(async () => {
 	await db.batch([
+		db.prepare('DELETE FROM unsubscribes'),
 		db.prepare('DELETE FROM events'),
 		db.prepare('DELETE FROM recipients'),
 		db.prepare('DELETE FROM campaigns')
@@ -61,6 +62,8 @@ describe('engagementBreakdown (#161)', () => {
 		const unsub = await makeRecipient(cid, 'g@x.example.net');
 		await addEvent(cid, unsub, 'open');
 		await addEvent(cid, unsub, 'unsubscribe');
+		// #888: the note counts the campaign's unsubscribes rows.
+		await db.prepare(`INSERT INTO unsubscribes (campaign_id, email, reason) VALUES (?, 'g@x.example.net', 'one-click')`).bind(cid).run();
 		// Errored rows are not "sent".
 		await makeRecipient(cid, 'h@x.example.net', 'error');
 

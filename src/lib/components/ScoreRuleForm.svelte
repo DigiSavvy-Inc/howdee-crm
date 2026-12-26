@@ -3,6 +3,7 @@
 	import { untrack } from 'svelte';
 	import RuleBuilder from '$lib/components/RuleBuilder.svelte';
 	import type { SegmentRules } from '$lib/server/segment-query';
+	import type { RuleRetention } from '$lib/rule-retention';
 	import {
 		EVENT_TYPES,
 		FILTER_LABELS,
@@ -27,6 +28,7 @@
 		decayMode,
 		pickers,
 		presetForm = null,
+		retention = null,
 		onsaved
 	}: {
 		rule?: {
@@ -56,6 +58,8 @@
 			forms?: (Picker & { questions: AnswerQuestion[] })[];
 		};
 		presetForm?: number | null;
+		/** #886: how far back form submissions and site activity go (beside "did not" conditions). */
+		retention?: RuleRetention | null;
 		onsaved?: () => void;
 	} = $props();
 
@@ -265,6 +269,7 @@
 	{:else}
 		<div class="cond">
 			<RuleBuilder
+				{retention}
 				bind:rules
 				companies={pickers.companies}
 				stages={pickers.stages}

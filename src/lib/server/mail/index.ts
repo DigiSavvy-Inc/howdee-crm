@@ -17,6 +17,7 @@ export {
 	webhookTarget,
 	mapPostmarkEvent,
 	isHardSuppression,
+	manualStreamsOf,
 	suppressionStreams,
 	type PostmarkMessage,
 	type PostmarkResult

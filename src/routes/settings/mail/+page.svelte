@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	import type { SubmitFunction } from '$app/forms';
 	let { data, form } = $props();
 
@@ -31,9 +32,6 @@
 		p && (p.links || p.messages || p.threads)
 			? `Removed ${p.messages} internal or automated message${p.messages === 1 ? '' : 's'} in ${p.threads} thread${p.threads === 1 ? '' : 's'} (${p.links} contact link${p.links === 1 ? '' : 's'}).`
 			: 'Nothing internal or automated left to remove.';
-	const confirmDisconnect = (email: string) => (e: Event) => {
-		if (!confirm(`Disconnect ${email}? Its synced threads are removed from the app (Gmail itself is untouched).`)) e.preventDefault();
-	};
 </script>
 
 <svelte:head><title>Mail</title></svelte:head>
@@ -119,7 +117,7 @@
 				<input type="hidden" name="paused" value={a.paused ? '0' : '1'} />
 				<button type="submit" class="secondary sm" disabled={busy !== null}>{a.paused ? 'Resume' : 'Pause'}</button>
 			</form>
-			<form method="POST" action="?/disconnect" use:enhance={track(`disc:${a.id}`)} onsubmit={confirmDisconnect(a.email)}>
+			<form method="POST" action="?/disconnect" use:enhance={confirmed(() => `Disconnect ${a.email}? Its synced threads are removed from the app (Gmail itself is untouched).`, track(`disc:${a.id}`))}>
 				<input type="hidden" name="account_id" value={a.id} />
 				<button type="submit" class="secondary sm danger" disabled={busy !== null}>
 					{busy === `disc:${a.id}` ? 'Disconnecting…' : 'Disconnect'}

@@ -4,16 +4,20 @@
  *
  * Rates use the same rule as the "Open rate (30 days)" tile on that page: unique recipients
  * with the event ÷ accepted recipients ("delivered"), one decimal, `null` (shown "—") when
- * nothing was accepted. Opens count every unique opener — the tile doesn't single out
+ * nothing was accepted. #888: the unsubscribe rate divides by people instead (`people`: a resend
+ * is the same person) and keeps two decimals below 1 %, as every page shows it. Opens count every unique opener — the tile doesn't single out
  * auto-opens (Apple MPP), so neither does the column, and the two agree.
  * Click-to-open = unique clickers ÷ unique openers.
  */
+
+import { reportPct } from './report-metrics';
 
 export const SENDLOG_COLUMNS = [
 	{ key: 'status', label: 'Status' },
 	{ key: 'sent', label: 'Sent' },
 	{ key: 'delivered', label: 'Delivered' },
-	{ key: 'open_rate', label: 'Open rate' },
+	// #888: this rate counts automatic opens too, so the label says so (the figure is unchanged).
+	{ key: 'open_rate', label: 'Open rate (incl. automatic)' },
 	{ key: 'opens', label: 'Opens' },
 	{ key: 'click_rate', label: 'Click rate' },
 	{ key: 'clicks', label: 'Clicks' },
@@ -52,6 +56,7 @@ export type SendLogCounts = {
 	opens: number;
 	clicks: number;
 	unsubs: number;
+	people: number;
 	bounces: number;
 };
 
@@ -60,9 +65,14 @@ export function sendLogRates(r: SendLogCounts) {
 		open_rate: ratePct(r.opens, r.accepted),
 		click_rate: ratePct(r.clicks, r.accepted),
 		ctor: ratePct(r.clicks, r.opens),
-		unsub_rate: ratePct(r.unsubs, r.accepted),
+		unsub_rate: reportPct(r.unsubs, r.people, true),
 		bounce_rate: ratePct(r.bounces, r.accepted)
 	};
+}
+
+/** #888: "0.25%" | "1.2%" | "—": an unsubscribe rate, as reports and the Dashboard write it. */
+export function fineRateText(n: number | null): string {
+	return n === null ? '—' : `${n}%`;
 }
 
 /** "28.9%" | "—" */

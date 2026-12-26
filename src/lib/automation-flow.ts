@@ -162,7 +162,7 @@ export function parseLocalDateTime(s: string | undefined | null): { y: number; m
 /** Validate + canonicalise a wait config (only the mode's own fields are kept). `keepUnreadable`
  *  (#867, the engine's and Simulate's read only): see `normalizeRuleSet`. Every other reader (save,
  *  export, builder, bulk) reads as before. */
-export function normalizeWait(raw: unknown, opts: { keepUnreadable?: boolean } = {}): { ok: true; wait: WaitSpec } | { ok: false; error: string } {
+export function normalizeWait(raw: unknown, opts: { keepUnreadable?: boolean; stored?: boolean } = {}): { ok: true; wait: WaitSpec } | { ok: false; error: string } {
 	const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
 	const mode = String(r.mode ?? '');
 	if (!(WAIT_MODES as readonly string[]).includes(mode)) return { ok: false, error: 'Choose what this wait waits for.' };
@@ -179,7 +179,7 @@ export function normalizeWait(raw: unknown, opts: { keepUnreadable?: boolean } =
 	if (mode === 'rules') {
 		// #867: at run time an entry that is not a readable rule stays as a stand-in (undecidable: the
 		// engine pauses the automation); dropped, the wait lost a condition and could be met by more.
-		const set = normalizeRuleSet(r.rules, { keepUnreadable: opts.keepUnreadable === true });
+		const set = normalizeRuleSet(r.rules, { keepUnreadable: opts.keepUnreadable === true, stored: opts.stored === true });
 		if (!set) return { ok: false, error: 'Add at least one condition to wait for.' };
 		if (set.rules.some((x) => x.field === 'step_opened' || x.field === 'step_clicked')) return { ok: false, error: WAIT_RULES_NO_STEP };
 		const wait: WaitSpec = { mode, rules: set };
@@ -274,7 +274,7 @@ export function normalizeWait(raw: unknown, opts: { keepUnreadable?: boolean } =
 export function parseWait(raw: string | null | undefined, opts: { keepUnreadable?: boolean } = {}): WaitSpec | null {
 	if (!raw) return null;
 	try {
-		const r = normalizeWait(JSON.parse(raw), opts);
+		const r = normalizeWait(JSON.parse(raw), { ...opts, stored: true }); // #886: stored rules are read as before
 		return r.ok ? r.wait : null;
 	} catch {
 		return null;

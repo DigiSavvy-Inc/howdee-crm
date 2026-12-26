@@ -10,7 +10,8 @@ import { UNSUB_PLACEHOLDER } from './email';
 import { bodyBlocksColumn, bodyIsEmpty, renderBody, renderBodyInTemplate, type ComposeBody } from './compose-body';
 import { getSignature } from './email-signature';
 import { getSettings, fromAllowed } from './settings';
-import { recipientsForAudience, writeAudience, type Audience } from './campaign-audience';
+import { audienceStatements, audienceTooBig, recipientsForAudience, type Audience } from './campaign-audience';
+import { campaignHeld, DRAFT_HELD_MESSAGE, HELD_ADMIN_ONLY, heldAudienceChange, heldGroups, heldGroupsMessage, type HeldBy } from './campaign-hold';
 import { audienceProblem, loadRuleHealth } from './rule-health';
 import { runPresendChecks } from './presend-checks';
 import { getPresendPolicy } from './presend-policy';
@@ -20,11 +21,6 @@ import { resolveTopicId } from './topics';
 import type { TemplateRow } from './templates';
 import type { SendableRow } from './segments';
 
-/** #414: "This email belongs to topic …" — NULL = automatic, 0 = none, else a list id. */
-export async function writeTopic(db: D1Database, campaignId: number, topic: number | null) {
-	await db.prepare('UPDATE campaigns SET topic_list_id = ? WHERE id = ?').bind(topic, campaignId).run();
-}
-
 export type BroadcastInput = {
 	subject: string;
 	from: string;
@@ -33,6 +29,7 @@ export type BroadcastInput = {
 	/** Included groups that still exist (existingGroups), minus excluded ones. #836: callers refuse
 	 *  with `AUDIENCE_DEAD_MESSAGE` when `existingGroups` reports a missing one. */
 	audience: Audience;
+	/** #414: "This email belongs to topic …": null = automatic, 0 = none, else a list id. */
 	topic: number | null;
 	templateId: number;
 	bestTime: boolean;
@@ -50,8 +47,9 @@ export type PreparedBroadcast = {
 	checks: ChecksReport;
 };
 
-/** `setup`: no sending provider is configured (#731) — Compose answers 409, as the API does. */
-export type PrepareFailure = { ok: false; error: string; checks?: ChecksReport; setup?: true };
+/** `hold` (#883): refused for a deliverability hold; the other campaigns that hold a list (empty =
+ *  this one's own hold). `setup`: no sending provider is configured (#731) — Compose answers 409, as the API does. */
+export type PrepareFailure = { ok: false; error: string; checks?: ChecksReport; setup?: true; hold?: HeldBy[] };
 
 /**
  * Compose's rules, in Compose's order: required fields, approved sender, template, recipients,
@@ -60,17 +58,24 @@ export type PrepareFailure = { ok: false; error: string; checks?: ChecksReport; 
  * Worker env, required so no caller can skip it. A blocking check passes only with `sendAnyway`
  * from a role allowed to override; the API never passes it. Then the email is rendered. Reads
  * only, never writes.
+ * #883: `draftId` = the draft being sent or scheduled (null = none). A list under another
+ * campaign's deliverability hold is refused, and so is Send now on a draft that is itself held;
+ * "Send anyway" doesn't lift either. Scheduling a held draft is allowed: the scheduler never
+ * claims it until an admin releases the hold. Only an admin may change a held draft's audience.
  */
 export async function prepareBroadcast(
 	db: D1Database,
 	c: BroadcastInput,
-	opts: { env: unknown; media?: R2Bucket; sendAnyway?: boolean; role?: string }
+	opts: { env: unknown; draftId: number | null; media?: R2Bucket; sendAnyway?: boolean; role?: string }
 ): Promise<PreparedBroadcast | PrepareFailure> {
 	const listId = c.audience.include[0] ?? 0;
 	if (!c.subject) return { ok: false, error: 'Subject is required.' };
 	if (!c.from) return { ok: false, error: 'From address is required.' };
 	if (!c.templateId && bodyIsEmpty(c.body)) return { ok: false, error: 'Email body is empty.' };
 	if (!listId) return { ok: false, error: 'Choose a list or segment to send to.' };
+	// #883: more than 20 included or left-out groups is refused, never cut.
+	const tooBig = audienceTooBig(c.audience);
+	if (tooBig) return { ok: false, error: tooBig };
 	if (c.bestTime && !c.scheduledAt) return { ok: false, error: "Sending at each contact's best time needs a scheduled start." };
 	if (!fromAllowed(c.from, (await getSettings(db)).approved_senders)) {
 		return { ok: false, error: `From “${c.from}” isn't an approved Postmark sender (Settings → Approved senders).` };
@@ -90,6 +95,11 @@ export async function prepareBroadcast(
 			return { ok: false, error: `Template “${template.name}” is empty and so is the content.` };
 		}
 	}
+
+	if (!c.scheduledAt && opts.draftId && (await campaignHeld(db, opts.draftId))) return { ok: false, error: DRAFT_HELD_MESSAGE, hold: [] };
+	if (opts.draftId && opts.role !== 'admin' && (await heldAudienceChange(db, opts.draftId, c.audience))) return { ok: false, error: HELD_ADMIN_ONLY, hold: [] };
+	const held = await heldGroups(db, c.audience.include, opts.draftId);
+	if (held.length) return { ok: false, error: heldGroupsMessage(held), hold: held };
 
 	// #836: an included or excluded group that is a broken segment (a deleted list or score in its
 	// rules) refuses the send or schedule up front; nothing is stored.
@@ -214,36 +224,63 @@ export async function storeScheduled(
 		x.resendDelay || null,
 		p.bodyBlocks
 	];
-	const promote = (where: string, binds: unknown[]) =>
+	// #883: a new campaign is first written as a bare draft (no audience, so nothing can send it),
+	// then promoted like any draft.
+	let id = draftId;
+	const created = !id;
+	if (!id) {
+		const row = await db
+			.prepare(`INSERT INTO campaigns (subject, body_md, body_html, from_email, status) VALUES (?, ?, ?, ?, 'draft') RETURNING id`)
+			.bind(c.subject, p.bodyMd, p.htmlTemplate, c.from)
+			.first<{ id: number }>();
+		if (!row) return null;
+		id = row.id;
+	}
+	// #883: the audience (#332, resolved again by the scheduler when it fires), the topic (#414), the
+	// archive flag (#481) and the promotion to 'scheduled' are ONE batch, the promotion last. The
+	// first statement fails the whole batch unless the row is still the draft that was read (with
+	// `guard`, unchanged since then), so a lost race writes nothing at all.
+	const draftWhere = guard ? ` AND ${guard.where}` : '';
+	const draftBinds = guard ? guard.binds : [];
+	const stmts: D1PreparedStatement[] = [
+		db
+			.prepare(
+				`SELECT CASE WHEN EXISTS (SELECT 1 FROM campaigns WHERE id = ? AND status = 'draft'${draftWhere}) THEN 1
+				        ELSE json('not the draft that was read') END AS ok`
+			)
+			.bind(id, ...draftBinds),
+		...audienceStatements(db, id, c.audience),
+		db.prepare('UPDATE campaigns SET topic_list_id = ? WHERE id = ?').bind(c.topic, id),
+		...(x.archiveAfterSend !== null ? [db.prepare('UPDATE campaigns SET archive_after_send = ? WHERE id = ?').bind(x.archiveAfterSend ? 1 : 0, id)] : [])
+	];
+	const promoteAt = stmts.length;
+	stmts.push(
 		db
 			.prepare(
 				`UPDATE campaigns SET subject = ?, body_md = ?, body_html = ?, body_text = ?, list_id = ?, from_email = ?,
 				        status = 'scheduled', scheduled_at = ?, recipient_count = ?, tag_on_open = ?, tag_on_click = ?,
 				        resend_at = ?, resend_status = ?, resend_subject = ?, weekday_only = ?, best_time = ?,
 				        preheader = ?, template_id = ?, resend_delay = ?, body_blocks = ?, error = NULL
-				 WHERE id = ? AND status = 'draft'${where}
+				 WHERE id = ? AND status = 'draft'
 				 RETURNING id`
 			)
-			.bind(...fields, draftId, ...binds);
-	const row = draftId
-		? guard
-			? ((await db.batch<{ id: number }>([promote(` AND ${guard.where}`, guard.binds), ...guard.also]))[0].results[0] ?? null)
-			: await promote('', []).first<{ id: number }>()
-		: await db
-				.prepare(
-					`INSERT INTO campaigns (subject, body_md, body_html, body_text, list_id, from_email, status, scheduled_at, recipient_count, tag_on_open, tag_on_click, resend_at, resend_status, resend_subject, weekday_only, best_time, preheader, template_id, resend_delay, body_blocks)
-					 VALUES (?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					 RETURNING id`
-				)
-				.bind(...fields)
-				.first<{ id: number }>();
-	if (!row) return null;
-	// #332: the scheduler resolves these groups again when it fires.
-	await writeAudience(db, row.id, c.audience);
-	await writeTopic(db, row.id, c.topic);
-	// #481: "Publish to newsletter archive after sending" — applied when the scheduler sends it.
-	if (x.archiveAfterSend !== null) {
-		await db.prepare('UPDATE campaigns SET archive_after_send = ? WHERE id = ?').bind(x.archiveAfterSend ? 1 : 0, row.id).run();
+			.bind(...fields, id),
+		// The audit row (#802) right after the promotion: its `WHERE changes() > 0` reads it.
+		...(guard?.also ?? [])
+	);
+	let results: D1Result<{ id: number }>[];
+	try {
+		results = await db.batch<{ id: number }>(stmts);
+	} catch (e) {
+		if (created) {
+			// Our own bare draft: remove it, then report the failure.
+			await db.prepare(`DELETE FROM campaigns WHERE id = ? AND status = 'draft'`).bind(id).run();
+			throw e;
+		}
+		// The first statement refused: no longer the draft that was read. Anything else is an error.
+		const still = await db.prepare(`SELECT 1 AS ok FROM campaigns WHERE id = ? AND status = 'draft'${draftWhere}`).bind(id, ...draftBinds).first();
+		if (!still) return null;
+		throw e;
 	}
-	return row.id;
+	return results[promoteAt]?.results[0]?.id ?? null;
 }

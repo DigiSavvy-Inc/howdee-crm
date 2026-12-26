@@ -1,3 +1,4 @@
+import { ADDRESS_OPTED_OUT, addressOptedOut, unsubscribeForAddress } from '$lib/server/address-optout';
 import { displayLink } from '$lib/link-display';
 import { linkOptions } from '$lib/server/link-display';
 import { error, fail, type Actions } from '@sveltejs/kit';
@@ -9,7 +10,7 @@ import { enrollContactsInAutomation, listActiveAutomations, restartEnrollment } 
 import { enrollSkipReason } from '$lib/server/enroll-reason';
 import { addTagAndEnroll } from '$lib/server/contacts';
 import { syncCompanyMembership } from '$lib/server/companies';
-import { safeMetaJson } from '$lib/server/meta';
+import { fitMeta, parseStoredMeta } from '$lib/server/meta';
 import { customFieldByKey, listCustomFields } from '$lib/server/custom-fields';
 import { valueProblem, type FieldOption } from '$lib/custom-fields';
 import { guardReportUrl, keyedContactReportUrl, reportHost } from '$lib/server/report-url';
@@ -39,6 +40,10 @@ import { validateAdjust } from '$lib/scoring';
 import { cancelPending, pendingInfo, resendForContact } from '$lib/server/double-optin';
 import { bulkResubscribe, bulkUnsubscribe } from '$lib/server/contact-bulk';
 import { OPERATOR_UNSUB_REASON, UNSUBSCRIBE_REASONS } from '$lib/unsubscribe-page';
+
+/** #884: why the contact page refuses a custom field save. */
+const META_FULL = "This contact's custom fields are full. Shorten or remove a field, then save again.";
+const META_UNREADABLE = "This contact's stored custom fields could not be read, so nothing was saved.";
 
 type Contact = {
 	id: number;
@@ -386,9 +391,9 @@ export const actions: Actions = {
 		const data = await event.request.formData();
 
 		const email = String(data.get('email') ?? '').trim().toLowerCase();
+		const cur = await db.prepare('SELECT email FROM contacts WHERE id = ?').bind(id).first<{ email: string }>();
 		if (!isEmail(email)) {
 			// #744: an address saved before the stricter check stays editable while it is unchanged.
-			const cur = await db.prepare('SELECT email FROM contacts WHERE id = ?').bind(id).first<{ email: string }>();
 			if (!email || cur?.email !== email) return fail(400, { detailError: 'Enter a valid email address.' });
 		}
 
@@ -418,7 +423,9 @@ export const actions: Actions = {
 		if (!res.meta.changes) return fail(404, { detailError: 'Contact not found.' });
 		await syncCompanyMembership(db, id, company); // keep the company group in sync (#47)
 		await fireWatchedChange(db, id, before);
-		return { detailOk: true };
+		// #884: the new address was unsubscribed before: the contact is now too, and the page says so.
+		const optedOut = !!cur && cur.email !== email && (await addressOptedOut(db, email, id)) && (await unsubscribeForAddress(db, id));
+		return { detailOk: true, detailNote: optedOut ? ADDRESS_OPTED_OUT : null };
 	},
 
 	// Custom fields: stored as JSON in contacts.meta — same store webhook payload extras
@@ -447,16 +454,17 @@ export const actions: Actions = {
 		const row = await db.prepare('SELECT meta FROM contacts WHERE id = ?').bind(id).first<{ meta: string | null }>();
 		if (!row) return fail(404, { fieldError: 'Contact not found.' });
 		const before = await watchSnapshot(db, id); // #808: "Field changes", the date recheck mark
-		let meta: Record<string, unknown> = {};
-		try {
-			meta = row.meta ? JSON.parse(row.meta) : {};
-		} catch {
-			meta = {};
-		}
+		// #884: stored fields that can't be read, or a save that would not fit, are refused, so a
+		// save never deletes what is stored.
+		const stored = parseStoredMeta(row.meta);
+		if (!stored) return fail(400, { fieldError: META_UNREADABLE });
+		const meta: Record<string, unknown> = { ...stored };
 		if (typed && value === '') delete meta[name];
 		else meta[name] = value;
 		guardReportUrl(meta);
-		await db.prepare('UPDATE contacts SET meta = ? WHERE id = ?').bind(safeMetaJson(meta), id).run();
+		const fit = fitMeta(stored, meta);
+		if (fit.dropped.length) return fail(400, { fieldError: META_FULL });
+		await db.prepare('UPDATE contacts SET meta = ? WHERE id = ?').bind(fit.json, id).run();
 		await fireWatchedChange(db, id, before);
 		return { fieldOk: true };
 	},

@@ -23,6 +23,7 @@ let listId: number;
 beforeEach(async () => {
 	await db.batch([
 		db.prepare('DELETE FROM reports'),
+		db.prepare('DELETE FROM unsubscribes'),
 		db.prepare('DELETE FROM events'),
 		db.prepare('DELETE FROM recipients'),
 		db.prepare('DELETE FROM replies'),
@@ -312,6 +313,11 @@ describe('B11: rates carry decimals', () => {
 		for (const who of ids.slice(0, 4)) await event(camp, who, 'open', GMAIL);
 		await event(camp, ids[0]!, 'click');
 		await event(camp, ids[10]!, 'unsubscribe');
+		// #888: Unsubscribes are the campaign's unsubscribes rows.
+		await run(
+			`INSERT INTO unsubscribes (contact_id, campaign_id, email, reason) SELECT contact_id, campaign_id, email, 'one-click' FROM recipients WHERE id = ?`,
+			ids[10]!
+		);
 		await event(camp, ids[11]!, 'bounce');
 		await event(camp, ids[12]!, 'bounce');
 		await event(camp, ids[13]!, 'spam');

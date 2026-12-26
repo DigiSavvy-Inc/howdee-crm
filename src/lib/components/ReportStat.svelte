@@ -2,7 +2,7 @@
 	import StatCell from '$lib/components/StatCell.svelte';
 	import StatGroup from '$lib/components/StatGroup.svelte';
 	import type { MetricFormat } from '$lib/report-metrics';
-	import { changeSentence, changeTone, type CompareCell, type CompareMetric } from '$lib/report-compare';
+	import { cellBetter, changeSentence, changeTone, type CompareCell, type CompareMetric } from '$lib/report-compare';
 	import { formatCell, numericColumns } from '$lib/report-view';
 
 	let {
@@ -28,7 +28,7 @@
 	function toneFor(key: string): 'warn' | undefined {
 		const metric = compare?.metrics.find((item) => item.key === key);
 		const cell = compare?.cells?.[key];
-		return metric && cell && changeTone(cell.change, cell.better ?? metric.better) === 'worse' ? 'warn' : undefined;
+		return metric && cell && changeTone(cell.change, cellBetter(metric, cell)) === 'worse' ? 'warn' : undefined;
 	}
 </script>
 

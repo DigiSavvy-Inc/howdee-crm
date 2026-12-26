@@ -398,7 +398,8 @@ export function formatDateTime(value: string, tz: string): string {
 }
 
 /** One cell as the results table shows it. With `tz`, date-time cells read in that zone (#456). */
-export function formatCell(value: unknown, format: MetricFormat, tz?: string): string {
+/** One table cell. `cents` = money always shown with two decimals (`ReportColumn.cents`). */
+export function formatCell(value: unknown, format: MetricFormat, tz?: string, cents = false): string {
 	if (value == null || value === '') return '—';
 	if (format === 'date' && tz) return formatDateTime(String(value), tz);
 	if (format === 'pct') {
@@ -407,7 +408,7 @@ export function formatCell(value: unknown, format: MetricFormat, tz?: string): s
 	}
 	if (format === 'currency') {
 		const n = Number(value);
-		return Number.isFinite(n) ? n.toLocaleString('en-US') : '—';
+		return Number.isFinite(n) ? n.toLocaleString('en-US', cents ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : undefined) : '—';
 	}
 	if (format === 'hours' || format === 'count') {
 		const n = Number(value);
@@ -582,19 +583,23 @@ const TIME_KEYS = ['week', 'month', 'day', 'period', 'sent_at', 'created_at'];
 
 export type TimeUnit = 'day' | 'week' | 'month';
 
-type ChartColumn = { key: string; label: string; format: MetricFormat };
+type ChartColumn = { key: string; label: string; format: MetricFormat; cents?: boolean };
 
 type ChartInput = {
 	columns: ChartColumn[];
 	rows: Record<string, unknown>[];
 	chartSeries?: { xKey: string; yKey: string; yKeys?: string[] };
 	compare?: ReportComparison;
+	/** #888: the period still running: its label says so. */
+	currentPeriod?: string;
 };
 
 export type ChartSeriesView = { key: string; label: string; values: (number | null)[] };
 
 export type ChartView = {
 	format: MetricFormat;
+	/** Money shown with two decimals (`ReportColumn.cents`). */
+	cents?: boolean;
 	/** x labels, in display order (oldest first for a time axis). */
 	labels: string[];
 	/** Where each point sits, 0 … slotCount − 1 (time buckets leave unused slots empty). */
@@ -710,7 +715,9 @@ export function chartView(
 			values: rows.map((row, i) => (noSends[i] && column.format === 'pct' ? null : chartNumber(row[key])))
 		};
 	});
-	const view: ChartView = { format: first.format, labels: rows.map(labelOf), slots, slotCount, time, series, noSends };
+	const labels = rows.map((row) => periodLabel(labelOf(row), result.currentPeriod));
+	const view: ChartView = { format: first.format, labels, slots, slotCount, time, series, noSends };
+	if (first.cents) view.cents = true;
 	if (prevOf.size) view.previous = { key: `${keys[0]}:previous`, label: 'Previous period', values: rows.map((row) => prevOf.get(row) ?? null) };
 	return view;
 }
@@ -732,9 +739,17 @@ export function lineSegments(values: (number | null)[], slots: number[]): number
 	return out;
 }
 
+const SO_FAR = ' (so far)';
+
+/** #888: a week / month label, marked when it is the period still running ("2026-06-15 (so far)"). */
+export function periodLabel(label: string, current?: string): string {
+	return current != null && label === current ? label + SO_FAR : label;
+}
+
 /** Shorten an axis label without dropping it (a date key becomes MM/DD). */
 export function shortLabel(value: string, max = 14): string {
 	const text = value || '—';
+	if (text.endsWith(SO_FAR)) return shortLabel(text.slice(0, -SO_FAR.length), max) + SO_FAR;
 	const day = DAY_RE.exec(text);
 	if (day) return `${day[2]}/${day[3]}`;
 	return text.length > max ? `${text.slice(0, max - 1)}…` : text;

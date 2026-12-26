@@ -20,10 +20,32 @@ function ids(raw: unknown[]): number[] {
 		const n = typeof v === 'number' ? v : Number(v);
 		if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n);
 	}
-	return out.slice(0, MAX_AUDIENCE_GROUPS);
+	// #883: never cut here. A cut exclusion would widen the send; `audienceTooBig` refuses instead.
+	return out;
 }
 
-/** De-duplicated, capped; a group both included and excluded is excluded. */
+/** #883: what Compose, Save draft, schedule and send say when an audience has too many groups. */
+export const AUDIENCE_TOO_MANY_MESSAGE = `An email can go to at most ${MAX_AUDIENCE_GROUPS} lists or segments, and leave out at most ${MAX_AUDIENCE_GROUPS}. Remove some and try again.`;
+
+/** #883: Save draft when a picked group was deleted meanwhile: refused, the group is taken out of
+ *  the audience shown on the page, and the rest of the form is kept. */
+export const DRAFT_AUDIENCE_MISSING_MESSAGE =
+	'Not saved: a list or segment in the audience was deleted, so it was taken out of the audience below. Check the audience and save again. Your other changes are still here.';
+
+/** #883: the refusal for an audience over the cap (null = within it). Counted after de-duplication. */
+export function audienceTooBig(a: Audience): string | null {
+	return a.include.length > MAX_AUDIENCE_GROUPS || a.exclude.length > MAX_AUDIENCE_GROUPS ? AUDIENCE_TOO_MANY_MESSAGE : null;
+}
+
+/** #883: thrown by the send resolver for an audience over the cap (it is never cut). */
+export class AudienceTooBigError extends Error {
+	constructor() {
+		super(AUDIENCE_TOO_MANY_MESSAGE);
+		this.name = 'AudienceTooBigError';
+	}
+}
+
+/** De-duplicated (never cut, #883); a group both included and excluded is excluded. */
 export function normalizeAudience(a: { include?: unknown[]; exclude?: unknown[] }): Audience {
 	const exclude = ids(a.exclude ?? []);
 	return { include: ids(a.include ?? []).filter((id) => !exclude.includes(id)), exclude };
@@ -146,6 +168,7 @@ export async function assertAudienceHealthy(db: D1Database, a: Audience, health?
  *  of an excluded group. Subscribed / archived rules are recipientsForList's, unchanged.
  *  #836: throws `DeadAudienceError` for a dead or broken group (assertAudienceHealthy). */
 export async function recipientsForAudience(db: D1Database, a: Audience, opts: { topicId?: number | null; health?: RuleHealth } = {}): Promise<SendableRow[]> {
+	if (audienceTooBig(a)) throw new AudienceTooBigError(); // #883: refused, never cut
 	await assertAudienceHealthy(db, a, opts.health);
 	const seen = new Map<number, SendableRow>();
 	for (const id of a.include) {
@@ -168,7 +191,12 @@ export async function includedMemberIds(db: D1Database, a: Audience, health?: Ru
 export async function audienceCount(db: D1Database, a: Audience, opts: { topicId?: number | null; health?: RuleHealth } = {}): Promise<number> {
 	await assertAudienceHealthy(db, a, opts.health);
 	const seen = new Set<number>();
-	for (const list of await listRows(db, a.include)) for (const id of await memberIds(db, list, true)) seen.add(id);
+	for (const list of await listRows(db, a.include)) {
+		const members = await memberIds(db, list, true);
+		// #884: someone who opted out of this list itself isn't mailed through it (recipientsForList).
+		const out = await optedOutIds(db, members, list.id);
+		for (const id of members) if (!out.has(id)) seen.add(id);
+	}
 	if (seen.size && a.exclude.length) for (const id of await excludedIds(db, a.exclude)) seen.delete(id);
 	// #414: contacts who opted out of the email's topic are left out too.
 	if (seen.size && opts.topicId) for (const id of await optedOutIds(db, [...seen], opts.topicId)) seen.delete(id);

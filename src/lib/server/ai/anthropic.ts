@@ -134,6 +134,8 @@ export function anthropicBody(req: StreamRequest): Record<string, unknown> {
 	};
 	// #389 (report builder), #387 (Draft reply) and #388 (account briefs) call without tools; the API wants no empty list then.
 	if (tools.length) body.tools = tools;
+	// #882: a closing answer. `none` forbids calls; it does not force one, so every model takes it.
+	if (tools.length && req.noToolCalls) body.tool_choice = { type: 'none' };
 	// No `tool_choice` (#679): current models refuse a forced tool, so the default (auto) applies
 	// and Ask AI's prompt asks for its one tool. A tool's own fields (e.g. `eager_input_streaming`)
 	// pass through the spread above.

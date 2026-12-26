@@ -165,7 +165,7 @@ describe('loop with a mocked provider', () => {
 		const r = await runTurn(opts);
 		expect(r.stopReason).toBe('deadline');
 		expect(persisted).toEqual([{ role: 'assistant', content: [{ type: 'text', text: 'partial' }], usage: ZERO, costMicros: 0 }]);
-		expect(events.some((e) => e.type === 'error' && /3 minutes/.test(e.message))).toBe(true);
+		expect(events.some((e) => e.type === 'error' && /ran longer than/.test(e.message))).toBe(true);
 	});
 
 	it('honours abort (Stop) mid-stream and before the next tool', async () => {

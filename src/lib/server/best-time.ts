@@ -1,7 +1,8 @@
-import { sendCampaignEmail } from './send';
+import { sendCampaignEmail, SendRecordError, UNCONFIRMED_ROW_NOTE, unconfirmedRowError, withUnconfirmed } from './send';
 import { autoPublishOnSent } from './newsletter-archive';
 import { RECIPIENT_COLS, type SendableRow } from './segments';
 import type { EngineConfig } from './automations';
+import { campaignTopicId, withoutNewTopicOptouts, withoutOptedOut } from './topics';
 
 // Send at each contact's best time (#115). A scheduled broadcast with
 // campaigns.best_time = 1 doesn't send when it fires: processScheduledCampaigns calls
@@ -21,6 +22,8 @@ import type { EngineConfig } from './automations';
 export const BEST_TIME_WINDOW_HOURS = 24;
 const DRAIN_LIMIT = 300;
 const STALE_MINUTES = 15;
+/** A claim that never resolved: the provider may or may not have the message. */
+const INTERRUPTED = 'Send interrupted (not retried)';
 const ID_CHUNK = 90; // D1 caps a statement at 100 bound variables
 
 function chunk<T>(arr: T[], size: number): T[][] {
@@ -67,7 +70,7 @@ export async function queueBestTimeRecipients(
 
 	const insert = db.prepare(
 		`INSERT INTO recipients (campaign_id, contact_id, email, status, send_after, send_cohort)
-		 VALUES (?, ?, ?, 'queued', ?, ?)`
+		 VALUES (?, (SELECT id FROM contacts WHERE id = ?), ?, 'queued', ?, ?)`
 	);
 	let best = 0;
 	const stmts = recipients.map((r) => {
@@ -86,6 +89,7 @@ type CampaignRow = {
 	body_text: string | null;
 	body_md: string;
 	from_email: string;
+	scheduled_at: string | null;
 };
 
 type ClaimedRow = SendableRow & { row_id: number; subscribed: number; archived_at: string | null };
@@ -103,7 +107,7 @@ export async function processBestTimeQueue(
 	// A claim that never resolved — don't resend (Postmark may already have it).
 	await db
 		.prepare(
-			`UPDATE recipients SET status = 'error', error = 'Send interrupted (not retried)'
+			`UPDATE recipients SET status = 'error', error = '${INTERRUPTED}'
 			 WHERE status = 'sending' AND send_after IS NOT NULL
 			   AND send_after <= datetime('now', '-${STALE_MINUTES} minutes')`
 		)
@@ -114,6 +118,7 @@ export async function processBestTimeQueue(
 			`SELECT r.id, r.campaign_id FROM recipients r
 			 JOIN campaigns c ON c.id = r.campaign_id
 			 WHERE r.status = 'queued' AND r.send_after <= datetime('now') AND c.status = 'sending'
+			   AND c.best_time_queueing_since IS NULL
 			 ORDER BY r.send_after, r.id LIMIT ?`
 		)
 		.bind(opts.limit ?? DRAIN_LIMIT)
@@ -128,10 +133,13 @@ export async function processBestTimeQueue(
 
 	for (const [campaignId, ids] of byCampaign) {
 		const c = await db
-			.prepare(`SELECT id, subject, body_html, body_text, body_md, from_email FROM campaigns WHERE id = ?`)
+			.prepare(`SELECT id, subject, body_html, body_text, body_md, from_email, scheduled_at FROM campaigns WHERE id = ?`)
 			.bind(campaignId)
 			.first<CampaignRow>();
 		if (!c) continue;
+		// #883: the email's topic (#414), read before the claim: a read that fails claims nothing,
+		// so the rows stay queued for the next tick instead of being marked interrupted.
+		const topicId = await campaignTopicId(db, c.id);
 
 		// Claim: queued → sending. send_after is restamped to the claim time, so the
 		// stale sweep above measures from the claim, not the planned slot.
@@ -162,7 +170,12 @@ export async function processBestTimeQueue(
 				.all<ClaimedRow>();
 			rows.push(...res.results);
 		}
-		const sendable = rows.filter((r) => r.subscribed === 1 && !r.archived_at);
+		// #883: and anyone who opted out of the email's topic since the queue was built, the rule
+		// every other send path applies (recipientsForAudience / nonOpenerRecipients).
+		const live = rows.filter((r) => r.subscribed === 1 && !r.archived_at);
+		// Also anyone who opted out of any included topic list since then (from the scheduled time on,
+		// which is never later than the queue).
+		const sendable = await withoutNewTopicOptouts(db, await withoutOptedOut(db, live, topicId), c.id, c.scheduled_at);
 		const keep = new Set(sendable.map((r) => r.row_id));
 		const drop = claimed.filter((id) => !keep.has(id));
 		for (const part of chunk(drop, ID_CHUNK)) {
@@ -174,6 +187,7 @@ export async function processBestTimeQueue(
 		summary.dropped += drop.length;
 		if (sendable.length === 0) continue;
 
+		let providerCalled = false;
 		try {
 			const res = await sendCampaignEmail(db, {
 				token: cfg.token,
@@ -188,14 +202,17 @@ export async function processBestTimeQueue(
 				from: c.from_email,
 				stream: cfg.stream,
 				replyToInbound: cfg.inboundAddress,
-				recipientRowIds: sendable.map((r) => r.row_id)
+				recipientRowIds: sendable.map((r) => r.row_id),
+				onProviderCall: () => (providerCalled = true)
 			});
 			summary.sent += res.accepted;
 			summary.failed += res.failed;
 		} catch (e) {
-			// Thrown before the rows were written (e.g. Postmark unreachable) — same as a
-			// broadcast that throws: those recipients are marked failed, not retried.
-			const msg = e instanceof Error ? e.message.slice(0, 300) : 'send error';
+			// A database error (a provider failure comes back as error results). The rows that could
+			// not be written are closed as errors, not retried. #883: once the provider was asked,
+			// each says it may have been sent, unless the provider refused everything.
+			const raw = e instanceof Error ? e.message.slice(0, 300) : 'send error';
+			const msg = providerCalled && !(e instanceof SendRecordError && !e.mayHaveSent) ? unconfirmedRowError(raw) : raw;
 			for (const part of chunk(sendable.map((r) => r.row_id), ID_CHUNK)) {
 				await db
 					.prepare(
@@ -220,13 +237,16 @@ async function finishDrainedCampaigns(db: D1Database): Promise<number> {
 			`SELECT c.id,
 			        (SELECT COUNT(*) FROM recipients WHERE campaign_id = c.id AND status = 'accepted') AS accepted,
 			        (SELECT COUNT(*) FROM recipients WHERE campaign_id = c.id AND status = 'error') AS failed,
-			        (SELECT error FROM recipients WHERE campaign_id = c.id AND status = 'error' ORDER BY id LIMIT 1) AS first_error
+			        (SELECT COUNT(*) FROM recipients WHERE campaign_id = c.id AND status = 'error'
+			           AND (error = ?1 OR instr(error, ?2) > 0)) AS unknown,
+			        (SELECT TRIM(REPLACE(error, ?2, '')) FROM recipients WHERE campaign_id = c.id AND status = 'error' ORDER BY id LIMIT 1) AS first_error
 			 FROM campaigns c
-			 WHERE c.status = 'sending' AND c.best_time = 1
+			 WHERE c.status = 'sending' AND c.best_time = 1 AND c.best_time_queueing_since IS NULL
 			   AND NOT EXISTS (SELECT 1 FROM recipients WHERE campaign_id = c.id AND status IN ('queued', 'sending'))
 			 LIMIT 20`
 		)
-		.all<{ id: number; accepted: number; failed: number; first_error: string | null }>();
+		.bind(INTERRUPTED, UNCONFIRMED_ROW_NOTE)
+		.all<{ id: number; accepted: number; failed: number; unknown: number; first_error: string | null }>();
 	let n = 0;
 	for (const r of rows.results) {
 		const res = await db
@@ -237,7 +257,7 @@ async function finishDrainedCampaigns(db: D1Database): Promise<number> {
 			.bind(
 				r.accepted > 0 ? 'sent' : 'failed',
 				r.accepted,
-				r.failed > 0 ? `${r.failed} failed. First error: ${r.first_error ?? 'unknown'}` : r.accepted > 0 ? null : 'No subscribed contacts at send time',
+				r.failed > 0 ? withUnconfirmed(`${r.failed} failed. First error: ${r.first_error ?? 'unknown'}`, r.unknown) : r.accepted > 0 ? null : 'No subscribed contacts at send time',
 				r.id
 			)
 			.run();

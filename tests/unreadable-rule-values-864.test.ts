@@ -28,7 +28,9 @@ type Probe = {
 	walker: Record<string, Walk>;
 	year: Record<string, Record<string, YearOp>>;
 };
-const MAIN = MAIN_JSON as unknown as Probe;
+// #886, on purpose: a custom field "exists" rule reads the fields only when they are valid JSON (one
+// contact's damaged fields used to fail the whole query). Same members; main's SQL text is read as this.
+const MAIN = JSON.parse(JSON.stringify(MAIN_JSON).replaceAll('json_extract(c.meta, ?) IS NOT NULL', 'json_extract(CASE WHEN json_valid(c.meta) THEN c.meta END, ?) IS NOT NULL')) as Probe;
 
 const threw = (o: Outcome | undefined) => !!o && 'threw' in o;
 const okOf = (o: Outcome) => (o as { ok: unknown }).ok;
@@ -37,6 +39,15 @@ const okOf = (o: Outcome) => (o as { ok: unknown }).ok;
 const asMarked = (rules: unknown[]) => compileSegment({ match: (rules.length > 1 ? 'any' : 'all') as 'any' | 'all', rules } as SegmentRules);
 const MARKED = { field: 'tag', op: 'has', invalid: 'deleted_tag' } as unknown as SegmentRule;
 const VIP = { field: 'tag', op: 'has', value: 'VIP' } as SegmentRule;
+
+/** #878 (closed by #886), on purpose: a Condition step's or contact conditions' rule with an unknown
+ *  `invalid` mark keeps its mark when rules are read, so a rename leaves it as stored. On main the mark
+ *  was dropped and the rule was renamed as if it were healthy. */
+const KEEPS_MARK = ['review 4: tag not VIP, invalid stale @ gate', 'review 4: tag not VIP, invalid stale @ entry'];
+const RENAME_KEEPS_MARK = {
+	result: { ok: true },
+	after: JSON.stringify({ match: 'all', rules: [{ field: 'tag', op: 'has', value: 'Platinum' }, { field: 'tag', op: 'not', value: 'VIP', invalid: 'stale' }] })
+};
 
 let BRANCH: Probe;
 
@@ -185,6 +196,10 @@ describe('#864: rename, merge and delete over every store', () => {
 					const m = main[op];
 					const h = here[op];
 					expect(threw(h.result), `${op} must not throw`).toBe(false);
+					if (op === 'rename tag' && KEEPS_MARK.includes(key)) {
+						expect(h, op).toEqual(RENAME_KEEPS_MARK);
+						continue;
+					}
 					if (!threw(m.result)) {
 						expect(h, op).toEqual(m);
 						continue;
@@ -360,7 +375,7 @@ describe('#864: review scenarios', () => {
 	it('4: a rule with an unknown invalid marker is renamed and marked as on main', () => {
 		for (const s of STORES) {
 			const key = `review 4: tag not VIP, invalid stale @ ${s}`;
-			expect(BRANCH.walker[key]).toEqual(MAIN.walker[key]);
+			expect(BRANCH.walker[key]).toEqual(KEEPS_MARK.includes(key) ? { ...MAIN.walker[key], 'rename tag': RENAME_KEEPS_MARK } : MAIN.walker[key]);
 		}
 	});
 

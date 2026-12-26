@@ -162,12 +162,15 @@
 				class="del"
 				use:enhance={({ cancel }) => {
 					const n = co.contact_count;
-					if (!confirm(`Delete “${co.name}”? ${n ? `Its ${n} contact${n === 1 ? '' : 's'} keep their company text but are unlinked.` : ''}`)) cancel();
+					// #886: what names it (those conditions will match nobody).
+					const uses = (data.deleteUses ?? []).join('\n');
+					if (!confirm(`Delete “${co.name}”? ${n ? `Its ${n} contact${n === 1 ? '' : 's'} keep their company text but are unlinked.` : ''}${uses ? `\n\n${uses}` : ''}`)) cancel();
 				}}
 			>
 				<button type="submit" class="secondary small">Delete company</button>
 			</form>
 		</div>
+		{#if form && 'deleteError' in form && typeof form.deleteError === 'string'}<p class="notice err" role="alert">{form.deleteError}</p>{/if}
 	{/if}
 
 	<dl class="facts">

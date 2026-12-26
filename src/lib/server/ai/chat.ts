@@ -202,9 +202,15 @@ export async function handleAction(event: RequestEvent, opts: { fetch?: typeof f
 	if (!row) return json({ error: 'Action not found.' }, { status: 404 });
 
 	let op = '';
+	let confirmed: string[] = [];
+	let shown: string[] = [];
 	try {
-		const b = (await event.request.json()) as { op?: unknown } | null;
+		const b = (await event.request.json()) as { op?: unknown; confirm?: unknown; notes?: unknown } | null;
 		op = typeof b?.op === 'string' ? b.op : '';
+		// #885: Undo anyway sends back the notes it was shown (a bare true confirms nothing).
+		const texts = (v: unknown) => (Array.isArray(v) ? v.filter((n): n is string => typeof n === 'string') : []);
+		confirmed = texts(b?.confirm);
+		shown = texts(b?.notes); // Approve sends the notes on the card; none sent = none seen
 	} catch {
 		/* → 400 */
 	}
@@ -224,8 +230,8 @@ export async function handleAction(event: RequestEvent, opts: { fetch?: typeof f
 	};
 
 	if (op === 'undo') {
-		const r = await undoAction(ctx, row, writeTool);
-		if (!r.ok) return json({ error: r.error, action: cardOf(row) }, { status: r.status });
+		const r = await undoAction(ctx, row, writeTool, { confirmed });
+		if (!r.ok) return json({ error: r.error, action: cardOf(row), ...(r.confirm ? { confirm: r.confirm } : {}) }, { status: r.status });
 		return json({ action: r.card, already: r.already });
 	}
 
@@ -245,8 +251,8 @@ export async function handleAction(event: RequestEvent, opts: { fetch?: typeof f
 	if (keyProblem) return json({ error: keyProblem, reason: 'no_key' }, { status: 503 });
 	const effort = effortFor(model, thread.effort ?? cfg.defaultEffort);
 
-	const r = await resolvePending(ctx, row, op, writeTool);
-	if (!r.ok) return json({ error: r.error, action: cardOf(row) }, { status: r.status });
+	const r = await resolvePending(ctx, row, op, writeTool, { shown });
+	if (!r.ok) return json({ error: r.error, action: r.card ?? cardOf(row) }, { status: r.status });
 	await appendMessage(db, thread.id, { role: 'tool', content: [r.result] });
 	return streamTurn(event, { db, user, cfg, threadId: thread.id, model, effort, prelude: [{ type: 'action', action: r.card }], fetch: opts.fetch });
 }

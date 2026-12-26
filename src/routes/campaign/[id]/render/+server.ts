@@ -2,6 +2,7 @@ import { json, type RequestHandler } from '@sveltejs/kit';
 import { getDB, env } from '$lib/server/db';
 import { publicBaseUrlFor } from '$lib/server/public-url';
 import { renderForRecipient } from '$lib/server/render-preview';
+import { canSeeBilling } from '$lib/server/integrations/zoho';
 
 // #127: "View email" dialog's "Viewing as" picker — renders the campaign through the
 // exact send-time pipeline for a given recipient (or the template as authored).
@@ -33,7 +34,9 @@ export const GET: RequestHandler = async (event) => {
 	const secret = env(event, 'SESSION_SECRET');
 	const baseUrl = await publicBaseUrlFor(event);
 
-	const rendered = await renderForRecipient(db, { campaignId, recipientId, secret, baseUrl });
+	// #885: billing merge tags only for a viewer who may see billing.
+	const billing = await canSeeBilling(db, event.locals?.user ?? null);
+	const rendered = await renderForRecipient(db, { campaignId, recipientId, secret, baseUrl, billing });
 	if (!rendered) return json({ error: 'not found' }, { status: 404 });
 
 	return json(rendered);

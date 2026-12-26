@@ -232,6 +232,7 @@ export const ENTITY_FILTERS: Record<ReportEntity, readonly EntityFilterDef[]> = 
 		{ field: 'bounced', ops: ['hard', 'any', 'none'], value: 'none' },
 		{ field: 'spam', ops: ['yes', 'no'], value: 'none' },
 		{ field: 'tier', ops: ['is', 'not'], value: 'tier' },
+		{ field: 'last_human_open', ops: ['not_within'], value: 'number' },
 		{ field: 'company_metric', ops: 'metric', value: 'number', value2: 'company_metric' }
 	],
 	companies: [
@@ -577,6 +578,7 @@ function assertContactEntityFilter(field: string, op: string, value: string | un
 	if (field === 'pipeline' && (op === 'is' || op === 'not')) return requirePositiveInt(value, 'pipeline');
 	if (field === 'bounced' && (op === 'hard' || op === 'any' || op === 'none')) return;
 	if (field === 'spam' && (op === 'yes' || op === 'no')) return;
+	if (field === 'last_human_open' && op === 'not_within') return requireNumber(value, 'last_human_open');
 	if (field === 'tier' && (op === 'is' || op === 'not')) {
 		if (!isTier(value)) throw new ReportError(`Unknown engagement tier "${value ?? ''}".`);
 		return;

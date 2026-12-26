@@ -423,7 +423,8 @@ describe('deals by owner', () => {
 			{ owner: 'No owner', open_deals: 2, open_value: 4000, won: 0, lost: 1 },
 			{ owner: 'Una', open_deals: 1, open_value: 2000, won: 1, lost: 0 },
 			{ owner: 'Bo', open_deals: 1, open_value: 1000, won: 0, lost: 1 },
-			{ owner: 'No card today', open_deals: 0, open_value: 0, won: 0, lost: 1 }
+			// #888: no open deal with a value: blank, not 0.
+			{ owner: 'No card today', open_deals: 0, open_value: null, won: 0, lost: 1 }
 		]);
 		const asMember = await report('deals-by-owner', '', member);
 		expect(asMember.columns.map((c) => c.key)).toEqual(['owner', 'open_deals', 'won', 'lost']);

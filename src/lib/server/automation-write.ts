@@ -86,7 +86,6 @@ import {
 	type TriggerSpec
 } from '$lib/automation-spec';
 import {
-	configEmailIds,
 	isEngagementKind,
 	LINK_OPS,
 	linkMatches,
@@ -120,6 +119,7 @@ import {
 	triggerConfigEmailIds
 } from '$lib/contact-triggers';
 import { TRIGGER_COLUMNS, legacyMirror, triggersOf } from './automation-triggers';
+import { repointTriggerRefs, stepTriggerRefProblem, triggerStepRefs, type TriggerStepRef } from './step-trigger-refs';
 import {
 	cleanResendGuard,
 	cleanRestartWindow,
@@ -1181,7 +1181,7 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 	// #397: wait-until step. Only event / rules waits (#626) have lanes, so switching a wait whose lanes hold
 	// steps to another mode is refused (the steps would be stranded).
 	if (type === 'wait') {
-		const w = normalizeWait(f.wait);
+		const w = normalizeWait(f.wait, { stored: ctx.check }); // #886: a stored wait is read as the engine reads it
 		if (!w.ok) return fail(w.error);
 		// #627: the field must be a defined custom field of type date.
 		if (w.wait.mode === 'field_date') {
@@ -1201,7 +1201,7 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 		// #626: the rules are checked like a Condition step's (complete, lists / forms exist,
 		// compilable). Email-step rules were already refused by normalizeWait.
 		if (w.wait.mode === 'rules') {
-			const problem = await conditionRulesProblem(db, ctx.automationId, w.wait.rules ?? null);
+			const problem = await conditionRulesProblem(db, ctx.automationId, w.wait.rules ?? null, { stored: ctx.check });
 			if (problem) return fail(`Wait conditions: ${problem}`);
 			// #809: "Only count what happens after the wait starts". Left out = the stored rules
 			// wait's value on an edit (off for waits made before the switch), on for a new one.
@@ -1337,7 +1337,7 @@ async function stepColumns(db: D1Database, type: string, f: StepFields, ctx: Ste
 				db,
 				ctx.automationId,
 				set,
-				refs ? { emailStepRef: (v) => refs.get(v) === 'email' } : {}
+				{ ...(refs ? { emailStepRef: (v: string) => refs.get(v) === 'email' } : {}), stored: ctx.check }
 			);
 			if (problem || !set) return fail(problem ?? 'Add at least one rule.');
 			const cols: Cols = { gate_rules: JSON.stringify(set), gate_kind: null, gate_name: null, gate_value: null, gate_ref_id: null, split_pct: null, ...timing };
@@ -2146,7 +2146,7 @@ export async function deleteStep(
 	const doomedIds = subtree.results.map((r) => r.id);
 	// #839: an email step a condition outside the subtree names ("opened step 2") can't go: its sent
 	// mail would be detached and the condition's answer would change for everyone. Before any write.
-	const inUse = await stepInUseProblem(db, automationId, doomedIds, step.id);
+	const inUse = (await stepInUseProblem(db, automationId, doomedIds, step.id)) ?? (await stepTriggerRefProblem(db, automationId, doomedIds)); // #887: starts too
 	if (inUse) return fail(inUse, 409);
 	const ph = doomedIds.map(() => '?').join(', ');
 
@@ -2167,7 +2167,7 @@ export async function deleteStep(
 			await db
 				.prepare(
 					`UPDATE automation_enrollments
-					 SET current_step_id = ?, next_run_at = ?, attempts = 0, wait_started_at = NULL
+					 SET current_step_id = ?, next_run_at = ?, attempts = 0, wait_started_at = NULL, claimed_until = NULL
 					 WHERE automation_id = ? AND current_step_id IN (${ph}) AND status = 'active'`
 				)
 				.bind(next.id, dueLiteral, automationId, ...doomedIds)
@@ -2176,7 +2176,7 @@ export async function deleteStep(
 			await db
 				.prepare(
 					`UPDATE automation_enrollments
-					 SET current_step_id = ?, next_run_at = datetime('now', ?), attempts = 0, wait_started_at = NULL
+					 SET current_step_id = ?, next_run_at = datetime('now', ?), attempts = 0, wait_started_at = NULL, claimed_until = NULL
 					 WHERE automation_id = ? AND current_step_id IN (${ph}) AND status = 'active'`
 				)
 				.bind(next.id, `+${Math.max(0, next.delay_before_seconds)} seconds`, automationId, ...doomedIds)
@@ -2186,7 +2186,7 @@ export async function deleteStep(
 		await db
 			.prepare(
 				`UPDATE automation_enrollments
-				 SET status = 'completed', next_run_at = NULL, current_step_id = NULL, ended_at = datetime('now')
+				 SET status = 'completed', next_run_at = NULL, current_step_id = NULL, claimed_until = NULL, ended_at = datetime('now')
 				 WHERE automation_id = ? AND current_step_id IN (${ph}) AND status = 'active'`
 			)
 			.bind(automationId, ...doomedIds)
@@ -2480,6 +2480,8 @@ export type StepSnapshot = {
 	rows: SpecRow[];
 	/** Steps outside the subtree that pointed into it (go-to targets, opened / clicked refs). */
 	referrers: { id: number; field: 'target_step_id' | 'gate_ref_id'; old: number }[];
+	/** #887: start triggers that named an email step of the subtree (re-pointed on undo). */
+	triggers?: TriggerStepRef[];
 };
 
 /** Read a step's subtree before it is deleted; null when the step doesn't exist. */
@@ -2499,7 +2501,8 @@ export async function stepSnapshot(db: D1Database, automationId: number, stepId:
 		if (g && ids.has(g)) referrers.push({ id: o.id, field: 'gate_ref_id', old: g });
 	}
 	const root = rows[0];
-	return { v: 1, automation_id: automationId, parent_step_id: root.parent_step_id, branch_label: root.branch_label, position: root.position, rows, referrers };
+	const triggers = await triggerStepRefs(db, [...ids]); // #887
+	return { v: 1, automation_id: automationId, parent_step_id: root.parent_step_id, branch_label: root.branch_label, position: root.position, rows, referrers, triggers };
 }
 
 /**
@@ -2549,6 +2552,7 @@ export async function restoreStepSnapshot(
 			.bind(now, r.id, automationId, r.old)
 			.run();
 	}
+	await repointTriggerRefs(db, snap.triggers, ids); // #887: starts that named a restored email step
 	await compactPositions(db, automationId);
 	const secretLost = snap.rows.some((r) => r.action_kind === 'webhook' && !!r.has_secret);
 	return { ok: true, data: { step_id: ids.get(snap.rows[0].id)!, ...(secretLost ? { notice: WEBHOOK_SECRET_AGAIN } : {}) } };

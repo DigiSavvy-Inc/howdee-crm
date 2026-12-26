@@ -5,6 +5,8 @@
 
 import { HELD_TEST_SEND_TEXT, isHeldMessageId } from '$lib/recipient-allowlist';
 import { companyMergeFields } from './company-metrics';
+import { blankBillingFields, usesBillingTags } from './billing-merge';
+import { canSeeBilling } from './integrations/zoho';
 import { fillRecipientTemplates, UNSUB_PLACEHOLDER } from './email';
 import { buildCondCtx } from '$lib/conditionals';
 import type { TemplateRow } from './templates';
@@ -13,6 +15,16 @@ import { getSignature } from './email-signature';
 import { signUnsub } from './token';
 import { asMailProvider, streamFields, toMailResult, type MailProvider } from './mail';
 import { listUnsubscribeHeaders, unsubscribeProblems, UNSUB_REFUSED_PREFIX } from '$lib/list-unsubscribe';
+
+/** #885: may this person see billing figures? Nobody given, or a failed read, means no. */
+async function viewerSeesBilling(db: D1Database, viewer: { role: string } | null | undefined): Promise<boolean> {
+	if (!viewer) return false;
+	try {
+		return await canSeeBilling(db, viewer);
+	} catch {
+		return false;
+	}
+}
 
 export type TestSendInput = {
 	from: string;
@@ -23,6 +35,9 @@ export type TestSendInput = {
 	templateId?: number | null;
 	/** A 1:1 test: no unsubscribe footer, no headers (like the real direct send). */
 	direct?: boolean;
+	/** #885: who asked for the test. Billing merge tags are filled only when this person may see
+	 *  billing (canSeeBilling); anyone else, or no viewer given, gets them blank. */
+	viewer?: { role: string } | null;
 };
 
 /** #700: `provider` = the active sending provider; without one, a Postmark adapter for `token`
@@ -30,7 +45,11 @@ export type TestSendInput = {
 export type TestSendEnv = { token?: string; stream: string; secret: string; baseUrl: string; provider?: MailProvider | null };
 
 /** Render (template, merge tags, conditionals for the recipient's contact record) and send. */
-export async function sendTestEmail(db: D1Database, env: TestSendEnv, input: TestSendInput): Promise<{ ok: true } | { ok: false; error: string }> {
+export async function sendTestEmail(
+	db: D1Database,
+	env: TestSendEnv,
+	input: TestSendInput
+): Promise<{ ok: true; billingBlanked?: boolean } | { ok: false; error: string }> {
 	const { from, to: testTo, subject, body, preheader } = input;
 	const isDirect = !!input.direct;
 
@@ -75,7 +94,11 @@ export async function sendTestEmail(db: D1Database, env: TestSendEnv, input: Tes
 	}
 
 	// #170: {{company.*}} from the test address's contact, when it has a company.
-	const companyFields = contact ? (await companyMergeFields(db, [contact.id])).get(contact.id) : null;
+	const allFields = contact ? (await companyMergeFields(db, [contact.id])).get(contact.id) : null;
+	// #885: exact billing figures only for someone who may see billing.
+	const sees = !allFields || (await viewerSeesBilling(db, input.viewer));
+	const companyFields = sees ? allFields : blankBillingFields(allFields);
+	const billingBlanked = !sees && usesBillingTags(subject, testHtml, testText);
 	const filled = fillRecipientTemplates(
 		{ subject, html: testHtml, text: testText },
 		unsubUrl,
@@ -106,5 +129,5 @@ export async function sendTestEmail(db: D1Database, env: TestSendEnv, input: Tes
 	if (!res || res.ErrorCode !== 0) return { ok: false, error: `${provider.label} error: ${res?.Message ?? 'no response'}` };
 	// #811: the test recipient allowlist held it: never reported as sent.
 	if (isHeldMessageId(res.MessageID)) return { ok: false, error: HELD_TEST_SEND_TEXT };
-	return { ok: true };
+	return billingBlanked ? { ok: true, billingBlanked: true } : { ok: true };
 }

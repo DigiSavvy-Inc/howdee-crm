@@ -246,7 +246,7 @@
 			action="?/bulkResubscribe"
 			use:enhance={confirmed(
 				() =>
-					`Resubscribe ${label(count)}?\n\nOnly resubscribe people who have agreed to get your email. Addresses that hard-bounced or marked you as spam stay suppressed in Postmark, so they still won't be sent to.`
+					`Resubscribe ${label(count)}?\n\nOnly resubscribe people who have agreed to get your email. If Postmark holds a manual suppression for them, it is lifted. Addresses that hard-bounced or marked you as spam stay suppressed in Postmark, so they still won't be sent to.`
 			)}
 		>
 			{@render selection()}

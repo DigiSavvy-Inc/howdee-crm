@@ -110,3 +110,14 @@ export function upsertAction<T extends { kind: string; actions?: ActionCard[] }>
 	}
 	if (current) (current.actions ??= []).push(card);
 }
+
+/**
+ * #885: the body the panel posts to /api/assistant/actions/:id. `shown` = the notes on the screen:
+ * the card's for Approve, the question's for "Undo anyway" (leave it out for a first Undo). The
+ * server works the notes out again and asks once more when one of them was not shown.
+ */
+export function actionRequest(op: 'approve' | 'cancel' | 'undo', shown?: readonly string[] | null): { op: string; notes?: string[]; confirm?: string[] } {
+	if (op === 'approve') return { op, notes: [...(shown ?? [])] };
+	if (op === 'undo' && shown) return { op, confirm: [...shown] };
+	return { op };
+}

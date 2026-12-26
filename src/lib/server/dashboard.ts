@@ -4,16 +4,19 @@
 
 import { awaitingReplyCount, type Conversation } from './conversations';
 import { visibleCampaignSql } from './system-mail';
-import { resendPassBreakdown, type PassBreakdown } from './resend-read'; // not './resend' — that reaches send/postmark (MCP graph)
+import { realUnsubscribeSql } from './prior-optout';
+import { resendPassBreakdown, resendRowsSql, resendStaleSql, type PassBreakdown } from './resend-read'; // not './resend' — that reaches send/postmark (MCP graph)
 import { multiGroupLabels } from './campaign-audience';
 import { loadPipelineSummary } from './pipeline-dashboard'; // #782: one source for the pipeline numbers
 import { formatLocal } from './businessdays';
 import { rate, delta } from '../last-campaign';
+import { campaignPeopleSql, campaignUnsubCountSql, personKeySql } from '../unsubscribe-reasons';
+import { reportPct } from '../report-metrics';
 
 export type TileCounts = {
 	subscribers: number;
 	new_subscribed_30d: number; // contacts created in the last 30d that are still subscribed
-	unsubscribes_30d: number; // distinct emails unsubscribed in the last 30d
+	unsubscribes_30d: number; // people who left in the last 30d: an unsubscribe, a bounce, a complaint or another suppression
 	sent_7d: number; // accepted recipients on campaigns sent in the last 7d
 	opens_7d: number; // unique opens among those recipients
 	awaiting_reply: number; // conversations whose last message is inbound (#157)
@@ -22,7 +25,7 @@ export type TileCounts = {
 };
 
 export type Tiles = TileCounts & {
-	subscriber_delta: number; // new − unsubscribed (30d)
+	subscriber_delta: number; // new − left (30d)
 	open_rate_7d: number | null; // 0–100, null when nothing was sent (no divide-by-zero)
 };
 
@@ -46,6 +49,13 @@ export function tileMath(c: TileCounts): Tiles {
 // later sends don't land in the window — the tile is a broadcast/direct count in practice.
 const SENT_AT = `COALESCE(cp.sent_at, cp.created_at)`;
 
+// #888: Sent / Opens in 7 days read each email by its own send time (`recipients.sent_at`, stamped
+// on every accepted send since #806), so an automation email counts the week it goes out. A row
+// from before that column falls back to its campaign's send time. Written as an OR so the
+// `idx_recipients_sent_at` index can serve the common case.
+const RECIPIENT_SENT_7D = `(r.sent_at >= datetime('now', '-7 days')
+	OR (r.sent_at IS NULL AND ${SENT_AT} >= datetime('now', '-7 days')))`;
+
 /** `threads`: #789, a `listedThreads(db)` the caller already loaded (Sales mode shares it with
  *  Replies on open deals), so the awaiting-reply count does not thread every conversation again. */
 export async function loadTiles(db: D1Database, threads?: Conversation[] | Promise<Conversation[]>): Promise<Tiles> {
@@ -54,13 +64,13 @@ export async function loadTiles(db: D1Database, threads?: Conversation[] | Promi
 			`SELECT
 			   (SELECT COUNT(*) FROM contacts WHERE subscribed = 1 AND archived_at IS NULL) AS subscribers,
 			   (SELECT COUNT(*) FROM contacts WHERE subscribed = 1 AND archived_at IS NULL AND created_at >= datetime('now', '-30 days')) AS new_subscribed_30d,
-			   (SELECT COUNT(DISTINCT email) FROM unsubscribes WHERE created_at >= datetime('now', '-30 days')) AS unsubscribes_30d,
+			   (SELECT COUNT(DISTINCT ${personKeySql('u')}) FROM unsubscribes u WHERE u.created_at >= datetime('now', '-30 days') AND ${realUnsubscribeSql()}) AS unsubscribes_30d,
 			   (SELECT COUNT(*) FROM recipients r JOIN campaigns cp ON cp.id = r.campaign_id
-			      WHERE r.status = 'accepted' AND ${visibleCampaignSql('cp')} AND ${SENT_AT} >= datetime('now', '-7 days')) AS sent_7d,
+			      WHERE r.status = 'accepted' AND ${visibleCampaignSql('cp')} AND ${RECIPIENT_SENT_7D}) AS sent_7d,
 			   (SELECT COUNT(DISTINCT e.recipient_id) FROM events e
 			      JOIN recipients r ON r.id = e.recipient_id
 			      JOIN campaigns cp ON cp.id = r.campaign_id
-			      WHERE e.type = 'open' AND r.status = 'accepted' AND ${visibleCampaignSql('cp')} AND ${SENT_AT} >= datetime('now', '-7 days')) AS opens_7d,
+			      WHERE e.type = 'open' AND r.status = 'accepted' AND ${visibleCampaignSql('cp')} AND ${RECIPIENT_SENT_7D}) AS opens_7d,
 			   (SELECT COUNT(*) FROM automations WHERE status = 'active') AS active_automations,
 			   (SELECT COUNT(*) FROM automation_enrollments WHERE status = 'active') AS active_enrollments`
 		)
@@ -83,16 +93,14 @@ export async function loadTiles(db: D1Database, threads?: Conversation[] | Promi
 
 export type PipelineTile = {
 	open_count: number; // cards in an open stage
-	open_value: number; // their total value
-	won_month_count: number; // cards in a won stage that got there this calendar month (UTC)
+	open_value: number | null; // their total value; #888: null when none of them has a value
+	won_month_count: number; // #888: deals won this month (Settings → Timezone), Win rate's rule
 	won_month_value: number;
 };
 
-/** The dashboard Pipeline tile (#207). "Won this month" = cards sitting in a won stage whose
- *  `entered_stage_at` is in the current UTC month (a card moved back out no longer counts).
+/** The dashboard Pipeline tile (#207). "Won this month": see `wonThisMonth` (#888).
  *  #782: read through `loadPipelineSummary` (the Sales tiles and the Pipeline strip use it too), so
- *  every workspace mode shows the same numbers: cards of archived contacts don't count, and the
- *  month comes from `now`, not the database clock. */
+ *  every workspace mode shows the same numbers: open cards of archived contacts don't count. */
 export async function loadPipelineTile(db: D1Database, now: Date = new Date()): Promise<PipelineTile> {
 	const { open_count, open_value, won_month_count, won_month_value } = await loadPipelineSummary(db, now);
 	return { open_count, open_value, won_month_count, won_month_value };
@@ -108,8 +116,9 @@ export type RecentCampaign = {
 	click_pct: number | null;
 };
 
-/** Last 5 sent campaigns (broadcast + direct; automation-step rows are excluded — they
- *  belong to their automation and their sent_at is only the first step send).
+/** Last 5 sent campaigns (#888: broadcasts to a list or segment only; a one-to-one email is not
+ *  a campaign; automation-step rows are excluded — they belong to their automation and their
+ *  sent_at is only the first step send).
  *  Open/click % uses accepted recipients, the same denominator as each `/campaigns` row (#196). */
 export async function recentCampaigns(db: D1Database): Promise<RecentCampaign[]> {
 	const rows = await db
@@ -120,7 +129,7 @@ export async function recentCampaigns(db: D1Database): Promise<RecentCampaign[]>
 			        (SELECT COUNT(DISTINCT recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'open') AS opens,
 			        (SELECT COUNT(DISTINCT recipient_id) FROM events e WHERE e.campaign_id = cp.id AND e.type = 'click') AS clicks
 			 FROM campaigns cp
-			 WHERE cp.status = 'sent' AND cp.automation_step_id IS NULL AND ${visibleCampaignSql('cp')}
+			 WHERE cp.status = 'sent' AND cp.automation_step_id IS NULL AND cp.list_id IS NOT NULL AND ${visibleCampaignSql('cp')}
 			 ORDER BY ${SENT_AT} DESC, cp.id DESC
 			 LIMIT 5`
 		)
@@ -179,13 +188,14 @@ export async function lastCampaign(db: D1Database, tz: string): Promise<LastCamp
 			        l.name AS list_name, l.kind AS list_kind,
 			        cp.resent_at, cp.resend_status, cp.resend_subject, cp.resend_at,
 			        ${LAST_STATS},
-			        (SELECT COUNT(*) FROM events WHERE campaign_id = cp.id AND type = 'unsubscribe') AS unsubs,
+			        ${campaignUnsubCountSql('cp.id')} AS unsubs,
+			        ${campaignPeopleSql('cp.id')} AS people,
 			        (SELECT COUNT(*) FROM events WHERE campaign_id = cp.id AND type = 'bounce') AS bounces,
 			        (SELECT COUNT(*) FROM events WHERE campaign_id = cp.id AND type = 'spam') AS spam,
-			        (SELECT COUNT(*) FROM replies WHERE campaign_id = cp.id) AS replies
+			        (SELECT COUNT(*) FROM replies WHERE campaign_id = cp.id AND COALESCE(auto_reply, 0) = 0) AS replies
 			 FROM campaigns cp
 			 LEFT JOIN lists l ON l.id = cp.list_id
-			 WHERE cp.status = 'sent' AND cp.automation_step_id IS NULL AND ${visibleCampaignSql('cp')}
+			 WHERE cp.status = 'sent' AND cp.automation_step_id IS NULL AND cp.list_id IS NOT NULL AND ${visibleCampaignSql('cp')}
 			 ORDER BY ${SENT_AT} DESC, cp.id DESC
 			 LIMIT 2`
 		)
@@ -206,6 +216,7 @@ export async function lastCampaign(db: D1Database, tz: string): Promise<LastCamp
 			opens: number;
 			clicks: number;
 			unsubs: number;
+			people: number;
 			bounces: number;
 			spam: number;
 			replies: number;
@@ -249,7 +260,7 @@ export async function lastCampaign(db: D1Database, tz: string): Promise<LastCamp
 		replies: c.replies,
 		open_rate,
 		click_rate,
-		unsub_rate: rate(c.unsubs, c.sent),
+		unsub_rate: reportPct(c.unsubs, c.people, true), // #888: per person, as every page
 		passes,
 		prev,
 		open_delta: delta(open_rate, prev?.open_rate ?? null),
@@ -281,7 +292,10 @@ export async function upcomingSends(db: D1Database): Promise<UpcomingSend[]> {
 	return rows.results;
 }
 
-export type StuckSend = { id: number; subject: string; kind: 'sending' | 'overdue'; at: string | null; accepted: number };
+/** #883: + `queue` (a best-time queue that never finished being built: nobody in it was sent) and
+ *  `resend` (a resend to non-openers left 'sending': not retried; `accepted` = that resend's own rows, or every
+ *  resend row when its start time (`at`) isn't known). */
+export type StuckSend = { id: number; subject: string; kind: 'sending' | 'overdue' | 'queue' | 'resend'; at: string | null; accepted: number };
 
 /** Minutes a broadcast may sit in 'sending', and a scheduled one past its time, before it's flagged. */
 export const STUCK_SENDING_MINUTES = 30;
@@ -303,8 +317,9 @@ export async function stuckSends(db: D1Database): Promise<StuckSend[]> {
 			          (SELECT COUNT(*) FROM recipients r WHERE r.campaign_id = c.id AND r.status = 'accepted') AS accepted
 			   FROM campaigns c
 			   WHERE c.status = 'sending' AND c.automation_id IS NULL AND c.automation_step_id IS NULL AND ${visibleCampaignSql('c')}
-			     AND COALESCE(c.sent_at, c.scheduled_at, c.created_at) < datetime('now', ?)
+			     AND COALESCE(c.sent_at, c.scheduled_at, c.created_at) < datetime('now', ?1)
 			     AND NOT EXISTS (SELECT 1 FROM recipients q WHERE q.campaign_id = c.id AND q.status IN ('queued', 'sending'))
+			     AND c.best_time_queueing_since IS NULL
 			   ORDER BY at DESC LIMIT 5
 			 )
 			 UNION ALL
@@ -312,8 +327,24 @@ export async function stuckSends(db: D1Database): Promise<StuckSend[]> {
 			   SELECT c.id, c.subject, 'overdue' AS kind, c.scheduled_at AS at, 0 AS accepted
 			   FROM campaigns c
 			   WHERE c.status = 'scheduled' AND c.held_at IS NULL AND c.scheduled_at IS NOT NULL
-			     AND c.scheduled_at < datetime('now', ?)
+			     AND c.scheduled_at < datetime('now', ?2)
 			   ORDER BY at ASC LIMIT 5
+			 )
+			 UNION ALL
+			 SELECT * FROM (
+			   SELECT c.id, c.subject, 'queue' AS kind, c.best_time_queueing_since AS at, 0 AS accepted
+			   FROM campaigns c
+			   WHERE c.status = 'sending' AND c.best_time = 1 AND c.best_time_queueing_since IS NOT NULL
+			     AND c.best_time_queueing_since < datetime('now', ?1) AND ${visibleCampaignSql('c')}
+			   ORDER BY at DESC LIMIT 5
+			 )
+			 UNION ALL
+			 SELECT * FROM (
+			   SELECT c.id, c.subject, 'resend' AS kind, c.resend_claimed_at AS at,
+			          ${resendRowsSql('c')} AS accepted
+			   FROM campaigns c
+			   WHERE ${resendStaleSql('c')} AND ${visibleCampaignSql('c')}
+			   ORDER BY at DESC LIMIT 5
 			 )`
 		)
 		.bind(`-${STUCK_SENDING_MINUTES} minutes`, `-${OVERDUE_SCHEDULED_MINUTES} minutes`)
@@ -338,6 +369,7 @@ export async function recentUnsubscribes(db: D1Database): Promise<RecentUnsubscr
 			 FROM unsubscribes u
 			 LEFT JOIN contacts c ON c.email = u.email
 			 LEFT JOIN campaigns cp ON cp.id = u.campaign_id
+			 WHERE ${realUnsubscribeSql()}
 			 ORDER BY u.created_at DESC, u.id DESC
 			 LIMIT 10`
 		)

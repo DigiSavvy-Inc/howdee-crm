@@ -1,7 +1,7 @@
 import type { MailProvider } from './mail';
-import { sendCampaignEmail, type SendableRecipient, type SendResult } from './send';
+import { sendCampaignEmail, withUnconfirmed, type SendableRecipient, type SendResult } from './send';
 import { UNSUB_PLACEHOLDER } from './email';
-import { campaignTopicId, withoutOptedOut } from './topics';
+import { campaignTopicId, withoutNewTopicOptouts, withoutOptedOut } from './topics';
 
 // "Resend to non-openers" (#81/#82) — Mailchimp-style resend of a sent campaign to
 // original recipients who never opened it. Kept in its own file so the filtering
@@ -37,6 +37,15 @@ const BASE = `
 	  )
 `;
 
+/** #883: the one opt-out check of a resend, for who is mailed and for the count on the button: the
+ *  email's own topic (#414), and any topic list it went to that they opted out of since (from the
+ *  scheduled time, else the time it was sent). */
+async function stillWanted<T extends { id: number | null }>(db: D1Database, rows: T[], campaignId: number): Promise<T[]> {
+	if (!rows.length) return rows;
+	const c = await db.prepare('SELECT COALESCE(scheduled_at, sent_at) AS since FROM campaigns WHERE id = ?').bind(campaignId).first<{ since: string | null }>();
+	return withoutNewTopicOptouts(db, await withoutOptedOut(db, rows, await campaignTopicId(db, campaignId)), campaignId, c?.since ?? null);
+}
+
 /** Original recipients of `campaignId` who never opened it (and didn't bounce/spam-complain),
  *  still subscribed. Shape matches SendableRecipient so it drops straight into sendCampaignEmail.
  *  GROUP BY c.id both dedupes (one row per contact) and satisfies "dedupe by email" (email is
@@ -44,14 +53,14 @@ const BASE = `
 export async function nonOpenerRecipients(db: D1Database, campaignId: number): Promise<SendableRecipient[]> {
 	const sql = `SELECT ${RECIPIENT_COLS} ${BASE} GROUP BY c.id ORDER BY c.id`;
 	const rows = await db.prepare(sql).bind(campaignId, campaignId).all<SendableRecipient>();
-	return withoutOptedOut(db, rows.results, await campaignTopicId(db, campaignId)); // #414
+	return stillWanted(db, rows.results, campaignId);
 }
 
-/** Count-only version of nonOpenerRecipients (page load shouldn't fetch full rows). */
+/** How many people nonOpenerRecipients would return, by the same rules (the page load reads ids
+ *  only, not full rows). */
 export async function nonOpenerCount(db: D1Database, campaignId: number): Promise<number> {
-	const sql = `SELECT COUNT(DISTINCT c.id) AS n ${BASE}`;
-	const row = await db.prepare(sql).bind(campaignId, campaignId).first<{ n: number }>();
-	return row?.n ?? 0;
+	const rows = await db.prepare(`SELECT DISTINCT c.id ${BASE}`).bind(campaignId, campaignId).all<{ id: number }>();
+	return (await stillWanted(db, rows.results, campaignId)).length;
 }
 
 /** The subset of a `campaigns` row performResend needs — the caller (manual action or
@@ -75,13 +84,16 @@ export type ResendableCampaign = {
  * (nonOpenerRecipients) and decides what to do about an empty list — the manual action
  * fails loudly, the tick marks the row done with 0 — so this never runs for an empty
  * recipient set; it always attempts to send.
+ * #883: `endStatus` is written to resend_status in the same UPDATE (omitted = left alone), so a
+ * resend that went out is never left looking like one that stopped. When the send finished but the
+ * row can't be updated (tried twice), it throws ResendBookkeepingError.
  */
 export async function performResend(
 	db: D1Database,
 	campaign: ResendableCampaign,
 	subject: string,
 	recipients: SendableRecipient[],
-	sendOpts: { token: string; provider?: MailProvider | null; secret: string; baseUrl: string; stream: string; replyToInbound?: string }
+	sendOpts: { token: string; provider?: MailProvider | null; secret: string; baseUrl: string; stream: string; replyToInbound?: string; onProviderCall?: () => void; endStatus?: string | null }
 ): Promise<SendResult> {
 	const htmlTemplate = campaign.body_html;
 	const textTemplate =
@@ -106,29 +118,59 @@ export async function performResend(
 		from: campaign.from_email,
 		stream: sendOpts.stream,
 		replyToInbound: sendOpts.replyToInbound,
-		sendPass: 'resend'
+		sendPass: 'resend',
+		onProviderCall: sendOpts.onProviderCall
 	});
 
-	await db
-		.prepare(
-			`UPDATE campaigns
-			 SET recipient_count = recipient_count + ?,
-			     resend_subject = ?,
-			     resent_at = datetime('now'),
-			     resend_recipients = ?,
-			     error = COALESCE(error, ?)
-			 WHERE id = ?`
-		)
-		.bind(
-			result.accepted,
-			subject === campaign.subject ? null : subject,
-			result.accepted,
-			result.failed > 0 ? `${result.failed} failed on resend. First error: ${result.firstError}` : null,
-			campaign.id
-		)
-		.run();
+	const errorLine = result.failed > 0 ? withUnconfirmed(`${result.failed} failed on resend. First error: ${result.firstError}`, result.unknown) : null;
+	// An earlier error line is kept; a resend some people may have got without a record is added to it.
+	const error = result.unknown ? `CASE WHEN error IS NULL OR instr(error, ?4) > 0 THEN COALESCE(error, ?4) ELSE substr(error || ' ' || ?4, 1, 1000) END` : 'COALESCE(error, ?4)';
+	const endStatus = 'endStatus' in sendOpts ? ', resend_status = ?6' : '';
+	// The second try can follow a first one that did land, so it sets the count from the rows.
+	const record = (count: string) =>
+		db
+			.prepare(
+				`UPDATE campaigns
+				 SET recipient_count = ${count},
+				     resend_subject = ?2,
+				     resent_at = datetime('now'),
+				     resend_recipients = ?3,
+				     error = ${error}${endStatus}
+				 WHERE id = ?5 AND ?1 = ?1`
+			)
+			.bind(
+				result.accepted,
+				subject === campaign.subject ? null : subject,
+				result.accepted,
+				errorLine,
+				campaign.id,
+				...(endStatus ? [sendOpts.endStatus ?? null] : [])
+			)
+			.run();
+	try {
+		await record('recipient_count + ?1');
+	} catch {
+		try {
+			await record(`MAX(recipient_count, (SELECT COUNT(*) FROM recipients r WHERE r.campaign_id = campaigns.id AND r.status = 'accepted'))`);
+		} catch (e) {
+			throw new ResendBookkeepingError(result, errorLine, e);
+		}
+	}
 
 	return result;
+}
+
+/** #883: every recipient of the resend was handled and recorded; only the campaign's own row could
+ *  not be updated. Nothing is missing from the record of who was mailed. */
+export class ResendBookkeepingError extends Error {
+	readonly result: SendResult;
+	readonly errorLine: string | null;
+	constructor(result: SendResult, errorLine: string | null, cause: unknown) {
+		super(`The resend went out, but the campaign could not be updated: ${cause instanceof Error ? cause.message : String(cause)}`.slice(0, 500));
+		this.name = 'ResendBookkeepingError';
+		this.result = result;
+		this.errorLine = errorLine;
+	}
 }
 
 // Per-pass breakdown (#246) lives in the import-free resend-read.ts so read-only callers

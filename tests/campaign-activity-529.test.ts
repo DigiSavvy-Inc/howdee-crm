@@ -119,13 +119,34 @@ describe('campaignActivity (#529)', () => {
 		// Never more than 50, whatever is asked for.
 		expect((await campaignActivity(db, cid, 'all', 500)).rows).toHaveLength(50);
 
-		const unsubs = await campaignActivity(db, cid, 'unsubscribes', 10);
-		expect(unsubs.rows.map((e) => e.label).sort()).toEqual(['unsubscribe', 'unsubscribe page', 'unsubscribe page']);
 		const bounces = await campaignActivity(db, cid, 'bounces', 10);
 		expect(bounces.rows.map((e) => e.type)).toEqual(['spam', 'bounce']);
 
-		expect(all.counts).toEqual({ all: 77, opens: 60, clicks: 12, unsubscribes: 3, bounces: 2 });
+		expect(all.counts).toEqual({ all: 77, opens: 60, clicks: 12, unsubscribes: 0, bounces: 2 });
 		expect(all.rows[0].who).toBe('a@x.example.net');
+	});
+
+	it('Unsubscribes = the people the tile counts, not the provider events', async () => {
+		const cid = await makeCampaign();
+		const r = await makeRecipient(cid, 'left@x.example.net');
+		await addEvents(cid, r, 'unsubscribe', 3, 0); // events of one person
+		await addEvents(cid, r, 'bounce', 1, 10);
+		await db.prepare('DELETE FROM unsubscribes').run();
+		const add = (email: string, reason: string, at: string) => db.prepare('INSERT INTO unsubscribes (email, campaign_id, reason, created_at) VALUES (?, ?, ?, ?)').bind(email, cid, reason, at).run();
+		await add('left@x.example.net', 'Too many emails', '2026-11-02 10:00:00');
+		await add('Left@x.example.net', 'Too many emails', '2026-11-03 10:00:00');
+		await add('also@x.example.net', '', '2026-11-04 10:00:00');
+		await add('bounced@x.example.net', 'HardBounce', '2026-11-05 10:00:00');
+		await add('byhand@x.example.net', 'operator (bulk)', '2026-11-05 10:00:00');
+		const a = await campaignActivity(db, cid, 'unsubscribes', 10);
+		expect(a.counts).toMatchObject({ unsubscribes: 2, bounces: 1 });
+		expect(a.rows.map((e) => [e.who, e.type, e.recorded_at])).toEqual([
+			['also@x.example.net', 'unsubscribe', '2026-11-04 10:00:00'],
+			['left@x.example.net', 'unsubscribe', '2026-11-03 10:00:00']
+		]);
+		expect(a.rows[1].recipient_id).toBe(r);
+		expect(a.hasMore).toBe(false);
+		await db.prepare('DELETE FROM unsubscribes').run();
 	});
 
 	it('page load reads ?activity= / ?rows= and falls back to all / 10', async () => {

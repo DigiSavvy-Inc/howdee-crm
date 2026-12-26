@@ -19,7 +19,7 @@ describe('rate math', () => {
 		expect(ratePct(0, 0)).toBeNull();
 		expect(ratePct(5, 0)).toBeNull();
 		expect(rateText(null)).toBe('—');
-		expect(sendLogRates({ accepted: 0, opens: 0, clicks: 0, unsubs: 0, bounces: 0 })).toEqual({
+		expect(sendLogRates({ accepted: 0, opens: 0, clicks: 0, unsubs: 0, people: 0, bounces: 0 })).toEqual({
 			open_rate: null,
 			click_rate: null,
 			ctor: null,
@@ -36,9 +36,9 @@ describe('rate math', () => {
 	});
 
 	it('click-to-open divides by openers; no openers → null', () => {
-		const r = sendLogRates({ accepted: 100, opens: 40, clicks: 10, unsubs: 1, bounces: 2 });
+		const r = sendLogRates({ accepted: 100, opens: 40, clicks: 10, unsubs: 1, people: 100, bounces: 2 });
 		expect(r).toEqual({ open_rate: 40, click_rate: 10, ctor: 25, unsub_rate: 1, bounce_rate: 2 });
-		expect(sendLogRates({ accepted: 100, opens: 0, clicks: 0, unsubs: 0, bounces: 0 }).ctor).toBeNull();
+		expect(sendLogRates({ accepted: 100, opens: 0, clicks: 0, unsubs: 0, people: 100, bounces: 0 }).ctor).toBeNull();
 	});
 });
 

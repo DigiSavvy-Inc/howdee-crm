@@ -126,7 +126,7 @@ describe('item 2: the claim lease', () => {
 
 	it('is cleared on every release path', async () => {
 		// advance (a tag step), complete (an End step), a wait that parks, a hold, a hard failure,
-		// a retry and the catch path (the send throws).
+		// a retry and a send that throws.
 		expect((await run((aid) => step(aid, 0, 'tag', { tag_action: 'add', tag_name: 'x' }).then(() => step(aid, 1, 'tag', { tag_action: 'add', tag_name: 'y', delay_before_seconds: 3600 }).then(() => {}))))).toMatchObject({ claimed_until: null, status: 'active' });
 		expect(await run((aid) => step(aid, 0, 'end').then(() => {}))).toMatchObject({ claimed_until: null, status: 'completed' });
 		expect(await run((aid) => step(aid, 0, 'wait', { wait_config: JSON.stringify({ mode: 'delay', seconds: 86400 }) }).then(() => {}))).toMatchObject({ claimed_until: null, status: 'active' });
@@ -151,7 +151,8 @@ describe('item 2: the claim lease', () => {
 						throw new Error('network down');
 					})
 			)
-		).toMatchObject({ claimed_until: null, status: 'active' });
+			// #887: a dropped connection doesn't say whether the email went out: stopped, never resent.
+		).toMatchObject({ claimed_until: null, status: 'failed' });
 	});
 
 	it('a restart racing a claim gets the two-minute grace exactly when the pass is claimed', async () => {

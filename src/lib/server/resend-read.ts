@@ -1,7 +1,22 @@
 // Read-only half of the resend feature (#246/#451): the per-pass (original vs resend)
-// breakdown of a sent campaign. Imports nothing, so read-only callers (the dashboard, which
+// breakdown of a sent campaign, and (#883) the SQL that says a resend stopped and what it sent. Imports nothing, so read-only callers (the dashboard, which
 // the MCP server / Data API reach) can use it without pulling in resend.ts → send.ts →
 // postmark.ts. resend.ts re-exports it for its existing callers.
+
+/** #883: minutes after which a resend still 'sending' counts as stopped. */
+export const RESEND_STALE_MINUTES = 30;
+
+/** #883: campaign `c`'s resend was claimed and never finished. No claim time = it was left like
+ *  this before the time was kept, so it is old. */
+export const resendStaleSql = (c: string) =>
+	`${c}.resend_status = 'sending' AND (${c}.resend_claimed_at IS NULL OR ${c}.resend_claimed_at < datetime('now', '-${RESEND_STALE_MINUTES} minutes'))`;
+
+/** #883: accepted rows of the resend campaign `c` last claimed, not of an earlier one (a campaign
+ *  can be resent more than once). The row time is the Worker's clock and the claim is D1's, hence
+ *  the few seconds of slack. No claim time = every resend row, as nothing tells them apart. */
+export const resendRowsSql = (c: string) =>
+	`(SELECT COUNT(*) FROM recipients rr WHERE rr.campaign_id = ${c}.id AND rr.status = 'accepted' AND rr.send_pass = 'resend'
+	   AND (${c}.resend_claimed_at IS NULL OR rr.sent_at >= datetime(${c}.resend_claimed_at, '-5 seconds')))`;
 
 /** One pass of a campaign (#246): the original send or the resend to non-openers. */
 export type PassStats = { sent: number; opens: number; clicks: number };

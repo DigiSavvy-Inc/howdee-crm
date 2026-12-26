@@ -21,6 +21,19 @@ export function escapeHtml(s: string): string {
 export type SafeLink = { href: string; internal: boolean };
 
 /**
+ * An in-app link, or null when its path, once `..` and `.` are worked out, starts with `//`: written
+ * into an href or handed on as a path, that would name another host (`https://<app>//evil.example`).
+ */
+function appLink(href: string): SafeLink | null {
+	try {
+		if (new URL(href, 'https://app.invalid/').pathname.startsWith('//')) return null;
+	} catch {
+		return null;
+	}
+	return { href, internal: true };
+}
+
+/**
  * Classify a link target: an app path (`/campaign/47`, or an absolute URL on one of
  * `appOrigins`) → internal, an http(s) URL → external, anything else → null (plain text).
  */
@@ -39,14 +52,17 @@ export function safeLink(raw: string, appOrigins: readonly string[] = []): SafeL
 		} catch {
 			return null;
 		}
-		if (appOrigins.includes(url.origin)) return { href: `${url.pathname}${url.search}${url.hash}`, internal: true };
+		if (appOrigins.includes(url.origin)) {
+			// Checked before the path is used on its own: `//host` alone would be another site.
+			return url.pathname.startsWith('//') ? null : appLink(`${url.pathname}${url.search}${url.hash}`);
+		}
 		return { href: url.href, internal: false };
 	}
 	// Protocol-relative (`//host`) is another site.
 	if (href.startsWith('//')) return null;
-	if (href.startsWith('/') || href.startsWith('#') || href.startsWith('?')) return { href, internal: true };
+	if (href.startsWith('/') || href.startsWith('#') || href.startsWith('?')) return appLink(href);
 	// A bare relative path ("campaign/47") is meant from the app root, not the current page.
-	return { href: `/${href}`, internal: true };
+	return appLink(`/${href}`);
 }
 
 function anchor(link: SafeLink, inner: string, title?: string | null): string {
@@ -92,8 +108,22 @@ function codeBlock(text: string, lang: string | undefined): string {
 	return `<div class="md-code${long ? ' md-code-long' : ''}">${bar}<pre><code>${escapeHtml(code)}</code></pre>${more}</div>\n`;
 }
 
-// One instance; the origins for the current (synchronous) parse live here.
+export type MarkdownOptions = {
+	/** #882: only pages in the app become links; every other link (inline, reference, bare or auto) is its text. */
+	appLinksOnly?: boolean;
+	/** #882: code blocks without the Copy / Show all buttons, for a place that has no handler for them. */
+	plainCode?: boolean;
+};
+
+// One instance; the origins and options for the current (synchronous) parse live here.
 let origins: readonly string[] = [];
+let options: MarkdownOptions = {};
+
+/** `safeLink` for the current parse, null for a link this parse doesn't allow. */
+function allowedLink(href: string): SafeLink | null {
+	const link = safeLink(href, origins);
+	return link && options.appLinksOnly && !link.internal ? null : link;
+}
 
 const md = new Marked({
 	gfm: true,
@@ -113,6 +143,7 @@ const md = new Marked({
 			return `<code>${escapeHtml(text)}</code>`;
 		},
 		code({ text, lang }: Tokens.Code) {
+			if (options.plainCode) return `<pre><code>${escapeHtml(text.replace(/\n$/, ''))}</code></pre>\n`;
 			return codeBlock(text, lang);
 		},
 		heading({ tokens, depth }: Tokens.Heading) {
@@ -122,12 +153,12 @@ const md = new Marked({
 		},
 		link({ href, title, tokens }: Tokens.Link) {
 			const inner = this.parser.parseInline(tokens);
-			const link = safeLink(href, origins);
+			const link = allowedLink(href);
 			return link ? anchor(link, inner, title) : inner;
 		},
 		image({ href, title, text }: Tokens.Image) {
 			const alt = escapeHtml(text || 'image');
-			const link = safeLink(href, origins);
+			const link = allowedLink(href);
 			return link ? anchor(link, alt, title) : alt;
 		},
 		checkbox({ checked }: Tokens.Checkbox) {
@@ -151,14 +182,16 @@ const md = new Marked({
  * Render the assistant's Markdown to safe HTML. `appOrigins` = origins whose absolute
  * URLs count as in-app links (the panel passes `location.origin`). Never throws.
  */
-export function renderAssistantMarkdown(text: string, appOrigins: readonly string[] = []): string {
+export function renderAssistantMarkdown(text: string, appOrigins: readonly string[] = [], opts: MarkdownOptions = {}): string {
 	if (!text) return '';
 	origins = appOrigins;
+	options = opts;
 	try {
 		return md.parse(text) as string;
 	} catch {
 		return `<p>${escapeHtml(text).replace(/\n/g, '<br>')}</p>`;
 	} finally {
 		origins = [];
+		options = {};
 	}
 }

@@ -18,6 +18,7 @@ import { BAND_MOVE_DAYS, scoresOverview } from '$lib/server/scoring/reports';
 import { localRequiredAttention } from '$lib/server/setup-checks';
 import { autoEnroll, enrollContactsInAutomation, listActiveAutomations } from '$lib/server/automations';
 import { salesDashboardFor } from '$lib/server/pipeline-dashboard';
+import { automationLag, lagText } from '$lib/server/automation-lag';
 import { loadPipelineInsights } from '$lib/server/pipeline-insights';
 import { listedThreads } from '$lib/server/conversations';
 import { parseWorkspaceMode } from '$lib/workspace-mode';
@@ -80,20 +81,17 @@ export const load: PageServerLoad = async (event) => {
 			: [null, null];
 
 	// Automation health (#26). The heartbeat crons every minute (#92); a tick older than ~10
-	// intervals (or never, with active automations) means the heartbeat is down. Overdue =
-	// active enrollments whose next step was due >30 min ago and still hasn't run.
+	// intervals (or never, with active automations) means the heartbeat is down.
+	// Steps running late are `automationLag` below (#887).
 	const health = await db
 		.prepare(
 			`SELECT
 			   (SELECT COUNT(*) FROM automations WHERE status = 'active') AS active_automations,
 			   (SELECT updated_at FROM app_state WHERE key = 'last_tick') AS last_tick_at,
 			   (SELECT CAST((julianday('now') - julianday(updated_at)) * 1440 AS INTEGER)
-			      FROM app_state WHERE key = 'last_tick') AS tick_age_min,
-			   (SELECT COUNT(*) FROM automation_enrollments
-			      WHERE status = 'active' AND next_run_at IS NOT NULL
-			        AND next_run_at < datetime('now', '-30 minutes')) AS overdue`
+			      FROM app_state WHERE key = 'last_tick') AS tick_age_min`
 		)
-		.first<{ active_automations: number; last_tick_at: string | null; tick_age_min: number | null; overdue: number }>();
+		.first<{ active_automations: number; last_tick_at: string | null; tick_age_min: number | null }>();
 
 	// Domain authentication (#304): the pass → fail banner and the DMARC / 5.7.x bounce watch.
 	const [domainAlert, authBounceRows] = await Promise.all([domainAuthAlert(db), authBounces(db)]);
@@ -101,7 +99,7 @@ export const load: PageServerLoad = async (event) => {
 	// Account briefs (#388): "Accounts to look at" — the variant this user may see.
 	const accounts = await accountsToLookAt(db, await canSeeBilling(db, event.locals.user), 5);
 
-	const h = health ?? { active_automations: 0, last_tick_at: null, tick_age_min: null, overdue: 0 };
+	const h = health ?? { active_automations: 0, last_tick_at: null, tick_age_min: null };
 	// #537: late whether or not an automation is active (scheduled sends, backups and syncs ride it
 	// too). A never-ticked heartbeat still only warns once something is waiting on it.
 	const heartbeatStale = h.tick_age_min === null ? h.active_automations > 0 : h.tick_age_min > 10;
@@ -138,6 +136,8 @@ export const load: PageServerLoad = async (event) => {
 		scores,
 		scoreMoveDays: BAND_MOVE_DAYS,
 		health: { ...h, heartbeatStale },
+		// #887: the oldest due automation step more than 15 minutes late (active automations only).
+		automationLag: await automationLag(db, now).then((l) => (l.late ? lagText(l) : null), () => null),
 		setupAttention,
 		stuck,
 		domainAlert,
