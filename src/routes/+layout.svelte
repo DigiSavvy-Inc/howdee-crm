@@ -33,6 +33,8 @@
 		parseWorkspaceMode,
 		type WorkspaceMode
 	} from '$lib/workspace-mode';
+	import { openRecordKey, recordArrived } from '$lib/open-record.svelte';
+	import { dismissLostSend, lostSends } from '$lib/lost-send.svelte';
 	import { startTour } from '$lib/tour.svelte';
 	import { nextMenuIndex, userChipLabel } from '$lib/user-menu';
 	import { BRAND_HREF, DEFAULT_BRANDING, brandLinkLabel } from '$lib/branding';
@@ -292,7 +294,8 @@
 			first.focus();
 		}
 	}
-	afterNavigate(() => {
+	afterNavigate((nav) => {
+		recordArrived(nav);
 		drawerOpen = false;
 	});
 
@@ -601,7 +604,15 @@
 			{#if data.testTools}<p class="notice warn test-tools-banner" role="status">{TEST_TOOLS_BANNER}. Admins can move time forward and simulate events. Use this install for testing only.</p>{/if}
 			<!-- #811: an active test recipient allowlist, shown to admins on every page. -->
 			{#if data.mailAllowlist}<p class="notice warn mail-allowlist-banner" role="status">{data.mailAllowlist}</p>{/if}
-			{@render children()}
+			<!-- #907: a send that got no answer after the person moved on: what to check, never a way to send again. -->
+			{#each lostSends() as l (l.id)}
+				<div class="notice warn lost-send" role="alert">
+					<span>{l.text} <a href={l.href}>{l.link}</a></span>
+					<button type="button" class="secondary small" onclick={() => dismissLostSend(l.id)}>Dismiss</button>
+				</div>
+			{/each}
+			<!-- #907: another draft, template, form … in the same tab is another page. -->
+			{#key openRecordKey()}{@render children()}{/key}
 		</main>
 	</div>
 	<HelpPanel />
@@ -613,7 +624,7 @@
 	{#if data.editorAsk}<AskAiPopover />{/if}
 	<Tour tourSeen={data.user?.tourSeen ?? true} isAdmin={data.user?.role === 'admin'} appName={branding.appName} mode={workspaceMode} />
 {:else}
-	{@render children()}
+	{#key openRecordKey()}{@render children()}{/key}
 {/if}
 
 {#if pwa.updateReady}
@@ -1056,6 +1067,21 @@
 		.mode-strip-inner {
 			padding: var(--space-xxs) var(--space-s);
 		}
+	}
+	/* Stays in view while the page below is scrolled. */
+	.lost-send.notice {
+		background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+		position: sticky;
+		top: calc(var(--header-h, 64px) + var(--space-xs));
+		z-index: 9;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-s);
+	}
+	.lost-send span {
+		flex: 1 1 16rem;
 	}
 	main {
 		max-width: 1000px;

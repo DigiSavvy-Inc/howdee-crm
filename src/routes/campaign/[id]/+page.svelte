@@ -17,6 +17,7 @@
 	import { ACTIVITY_FILTERS, ACTIVITY_SIZES, activityBadge, activityQuery, nextActivitySize } from '$lib/campaign-activity';
 	import { cohortRate, liftPoints, liftText } from '$lib/engagement-view';
 	import { onMount, untrack } from 'svelte';
+	import { TEMPLATE_NAME_ID } from '$lib/presend-checks';
 	let { data, form } = $props();
 	// #892: stored UTC times, shown in the account's time zone (Settings → Timezone).
 	const when = (v: string | null | undefined) => accountTime(v, data.tz);
@@ -465,8 +466,13 @@
 			{#if c.held_at && c.held_reason === 'preflight'}
 				<!-- #479: held by its pre-send checks at the send time; never cancelled, never sent with the problem. -->
 				<p class="sched-note">
-					<strong><Icon name="pause" size={16} /> Held: {data.preflight?.summary ?? 'failed pre-send checks'}</strong> since {when(c.held_at)}. The links failed
-					when the send was due and kept failing. It won't send until it passes a re-check{data.preflight?.canOverride ? ' or you send it anyway' : ''}.
+					<strong><Icon name="pause" size={16} /> Held: {data.preflight?.summary ?? 'failed pre-send checks'}</strong> since {when(c.held_at)}.
+					{#if data.preflight?.report.checks.some((x) => x.level === 'block' && x.id === TEMPLATE_NAME_ID)}
+						<!-- #907: it is in the stored email, so only an edit fixes it. -->
+						Choose Edit, fix the email, then schedule it again.
+					{:else}
+						The links failed when the send was due and kept failing. It won't send until it passes a re-check{data.preflight?.canOverride ? ' or you send it anyway' : ''}.
+					{/if}
 				</p>
 				{#if data.preflight}
 					<ul class="held-checks">

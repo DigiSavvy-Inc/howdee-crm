@@ -301,7 +301,7 @@ export async function loadBuilder(event: ReportEvent, mode: BuilderLoad['mode'])
 		}
 		const pin = (await listBuiltInPins(db)).find((item) => item.key === def.key);
 		if (pin) builtIn = { ...builtIn, pinned: true, pinnedHere: paramQuery(def, await resolveParamsIn(db, def, pinSource(pin.params))) === builtIn.query };
-		const spec = builtInSpec(def, params, viewer);
+		const spec = builtInSpec(def, params, viewer, tz);
 		const run = await runSafe(db, spec, viewer, { def, params });
 		return { ...base, mode, spec, saved, builtIn, unsaved: false, ...run };
 	}
@@ -412,7 +412,7 @@ export async function loadHome(
 		// (Pipeline value over time by value) runs with the member's params, link included.
 		const pinParams = await resolveParamsIn(db, def, pinSource(pin.params));
 		const params = viewer.role !== 'admin' && def.memberParams ? def.memberParams(pinParams) : pinParams;
-		const spec = builtInSpec(def, params, viewer);
+		const spec = builtInSpec(def, params, viewer, tz);
 		// #827: the card shows no comparison, so it runs this period only; the link keeps the pinned choice.
 		const run = await runSafe(db, spec, viewer, { def, params: def.compare ? { ...params, compare: 'off' } : params });
 		// #834: never an "Admins only" card on a member's home: a pin they may not run is skipped.
@@ -518,7 +518,7 @@ export async function duplicateBuiltInAction(event: RequestEvent) {
 	if (!builtIn || !(await builtInVisible(db, builtIn, viewer))) throw error(404, 'Report not found.');
 	const params = await resolveParamsIn(db, builtIn, await event.request.formData());
 	if (!isDuplicable(builtIn, params)) return fail(400, { error: "This report can't be duplicated: the builder can't express it." });
-	const spec = builtInSpec(builtIn, params, viewer);
+	const spec = builtInSpec(builtIn, params, viewer, await getTimezone(db));
 	try {
 		compileGuard(spec, viewer);
 		// Only duplicable built-ins get here: their spec is the report, so the description holds.

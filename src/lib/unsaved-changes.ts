@@ -22,6 +22,8 @@ export type UnsavedChanges = {
 	 * sign-in page means nothing was saved.
 	 */
 	posting(): (result: Result, next: () => Promise<void>) => Promise<void>;
+	/** #907: run a navigation that is never asked about (to the draft this page was just saved as). */
+	follow(go: () => Promise<void>): Promise<void>;
 	/** The answer to a navigation: stops it when the person wants to stay. */
 	check(nav: LeavingNavigation, ask: () => boolean): void;
 };
@@ -34,7 +36,7 @@ export type UnsavedChanges = {
 export type PostKind = 'save' | 'send';
 
 /** The request was answered with a refusal (403, 404, …), so trying again changes nothing. 408 and 429 ask for another try. */
-function refused(result: Result): boolean {
+export function refused(result: Result): boolean {
 	const status = result.status ?? result.error?.status ?? 500;
 	return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
@@ -66,7 +68,7 @@ export function samePage(from: { url: URL } | null | undefined, to: { url: URL }
 }
 
 /** Nothing was saved: the session ended, so the post was sent to the sign-in (or first password) page. */
-function signedOut(location: string | undefined): boolean {
+export function signedOut(location: string | undefined): boolean {
 	const path = String(location ?? '').replace(/^https?:\/\/[^/]+/, '');
 	return /^\/(login|account\/password)(\/|\?|#|$)/.test(path);
 }
@@ -97,6 +99,14 @@ export function unsavedChanges(state: () => Record<string, unknown>): UnsavedCha
 					following = false;
 				}
 			};
+		},
+		async follow(go) {
+			following = true;
+			try {
+				await go();
+			} finally {
+				following = false;
+			}
 		},
 		check(nav, ask) {
 			if (following || !dirty()) return;

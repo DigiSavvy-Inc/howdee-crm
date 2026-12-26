@@ -63,6 +63,53 @@ still a draft. If someone scheduled it meanwhile, nothing about it is changed; i
 it, the message says so. The Data API and
 the assistant follow the same rule.
 
+## One draft's content never goes out as another (#907)
+
+Compose says, with every Save draft, Send, Schedule, Send test and 1:1 send, which draft the text and
+audience on the page were loaded from. When that is not the draft being written, the server refuses:
+nothing is saved, scheduled or sent, and the message names both drafts. What you typed stays on the
+page, and pressing the button again is refused again. This is checked before anything else and changes no other rule: holds, pre-send checks, approved
+senders and the "still a draft" check all apply as before.
+
+A page that was **open since before this change** can't say where its content came from:
+
+- **Save draft** on an existing draft keeps your work as its own new draft and opens it. The draft in
+  the address is not changed. The page says so, with both numbers: compare them and delete the one
+  you don't need. When that draft was scheduled, sent or deleted meanwhile, or is under a hold, the
+  save is refused instead, as a copy would get around that.
+- **Send, Schedule, Send test and a 1:1 send** from an existing draft are refused, and say to press
+  Save draft first.
+- A **new** email (no draft yet) works as before: there is no draft it could overwrite.
+
+**A template's name where the content should be.** A campaign made from a raw HTML template keeps the
+words "[HTML template: name]" as its text ("[Template: name]" for a builder template with no text of its
+own). In older drafts those words could end up saved as the email itself. The pre-send checks block an
+email with a paragraph that is exactly that and nothing else, in Compose, in the Data API and when a
+scheduled campaign is due: replace the paragraph with your own text, or delete it and pick a template
+under Start from. A sentence that mentions it is fine, and so is a scheduled campaign whose stored email
+has the template's real design. A due campaign is held at once, since waiting can't fix it: choose Edit,
+fix it and schedule it again. The check also applies under Warn only; an admin can still use Send anyway
+where overrides are allowed.
+
+**Send anyway, ticked while scheduling, holds when the campaign is due.** Who ticked it, when, and the
+checks it was for are kept with the scheduled campaign. When it is due, those checks don't stop it.
+Everything else does: a link that fails then, a deliverability hold, a list that was deleted. It is
+kept only when a blocking check was really let through, and only for an admin while overrides are
+allowed; it stops counting when that person is no longer an active admin or overrides are turned off.
+Failing links are only a warning while scheduling, so it never covers them. It is cleared:
+
+- when the campaign goes out (it is for that one send);
+- by Edit, or taking it back to draft in any other way. Scheduling again starts without it, also
+  when nothing was changed: tick Send anyway again;
+- when the campaign is held for any reason, and when a hold is released;
+- by scheduling again. A schedule through the Data API can't give one and never keeps one.
+
+A duplicate starts without it. Waiting for a failing link to recover keeps it. "Send anyway" on a campaign
+that is already held works as before: it is for everything in that report, for the next try only.
+
+A repeated Save draft after a lost connection updates the same draft (#904). The saves of one page are
+numbered, so when the first one arrives late, after the repeated one, it is not written.
+
 ## Scheduling
 
 When you schedule a campaign, its status, its audience (included and left-out groups) and its

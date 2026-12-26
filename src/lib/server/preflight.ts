@@ -25,8 +25,8 @@
 // held_reason = 'preflight'. Hold notices go out from their own pass (notifyHeldSends), never
 // inline in the send loop.
 // Nothing here sends, schedules or enrolls (no send / postmark import).
-import { extractLinks, summarize, type ChecksReport } from '$lib/presend-checks';
-import { applyPolicy, checkerErrorReport, heldSummary, isUncheckedRow, parseReport, type PresendPolicy } from '$lib/presend-policy';
+import { extractLinks, summarize, templateNameChecks, TEMPLATE_NAME_ID, type ChecksReport } from '$lib/presend-checks';
+import { applyPolicy, checkerErrorReport, heldSummary, isUncheckedRow, overrideReasons, parseReport, type PresendPolicy } from '$lib/presend-policy';
 import { getPresendPolicy } from './presend-policy';
 import { liveLinkChecks } from './presend-checks';
 import type { FetchBudget, Fetcher, Limiter } from './link-check';
@@ -90,7 +90,7 @@ export async function preflightReport(
 	html: string,
 	recipients: SendableRow[],
 	policy: PresendPolicy,
-	opts: PreflightOpts & { skipMergeLinks?: boolean } = {}
+	opts: PreflightOpts & { skipMergeLinks?: boolean; excused?: string[] } = {}
 ): Promise<ChecksReport> {
 	const rows = await liveLinkChecks(extractLinks(html), recipients, {
 		fetcher: opts.fetcher,
@@ -100,6 +100,8 @@ export async function preflightReport(
 		limiter: opts.limiter,
 		skipMergeLinks: opts.skipMergeLinks
 	});
+	// #907: the one content check made again on the stored email (a campaign scheduled before it existed).
+	rows.push(...templateNameChecks(html).filter((r) => !opts.excused?.includes(r.id)));
 	return applyPolicy({ ...summarize(rows, true), checkedAt: (opts.now ?? new Date()).toISOString() }, policy);
 }
 
@@ -115,6 +117,8 @@ export function decidePreflight(
 	const blocks = report.checks.filter((c) => c.level === 'block');
 	const checkedBlocks = blocks.filter((c) => !isUncheckedRow(c.id)).length;
 	if (!blocks.length) return { action: 'send' };
+	// #907: it is in the stored email, so trying again changes nothing.
+	if (blocks.some((c) => c.id === TEMPLATE_NAME_ID)) return { action: 'hold' };
 	const minutes = checkedBlocks ? policy.retryMinutes : Math.max(policy.retryMinutes, MIN_UNCHECKED_RETRY_MINUTES);
 	const retryUntil = storedUntil ?? sqlTime(new Date(now.getTime() + minutes * 60_000));
 	const windowOver = (checkedBlocks > 0 && policy.retryMinutes === 0) || sqlTime(now) >= retryUntil;
@@ -150,7 +154,7 @@ async function record(db: D1Database, c: PreflightRow, report: ChecksReport, d: 
 		}
 		return { action: 'send', report, via: 'passed' };
 	}
-	// Both clear "Send anyway": it was not honoured for this fire (or the checks ran anyway).
+	// A hold clears any "Send anyway", a retry one for a whole report: it was not honoured for this fire.
 	const res =
 		d.action === 'hold'
 			? await db
@@ -164,8 +168,9 @@ async function record(db: D1Database, c: PreflightRow, report: ChecksReport, d: 
 					.run()
 			: await db
 					.prepare(
-						`UPDATE campaigns SET preflight_report = ?, preflight_checked_at = ?, preflight_retry_until = ?,
-						        preflight_override_by = NULL, preflight_override_user_id = NULL
+						// #907: one given while scheduling, for named checks, is kept: waiting on a link changes nothing about them.
+						`UPDATE campaigns SET preflight_report = ?, preflight_checked_at = ?, preflight_retry_until = ?${overrideReasons(c.preflight_override_by) ? '' : `,
+						        preflight_override_by = NULL, preflight_override_user_id = NULL`}
 						 WHERE id = ? AND ${LIVE}`
 					)
 					.bind(json, nowSql, d.retryUntil, c.id)
@@ -196,10 +201,20 @@ export async function preflightScheduled(
 	try {
 		if (opts.policyError) throw opts.policyError;
 		if (!policy) policy = await getPresendPolicy(db);
-		if (await overrideHonoured(db, c, policy)) return { action: 'send', report: null, via: 'override' };
-		if (policy.enforcement === 'warn') return { action: 'send', report: null, via: 'warn_only' };
+		const honoured = await overrideHonoured(db, c, policy);
+		const reasons = overrideReasons(c.preflight_override_by);
+		if (honoured && !reasons) return { action: 'send', report: null, via: 'override' };
+		// #907: given while scheduling: only for the checks named then. Everything else is checked as usual.
+		const excused = honoured && reasons ? reasons : [];
+		// #907: a template's name instead of the content stops the send under every policy (it is a locked
+		// check, like the unsubscribe link); no link needs checking to know it.
+		const named = templateNameChecks(c.body_html).filter((r) => !excused.includes(r.id));
+		if (policy.enforcement === 'warn' && !named.length) return { action: 'send', report: null, via: 'warn_only' };
 		// No sample recipients: merge-tag links are left to the compose check (skipMergeLinks).
-		report = await preflightReport(c.body_html, [], policy, { ...opts, now, skipMergeLinks: true });
+		report = named.length
+			? applyPolicy({ ...summarize(named, false), checkedAt: now.toISOString() }, policy)
+			: await preflightReport(c.body_html, [], policy, { ...opts, now, skipMergeLinks: true, excused });
+		if (excused.length) report = { ...report, overriddenBy: c.preflight_override_by! }; // the lasting record
 		decision = decidePreflight(report, policy, c.preflight_retry_until, now);
 	} catch (e) {
 		console.error(`preflight check failed for campaign ${c.id}:`, logSafe(e));

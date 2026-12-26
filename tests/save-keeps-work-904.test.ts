@@ -22,6 +22,7 @@ const ADMIN: Who = { id: 1, role: 'admin' };
 function saveEvent(fields: Record<string, string | string[]>, user: Who = ADMIN) {
 	const fd = new FormData();
 	for (const [k, v] of Object.entries(fields)) for (const one of [v].flat()) fd.append(k, one);
+	if (fd.has('draft_id')) fd.append('loaded_from', String(fd.get('draft_id'))); // #907: as the page posts it
 	const url = new URL('https://app.test/compose?/saveDraft');
 	return { platform: { env: platformEnv }, params: {}, locals: { user }, url, request: new Request(url, { method: 'POST', body: fd }) } as any;
 }

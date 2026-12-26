@@ -26,6 +26,7 @@ const platformEnv = {
 function form(fields: Record<string, string>) {
 	const fd = new FormData();
 	for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+	if (fd.has('draft_id')) fd.append('loaded_from', String(fd.get('draft_id'))); // #907: as the page posts it
 	return fd;
 }
 function actionEvent(action: string, fields: Record<string, string>) {

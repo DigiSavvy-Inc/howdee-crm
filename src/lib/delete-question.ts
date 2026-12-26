@@ -3,7 +3,7 @@
 // docs/first-time-use.md → Deleting asks first.
 
 /** What uses a template: drafts and scheduled campaigns that started from it, the newsletter archive. */
-export type TemplateUse = { drafts: number; scheduled: number; archive: boolean };
+export type TemplateUse = { drafts: number; scheduled: number; archive: boolean; /** #907: a raw HTML template: it is the whole email. */ html?: boolean };
 
 const quoted = (name: string, fallback: string) => `“${name.trim() || fallback}”`;
 
@@ -12,11 +12,12 @@ export function templateDeleteQuestion(name: string, use?: TemplateUse | null): 
 	// A draft's design is put together when it is sent, so without the template it goes out plain; a
 	// scheduled campaign's email was put together, design included, when it was scheduled.
 	const d = use?.drafts ?? 0;
-	if (d > 0) lines.push(`${d} ${d === 1 ? 'draft uses it. It keeps its text but loses' : 'drafts use it. They keep their text but lose'} this design.`);
+	if (d > 0 && use?.html) lines.push(`${d} ${d === 1 ? 'draft uses it. It is' : 'drafts use it. They are'} left without ${d === 1 ? 'its' : 'their'} content: this template is the whole email.`);
+	else if (d > 0) lines.push(`${d} ${d === 1 ? 'draft uses it. It keeps its text but loses' : 'drafts use it. They keep their text but lose'} this design.`);
 	const s = use?.scheduled ?? 0;
 	if (s > 0) {
 		lines.push(
-			`${s} scheduled ${s === 1 ? 'campaign uses it. It still goes out with this design, unless you take it' : 'campaigns use it. They still go out with this design, unless you take them'} back to draft.`
+			`${s} scheduled ${s === 1 ? 'campaign uses it. It still goes out with this design, unless you take it' : 'campaigns use it. They still go out with this design, unless you take them'} back to draft.${use?.html ? ' A campaign taken back to draft has no content left.' : ''}`
 		);
 	}
 	if (use?.archive) lines.push('The newsletter archive uses it: it goes back to the built-in design.');

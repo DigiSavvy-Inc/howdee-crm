@@ -1,8 +1,8 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
-	import { afterNavigate } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { page } from '$app/state';
@@ -19,6 +19,9 @@
 	import { assistantDraftUpdate } from '$lib/assistant.svelte';
 	import { sendButtonLabel } from '$lib/send-button-label';
 	import { leaveGuard } from '$lib/leave-guard';
+	import { draftInUrl, ownDraft } from '$lib/open-record';
+	import { keepPageFor } from '$lib/open-record.svelte';
+	import { leftSendNotice, reportLeft, type LeftSend } from '$lib/lost-send.svelte';
 	import { newDraftKey, notSavedMessage, samePage, staysOnPage } from '$lib/unsaved-changes';
 
 	let { data, form } = $props();
@@ -119,8 +122,28 @@
 	// #883: a refusal for a deliverability hold: the campaigns that hold the list ([] = this one's own).
 	const heldBy = $derived(form && 'hold' in form && form.hold ? (form.hold as { list: string; id: number; subject: string }[]) : null);
 	// #883: a refused submit without JavaScript reloads the page without ?draft=; it hands the id back.
-	const draftId = $derived((data.draft?.id ?? form?.values?.draft_id) || null);
+	// #907: `mine` = the draft the text on this page belongs to: the one it was loaded from, or the one
+	// this page's own save made. The root layout mounts a new page for another draft, so the two are
+	// the same; both are posted (`draft_id`, `loaded_from`) and the server refuses when they differ.
+	// When the draft is gone from the address's data (sent or deleted elsewhere), it stays named, so
+	// a save or send is refused as before instead of making a copy.
+	// `mixed` = a refused mix-up shown by a page load without JavaScript: both stay as they were posted.
+	const mixed = untrack(() => (form as { mixedUp?: { from: number; target: number } } | null)?.mixedUp);
+	let mine = $state<number | null>(untrack(() => (mixed ? mixed.from || null : ownDraft(draft?.id ?? null, form))));
+	const draftId = $derived(data.draft?.id ?? (mixed ? mixed.target || null : mine));
+	// The answer to a save or send that comes after this page moved on to another draft.
+	let gone = false;
+	onDestroy(() => (gone = true));
+	/** This page's email was saved as the draft in `location`: that address is this same page. */
+	function savedAs(location: string) {
+		const to = new URL(location, page.url.origin);
+		const id = draftInUrl(to);
+		if (!id) return; // the sign-in page
+		mine = id;
+		keepPageFor(to, { unsaved: () => guard.dirty(), resume: () => void guard.follow(() => goto(to, { replace: true })) });
+	}
 	const draftSaved = $derived(page.url.searchParams.get('saved') === '1');
+	const separateFrom = $derived(Number(page.url.searchParams.get('separate')) || 0);
 	// #309: the assistant changed this draft — offer a reload (the editor holds local edits,
 	// so it never reloads by itself).
 	const draftUpdateSeen = untrack(() => assistantDraftUpdate.n);
@@ -141,9 +164,11 @@
 	// never makes a second copy. A saved draft, or New campaign, is another address: another key.
 	let draftNotSaved = $state(false);
 	let draftKey: string | null = null;
+	let tries = 0; // #907: numbers the saves under one key, so one that arrives late never overwrites a newer one
 	afterNavigate(({ from, to }) => {
 		if (samePage(from, to)) return;
 		draftKey = null;
+		tries = 0;
 		draftNotSaved = false;
 	});
 
@@ -346,6 +371,23 @@
 	</div>
 {/if}
 {#if draftSaved && !form && !draftNotSaved}<p class="ok">Draft saved.</p>{/if}
+{#if separateFrom && data.draft}
+	<!-- #907: saved by a page that was open since before an update. -->
+	<p class="notice" role="status">
+		Your work was saved as its own draft, #{data.draft.id}. The page had been open since before an update, so it could not be sure
+		that it showed draft #{separateFrom}. That draft was not changed. Compare it with
+		<a href="/compose?draft={separateFrom}">draft #{separateFrom}</a> and delete the one you don't need.
+	</p>
+{/if}
+{#if data.goneDraft && !mine}
+	<p class="notice" role="status">
+		Draft #{data.goneDraft} was sent, scheduled or deleted, so it can't be edited here. This is a new, empty email. Look for the other one in
+		<a href="/campaigns">Campaigns</a>.
+	</p>
+{/if}
+{#if data.draft?.template_gone && !templateId}
+	<p class="notice" role="status">The template this draft was made from was deleted. Pick another one under Start from, or write the email below.</p>
+{/if}
 {#if form?.error}
 	<p class="err">
 		{form.error}
@@ -370,18 +412,26 @@
 			savingDraft = true;
 			const key = (draftKey ??= newDraftKey());
 			formData.set('draft_key', key);
+			formData.set('draft_try', String(++tries));
 			const posted = guard.posting();
 			return async ({ result, update }) => {
+				if (gone) return; // #907: another draft is open now; this answer is not about it
 				const stay = staysOnPage('save', result);
 				if (draftKey === key) draftNotSaved = stay; // not when the page moved on to another draft meanwhile
+				if (result.type === 'redirect') savedAs(result.location);
 				await posted(result, () => (stay ? Promise.resolve() : update({ reset: false, navigate: false })));
-				if (result.type === 'failure') keepReturnedAudience(result.data?.values);
+				if (result.type === 'failure') {
+					keepReturnedAudience(result.data?.values);
+					mine = ownDraft(mine, result.data);
+				}
 				savingDraft = false;
 			};
 		}
 		if (action.search === '?/test') {
 			testing = true;
-			return async ({ update }) => {
+			const asked: LeftSend = { ask: 'test', subject, draft: draftId, testTo };
+			return async ({ result, update }) => {
+				if (gone) return reportLeft(leftSendNotice(asked, result));
 				await update({ reset: false, navigate: false });
 				testing = false;
 			};
@@ -406,7 +456,11 @@
 		}
 		sending = true;
 		const posted = guard.posting();
+		const asked: LeftSend = { ask: mode === 'campaign' && sendWhen === 'later' ? 'schedule' : 'send', subject, draft: draftId, direct: mode === 'direct' };
 		return async ({ result, update }) => {
+			// #907: the page open now keeps its place (and its typing); a line above it says what happened.
+			const left = gone ? leftSendNotice(asked, result) : null;
+			if (left) return reportLeft(left);
 			await posted(result, () => update({ reset: false, navigate: false }));
 			sending = false;
 		};
@@ -414,6 +468,7 @@
 >
 	<input type="hidden" name="direct" value={mode === 'direct' ? '1' : ''} />
 	{#if draftId}<input type="hidden" name="draft_id" value={draftId} />{/if}
+	<input type="hidden" name="loaded_from" value={mine ?? 'new'} />
 
 	<div class="mode-toggle" role="radiogroup" aria-label="Send mode">
 		<button

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { enhance } from '$app/forms';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
 	import BlockEditor from '@digisavvy/block-editor';
@@ -34,6 +34,12 @@
 	let emailPreview = $state(false); // raw-HTML kind only; builder kind previews in the editor
 	const contentAreas = $derived(countContentAreas(blocks));
 
+	// #907: which template the fields above were loaded from, posted with Save. The root layout mounts a new
+	// page for another one ($lib/open-record); the server refuses a save where the two differ.
+	const loadedFrom = untrack(() => data.template.id);
+	let gone = false;
+	onDestroy(() => (gone = true));
+
 	// #891: ask before unsaved changes are lost.
 	const guard = leaveGuard(() => ({ name, blocks, canvas, html, useHeader, useFooter, webBg, webLink, webWidth, webFont, webSize }));
 	/** After a save (success) or a delete (redirect), nothing is left to lose. */
@@ -51,6 +57,7 @@
 		saving = true;
 		const posted = guard.posting();
 		return async ({ result, update }) => {
+			if (gone) return; // #907: another template is open now; this answer is not about it
 			const stay = staysOnPage('save', result);
 			if (press === presses) {
 				notSaved = stay;
@@ -83,6 +90,7 @@
 <Breadcrumbs items={[{ label: 'Creative' }, { label: 'Templates', href: '/templates' }, { label: data.template.name }]} />
 
 <form method="POST" action="?/save" use:noImplicitSubmit use:enhance={saveKeepingWork} class="editor">
+	<input type="hidden" name="loaded_from" value={loadedFrom} />
 	<div class="head">
 		<input class="title-in" name="name" bind:value={name} required maxlength="120" aria-label="Template name" />
 		<span class="badge {isHtml ? 'draft' : isWeb ? 'scheduled' : 'sent'}">{isHtml ? 'HTML' : isWeb ? 'Web page' : 'Builder'}</span>
@@ -181,8 +189,7 @@
 </form>
 
 {#if !isHtml && !isWeb}
-	<!-- No use:enhance: a client-side redirect would reuse this component, whose editor state
-	     (kind, blocks, canvas) is read once; a full load opens the copy cleanly. -->
+	<!-- No use:enhance: a full load opens the copy. -->
 	<form id="copy-as-web" method="POST" action="?/copyAsWeb" hidden></form>
 {/if}
 

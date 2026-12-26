@@ -7,14 +7,15 @@ import type { TemplateUse } from '$lib/delete-question';
 export async function templateUses(db: D1Database): Promise<Record<number, TemplateUse>> {
 	const [campaigns, archive] = await db.batch([
 		db.prepare(
-			`SELECT template_id AS id, SUM(status = 'draft') AS drafts, SUM(status = 'scheduled') AS scheduled FROM campaigns
-			 WHERE template_id IS NOT NULL AND status IN ('draft', 'scheduled') GROUP BY template_id`
+			`SELECT template_id AS id, SUM(status = 'draft') AS drafts, SUM(status = 'scheduled') AS scheduled,
+			        (SELECT t.kind = 'html' FROM templates t WHERE t.id = template_id) AS html
+			 FROM campaigns WHERE template_id IS NOT NULL AND status IN ('draft', 'scheduled') GROUP BY template_id`
 		),
 		db.prepare(`SELECT value FROM app_state WHERE key = 'archive_template_id'`)
 	]);
 	const out: Record<number, TemplateUse> = {};
-	for (const r of campaigns.results as { id: number; drafts: number; scheduled: number }[]) {
-		out[r.id] = { drafts: Number(r.drafts), scheduled: Number(r.scheduled), archive: false };
+	for (const r of campaigns.results as { id: number; drafts: number; scheduled: number; html: number | null }[]) {
+		out[r.id] = { drafts: Number(r.drafts), scheduled: Number(r.scheduled), archive: false, ...(r.html ? { html: true } : {}) };
 	}
 	const archiveId = Number((archive.results[0] as { value: string | null } | undefined)?.value);
 	if (Number.isInteger(archiveId) && archiveId > 0) {

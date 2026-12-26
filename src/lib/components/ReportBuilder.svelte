@@ -287,7 +287,8 @@
 
 	function setCustomDay(bound: 'from' | 'to', value: string) {
 		const range = draft.timeRange && !('preset' in draft.timeRange) ? draft.timeRange : { from: value, to: value };
-		patch({ ...draft, timeRange: { ...range, [bound]: value } });
+		// #907: a picked date makes it a range of days, also when the API gave exact times.
+		patch({ ...draft, timeRange: { from: range.from, to: range.to, [bound]: value } });
 	}
 
 	function entityValue(field: string, op: string): string {

@@ -783,3 +783,32 @@ export function softenLiveLinks(checks: Check[]): Check[] {
 		c.level === 'block' && c.id.startsWith('links.live_') ? { ...c, level: 'warn' as const, detail: `${SCHEDULE_LINK_NOTE}${c.detail ? ` ${c.detail}` : ''}` } : c
 	);
 }
+
+/** #907: the id of the check below. What it finds is in the stored email itself, so waiting never fixes it. */
+export const TEMPLATE_NAME_ID = 'content.template_name';
+
+/**
+ * #907: a paragraph that is nothing but `[HTML template: name]` or `[Template: name]`: the words the app
+ * stores for an email that is only a template, once kept as text when such a draft was opened again. Reads
+ * the email as it goes out, so a stored email whose design is right has none. A whole paragraph on one
+ * line only: a sentence that mentions it is left alone. No row when there is none.
+ */
+export function templateNameChecks(html: string): Check[] {
+	const found = new Set<string>();
+	for (const m of html.matchAll(/<p(?:\s[^>]*)?>([\s\S]*?)<\/p>/gi)) {
+		const text = m[1].replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').trim();
+		if (/^\[(?:HTML template|Template): .*\]$/.test(text)) found.add(text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'));
+	}
+	if (!found.size) return [];
+	const items = [...found].slice(0, 10);
+	return [
+		{
+			id: TEMPLATE_NAME_ID,
+			category: 'content',
+			level: 'block',
+			title: `The email says “${items[0]}” where its content should be`,
+			detail: 'That is only the name of a template, not its design. Replace that paragraph with your own text, or delete it and pick a template under Start from.',
+			items
+		}
+	];
+}

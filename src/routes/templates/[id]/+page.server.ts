@@ -6,6 +6,7 @@ import { blocksForEditor, loadGlobalChrome, readTemplateBlocks, readTemplateCanv
 import { countContentAreas, parseCanvas, type Block } from '$lib/blocks';
 import { WEB_DEFAULTS, WEB_FONTS, WEB_FONT_SIZES, WEB_TEMPLATE_KIND, WEB_WIDTHS, defaultArchiveTheme, sanitizeWebCanvas, webCanvasFromEmail, webCanvasFromForm } from '$lib/newsletter-archive';
 import { getArchiveTheme } from '$lib/server/newsletter-archive';
+import { recordMixUp } from '$lib/server/loaded-from';
 import { templateUses } from '$lib/server/template-uses';
 
 /** #493: a copy never shares block ids with its source (sections and column cells too). */
@@ -57,8 +58,14 @@ export const actions: Actions = {
 		const name = String(data.get('name') ?? '').trim();
 		if (!name) return fail(400, { error: 'Name is required.' });
 
-		const t = await db.prepare('SELECT kind FROM templates WHERE id = ?').bind(id).first<{ kind: string }>();
+		const t = await db
+			.prepare('SELECT kind, name, (SELECT COUNT(*) FROM templates o WHERE o.name = t.name) AS same_name FROM templates t WHERE id = ?')
+			.bind(id)
+			.first<{ kind: string; name: string; same_name: number }>();
 		if (!t) return fail(404, { error: 'Template not found.' });
+		// #907: never one template's content over another.
+		const mixedUp = recordMixUp(data, id, 'template', t.name, name === t.name && t.same_name === 1, 'set the name back to that');
+		if (mixedUp) return fail(409, { error: mixedUp });
 
 		if (t.kind === 'html') {
 			const html = String(data.get('html') ?? '');

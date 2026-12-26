@@ -16,6 +16,7 @@ import { isEmail } from '$lib/csv';
 import { audienceStatements, existingGroups, normalizeAudience, readAudience, MAX_AUDIENCE_GROUPS, type Audience } from '$lib/server/campaign-audience';
 import { deliverabilityHoldSql, HELD_ADMIN_ONLY, heldAudienceChange } from '$lib/server/campaign-hold';
 import { writeIfDraft, writeNewDraft } from '$lib/server/draft-write';
+import { BODY_WITHOUT_PLACEHOLDER_SQL, isTemplatePlaceholder } from '$lib/server/template-placeholder';
 import { visibleCampaignSql } from '$lib/server/system-mail';
 import { auditStatement, type ApiAuditCtx } from '$lib/server/api-audit';
 
@@ -107,7 +108,7 @@ export async function reopenAsDraft(
 	// for a deleted list or score in the audience (scheduling again checks the audience again).
 	const update = db
 		.prepare(
-			`UPDATE campaigns SET status = 'draft', resend_status = NULL, recipient_count = 0,
+			`UPDATE campaigns SET status = 'draft', resend_status = NULL, recipient_count = 0, body_md = ${BODY_WITHOUT_PLACEHOLDER_SQL},
 			        error = CASE WHEN held_reason = 'audience' THEN NULL ELSE error END,
 			        held_at = CASE WHEN held_reason IN ('preflight', 'audience') THEN NULL ELSE held_at END,
 			        held_reason = CASE WHEN held_reason IN ('preflight', 'audience') THEN NULL ELSE held_reason END,
@@ -162,7 +163,7 @@ export async function duplicateAsDraft(db: D1Database, id: number): Promise<numb
 			`INSERT INTO campaigns (subject, body_md, body_blocks, body_html, body_text, list_id, from_email, preheader,
 			        template_id, resend_delay, resend_subject, tag_on_open, tag_on_click, weekday_only, best_time,
 			        topic_list_id, status, recipient_count, scheduled_at, sent_at, held_at, held_reason, held_check_id)
-			 SELECT subject, body_md, body_blocks, body_html, body_text, NULL, from_email, preheader,
+			 SELECT subject, ${BODY_WITHOUT_PLACEHOLDER_SQL}, body_blocks, body_html, body_text, NULL, from_email, preheader,
 			        template_id, CASE WHEN resend_delay IN ('24h', '3d') THEN resend_delay END, resend_subject,
 			        tag_on_open, tag_on_click, weekday_only, best_time,
 			        topic_list_id, 'draft', 0, NULL, NULL,
@@ -351,7 +352,7 @@ export async function updateDraft(db: D1Database, id: number, patch: DraftPatch)
 			set('body_html', out.html);
 			set('body_text', out.text);
 		} else {
-			const body = patch.body ?? cur.body_md;
+			const body = patch.body ?? (isTemplatePlaceholder(cur.body_md, false) ? '' : cur.body_md); // #907
 			set('body_md', body);
 			set('body_blocks', null);
 			set('body_html', renderEmailHtml(body, { preheader: preheader || undefined, signature }));

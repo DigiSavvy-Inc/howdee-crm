@@ -43,6 +43,7 @@ function getEvent(path: string, params: Record<string, string> = {}) {
 function actionEvent(path: string, action: string, fields: [string, string][], params: Record<string, string> = {}, user: unknown = admin) {
 	const fd = new FormData();
 	for (const [k, v] of fields) fd.append(k, v);
+	if (fd.has('draft_id')) fd.append('loaded_from', String(fd.get('draft_id'))); // #907: as the page posts it
 	const url = new URL(`https://app.test${path}?/${action}`);
 	return { platform: { env: platformEnv }, params, url, locals: { user }, request: new Request(url, { method: 'POST', body: fd }) } as any;
 }

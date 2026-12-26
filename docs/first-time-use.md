@@ -24,6 +24,7 @@ page). Compose says it under the Save draft button. Press it again when you are 
 Save draft after such a failure updates the same draft: if the first one did reach the server, you
 never end up with two copies. If someone scheduled, sent or deleted that draft in the meantime, the
 save is refused and says so. A refusal (a missing subject, no permission) shows as it always did.
+Should the first save reach the server late, after a newer one, the newer one stays (#907).
 
 If you press Send or Schedule instead of Save draft after such a failure, the email goes out as its
 own campaign. Look under Campaigns for a leftover draft of it and delete it.
@@ -286,9 +287,12 @@ is being deleted and what stops working. Cancel posts nothing.
 - **Delete template** (on the template's page, and Delete on the Templates list): "Delete the
   template “Monthly newsletter”? This can't be undone." Then what uses it:
   - drafts that started from it: "2 drafts use it. They keep their text but lose this design." A
-    draft is put together with its template when it is sent;
+    draft is put together with its template when it is sent. A **raw HTML template** is the whole
+    email, so there the question says "2 drafts use it. They are left without their content: this
+    template is the whole email." (#907);
   - scheduled campaigns: "1 scheduled campaign uses it. It still goes out with this design, unless
-    you take it back to draft." Its email was put together when it was scheduled;
+    you take it back to draft." Its email was put together when it was scheduled. For a raw HTML
+    template it goes on: "A campaign taken back to draft has no content left.";
   - for a web template, the newsletter archive: "The newsletter archive uses it: it goes back to the
     built-in design."
 
@@ -342,3 +346,64 @@ their defaults or empty one address.
 The sentence at the top of a report, and the Business review, say "an" before a figure read with a vowel sound: "an 80%
 open rate", "an 85% win rate", "an 8% click rate", "an 11% open rate", "an 18% win rate". Other
 figures keep "a": "a 40% win rate".
+
+# One page, one draft (#907)
+
+Compose read the draft once, when it opened. When the address changed to another draft in the same
+tab (the assistant's "Open in composer", a search result, or Back held down to jump over a page), the
+page kept the first draft's text and audience but saved, scheduled and sent them as the second one.
+No migration; nothing here sends, schedules, activates or enrolls by itself.
+
+## Compose shows the draft in its address
+
+- **Another draft, another page.** When the address names another draft, or a new email, Compose
+  starts again with that draft's own subject, text, audience and settings. The same goes for a link
+  that fills something in (Email this group, a suggestion).
+- **It asks first.** With unsaved changes, the same question as for any other page comes up: "You have
+  unsaved changes. Leave this page and lose them?" Cancel keeps the draft and what you typed.
+- **Saving never starts the page again.** After the first save of a new email, a refused save or a
+  save that got no answer, everything on the page stays as it is, also what you typed while the save
+  was on its way.
+- **Save, then Back, then New.** Going back to New campaign after a first save gives an empty email.
+  It used to show the saved text again, and saving that made a second copy.
+- **An answer that comes late is for the page that asked.** If you moved to another draft while a save
+  was on its way, its answer changes nothing on the draft you are looking at.
+- **A send that gets no answer after you moved on** leaves the page you are on, and what you typed there,
+  alone. A line at the top names the email and says that the app doesn't know whether it was sent (or
+  scheduled), with a link to where to look. It has no button that sends again. When the email itself is
+  still open, the error page shows, as before.
+- **A send that is refused after you moved on** says so in the same place: "Not sent: your send of
+  “March news” was refused.", the reason, and a link to the draft ("Not scheduled", "Test not sent").
+  The same goes for a Send test, and when you were signed out in the meantime. A send that worked shows
+  its campaign page, as before.
+- **An automation's trigger Save** has up to three parts: the trigger, the re-entry setting and the
+  topic. When one fails after you left the page, the line says which part was not saved and why, what
+  was saved before it and what was not tried.
+- **New campaign pressed while a first save is finishing** gives an empty email. If you typed something
+  after pressing Save draft, it asks first.
+- **A draft that is no longer a draft** (sent, scheduled or deleted) opens as an empty email, and the
+  page says so.
+- **A draft whose template was deleted** says so. A scheduled campaign made from a raw HTML template
+  and taken back to draft after the template was deleted opens empty. It used to show, and could
+  send, the words "[HTML template: name]". A draft where those words were already saved as text is
+  stopped by the pre-send checks: see `docs/campaign-sending.md`.
+
+The server checks this as well: see `docs/campaign-sending.md`, One draft's content never goes out as
+another.
+
+## The same for every page that shows one record
+
+Templates, hosted pages, forms, automations, lists and segments, scores, assistant skills, contacts,
+companies, campaigns, archive versions and reports start again when the address changes to another
+record in the same tab. On most of these the editor kept the first record's fields, so Save wrote them
+over the second one; for a segment that was its rules, which decide who gets an email.
+
+**Publish** on a form saves first and then publishes. Leaving for another form in between no longer
+publishes that other one: nothing is published. The Save of an automation's trigger settings goes to
+the automation it was pressed on in the same way.
+
+Save on a template and on a hosted page also says which one its content was loaded from. When that is
+not the one being saved, the save is refused, nothing is written and your work stays on the page. A
+page that was open since before this change can't say it: the save goes through when its name (a
+template, and no other template has that name) or its address (a hosted page) is still the saved one.
+Otherwise it is refused and says what to do.

@@ -59,6 +59,7 @@ type Opts = { role?: 'admin' | 'member'; d?: D1Database };
 function event(path: string, action: string, fields: Record<string, string | string[]>, params: Record<string, string> = {}, o: Opts = {}) {
 	const fd = new FormData();
 	for (const [k, v] of Object.entries(fields)) for (const one of Array.isArray(v) ? v : [v]) fd.append(k, one);
+	if (fd.has('draft_id')) fd.append('loaded_from', String(fd.get('draft_id'))); // #907: as the page posts it
 	const url = new URL(`https://app.test${path}?/${action}`);
 	return { platform: { env: envFor(o.d ?? db) }, params, url, locals: { user: { id: 1, role: o.role ?? 'admin' } }, request: new Request(url, { method: 'POST', body: fd }) } as any;
 }

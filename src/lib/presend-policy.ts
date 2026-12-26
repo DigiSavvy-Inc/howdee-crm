@@ -3,7 +3,7 @@
 // read the same rules. Stored in app_state (src/lib/server/presend-policy.ts):
 // `presend_enforcement`, `presend_levels` (JSON), `presend_override`, `presend_retry_minutes`,
 // `presend_notify_email`.
-import { softenLiveLinks, summarize, type Check, type CheckCategory, type CheckLevel, type ChecksReport } from './presend-checks';
+import { softenLiveLinks, summarize, TEMPLATE_NAME_ID, type Check, type CheckCategory, type CheckLevel, type ChecksReport } from './presend-checks';
 
 export type Enforcement = 'warn' | 'block' | 'strict';
 export type LevelOverride = 'block' | 'warn' | 'off';
@@ -63,6 +63,7 @@ export const CHECK_CATALOG: CatalogEntry[] = [
 	{ id: 'content.subject', label: 'Subject empty (blocks) or too long (warns)', category: 'content', level: 'block' },
 	{ id: 'content.preheader', label: 'No preview text', category: 'content', level: 'warn' },
 	{ id: 'content.unsubscribe', label: 'Unsubscribe link missing', category: 'content', level: 'block', locked: true },
+	{ id: 'content.template_name', label: 'A template’s name where the content should be', category: 'content', level: 'block', locked: true },
 	{ id: 'content.merge_unknown', label: 'Merge tags that will not fill in', category: 'content', level: 'block' },
 	{ id: 'content.merge', label: 'Merge tags some recipients have no value for', category: 'content', level: 'warn', prefix: true },
 	{ id: 'content.address', label: 'Mailing address missing', category: 'content', level: 'warn' },
@@ -181,7 +182,22 @@ export function heldSummary(report: ChecksReport | null): string {
 		const n = blocks.filter((c) => !isUncheckedRow(c.id)).reduce((sum, c) => sum + Math.max(1, c.urls?.length ?? c.items?.length ?? 1), 0);
 		return `${n} broken link${n === 1 ? '' : 's'}`;
 	}
+	if (blocks.every((c) => c.id === TEMPLATE_NAME_ID)) return 'a template’s name where the content should be'; // #907
 	return `${blocks.length} blocking problem${blocks.length === 1 ? '' : 's'}`;
+}
+
+/**
+ * #907: "Send anyway" ticked while scheduling, as kept in `campaigns.preflight_override_by`: who, when, and
+ * the checks it was given for. It excuses only those when the campaign is due. ("Send anyway" on a send
+ * that is held names no checks: it is for that whole report.)
+ */
+const FOR = ' when scheduling, for: ';
+export const scheduleOverrideText = (login: string, at: string, ids: string[]): string => `@${login} at ${at} UTC${FOR}${[...new Set(ids)].join(',')}`;
+
+/** The checks an override was given for; null = the whole report. */
+export function overrideReasons(by: string | null | undefined): string[] | null {
+	const at = (by ?? '').lastIndexOf(FOR);
+	return at < 0 ? null : by!.slice(at + FOR.length).split(',').filter(Boolean);
 }
 
 /** A stored report (campaigns.preflight_report); junk → null. */

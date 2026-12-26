@@ -4,7 +4,7 @@
 // This module never sends: it imports no send / postmark / scheduler code
 // (tests/api-v1-campaigns-252.test.ts walks the import graph).
 import { parseBlocks } from '$lib/blocks';
-import { applyPolicy, canSendAnyway } from '$lib/presend-policy';
+import { applyPolicy, canSendAnyway, scheduleOverrideText } from '$lib/presend-policy';
 import type { ChecksReport } from '$lib/presend-checks';
 import { UNSUB_PLACEHOLDER } from './email';
 import { bodyBlocksColumn, bodyIsEmpty, renderBody, renderBodyInTemplate, type ComposeBody } from './compose-body';
@@ -18,6 +18,7 @@ import { getPresendPolicy } from './presend-policy';
 import { sendingSetupMissing } from './mail/configured';
 import { FINISH_SETUP_SENDING } from '$lib/finish-setup';
 import { resolveTopicId } from './topics';
+import { withoutPlaceholder } from './template-placeholder';
 import type { TemplateRow } from './templates';
 import type { SendableRow } from './segments';
 
@@ -45,6 +46,8 @@ export type PreparedBroadcast = {
 	bodyMd: string;
 	bodyBlocks: string | null;
 	checks: ChecksReport;
+	/** #907: the blocking checks an allowed "Send anyway" let through ([] = nothing was blocking). */
+	overrode: string[];
 };
 
 /** `hold` (#883): refused for a deliverability hold; the other campaigns that hold a list (empty =
@@ -65,9 +68,10 @@ export type PrepareFailure = { ok: false; error: string; checks?: ChecksReport; 
  */
 export async function prepareBroadcast(
 	db: D1Database,
-	c: BroadcastInput,
+	input: BroadcastInput,
 	opts: { env: unknown; draftId: number | null; media?: R2Bucket; sendAnyway?: boolean; role?: string }
 ): Promise<PreparedBroadcast | PrepareFailure> {
+	const c = { ...input, body: withoutPlaceholder(input.body) }; // #907: "[HTML template: name]" is never sent as text
 	const listId = c.audience.include[0] ?? 0;
 	if (!c.subject) return { ok: false, error: 'Subject is required.' };
 	if (!c.from) return { ok: false, error: 'From address is required.' };
@@ -170,7 +174,7 @@ export async function prepareBroadcast(
 	} else {
 		({ html: htmlTemplate, text: textTemplate } = renderBody(c.body, { preheader: c.preheader, originNote, signature: await getSignature(db) }));
 	}
-	return { ok: true, recipients, htmlTemplate, textTemplate, bodyMd, bodyBlocks, checks };
+	return { ok: true, recipients, htmlTemplate, textTemplate, bodyMd, bodyBlocks, checks, overrode: checks.checks.filter((k) => k.level === 'block').map((k) => k.id) };
 }
 
 export type ScheduleExtras = {
@@ -183,6 +187,9 @@ export type ScheduleExtras = {
 	weekdayOnly: boolean;
 	/** #481: "Publish to newsletter archive"; null = keep the stored value (a member's Schedule). */
 	archiveAfterSend: boolean | null;
+	/** #907: the admin scheduling in Compose. Recorded only when the schedule was accepted because of their
+	 *  "Send anyway" (`overrode`), so it holds when the campaign is due. The Data API never passes it. */
+	scheduledBy?: { login: string; userId: number } | null;
 };
 
 /** #802 (the API): promote the draft only while it is unchanged since it was read, and run
@@ -203,6 +210,8 @@ export async function storeScheduled(
 	x: ScheduleExtras,
 	guard?: StoreGuard
 ): Promise<number | null> {
+	// #907: written with every schedule, so an earlier one never carries over.
+	const by = x.scheduledBy && p.overrode?.length ? scheduleOverrideText(x.scheduledBy.login, new Date().toISOString().slice(0, 19).replace('T', ' '), p.overrode) : null;
 	const fields = [
 		c.subject,
 		p.bodyMd,
@@ -222,7 +231,10 @@ export async function storeScheduled(
 		c.preheader || null,
 		c.templateId || null,
 		x.resendDelay || null,
-		p.bodyBlocks
+		p.bodyBlocks,
+		by,
+		by ? x.scheduledBy!.userId : null,
+		by ? JSON.stringify({ ...p.checks, overriddenBy: by }) : null
 	];
 	// #883: a new campaign is first written as a bare draft (no audience, so nothing can send it),
 	// then promoted like any draft.
@@ -260,7 +272,8 @@ export async function storeScheduled(
 				`UPDATE campaigns SET subject = ?, body_md = ?, body_html = ?, body_text = ?, list_id = ?, from_email = ?,
 				        status = 'scheduled', scheduled_at = ?, recipient_count = ?, tag_on_open = ?, tag_on_click = ?,
 				        resend_at = ?, resend_status = ?, resend_subject = ?, weekday_only = ?, best_time = ?,
-				        preheader = ?, template_id = ?, resend_delay = ?, body_blocks = ?, error = NULL
+				        preheader = ?, template_id = ?, resend_delay = ?, body_blocks = ?, error = NULL,
+				        preflight_override_by = ?, preflight_override_user_id = ?, preflight_report = COALESCE(?, preflight_report)
 				 WHERE id = ? AND status = 'draft'
 				 RETURNING id`
 			)

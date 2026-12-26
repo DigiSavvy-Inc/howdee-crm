@@ -3201,10 +3201,16 @@ export function intentPaths(raw: string): string[] {
 	return paths.length ? paths : intentPaths(DEFAULT_INTENT_PATHS);
 }
 
-/** The spec behind the built-in (Duplicate, "Settings this report uses"), with #827's compare when this run compares. */
-export function builtInSpec(def: BuiltInDef, params: ParamValues, viewer: ReportViewer): ReportSpec {
+/**
+ * The spec behind the built-in (Duplicate, "Settings this report uses"), with #827's compare when this
+ * run compares. `tz` = Settings → Timezone (#907): a custom range starts at the local midnight the run
+ * uses, so one that starts today in a zone ahead of UTC has started and keeps its comparison.
+ */
+export function builtInSpec(def: BuiltInDef, params: ParamValues, viewer: ReportViewer, tz?: string, now: Date = new Date()): ReportSpec {
 	const spec = def.spec(params, viewer);
-	if (!compareOn(def, params) || spec.entity === 'segments' || !comparisonWindows(spec.timeRange, new Date(), { groupBy: spec.groupBy ?? null })) return spec;
+	const zone = def.compareZone || localDaysOn(def, params) ? tz : undefined;
+	const range = zone ? localDayRange(spec.timeRange, zone) : spec.timeRange;
+	if (!compareOn(def, params) || spec.entity === 'segments' || !comparisonWindows(range, now, { groupBy: spec.groupBy ?? null, ...(zone ? { zone } : {}) })) return spec;
 	return { ...spec, compare: 'previous' };
 }
 

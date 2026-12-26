@@ -17,12 +17,13 @@
 	} from '$lib/automation-actions';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import { deserialize, enhance } from '$app/forms';
+	import { leftTriggerNotice, refusalReason, reportLeft } from '$lib/lost-send.svelte';
 	import { confirmed } from '$lib/confirmed';
 	import { automationDeleteQuestion } from '$lib/delete-question';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
 	import { beforeNavigate, goto, invalidateAll, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
-	import { onMount, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import PreSendChecks from '$lib/components/PreSendChecks.svelte';
 	// #398: A/B tests, pre-activation checks on every email, simulate a contact.
 	import StepAbTest from '$lib/components/automations/StepAbTest.svelte';
@@ -558,6 +559,8 @@
 	}
 	// One Save submits ?/setTrigger, then ?/setReentry when the policy changed — the two
 	// actions are unchanged; a trigger validation error stops before re-entry is touched.
+	let left = false;
+	onDestroy(() => (left = true));
 	const saveTrigger: import('$app/forms').SubmitFunction = ({ cancel }) => {
 		triggerError = null;
 		// #806: check the restart settings before anything is saved (no partial save), and ask
@@ -575,27 +578,46 @@
 			}
 		}
 		triggerSaving = true;
+		const at = a; // #907: the automation this Save was for, also when another one is open by the time it answers
 		return async ({ result, update }) => {
+			// #907: the page was left: the drawer's own message is gone, so the root layout says what did not work.
+			const parts = { trigger: 'the trigger', reentry: 'the re-entry setting', topic: 'the topic' };
+			const reentryChanged =
+				reentryChoice !== at.reentry ||
+				(reentryChoice === 'restart' && (windowSeconds !== at.restart_window_seconds || Number(resendDays) !== at.resend_guard_days));
+			const topicChanged = topicChoice !== (at.topic_list_id ? String(at.topic_list_id) : '');
+			let now: keyof typeof parts = 'trigger';
+			const saved: string[] = [];
+			const tell = (why: { reason: string } | 'unknown') => {
+				if (!left) return;
+				const after = now === 'trigger' ? [...(reentryChanged ? [parts.reentry] : []), ...(topicChanged ? [parts.topic] : [])] : now === 'reentry' && topicChanged ? [parts.topic] : [];
+				reportLeft(leftTriggerNotice({ id: at.id, name: at.name }, parts[now], why, saved, after));
+			};
 			try {
 				if (result.type === 'failure') {
 					triggerError = String(result.data?.error ?? 'Could not save the trigger.');
+					tell({ reason: triggerError });
 					return;
 				}
 				if (result.type !== 'success') {
+					if (left) {
+						const reason = refusalReason(result);
+						tell(reason === null ? 'unknown' : { reason });
+						return;
+					}
 					await update();
 					return;
 				}
-				if (
-					reentryChoice !== a.reentry ||
-					(reentryChoice === 'restart' && (windowSeconds !== a.restart_window_seconds || Number(resendDays) !== a.resend_guard_days))
-				) {
+				saved.push(parts.trigger);
+				if (reentryChanged) {
+					now = 'reentry';
 					const fd = new FormData();
 					fd.set('reentry', reentryChoice);
 					if (reentryChoice === 'restart') {
 						fd.set('restart_window_seconds', String(windowSeconds));
 						fd.set('resend_guard_days', String(resendDays));
 					}
-					const res = await fetch(`/automations/${a.id}?/setReentry`, {
+					const res = await fetch(`/automations/${at.id}?/setReentry`, {
 						method: 'POST',
 						body: fd,
 						headers: { 'x-sveltekit-action': 'true' }
@@ -603,13 +625,16 @@
 					const r = deserialize(await res.text());
 					if (r.type !== 'success') {
 						triggerError = r.type === 'failure' ? String(r.data?.error ?? 'Could not save re-entry.') : 'Could not save re-entry.';
-					}
+						const reason = refusalReason({ status: res.status, ...r });
+						tell(reason === null ? 'unknown' : { reason });
+					} else saved.push(parts.reentry);
 				}
 				// #414: the topic, only when it changed (same pattern as re-entry).
-				if (!triggerError && topicChoice !== (a.topic_list_id ? String(a.topic_list_id) : '')) {
+				if (!triggerError && topicChanged) {
+					now = 'topic';
 					const fd = new FormData();
 					fd.set('topic_list_id', topicChoice);
-					const res = await fetch(`/automations/${a.id}?/setTopic`, {
+					const res = await fetch(`/automations/${at.id}?/setTopic`, {
 						method: 'POST',
 						body: fd,
 						headers: { 'x-sveltekit-action': 'true' }
@@ -617,10 +642,17 @@
 					const r = deserialize(await res.text());
 					if (r.type !== 'success') {
 						triggerError = r.type === 'failure' ? String(r.data?.error ?? 'Could not save the topic.') : 'Could not save the topic.';
+						const reason = refusalReason({ status: res.status, ...r });
+						tell(reason === null ? 'unknown' : { reason });
 					}
 				}
+				if (left) return;
 				await update({ reset: false });
 				if (!triggerError) closeTrigger();
+			} catch (e) {
+				// The connection dropped, or something that isn't an answer came back.
+				if (!left) throw e;
+				tell('unknown');
 			} finally {
 				triggerSaving = false;
 			}

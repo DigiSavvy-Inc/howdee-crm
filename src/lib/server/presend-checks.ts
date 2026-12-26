@@ -17,6 +17,7 @@ import {
 	linkProbeChecks,
 	classifyProbe,
 	topicSkipCheck,
+	templateNameChecks,
 	type AudienceStats,
 	type Check,
 	type ChecksReport,
@@ -29,6 +30,7 @@ import { signatureText, type EmailSignature } from '$lib/signature';
 import { getSignature } from './email-signature';
 import { UNSUB_PLACEHOLDER, personalize } from './email';
 import { renderBody, renderBodyInTemplate, storedBlocks, type ComposeBody } from './compose-body';
+import { isTemplatePlaceholder } from './template-placeholder';
 import type { TemplateRow } from './templates';
 import { type SendableRow } from './segments';
 import { audienceTooBig, includedMemberIds, readAudience, recipientsForAudience, type Audience } from './campaign-audience';
@@ -263,7 +265,7 @@ export async function runPresendChecks(db: D1Database, input: PresendInput, deps
 
 	// #373: the headers a broadcast send adds (send.ts), checked with the HTML and text.
 	const headers = listUnsubscribeHeaders('%%UNSUB_URL%%/one-click');
-	checks.push(...contentChecks({ subject: input.subject, preheader: input.preheader, html, text, headers, contentText, mailingAddress: settings.mailing_address }));
+	checks.push(...contentChecks({ subject: input.subject, preheader: input.preheader, html, text, headers, contentText, mailingAddress: settings.mailing_address }), ...templateNameChecks(html));
 
 	const audience = inputAudience(input);
 	// #836: a missing group or a broken segment (a deleted list or score in its rules), included or
@@ -306,7 +308,7 @@ export async function presendInputForCampaign(db: D1Database, id: number): Promi
 	if (!c) return null;
 	const blocks = storedBlocks(c.body_blocks);
 	// Template-only sends store a placeholder body (body_md is NOT NULL).
-	const md = c.template_id && /^\[(HTML )?[Tt]emplate: .*\]$/.test(c.body_md) ? '' : c.body_md;
+	const md = isTemplatePlaceholder(c.body_md, !!blocks) ? '' : c.body_md;
 	return {
 		subject: c.subject,
 		preheader: c.preheader ?? '',

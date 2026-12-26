@@ -6,9 +6,9 @@ import type { ReportSpec } from '$lib/report-spec';
 
 type TimeRange = ReportSpec['timeRange'];
 
-/** A custom range of whole picked days ('YYYY-MM-DD 00:00:00' to '… 23:59:59', how the spec stores them). */
+/** A custom range of whole picked days ('YYYY-MM-DD 00:00:00' to '… 23:59:59', how the spec stores them), not one given as exact UTC times (#907). */
 export function isWholeDayRange(range: TimeRange): range is { from: string; to: string } {
-	return !!range && !('preset' in range) && range.from.slice(11) === '00:00:00' && range.to.slice(11) === '23:59:59';
+	return !!range && !('preset' in range) && !range.exact && range.from.slice(11) === '00:00:00' && range.to.slice(11) === '23:59:59';
 }
 
 /**

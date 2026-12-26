@@ -53,7 +53,8 @@ export type EntityFilter = {
 
 export type TimePreset = '7d' | '30d' | '90d' | '12m' | 'all';
 
-export type TimeRange = { preset: TimePreset } | { from: string; to: string };
+/** `exact` (#907): the times named their zone, so whole-day looking edges are UTC instants, not days. */
+export type TimeRange = { preset: TimePreset } | { from: string; to: string; exact?: true };
 
 export type ReportSort = { key: string; dir: 'asc' | 'desc' };
 
@@ -646,10 +647,10 @@ function parseTimeRange(value: unknown): TimeRange | undefined {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ReportError('Unknown time range.');
 	const raw = value as Record<string, unknown>;
 	for (const key of Object.keys(raw)) {
-		if (key !== 'preset' && key !== 'from' && key !== 'to') throw new ReportError(`Unknown key "timeRange.${key}".`);
+		if (key !== 'preset' && key !== 'from' && key !== 'to' && key !== 'exact') throw new ReportError(`Unknown key "timeRange.${key}".`);
 	}
 	if ('preset' in raw) {
-		if (raw.from != null || raw.to != null) throw new ReportError('Time range preset cannot also set from/to.');
+		if (raw.from != null || raw.to != null || raw.exact != null) throw new ReportError('Time range preset cannot also set from/to.');
 		if (typeof raw.preset !== 'string' || !(PRESETS as readonly string[]).includes(raw.preset)) {
 			throw new ReportError(`Unknown time range preset "${String(raw.preset ?? '')}".`);
 		}
@@ -661,7 +662,11 @@ function parseTimeRange(value: unknown): TimeRange | undefined {
 	const from = normalizeTimestamp(raw.from, 'start');
 	const to = normalizeTimestamp(raw.to, 'end');
 	if (from > to) throw new ReportError('Time range from is after to.');
-	return { from, to };
+	if (raw.exact != null && typeof raw.exact !== 'boolean') throw new ReportError('timeRange.exact must be true or false.');
+	// #907: "sent with a time" and "sent as a date" are stored alike, so a range whose times name their
+	// zone (Z or an offset) says so where it would otherwise read as whole days.
+	const exact = raw.exact === true || namesZone(raw.from) || namesZone(raw.to);
+	return exact && from.endsWith(' 00:00:00') && to.endsWith(' 23:59:59') ? { from, to, exact: true } : { from, to };
 }
 
 function parseLimit(value: unknown): number {
@@ -733,6 +738,11 @@ function requireNumber(value: string | undefined, label: string): void {
 
 function requireMetricValue(kind: MetricKind, value: string | undefined): void {
 	requireNumber(value, kind === 'date' ? 'days' : 'value');
+}
+
+/** A date-time that names its zone: `…Z` or `…+02:00`. */
+function namesZone(raw: string): boolean {
+	return /:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(raw.trim());
 }
 
 function normalizeTimestamp(raw: string, bound: 'start' | 'end'): string {

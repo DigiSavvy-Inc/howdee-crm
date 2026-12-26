@@ -58,6 +58,7 @@ function formEvent(url: string, fields: Record<string, string | string[]> = {}, 
 	const u = new URL(url);
 	const fd = new FormData();
 	for (const [k, v] of Object.entries(fields)) for (const x of Array.isArray(v) ? v : [v]) fd.append(k, x);
+	if (fd.has('draft_id')) fd.append('loaded_from', String(fd.get('draft_id'))); // #907: as the page posts it
 	return {
 		url: u,
 		params: {},

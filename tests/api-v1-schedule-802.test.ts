@@ -513,6 +513,7 @@ describe('review fixes (#802)', () => {
 			const fd = new FormData();
 			for (const [k, v] of [
 				['draft_id', String(id)],
+				['loaded_from', String(id)], // #907: as the page posts it
 				['subject', 'March news'],
 				['from', 'news@ourco.example'],
 				['body_md', 'News for you.'],

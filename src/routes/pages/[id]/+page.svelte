@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy, untrack } from 'svelte';
 	import { enhance } from '$app/forms';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
 	import BlockEditor from '@digisavvy/block-editor';
@@ -22,6 +23,12 @@
 	// #261: Desktop / Mobile preview = the public page's own HTML, with unsaved changes.
 	const renderPreview = async (b: Block[]) => renderPageHtml(title, b);
 
+	// #907: which page the fields above were loaded from, posted with Save. The root layout mounts a new
+	// page for another one ($lib/open-record); the server refuses a save where the two differ.
+	const loadedFrom = untrack(() => data.page.id);
+	let gone = false;
+	onDestroy(() => (gone = true));
+
 	// #891: ask before unsaved changes are lost.
 	const guard = leaveGuard(() => ({ blocks, title, slug }));
 	/** After a save (success) or a delete (redirect), nothing is left to lose. */
@@ -39,6 +46,7 @@
 		saving = true;
 		const posted = guard.posting();
 		return async ({ result, update }) => {
+			if (gone) return; // #907: another page is open now; this answer is not about it
 			const stay = staysOnPage('save', result);
 			if (press === presses) {
 				notSaved = stay;
@@ -60,6 +68,7 @@
 	use:enhance={saveKeepingWork}
 	class="editor"
 >
+	<input type="hidden" name="loaded_from" value={loadedFrom} />
 	<div class="head">
 		<input class="title-in" name="title" bind:value={title} required maxlength="120" aria-label="Page title" />
 		{#if data.page.published}<span class="badge sent">Published</span>{:else}<span class="badge draft">Draft</span>{/if}

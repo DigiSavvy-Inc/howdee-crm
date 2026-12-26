@@ -2,7 +2,7 @@
 	// #509: the form builder — Google Forms shaped. Header (name, status, Preview, Publish, ⋯),
 	// tabs (Questions · Logic (#514) · Style · Settings · Submissions; phase 3 adds Share & embed to
 	// TABS), one Save for everything (sticky bar when dirty, Cmd+S / Ctrl+S).
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount, untrack } from 'svelte';
 	import { kbd } from '$lib/platform.svelte';
 	import { page } from '$app/state';
 	import { beforeNavigate, invalidateAll, replaceState } from '$app/navigation';
@@ -121,10 +121,16 @@
 		return out;
 	});
 
+	// #907: every post names the form this page was opened for: a relative address, or `data` read after a
+	// wait, is the form open by then. Once the page was left, nothing more is posted or refreshed.
+	const formUrl = untrack(() => `/forms/${data.form.id}`);
+	let left = false;
+	onDestroy(() => (left = true));
+
 	async function post(action: string, body: Record<string, string> = {}) {
 		const fd = new FormData();
 		for (const [k, v] of Object.entries(body)) fd.append(k, v);
-		const res = await fetch(`?/${action}`, { method: 'POST', body: fd, headers: { accept: 'application/json', 'x-sveltekit-action': 'true' } });
+		const res = await fetch(`${formUrl}?/${action}`, { method: 'POST', body: fd, headers: { accept: 'application/json', 'x-sveltekit-action': 'true' } });
 		return deserialize(await res.text());
 	}
 
@@ -136,6 +142,7 @@
 		const ids = spec.fields.map((f) => f.id);
 		try {
 			const r = await post('save', { name, slug, spec: JSON.stringify(spec) });
+			if (left) return false;
 			if (r.type === 'success') {
 				saved = sent;
 				problems = [];
@@ -170,7 +177,9 @@
 
 	async function publish() {
 		if (dirty && !(await save())) return;
+		if (left) return;
 		const r = await post('publish');
+		if (left) return;
 		if (r.type === 'failure') {
 			const d = r.data as { error?: string; problems?: SpecProblem[] } | undefined;
 			problems = d?.problems ?? [];
@@ -186,6 +195,7 @@
 		menuOpen = false;
 		if (action === 'archive' && !confirm('Archive this form? Its page stops working; submissions are kept.')) return;
 		await post(action);
+		if (left) return;
 		status = { kind: 'ok', text: action === 'unpublish' ? 'Unpublished. The form is no longer visible to the public.' : action === 'archive' ? 'Archived.' : 'Restored as a draft.' };
 		await invalidateAll();
 	}

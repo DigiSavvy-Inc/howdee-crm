@@ -331,8 +331,13 @@ at 5 pm on 31 May local time.
   is in "1 to 30 June" wherever you are. The report says so, and its `time_zone` in the API is null.
 - **A range with times** (only the API and the assistant can send one, such as
   `2026-06-01 09:00:00`) is used exactly as given, in UTC, and the report says that. Midnight to
-  23:59:59 is the same as giving the two dates, so it is read as days in your time zone; to ask for
-  UTC days there, set the end one second later or the start one second earlier.
+  23:59:59 with no time zone is the same as giving the two dates, so it is read as days in your time
+  zone.
+- **A time that names its zone is always exact (#907).** `2026-06-01T00:00:00Z` to
+  `2026-06-30T23:59:59Z` is those UTC instants, not days in your time zone; the same for an offset
+  such as `+02:00`, and when only one of the two names a zone. The spec that comes back, and a report
+  saved from it, carries `"exact": true` in `timeRange` where the times would otherwise read as whole
+  days. Picking a date in the builder makes it a range of days again.
 - **Save contacts as a list, and adding or removing a tag,** take the same people as the table: the
   same days in the same time zone.
 - **Reports that already used local days are unchanged:** Audience growth, Engagement by signup

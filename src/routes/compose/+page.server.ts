@@ -1,4 +1,6 @@
-import { createKeyedDraft, draftForKey, draftKeyFromForm } from '$lib/server/draft-key';
+import { createKeyedDraft, draftKeyFromForm, draftTryFromForm, inOrder, newerSaveStored, OLDER_SAVE_MESSAGE } from '$lib/server/draft-key';
+import { draftMixUp, mixedUpIds, saveTarget } from '$lib/server/loaded-from';
+import { BODY_WITHOUT_PLACEHOLDER_SQL, isTemplatePlaceholder } from '$lib/server/template-placeholder';
 import { readOpening } from '$lib/suggestions-panel';
 import { autoPublishOnSent } from '$lib/server/newsletter-archive';
 import { fail, redirect, type Actions } from '@sveltejs/kit';
@@ -67,8 +69,9 @@ async function draftForCompose(db: D1Database, d: DraftRow, templates: { id: num
 	// #332: every included / excluded group (legacy single list_id when the draft has no rows).
 	const audience = await readAudience(db, d.id, d.list_id);
 	// Sends store a placeholder body for template-only campaigns (body_md is NOT NULL);
-	// don't hand that back to the editor as content.
-	const bodyMd = templateId && /^\[(HTML )?[Tt]emplate: .*\]$/.test(d.body_md) ? '' : d.body_md;
+	// don't hand that back to the editor as content, also when the template is gone (#907).
+	const blocks = storedBlocks(d.body_blocks);
+	const bodyMd = isTemplatePlaceholder(d.body_md, !!blocks) ? '' : d.body_md;
 	// A scheduled campaign from before 0069 has a resend time but no stored choice.
 	const resendDelay = d.resend_delay === '24h' || d.resend_delay === '3d' || d.resend_delay === 'custom' ? d.resend_delay : d.resend_at ? 'custom' : '';
 	let resendAtLocal = '';
@@ -82,7 +85,7 @@ async function draftForCompose(db: D1Database, d: DraftRow, templates: { id: num
 		body_md: bodyMd,
 		// #250: the editor opens these; null = body_md is converted on load (and only
 		// written back as blocks when the user saves).
-		body_blocks: storedBlocks(d.body_blocks),
+		body_blocks: blocks,
 		from: d.from_email,
 		list_id: d.list_id,
 		include_ids: audience.include,
@@ -98,6 +101,8 @@ async function draftForCompose(db: D1Database, d: DraftRow, templates: { id: num
 		resend_subject: d.resend_subject ?? '',
 		preheader: d.preheader ?? '',
 		template_id: templateId,
+		// #907: it started from a template that was deleted since.
+		template_gone: !!d.template_id && !templateId,
 		topic_id: topicValue(d.topic_list_id),
 		archive_after_send: !!d.archive_after_send,
 		// #883: under a hold (deliverability, or one with no reason): Send now is refused until an admin
@@ -123,7 +128,7 @@ async function notADraftMessage(db: D1Database, id: number): Promise<string> {
  *  stays 'sending', which nothing sends, and the Dashboard lists it. True when it was undone. */
 async function undoUnsentClaim(db: D1Database, id: number, wasDraft: boolean): Promise<boolean> {
 	const unsent = `WHERE id = ? AND status = 'sending' AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.campaign_id = campaigns.id)`;
-	const sql = wasDraft ? `UPDATE campaigns SET status = 'draft', sent_at = NULL ${unsent}` : `DELETE FROM campaigns ${unsent}`;
+	const sql = wasDraft ? `UPDATE campaigns SET status = 'draft', sent_at = NULL, body_md = ${BODY_WITHOUT_PLACEHOLDER_SQL} ${unsent}` : `DELETE FROM campaigns ${unsent}`;
 	try {
 		const res = await twice(() => db.prepare(sql).bind(id).run());
 		if (res.meta.changes) return true;
@@ -143,7 +148,11 @@ async function undoUnsentClaim(db: D1Database, id: number, wasDraft: boolean): P
 async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, isAdmin: boolean, userId: number | null) {
 	// #904: a Save draft repeated after an unknown outcome names the draft the first one made.
 	const draftKey = draftKeyFromForm(data, userId);
-	let draftId = Number(data.get('draft_id')) || (draftKey ? await draftForKey(db, draftKey) : null) || 0;
+	const attempt = draftTryFromForm(data);
+	// #907: and never writes one draft's content over another.
+	const target = await saveTarget(db, data, draftKey);
+	let draftId = target.error === undefined ? target.draftId : Number(data.get('draft_id')) || 0;
+	const separate = target.error === undefined ? target.separate : undefined;
 	const subject = String(data.get('subject') ?? '').trim();
 	const from = String(data.get('from') ?? '').trim() || fallbackFrom;
 	const body = readComposeBody(data);
@@ -179,6 +188,7 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, i
 		weekday_only: weekdayOnly,
 		best_time: bestTime
 	};
+	if (target.error !== undefined) return fail(409, { error: target.error, values, mixedUp: mixedUpIds(data) });
 	if (!subject) return fail(400, { error: 'Add a subject to save a draft.', values });
 	// #883: more than 20 included or left-out groups is refused, never cut.
 	const tooBig = audienceTooBig(audienceRaw);
@@ -242,15 +252,16 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, i
 	if (!draftId && draftKey) {
 		// #904: the draft, its audience and its key in one batch. When a save with the same key got there
 		// first (it was still running when this one looked), this one saves that draft instead.
-		const made = await createKeyedDraft(db, draftKey, insertDraft(), withAudience({ stateKey: draftKey }));
-		if (made.created) return { id: made.id };
+		const made = await createKeyedDraft(db, draftKey, insertDraft(), withAudience({ stateKey: draftKey }), attempt);
+		if (made.created) return { id: made.id, separate };
 		draftId = values.draft_id = made.id;
 	}
 
 	if (draftId) {
 		// #883: a held draft goes to the same people until an admin says otherwise.
 		if (!isAdmin && (await heldAudienceChange(db, draftId, audience))) return fail(403, { error: HELD_ADMIN_ONLY, values, hold: [] as HeldBy[] });
-		const saved = await writeIfDraft(db, draftId, [
+		const stmts = [
+			...(draftKey ? inOrder(db, draftKey, attempt, draftId) : []), // #907
 			db
 				.prepare(
 					`UPDATE campaigns SET subject = ?, body_md = ?, body_blocks = ?, body_html = ?, body_text = ?, from_email = ?,
@@ -260,13 +271,21 @@ async function saveDraft(db: D1Database, data: FormData, fallbackFrom: string, i
 				)
 				.bind(...fields, draftId),
 			...withAudience(draftId)
-		]);
+		];
+		let saved: boolean;
+		try {
+			saved = await writeIfDraft(db, draftId, stmts);
+		} catch (e) {
+			// #907: an earlier save of this page that arrived after a newer one: the newer one stays.
+			if (draftKey && (await newerSaveStored(db, draftKey, attempt))) return fail(409, { error: OLDER_SAVE_MESSAGE, values });
+			throw e;
+		}
 		if (!saved) return fail(400, { error: await notADraftMessage(db, draftId), values });
-		return { id: draftId };
+		return { id: draftId, separate };
 	}
 	const row = await insertDraft().first<{ id: number }>();
 	await writeNewDraft(db, row!.id, withAudience(row!.id));
-	return { id: row!.id };
+	return { id: row!.id, separate };
 }
 
 /** #714: the subject idea a suggestion's "Re-engage" step fills in (edit it before sending). */
@@ -361,6 +380,8 @@ export const load: PageServerLoad = async (event) => {
 		initialSubject: draft || !reengage ? '' : REENGAGE_SUBJECT,
 		initialOpening: draft ? '' : opening,
 		draft,
+		// #907: the address names a draft that isn't one any more (sent, scheduled or deleted).
+		goneDraft: draftId && !draft ? draftId : 0,
 		// #246: "Suggest with Claude" on the auto-resend subject (toggle on + key set).
 		aiSubject: await aiResendSubjectAvailable(db, event.platform?.env)
 	};
@@ -375,6 +396,8 @@ export const actions: Actions = {
 		const settings = await getSettings(db);
 		const res = await saveDraft(db, data, settings.default_from || (event.platform?.env?.POSTMARK_FROM ?? ''), isAdmin, event.locals?.user?.id ?? null);
 		if (!('id' in res)) return res;
+		// #907: a page from before an update is loaded again in full (reopen/+server.ts).
+		if (res.separate) throw redirect(303, `/compose/reopen?draft=${res.id}&separate=${res.separate}`);
 		throw redirect(303, `/compose?draft=${res.id}&saved=1`);
 	},
 
@@ -382,6 +405,8 @@ export const actions: Actions = {
 	test: async (event) => {
 		const db = getDB(event);
 		const data = await event.request.formData();
+		const mixedUp = draftMixUp(data); // #907
+		if (mixedUp) return fail(409, { testError: mixedUp });
 
 		const subject = String(data.get('subject') ?? '').trim();
 		const from = String(data.get('from') ?? '').trim();
@@ -484,6 +509,10 @@ export const actions: Actions = {
 			weekday_only: weekdayOnly,
 			best_time: bestTime
 		};
+
+		// #907: this content was loaded from another draft: nothing is scheduled or sent.
+		const mixedUp = draftMixUp(data);
+		if (mixedUp) return fail(409, { error: mixedUp, values, mixedUp: mixedUpIds(data) });
 
 		// Scheduling (#35): validate up front so nothing renders for an invalid time.
 		// The weekday_only shift (#119) is applied BEFORE the min-future check's result is
@@ -589,7 +618,8 @@ export const actions: Actions = {
 				resendSubject: resendSubjectRaw,
 				resendDelay: resendDelay || null,
 				weekdayOnly,
-				archiveAfterSend
+				archiveAfterSend,
+				scheduledBy: event.locals?.user?.id ? { login: event.locals.user.github_login || `user ${event.locals.user.id}`, userId: event.locals.user.id } : null
 			});
 			if (!scheduledId) return fail(400, { error: await notADraftMessage(db, draftId), values });
 			// #119: one-time query-param flags so the campaign page can show "(moved to
@@ -733,6 +763,8 @@ export const actions: Actions = {
 			weekday_only: false,
 			best_time: false
 		};
+		const mixedUp = draftMixUp(data, true); // #907
+		if (mixedUp) return fail(409, { error: mixedUp, values, mode: 'direct', mixedUp: mixedUpIds(data) });
 		if (!subject) return fail(400, { error: 'Subject is required.', values, mode: 'direct' });
 		if (!from) return fail(400, { error: 'From address is required.', values, mode: 'direct' });
 		if (bodyIsEmpty(body)) return fail(400, { error: 'Email body is empty.', values, mode: 'direct' });

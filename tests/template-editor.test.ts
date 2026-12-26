@@ -200,7 +200,7 @@ describe('template page', () => {
 		expect(loaded.mergeTags.length).toBeGreaterThan(0);
 
 		const posted = [...loaded.template.blocks, { id: 'extra', type: 'content' }];
-		const res = await templateActions.save(ev(`/templates/${id}?/save`, { id: String(id) }, { name: 'Renamed', blocks: JSON.stringify(posted), use_global_footer: '1' }));
+		const res = await templateActions.save(ev(`/templates/${id}?/save`, { id: String(id) }, { loaded_from: String(id), name: 'Renamed', blocks: JSON.stringify(posted), use_global_footer: '1' }));
 		expect(res).toEqual({ saved: true });
 		const row = await db.prepare('SELECT name, blocks, use_global_header, use_global_footer FROM templates WHERE id = ?').bind(id).first<any>();
 		expect(row.name).toBe('Renamed');

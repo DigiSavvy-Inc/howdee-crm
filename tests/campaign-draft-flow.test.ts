@@ -23,6 +23,7 @@ const platformEnv = {
 function actionEvent(path: string, action: string, fields: Record<string, string>, params: Record<string, string> = {}) {
 	const fd = new FormData();
 	for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+	if (fd.has('draft_id')) fd.append('loaded_from', String(fd.get('draft_id'))); // #907: as the page posts it
 	const url = new URL(`https://app.test${path}?/${action}`);
 	return { platform: { env: platformEnv }, params, url, request: new Request(url, { method: 'POST', body: fd }) } as any;
 }
