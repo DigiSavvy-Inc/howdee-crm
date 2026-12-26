@@ -9,6 +9,10 @@
 
 import { closedDealsBetween, type ClosedInWindow } from '$lib/server/pipeline-insights';
 import { CREDIT_DAYS, DIRECT_LABEL } from '$lib/server/reports/outcomes';
+import { sourceName, UNKNOWN_SOURCE_LABEL } from '$lib/source-names';
+
+// #892: the names live in $lib, so the report page groups rows by the same ones.
+export { sourceName, UNKNOWN_SOURCE_LABEL };
 
 /** Wins per statement (one JSON bind each). */
 const WIN_CHUNK = 400;
@@ -16,28 +20,10 @@ const WIN_CHUNK = 400;
 /** Below this many wins the report says the sample is small. */
 export const SMALL_SAMPLE_WINS = 5;
 
-export const UNKNOWN_SOURCE_LABEL = 'Unknown';
 export const NO_TOUCH_LABEL = 'No recorded touch';
 export const OTHER_SOURCES_TOUCH_LABEL = 'Other sources';
 export const OTHER_TOUCHES_LABEL = 'Other touches';
 export const NO_WINS_TEXT = 'No deals were won in this range.';
-
-/** Plain names for the stored sources the app itself writes; any other source is shown as stored. */
-const SOURCE_NAMES: Record<string, string> = {
-	form: 'Form',
-	import: 'Import',
-	csv: 'Import',
-	api: 'API',
-	manual: 'Added by hand',
-	luma: 'Event (Luma)',
-	assistant: 'Added by the assistant'
-};
-
-/** The plain name of a stored source ('' = Unknown). Matched exactly, like New contacts by source. */
-export function sourceName(source: string): string {
-	if (source === '') return UNKNOWN_SOURCE_LABEL;
-	return SOURCE_NAMES[source] ?? source;
-}
 
 export type AttributionKind = 'source' | 'unknown' | 'campaign' | 'automation' | 'form' | 'visit' | 'direct' | 'none' | 'other';
 

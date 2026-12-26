@@ -102,7 +102,7 @@ export const actions: Actions = {
 		return { unsubSwitched: out.stream, domainChecked: checkSummary(result) };
 	},
 	// #306: "Check existing contacts" — (re)start the hygiene pass over subscribed contacts and
-	// run its first batch now; the heartbeat does the rest (≤ 25 new domains per tick). Tags
+	// run its first batch now; the heartbeat does the rest (≤ 16 new domains per tick). Tags
 	// `hygiene:invalid`, never unsubscribes.
 	checkHygiene: async (event) => {
 		const db = getDB(event);

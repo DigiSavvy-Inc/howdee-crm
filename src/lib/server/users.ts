@@ -496,18 +496,28 @@ export async function setWorkspaceMode(db: D1Database, userId: number, mode: Wor
 /**
  * #211: the stored password for a username + password sign-in (login is case-insensitive).
  * Returns disabled rows too — the caller still runs the KDF and answers with the same error.
+ * #891: when no username matches, an email address typed instead finds its user (case-insensitive),
+ * so someone with a GitHub login can sign in with their email too. `github_login` comes back so
+ * the caller counts failures under the same key either way.
  */
 export async function findPasswordCredential(
 	db: D1Database,
 	login: string
-): Promise<{ id: number; password_hash: string | null; disabled_at: string | null } | null> {
+): Promise<{ id: number; github_login: string; password_hash: string | null; disabled_at: string | null } | null> {
 	const normalized = login.trim().toLowerCase();
 	if (!normalized) return null;
+	type Row = { id: number; github_login: string; password_hash: string | null; disabled_at: string | null };
 	const row = await db
-		.prepare(`SELECT id, password_hash, disabled_at FROM users WHERE github_login = ?`)
+		.prepare(`SELECT id, github_login, password_hash, disabled_at FROM users WHERE github_login = ?`)
 		.bind(normalized)
-		.first<{ id: number; password_hash: string | null; disabled_at: string | null }>();
-	return row ?? null;
+		.first<Row>();
+	if (row) return row;
+	if (!normalized.includes('@')) return null;
+	const byEmail = await db
+		.prepare(`SELECT id, github_login, password_hash, disabled_at FROM users WHERE email = ? COLLATE NOCASE`)
+		.bind(normalized)
+		.first<Row>();
+	return byEmail ?? null;
 }
 
 /** #211: the stored hash, for checking a user's current password on the Account page. */

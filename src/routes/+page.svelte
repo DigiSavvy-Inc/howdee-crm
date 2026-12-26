@@ -169,27 +169,29 @@
 
 	{#if data.setupAttention > 0}
 		<!-- #609: admins only (the load returns 0 for members). -->
+		<!-- #892: no number here. Settings → Setup also checks the sending provider over the network,
+		     so a count from this quick local check could differ from the count on that page. -->
 		<p class="notice warn" role="status">
-			Setup: {data.setupAttention} required {data.setupAttention === 1 ? 'check needs' : 'checks need'} attention.
-			<a href="/settings/setup">Open Settings → Setup</a>
+			Setup isn't finished: some required steps are still open.
+			<a href="/settings/setup">Open Settings → Setup</a> to see them.
 		</p>
 	{/if}
 
 	{#if data.health.heartbeatStale}
 		<div class="notice err">
-			<strong><Icon name="alert" size={16} /> Automation heartbeat appears down.</strong>
+			<strong><Icon name="alert" size={16} /> The app's background clock looks stopped.</strong>
 			{#if data.health.last_tick_at}
-				Last tick was {data.health.last_tick_at} UTC ({data.health.tick_age_min} min ago) — expected every minute.
+				It last ran at {data.health.last_tick_at} UTC ({data.health.tick_age_min} min ago); it should run every minute.
 			{:else}
-				No tick has ever been recorded, but {data.health.active_automations} automation{data.health.active_automations === 1 ? ' is' : 's are'} active.
+				It has never run, but {data.health.active_automations} automation{data.health.active_automations === 1 ? ' is' : 's are'} active.
 			{/if}
-			Scheduled sends, automation emails and background jobs are not running. Check the clock: the app's own cron trigger (<code>triggers.crons</code> in wrangler.jsonc, and Settings → Setup), or the heartbeat Worker (cron trigger + CRON_KEY) if you run one.
+			Scheduled sends, automation emails and background jobs are not running. An admin can check it in <a href="/settings/setup">Settings → Setup</a>.
 		</div>
 	{:else if data.automationLag}
 		<!-- #887: the oldest due step of an active automation is more than 15 minutes late. -->
 		<div class="notice warn" role="status">
 			<strong><Icon name="alert" size={16} /> {data.automationLag}</strong>
-			The heartbeat is running{#if data.health.last_tick_at} (last at {data.health.last_tick_at} UTC){/if}, but automations are falling behind. Check the automations for contacts that are stuck.
+			The background clock is running{#if data.health.last_tick_at} (last at {data.health.last_tick_at} UTC){/if}, but automations are falling behind. Check the automations for contacts that are stuck.
 		</div>
 	{/if}
 
@@ -210,7 +212,7 @@
 							<!-- #883: a claimed resend is never retried by itself. -->
 							: a resend to non-openers was left unfinished{#if s.at}{' '}({s.at} UTC), {s.accepted} email{s.accepted === 1 ? '' : 's'} of it recorded as sent{/if}. It will not be retried by itself, and some people may have received it. An admin can mark it as finished on the campaign page.
 						{:else}
-							— scheduled for {s.at} UTC and not sent yet; check the heartbeat.
+							— scheduled for {s.at} UTC and not sent yet. An admin can check the background clock in <a href="/settings/setup">Settings → Setup</a>.
 						{/if}
 					</li>
 				{/each}

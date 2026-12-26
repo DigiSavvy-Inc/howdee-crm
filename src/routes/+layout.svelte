@@ -81,6 +81,8 @@
 		if (href === '/') return page.url.pathname === '/';
 		// Campaigns (#132) also covers the composer (New campaign) and per-campaign pages.
 		if (href === '/campaigns') return /^\/(campaigns|compose|campaign\/)/.test(page.url.pathname);
+		// #892: list, segment and tag pages belong to Contacts.
+		if (href === '/contacts') return /^\/(contacts|lists\/|groups\/)/.test(page.url.pathname);
 		return page.url.pathname.startsWith(href);
 	}
 

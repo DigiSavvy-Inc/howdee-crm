@@ -12,6 +12,7 @@ import { isEmail } from '$lib/csv';
 import { secretRow, ZOHO_ORG_KEY, ZOHO_PROVIDER } from './integrations/secrets';
 import { ANTHROPIC_PROVIDER, OPENAI_SECRET_PROVIDER } from './ai/key';
 import { appSecretInfo, type AppSecretInfo } from './app-secrets';
+import { mailTokenKeyCheck } from './mail-key-check';
 import { mailSetup, postmarkCheckRows, resendCheckRows, webhookMatches } from './mail';
 import { resolveMailCredentials } from './mail/config';
 import { CLOCK_KEY, SENDS_SKIPPED_KEY, SKIP_KEY, TICK_SKIPPED_NO_PUBLIC_URL, TICK_SKIPPED_NO_SENDING } from './internal-tick';
@@ -491,15 +492,11 @@ export async function optionalChecks(db: D1Database, env: AnyEnv): Promise<Setup
 			fix: cloudflareOnlyFix('APP_PASSWORD as a secret, only if you want this fallback', '`npx wrangler secret put APP_PASSWORD`')
 		}),
 		setupTokenCheck(env),
-		optional('mail_token_key', {
-			label: 'Encryption key for saved tokens',
-			name: 'MAIL_TOKEN_KEY',
-			set: isSet(env, 'MAIL_TOKEN_KEY'),
-			setText: 'MAIL_TOKEN_KEY is set.',
-			notSetText: 'Not set: in-app tokens, Zoho and Gmail are off.',
-			href: '/settings/integrations',
-			fix: cloudflareOnlyFix('MAIL_TOKEN_KEY as a secret (32 random bytes, base64url)', '`npx wrangler secret put MAIL_TOKEN_KEY`')
-		}),
+		// #891: checked like Settings → Integrations does (`isValidKey`), never just "is set".
+		mailTokenKeyCheck(
+			env?.MAIL_TOKEN_KEY,
+			cloudflareOnlyFix('MAIL_TOKEN_KEY as a secret (32 random bytes, base64url)', '`npx wrangler secret put MAIL_TOKEN_KEY`')
+		),
 		optional('timing', {
 			label: 'Timing',
 			name: 'TIMING_API_TOKEN',
@@ -567,7 +564,7 @@ export async function optionalChecks(db: D1Database, env: AnyEnv): Promise<Setup
 			setText: 'INBOUND_KEY and POSTMARK_INBOUND_ADDRESS are set.',
 			notSetText: 'Not set.',
 			href: '/settings',
-			fix: cloudflareOnlyFix('INBOUND_KEY (secret) and POSTMARK_INBOUND_ADDRESS (text)', '`npx wrangler secret put INBOUND_KEY`, and POSTMARK_INBOUND_ADDRESS in wrangler.jsonc')
+			fix: cloudflareOnlyFix('INBOUND_KEY (secret) and POSTMARK_INBOUND_ADDRESS (text)', '`npx wrangler secret put INBOUND_KEY`, and POSTMARK_INBOUND_ADDRESS in wrangler.jsonc') + ' Then point Postmark’s inbound webhook at `/api/inbound?key=<INBOUND_KEY>` on this app.'
 		}),
 		optional('luma', {
 			label: 'Luma registrants',

@@ -17,6 +17,7 @@
 	import { markdownToBlocks } from '$lib/blocks-markdown';
 	import { assistantDraftUpdate } from '$lib/assistant.svelte';
 	import { sendButtonLabel } from '$lib/send-button-label';
+	import { leaveGuard } from '$lib/leave-guard';
 
 	let { data, form } = $props();
 
@@ -124,6 +125,13 @@
 	const draftUpdatedByAssistant = $derived(
 		!!data.draft && assistantDraftUpdate.n > draftUpdateSeen && assistantDraftUpdate.campaignId === data.draft.id
 	);
+
+	// #891: ask before unsaved work is lost. Compared with how the page opened, then with what the
+	// last saved draft, send or schedule posted.
+	const guard = leaveGuard(() => ({
+		mode, subject, from, bodyBlocks, preheader, templateId, includeIds, excludeIds, topicChoice, directTo,
+		sendWhen, schedLocal, weekdayOnly, bestTime, archiveAfterSend, tagOnOpen, tagOnClick, resendDelay, resendAtLocal, resendSubject
+	}));
 
 	const directValid = $derived(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(directTo.trim()));
 
@@ -346,8 +354,9 @@
 	use:enhance={({ action, cancel }) => {
 		if (action.search === '?/saveDraft') {
 			savingDraft = true;
+			const posted = guard.posting();
 			return async ({ result, update }) => {
-				await update({ reset: false, navigate: false });
+				await posted(result, () => update({ reset: false, navigate: false }));
 				if (result.type === 'failure') keepReturnedAudience(result.data?.values);
 				savingDraft = false;
 			};
@@ -378,8 +387,9 @@
 			return;
 		}
 		sending = true;
-		return async ({ update }) => {
-			await update({ reset: false, navigate: false });
+		const posted = guard.posting();
+		return async ({ result, update }) => {
+			await posted(result, () => update({ reset: false, navigate: false }));
 			sending = false;
 		};
 	}}
@@ -549,7 +559,7 @@
 				area</strong> (the template provides the header/footer chrome). Merge tags work.
 			</p>
 		{/if}
-		<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks={bodyBlocks} mergeTags={data.mergeTags} preview={renderPreview} selectionActions={editorActions('email', data.editorAsk)} slashActions={editorSlashActions('email', data.editorAsk, () => subject)} />
+		<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks={bodyBlocks} mergeTags={data.mergeTags} preview={renderPreview} selectionActions={editorActions('email', data.editorAsk)} slashActions={editorSlashActions('email', data.editorAsk, () => subject)} onready={(b) => { bodyBlocks = b; guard.loaded('bodyBlocks'); }} />
 	{/if}
 
 	{#if mode === 'campaign'}

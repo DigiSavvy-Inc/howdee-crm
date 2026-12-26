@@ -10,6 +10,7 @@
 	import { enhance } from '$app/forms';
 	import Icon from '$lib/components/Icon.svelte';
 	import Modal from '$lib/components/Modal.svelte';
+	import { timeIn } from '$lib/account-time';
 	import { OPERATOR_UNSUB_REASON, UNSUBSCRIBE_REASONS } from '$lib/unsubscribe-page';
 
 	let {
@@ -20,6 +21,7 @@
 		note = null,
 		pending = false,
 		confirmation = null,
+		tz = undefined,
 		confirmError = null,
 		confirmOk = null,
 		variant = 'badge'
@@ -32,6 +34,8 @@
 		note?: string | null;
 		/** #510: double opt-in pending (only meaningful while unsubscribed). */
 		pending?: boolean;
+		/** #892: the account's time zone. */
+		tz?: string;
 		confirmation?: {
 			sentAt: string;
 			lastSentAt: string | null;
@@ -54,7 +58,7 @@
 	const label = $derived(mode === 'pending' ? 'Pending confirmation' : mode === 'sub' ? 'Subscribed' : 'Unsubscribed');
 	const pendingTitle = $derived(
 		confirmation
-			? `Confirmation sent ${confirmation.sentAt} UTC${confirmation.resendCount ? ` · re-sent ${confirmation.resendCount}×, last ${confirmation.lastSentAt} UTC` : ''}${confirmation.expired ? ' · link expired' : ''}`
+			? `Confirmation sent ${timeIn(confirmation.sentAt, tz)}${confirmation.resendCount ? ` · re-sent ${confirmation.resendCount}×, last ${confirmation.lastSentAt ? timeIn(confirmation.lastSentAt, tz) : 'not known'}` : ''}${confirmation.expired ? ' · link expired' : ''}`
 			: 'Waiting for them to confirm'
 	);
 	const resendBlocked = $derived(!!confirmation && !confirmation.canResend);

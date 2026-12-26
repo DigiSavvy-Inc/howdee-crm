@@ -14,8 +14,10 @@
 	import type { SegmentRules } from '$lib/server/segment-query';
 	import { createLiveCounter, postRulesCount } from '$lib/live-count';
 	import DeleteImpactList from '$lib/components/DeleteImpactList.svelte';
-	import { ownCauseText, ruleBasedCauseParts, viaCauseParts } from '$lib/broken-segment';
+	import { brokenCauseSummary, ownCauseText, ruleBasedCauseParts, viaCauseParts } from '$lib/broken-segment';
 	import { viewGroupNote } from '$lib/contact-views';
+	import { segmentRulesWords } from '$lib/segment-words';
+	import { emailGroupAction } from '$lib/email-group';
 	import { conditionLabel, encodeCondition, groupMetrics, opsFor, visibleMetrics, type MetricCondition } from '$lib/company-metrics';
 
 	let { data, form } = $props();
@@ -50,6 +52,26 @@
 		return untrack(() => data.openRules);
 	});
 	let rules = $state<SegmentRules>(data.segRules as SegmentRules);
+	// #891: the saved rules in words (shown while the editor is closed).
+	const nameIn = (rows: { id: number; name: string }[]) => (id: number) => rows.find((x) => x.id === id)?.name;
+	const ruleWords = $derived(
+		segmentRulesWords(data.segRules, {
+			list: nameIn(data.groups),
+			company: nameIn(data.companyPicker),
+			stage: nameIn(data.stagePicker),
+			form: nameIn(data.formOptions),
+			score: nameIn(data.scorePicks)
+		})
+	);
+	// #891: "Email this group", or why not (archived, or a segment whose rules use something deleted).
+	const emailAction = $derived(
+		emailGroupAction({
+			id: g.id,
+			kind: g.kind,
+			archived: !!g.archived_at,
+			broken: data.brokenSegment && data.brokenWhy ? brokenCauseSummary(data.brokenWhy) : null
+		})
+	);
 
 	// #826: live "N people match" while editing — debounced, last request wins ($lib/live-count).
 	let liveCount = $state<number | null>(null);
@@ -69,6 +91,10 @@
 		return () => counter.cancel();
 	});
 	$effect(() => () => counter.dispose());
+	// #892: a rule problem is said once. A condition still being filled in only asks to finish it
+	// (the exact problem comes on Save), and after a refused Save only that message shows.
+	const liveUnfinished = $derived(/is not finished/i.test(liveError));
+	const liveErrorShown = $derived(form?.rulesError ? '' : liveError);
 
 	// #826: Rename / Delete this group (same rules as the Lists, Segments and Tags pages).
 	let renameOpen = $state(false);
@@ -308,6 +334,10 @@
 			</span>
 		{/if}
 	</span>
+	<!-- #891: opens Compose with this group as the audience (an unsaved draft; nothing is sent). -->
+	{#if emailAction && 'href' in emailAction}
+		<a class="btnlink import-btn email-btn" href={emailAction.href}>{emailAction.label}</a>
+	{/if}
 	<button type="button" class="secondary meta-btn" onclick={() => (metaOpen = true)}>Edit details</button>
 	{#if data.manage.manageable}
 		<button type="button" class="secondary meta-btn follow" onclick={() => (renameOpen = true)}>Rename</button>
@@ -350,6 +380,9 @@
 	{/if}
 </div>
 
+{#if emailAction && 'blocked' in emailAction}
+	<p class="muted archive-why">{emailAction.blocked}</p>
+{/if}
 {#if g.archived_at}
 	<p class="notice" role="status">Archived on {g.archived_at.slice(0, 10)}. Hidden from pickers.</p>
 {/if}
@@ -501,16 +534,27 @@
 	<section class="card seg-rules">
 		<div class="sr-head">
 			<h2>
-				{#if data.dynamic}<SegmentKindChip kind="dynamic" tone="sent" /> Auto-updating segment{:else}Make this a dynamic segment{/if}
+				{#if data.dynamic}<SegmentKindChip kind="dynamic" tone="sent" /> Rules for this segment{:else}Make this a dynamic segment{/if}
 			</h2>
 			<button type="button" class="secondary small" onclick={() => (rulesOpen = !rulesOpen)}>{rulesOpen ? 'Close' : data.dynamic ? 'Edit rules' : 'Add rules'}</button>
 		</div>
 		{#if data.dynamic}
 			<p class="muted sr-note">Membership is computed live from the rules. Filters narrow this view; bulk actions apply to the filtered contacts.</p>
+			{#if !rulesOpen}
+				<!-- #891: the saved rules in words. -->
+				{@const words = ruleWords}
+				{#if words}
+					<div class="sr-words">
+						<p>{words.intro}</p>
+						<ul>{#each words.lines as line, i (i)}<li>{line}</li>{/each}</ul>
+					</div>
+				{/if}
+			{/if}
 			{#if data.brokenWhy}
 				<!-- #836: one note per real cause (this segment's own rule, another segment, or both). -->
-				<!-- While the rules are open, the editor marks each deleted thing in its own row. -->
-				{@const ownText = ownCauseText(rulesOpen ? { ...data.brokenWhy, own: [] } : data.brokenWhy)}
+				<!-- #891: shown with the rules open too: the editor marks each deleted thing in its row, but
+				     only this line says that sends are held and automations paused (a deleted company has no mark). -->
+				{@const ownText = ownCauseText(data.brokenWhy)}
 				{#if ownText}
 					<p class="sr-deleted" role="status"><Icon name="alert" size={16} /> {ownText}</p>
 				{/if}
@@ -525,7 +569,7 @@
 				{/each}
 			{/if}
 		{:else if !rulesOpen}
-			<p class="muted sr-note">This is a hand-picked segment. Add rules to make it auto-update as contacts match (e.g. "tag is hot AND opened in the last 30 days").</p>
+			<p class="muted sr-note">This is a hand-picked segment. Add rules to make it a dynamic segment, which updates as contacts match (e.g. "tag is hot AND opened in the last 30 days").</p>
 		{/if}
 		{#if rulesOpen}
 			<form method="POST" action="?/saveRules" use:enhance={() => async ({ update, result }) => { await update(); if (result.type === 'success') rulesOpen = false; }} class="sr-form">
@@ -549,12 +593,14 @@
 				<p
 					class="sr-count"
 					class:muted={rules.rules.length === 0}
-					class:err={rules.rules.length > 0 && !!liveError}
+					class:err={rules.rules.length > 0 && !!liveErrorShown && !liveUnfinished}
 					aria-live="polite"
 					aria-busy={counting}
 				>
 					{#if rules.rules.length === 0}Add a condition to see how many people match.
-					{:else if liveError}{liveError}
+					{:else if liveErrorShown && liveUnfinished}<span class="muted">Finish the condition to see how many people match.</span>
+					{:else if liveErrorShown}{liveErrorShown}
+					{:else if liveError}<span class="muted">Fix the condition above to see how many people match.</span>
 					{:else if liveCount === null}<span class="muted">Counting…</span>
 					{:else}<strong>{liveCount.toLocaleString('en-US')}</strong> {liveCount === 1 ? 'person matches' : 'people match'}{#if counting}{' '}<span class="muted">(updating…)</span>{/if}{/if}
 				</p>
@@ -949,6 +995,9 @@
 	.sr-head h2 { margin: 0; font-size: var(--size-m); line-height: var(--line-m); letter-spacing: var(--letter-spacing-m); display: flex; align-items: center; gap: var(--space-xs); }
 	.sr-head .small { margin-left: auto; padding: var(--space-xxs) var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
 	.sr-note { margin: var(--space-xs) 0 0; font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
+	.sr-words { margin: var(--space-xs) 0 0; font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); overflow-wrap: anywhere; }
+	.sr-words p { margin: 0; }
+	.sr-words ul { margin: var(--space-xxs) 0 0; padding-left: var(--space-m); }
 	.sr-form { margin-top: var(--space-s); display: flex; flex-direction: column; gap: var(--space-s); }
 	.sr-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-s); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); }
 	.topic-toggle { display: flex; gap: var(--space-xs); align-items: flex-start; font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
@@ -973,6 +1022,9 @@
 		border-radius: var(--radius-s); box-shadow: 0 0 0 var(--border-s) var(--border); color: var(--text); white-space: nowrap;
 	}
 	.import-btn:hover { box-shadow: 0 0 0 var(--border-s) var(--muted); }
+	.email-btn { margin-left: auto; }
+	.email-btn ~ .meta-btn { margin-left: 0; }
+	@media (max-width: 640px) { .email-btn { margin-left: 0; } }
 	.archive-why { margin: 0 0 var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.meta-btn { margin-left: auto;padding: var(--space-xs) var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.meta-block { margin: var(--space-xs) 0 var(--space-m); }

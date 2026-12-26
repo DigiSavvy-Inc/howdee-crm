@@ -1,4 +1,4 @@
-// Address hygiene at entry (#306) — server side: the cached MX/A lookup, recording the
+// Address hygiene at entry (#306) — server side: the cached MX/A/AAAA lookup, recording the
 // result on a contact (`meta.hygiene` + the `hygiene:invalid` tag) and the Deliverability
 // "Check existing contacts" backfill. Network-free checks: $lib/email-hygiene.
 
@@ -10,7 +10,7 @@ import {
 	type Hygiene,
 	type MxStatus
 } from '$lib/email-hygiene';
-import { domainMailStatus } from './spam';
+import { domainMailLookup, MAIL_LOOKUPS_MAX } from './spam';
 import { autoEnroll, ensureTag } from './automations';
 
 export const HYGIENE_INVALID_TAG = 'hygiene:invalid';
@@ -41,24 +41,31 @@ export function cachedMx(domain: string, now = Date.now()): MxStatus | undefined
 }
 
 export async function mxStatus(domain: string, opts: MxOptions = {}): Promise<MxStatus> {
+	return (await countedStatus(domain, opts)).status;
+}
+
+/** `mxStatus` plus the DNS questions it took (0 from the cache; a given `lookup` counts as one). */
+async function countedStatus(domain: string, opts: MxOptions): Promise<{ status: MxStatus; lookups: number }> {
 	const d = domain.trim().toLowerCase();
-	if (!d) return 'none';
+	if (!d) return { status: 'none', lookups: 0 };
 	const now = opts.now ?? Date.now();
 	const hit = cachedMx(d, now);
-	if (hit) return hit;
-	let status: MxStatus;
+	if (hit) return { status: hit, lookups: 0 };
+	let out: { status: MxStatus; lookups: number };
 	try {
-		status = await (opts.lookup ?? domainMailStatus)(d);
+		out = opts.lookup ? { status: await opts.lookup(d), lookups: 1 } : await domainMailLookup(d);
 	} catch {
-		status = 'unknown';
+		out = { status: 'unknown', lookups: 1 };
 	}
-	if (status !== 'unknown') mxCache.set(d, { status, at: now });
-	return status;
+	if (out.status !== 'unknown') mxCache.set(d, { status: out.status, at: now });
+	return out;
 }
 
 /**
- * Statuses for many domains: cached ones free, at most `max` fresh lookups (6 at a time).
- * Domains past the cap come back 'unknown' (not checked).
+ * Statuses for many domains: cached ones free, at most `max` DNS questions (6 domains at a time).
+ * #891: every question counts (a domain with no MX takes up to `MAIL_LOOKUPS_MAX`), and a domain is
+ * only started when its last question would still fit. The rest come back 'unknown' (not checked).
+ * `looked` = the domains looked up.
  */
 export async function mxStatuses(
 	domains: Iterable<string>,
@@ -67,26 +74,29 @@ export async function mxStatuses(
 	const max = opts.max ?? 150;
 	const statuses = new Map<string, MxStatus>();
 	const todo: string[] = [];
-	let unchecked = 0;
 	for (const raw of domains) {
 		const d = raw.trim().toLowerCase();
 		if (!d || statuses.has(d)) continue;
 		const hit = cachedMx(d, opts.now);
 		if (hit) statuses.set(d, hit);
-		else if (todo.length < max) {
+		else {
 			statuses.set(d, 'unknown');
 			todo.push(d);
-		} else {
-			statuses.set(d, 'unknown');
-			unchecked++;
 		}
 	}
-	for (let i = 0; i < todo.length; i += 6) {
-		const part = todo.slice(i, i + 6);
-		const res = await Promise.all(part.map((d) => mxStatus(d, opts)));
-		part.forEach((d, j) => statuses.set(d, res[j]));
+	const each = opts.lookup ? 1 : MAIL_LOOKUPS_MAX;
+	let left = max;
+	let looked = 0;
+	while (looked < todo.length && left >= each) {
+		const part = todo.slice(looked, looked + Math.min(6, Math.floor(left / each)));
+		const res = await Promise.all(part.map((d) => countedStatus(d, opts)));
+		part.forEach((d, j) => {
+			statuses.set(d, res[j].status);
+			left -= res[j].lookups;
+		});
+		looked += part.length;
 	}
-	return { statuses, looked: todo.length, unchecked };
+	return { statuses, looked, unchecked: todo.length - looked };
 }
 
 /** Every check, MX included (skipped for a bad address or a disposable domain). */
@@ -177,7 +187,8 @@ export async function hygieneOnEntry(
 // most BACKFILL_DOMAINS new domains. Tags, never unsubscribes.
 
 const BACKFILL_KEY = 'hygiene_backfill';
-export const BACKFILL_DOMAINS = 25;
+/** 16 domains = at most 48 DNS questions a tick (it was 25 domains at up to 2 each before AAAA, #891). */
+export const BACKFILL_DOMAINS = 16;
 const BACKFILL_BATCH = 300;
 
 export type BackfillState = {
@@ -257,7 +268,7 @@ export async function runHygieneBackfill(
 			}
 			take.push({ id: r.id, hygiene: h });
 		}
-		const { statuses } = await mxStatuses(fresh, { ...opts, max: maxDomains });
+		const { statuses } = await mxStatuses(fresh, { ...opts, max: maxDomains * MAIL_LOOKUPS_MAX }); // room for every domain taken
 		for (const t of take) {
 			if (t.hygiene.syntax && !t.hygiene.disposable) {
 				const d = emailDomain(t.hygiene.email);

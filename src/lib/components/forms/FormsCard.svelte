@@ -2,9 +2,10 @@
 	// Contact page Forms card (#516): the contact's form submissions, newest first — form name,
 	// date, a status chip, the answers behind a disclosure and a link to the form's Submissions
 	// tab searched for this contact's address. The page hides the card when there are none.
+	import { accountDay } from '$lib/account-time';
 	import type { ContactSubmission } from '$lib/server/form-reads';
 
-	let { submissions, email }: { submissions: ContactSubmission[]; email: string } = $props();
+	let { submissions, email, tz = undefined }: { submissions: ContactSubmission[]; email: string; tz?: string } = $props();
 
 	const STATUS: Record<string, { label: string; cls: string }> = {
 		added: { label: 'New contact', cls: 'sent' },
@@ -13,7 +14,7 @@
 		spam: { label: 'Spam', cls: 'failed' },
 		rejected: { label: 'Rejected', cls: 'failed' }
 	};
-	const day = (iso: string) => iso.slice(0, 10);
+	const day = (iso: string) => accountDay(iso, tz);
 	const subsHref = (formId: number) => `/forms/${formId}?tab=submissions&q=${encodeURIComponent(email)}`;
 </script>
 

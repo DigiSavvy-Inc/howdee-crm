@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import type { IconName } from '$lib/icons/glyphs';
 	import { radioKeyTarget } from '$lib/trigger-type-picker';
@@ -49,15 +50,33 @@
 	// Roving tabindex: the checked card, else the first one, is the group's single tab stop.
 	const tabStop = $derived(Math.max(0, ordered.findIndex((o) => o.type === value)));
 
-	function pick(i: number, focus = false) {
+	// #892: after a click (or Space / Enter) the chosen trigger's settings, which the drawer renders
+	// right after the picker, scroll into view, so the next thing to do is on screen. Arrow keys
+	// only move the choice and keep the cards in view.
+	let root: HTMLDivElement | undefined = $state();
+	function revealFields() {
+		void tick().then(() => {
+			// Some triggers start with a hidden input: the first element that takes up room is meant.
+			let next = root?.nextElementSibling ?? null;
+			while (next && next.getClientRects().length === 0) next = next.nextElementSibling;
+			if (!(next instanceof HTMLElement)) return;
+			// Room above for the drawer's title; aligned to the top, so nothing sits under the Save bar.
+			next.style.scrollMarginTop = '5rem';
+			const reduce = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+			next.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' });
+		});
+	}
+
+	function pick(i: number, focus = false, reveal = false) {
 		value = ordered[i].type;
 		if (focus) cards[i]?.focus();
+		if (reveal) revealFields();
 	}
 
 	function onkeydown(e: KeyboardEvent, i: number) {
 		if (e.key === ' ' || e.key === 'Enter') {
 			e.preventDefault();
-			pick(i);
+			pick(i, false, true);
 			return;
 		}
 		const next = radioKeyTarget(e.key, i, ordered.length);
@@ -67,7 +86,7 @@
 	}
 </script>
 
-<div class="ttp">
+<div class="ttp" bind:this={root}>
 	<span class="ttp-label" id={labelId}>{label}</span>
 	<div class="ttp-sections" role="radiogroup" aria-labelledby={labelId}>
 		{#each groups as g (g.section)}
@@ -83,7 +102,7 @@
 							aria-checked={value === o.type}
 							tabindex={i === tabStop ? 0 : -1}
 							bind:this={cards[i]}
-							onclick={() => pick(i)}
+							onclick={() => pick(i, false, true)}
 							onkeydown={(e) => onkeydown(e, i)}
 						>
 							<span class="ttp-icon"><Icon name={o.icon} size={16} /></span>

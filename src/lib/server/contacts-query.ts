@@ -14,7 +14,8 @@ import { realUnsubscribeSql } from './prior-optout';
 import { parseMetricConditions, serializeMetricConditions, type MetricCondition } from '$lib/company-metrics';
 import { metricClause } from './company-metrics';
 import { isTier, type TierName } from '$lib/engagement-view';
-import { neverOpenedClause, openedOfLastClause, openedWithinClause, tierClause } from './engagement-query';
+import { neverOpenedClause, openedOfLastClause, openedWithinClause, tierClause, tiersClause } from './engagement-query';
+import { parseTierList } from '$lib/tier-list';
 import { parsePipelineFilter, pipelineClause, type PipelineFilter } from './pipeline-query';
 import { hygieneClause, isHygieneFilter, type HygieneFilter } from '$lib/email-hygiene';
 import { bouncedClause, campaignWhoClause, isCampaignWho, spamClause, type BounceKind, type CampaignWho } from './bounce-filter';
@@ -64,6 +65,7 @@ export type ContactsFilter = {
 	hasCompany: 'yes' | 'no' | ''; // #170: linked to any companies row / to none
 	metrics: MetricCondition[]; // #170: company metric conditions (`cm`), ALL must match
 	tier: TierName | ''; // #114: engagement tier
+	tiers?: TierName[]; // #891: `tier=cool,cold`: any of two or more tiers (then `tier` is '')
 	openedDays: number | null; // #114: opened an email in the last N days
 	neverOpened: boolean; // #114: sent ≥1 email, never opened one
 	openedN: number | null; // #114: opened ≥ N…
@@ -188,7 +190,7 @@ export function parseContactsFilter(src: Source, opts: { defaultStatus?: Contact
 	const status = str(src, 'status') as ContactsStatusFilter;
 	const archived = parseArchivedView(str(src, 'archived', 10));
 	const site = str(src, 'site');
-	const tier = str(src, 'tier');
+	const tierList = parseTierList(str(src, 'tier'));
 	const openedOf = posInt(src, 'opened_of', 50);
 	const openedN = openedOf ? posInt(src, 'opened_n', openedOf) : null;
 	return {
@@ -206,7 +208,8 @@ export function parseContactsFilter(src: Source, opts: { defaultStatus?: Contact
 		site: site === 'any' || site === 'none' ? site : 'all',
 		hasCompany: str(src, 'has_company') === 'yes' ? 'yes' : str(src, 'has_company') === 'no' ? 'no' : '',
 		metrics: parseMetricConditions(src),
-		tier: isTier(tier) ? tier : '',
+		tier: tierList.length === 1 ? tierList[0] : '',
+		...(tierList.length > 1 ? { tiers: tierList } : {}),
 		openedDays: posInt(src, 'opened_days', 3650),
 		neverOpened: str(src, 'never_opened') === '1',
 		openedN,
@@ -261,6 +264,7 @@ export function isFiltered(f: ContactsFilter): boolean {
 		f.hasCompany ||
 		f.metrics.length ||
 		f.tier ||
+		f.tiers?.length ||
 		f.openedDays ||
 		f.neverOpened ||
 		f.openedN ||
@@ -304,6 +308,7 @@ export function contactsFilterParams(f: ContactsFilter): Record<string, string> 
 	if (f.hasCompany) p.has_company = f.hasCompany;
 	if (f.metrics.length) p.cm = serializeMetricConditions(f.metrics);
 	if (f.tier) p.tier = f.tier;
+	else if (f.tiers?.length) p.tier = f.tiers.join(',');
 	if (f.openedDays) p.opened_days = String(f.openedDays);
 	if (f.neverOpened) p.never_opened = '1';
 	if (f.openedN && f.openedOf) {
@@ -480,6 +485,7 @@ export function contactsWhere(f: ContactsFilter): { where: string; params: (stri
 	// Engagement (#114) — see engagement-query.ts for what each condition reads.
 	const engagement = [
 		f.tier ? tierClause(f.tier, 'contacts.id') : null,
+		f.tiers?.length ? tiersClause(f.tiers, 'contacts.id') : null,
 		f.openedDays ? openedWithinClause(f.openedDays, 'contacts.id') : null,
 		f.neverOpened ? neverOpenedClause('contacts.id') : null,
 		f.openedN && f.openedOf ? openedOfLastClause(f.openedN, f.openedOf, 'contacts.id') : null

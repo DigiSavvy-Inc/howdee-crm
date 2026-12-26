@@ -14,8 +14,7 @@ export type TourStep = {
 	/** CSS selector for a `data-tour` attribute, or null for a centered (no-target) step. */
 	target: string | null;
 	title: string;
-	/** Plain text or minimal inline HTML (rendered via {@html} — this array is the only
-	 * source for it, never user input). */
+	/** Plain text. Tour.svelte shows it as text, so markup would appear as typed (#891). */
 	body: string;
 	placement?: 'bottom' | 'top' | 'right';
 };
@@ -45,7 +44,7 @@ export const STEPS: TourStep[] = [
 		id: 'campaigns',
 		target: '[data-tour="nav-/campaigns"]',
 		title: 'Campaigns',
-		body: 'Tiles up top show sends, deliveries, and your 30-day open and click rates. Upcoming lists scheduled sends and resends, and the send log below has every email with filters. Hit <strong>New campaign</strong> to send to a list or segment, or a Direct 1:1 email — with templates, merge tags like {{first_name}}, test sends, and scheduling.',
+		body: 'Tiles up top show sends, deliveries, and your 30-day open and click rates. Upcoming lists scheduled sends and resends, and the send log below has every email with filters. Hit New campaign to send to a list or segment, or a Direct 1:1 email — with templates, merge tags like {{first_name}}, test sends, and scheduling.',
 		placement: 'bottom'
 	},
 	{

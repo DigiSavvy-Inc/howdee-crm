@@ -9,6 +9,8 @@
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import StickyActions from '$lib/components/StickyActions.svelte';
 	import { countContentAreas, type Block, type EmailCanvas } from '$lib/blocks';
+	import { leaveGuard } from '$lib/leave-guard';
+	import type { SubmitFunction } from '$app/forms';
 	let { data, form } = $props();
 
 	const isHtml = data.template.kind === 'html';
@@ -28,6 +30,14 @@
 	let useFooter = $state(untrack(() => data.template.use_global_footer === 1));
 	let emailPreview = $state(false); // raw-HTML kind only; builder kind previews in the editor
 	const contentAreas = $derived(countContentAreas(blocks));
+
+	// #891: ask before unsaved changes are lost.
+	const guard = leaveGuard(() => ({ name, blocks, canvas, html, useHeader, useFooter, webBg, webLink, webWidth, webFont, webSize }));
+	/** After a save (success) or a delete (redirect), nothing is left to lose. */
+	const keepSaved: SubmitFunction = () => {
+		const posted = guard.posting();
+		return async ({ result, update }) => posted(result, () => update({ reset: false }));
+	};
 
 	// #255: Desktop / Mobile preview through the real assembler (header + template +
 	// sample campaign content + footer), with the unsaved blocks and toggles.
@@ -51,7 +61,7 @@
 
 <Breadcrumbs items={[{ label: 'Creative' }, { label: 'Templates', href: '/templates' }, { label: data.template.name }]} />
 
-<form method="POST" action="?/save" use:noImplicitSubmit use:enhance={() => async ({ update }) => update({ reset: false })} class="editor">
+<form method="POST" action="?/save" use:noImplicitSubmit use:enhance={keepSaved} class="editor">
 	<div class="head">
 		<input class="title-in" name="name" bind:value={name} required maxlength="120" aria-label="Template name" />
 		<span class="badge {isHtml ? 'draft' : isWeb ? 'scheduled' : 'sent'}">{isHtml ? 'HTML' : isWeb ? 'Web page' : 'Builder'}</span>
@@ -122,7 +132,7 @@
 		{:else if contentAreas > 1}
 			<p class="notice warn" role="status">This template has {contentAreas} content areas. Only the first is kept when you save.</p>
 		{/if}
-		<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks name="blocks" target="page" allowContentArea preview={renderPreview} selectionActions={editorActions('page', data.editorAsk)} slashActions={editorSlashActions('page', data.editorAsk)} />
+		<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks name="blocks" target="page" allowContentArea preview={renderPreview} selectionActions={editorActions('page', data.editorAsk)} slashActions={editorSlashActions('page', data.editorAsk)} onready={(b) => { blocks = b; guard.loaded('blocks', 'canvas'); }} />
 	{:else}
 		<p class="muted note">
 			Blocks render as email-safe HTML (tables — works in Gmail/Outlook). Add a
@@ -138,7 +148,7 @@
 		{:else if contentAreas > 1}
 			<p class="notice warn" role="status">This template has {contentAreas} content areas. Only the first is kept when you save.</p>
 		{/if}
-		<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks bind:canvas name="blocks" mergeTags={data.mergeTags} allowContentArea preview={renderPreview} selectionActions={editorActions('email', data.editorAsk)} slashActions={editorSlashActions('email', data.editorAsk)} />
+		<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks bind:canvas name="blocks" mergeTags={data.mergeTags} allowContentArea preview={renderPreview} selectionActions={editorActions('email', data.editorAsk)} slashActions={editorSlashActions('email', data.editorAsk)} onready={(b) => { blocks = b; guard.loaded('blocks', 'canvas'); }} />
 	{/if}
 
 	{#if isHtml && emailPreview}
@@ -155,7 +165,7 @@
 	<form id="copy-as-web" method="POST" action="?/copyAsWeb" hidden></form>
 {/if}
 
-<form method="POST" action="?/delete" use:enhance class="del-form">
+<form method="POST" action="?/delete" use:enhance={keepSaved} class="del-form">
 	<button type="submit" class="danger">Delete template</button>
 </form>
 

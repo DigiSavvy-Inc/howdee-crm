@@ -12,6 +12,7 @@ import {
 	type Actor,
 	type CardOpts
 } from './pipeline';
+import { stageKind, wonMessage, wonValueFrom } from './pipeline-won';
 
 export function userActor(locals: App.Locals): Actor {
 	return { kind: 'user', id: locals.user?.id ?? null };
@@ -97,9 +98,21 @@ export async function runPipelineAction(
 		if (!stageId) return fail(400, { pipelineError: 'Pick a stage.' });
 		const posRaw = data.get('position');
 		const position = posRaw === null || posRaw === '' ? undefined : Number(posRaw);
+		// #891: into a won stage the form may carry the deal's value (asked when the card has none).
+		const won = action === 'mark' ? String(data.get('kind')) === 'won' : (await stageKind(db, stageId)) === 'won';
+		const wonValue = won ? wonValueFrom(data) : { value: null };
+		if ('error' in wonValue) return fail(400, { pipelineError: wonValue.error });
+		// The value goes in before the move, so an automation the won stage starts already sees it.
+		if (wonValue.value != null) {
+			const u = await updateCard(db, contactId, { value: wonValue.value });
+			if (!u.ok) return fail(400, { pipelineError: u.error });
+		}
 		// #788: a move into a lost stage carries the picker's reason (moveCard ignores it otherwise).
 		const r = await moveCard(db, contactId, stageId, actor, { position, lostReason: lostReasonFrom(data) });
-		return r.ok ? { pipelineOk: 'Moved.' } : fail(400, { pipelineError: r.error });
+		if (!r.ok) return fail(400, { pipelineError: wonValue.value != null ? `The value was saved, but the deal was not moved: ${r.error}` : r.error });
+		// Reordering a card inside its won stage wins nothing new.
+		if (!won || (action === 'move' && !r.changed)) return { pipelineOk: 'Moved.' };
+		return { pipelineOk: await wonMessage(db, contactId) };
 	}
 	if (action === 'edit') {
 		const opts = cardOpts(data);

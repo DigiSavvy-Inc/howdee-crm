@@ -142,9 +142,9 @@ describe('pages and config (#782)', () => {
 		expect(dashboardPage).not.toContain('maxCount');
 	});
 
-	it('the Pipeline header names what it counts next to the Sales strip, unchanged otherwise', () => {
-		expect(pipelinePage).toContain('on the board, all stages');
-		expect(pipelinePage).toContain('{:else}{allCards.length} · {formatValue(totalValue)}{/if}');
+	it('the Pipeline header counts open deals only, like the Dashboard (#891)', () => {
+		expect(pipelinePage).toContain('{openDealsText(openHeader.count)} · {formatValue(openHeader.value)}');
+		expect(pipelinePage).not.toContain('on the board, all stages');
 	});
 
 	it('vite.config.ts aliases stream only while serving', () => {

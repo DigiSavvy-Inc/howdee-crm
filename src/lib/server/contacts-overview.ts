@@ -24,6 +24,7 @@ import { awaitingIdsFrom, listedThreads } from './conversations';
 import { realUnsubscribeSql } from './prior-optout';
 import { engagementSummary } from './engagement-query';
 import { tierTrend, type TierTrend } from './engagement-insights';
+import { narrowedExtra } from './overview-narrow';
 import {
 	fillGrowth,
 	growthBuckets,
@@ -104,7 +105,7 @@ function tileDefs(period: PeriodKey, start: string): TileDef[] {
 	const days = String(periodDef(period).days);
 	return [
 		{ key: 'subscribed', label: 'Subscribed', extra: { status: 'subscribed' } },
-		{ key: 'new', label: 'New in period', extra: { added_from: start }, sub: `added since ${start}` },
+		{ key: 'new', label: 'New in period', extra: { added_from: start }, sub: `added in the last ${days} days, since ${start} (UTC)` },
 		{ key: 'unsubscribed', label: 'Unsubscribed in period', extra: { unsub_from: start, status: 'all' }, sub: `since ${start}` },
 		{ key: 'never_opened', label: 'Never opened', extra: { never_opened: '1' }, sub: 'sent to, no open yet' },
 		{ key: 'going_cold', label: 'Going cold', extra: { cooled_days: days }, sub: 'dropped to cool / cold', sort: 'sort=score&dir=asc' },
@@ -189,25 +190,36 @@ export async function loadContactsOverview(
 	};
 	const tiles = tileDefs(period, start);
 	const counted = [...tiles.map((t) => t.extra), ...ATTENTION.map((a) => a.extra)];
-	const merged = counted.map((extra) => resolve(mergedFilter(base, extra)));
+	// #891: a tile's own conditions are joined with the page's (`narrowedExtra`); a tile that can't
+	// hold together with the filter counts nobody and links nowhere.
+	const merged = counted.map((extra) => {
+		const joined = narrowedExtra(base, extra);
+		return joined ? resolve(mergedFilter(base, joined)) : null;
+	});
 	const counts = await db.batch<{ n: number }>(
 		// #825: a tile whose merged filter binds too many values counts nobody (no 500); the page
 		// says why when the filter itself is too big (`guardContactsFilter`).
-		[scope, ...merged.map((f) => contactsWhere(guardContactsFilter(f)))].map((w) => db.prepare(`SELECT COUNT(*) AS n FROM contacts ${w.where}`).bind(...w.params))
+		[scope, ...merged.map((f) => (f ? contactsWhere(guardContactsFilter(f)) : { where: 'WHERE 0', params: [] }))].map((w) =>
+			db.prepare(`SELECT COUNT(*) AS n FROM contacts ${w.where}`).bind(...w.params)
+		)
 	);
+	const hrefOf = (i: number, sort?: string): string | null => {
+		const f = merged[i];
+		return f ? withSort(contactsHref(f, period), sort) : null;
+	};
 	const scopeCount = counts[0].results[0]?.n ?? 0;
 	const approximate = scopeCount > OVERVIEW_SCOPE_CAP;
 
 	const countOf = (i: number) => counts[i + 1]?.results[0]?.n ?? 0;
 	const subscribed = countOf(0);
 	const tileOut: OverviewTile[] = [
-		{ key: 'contacts', label: base.archived === 'archived' ? 'Archived contacts' : 'Contacts', value: scopeCount, href: null, sub: filtered ? 'matching the filter' : 'active' },
+		{ key: 'contacts', label: base.archived === 'archived' ? 'Archived contacts' : filtered ? 'Contacts' : 'Active contacts', value: scopeCount, href: null, sub: filtered ? 'matching the filter' : 'subscribed or confirming, not archived' },
 		...tiles.map((t, i) => ({
 			key: t.key,
 			label: t.label,
 			value: countOf(i),
 			sub: t.key === 'subscribed' ? `${scopeCount ? Math.round((subscribed / scopeCount) * 100) : 0}% of contacts` : t.sub,
-			href: withSort(contactsHref(merged[i], period), t.sort)
+			href: hrefOf(i, t.sort)
 		}))
 	];
 
@@ -216,7 +228,7 @@ export async function loadContactsOverview(
 		label: a.label,
 		action: a.action,
 		n: countOf(tiles.length + i),
-		href: contactsHref(merged[tiles.length + i], period)
+		href: hrefOf(tiles.length + i) ?? '/contacts'
 	})).filter((a) => a.n > 0);
 
 	const sources = topWithOther(
@@ -299,6 +311,8 @@ export function filterToRules(f: ContactsFilter): { rules: SegmentRule[]; unmapp
 	if (f.hasCompany) rules.push({ field: 'company_id', op: f.hasCompany === 'yes' ? 'exists' : 'missing' });
 	for (const m of f.metrics) rules.push({ field: 'company_metric', op: m.op, value: String(m.value), value2: m.metric });
 	if (f.tier) rules.push({ field: 'engagement_tier', op: 'is', value: f.tier });
+	// #891: several tiers are an "any of" the segment rules (all must hold) can't say.
+	if (f.tiers?.length) unmapped.push('tier');
 	if (f.openedDays) rules.push({ field: 'last_open_within_days', op: 'within', value: String(f.openedDays) });
 	if (f.neverOpened) rules.push({ field: 'never_opened', op: 'yes' });
 	if (f.openedN) unmapped.push('opened_n');
@@ -362,6 +376,7 @@ export const FILTER_KEY_HANDLING: Record<keyof ContactsFilter, 'rule' | 'unmappe
 	hasCompany: 'rule',
 	metrics: 'rule',
 	tier: 'rule',
+	tiers: 'unmapped',
 	openedDays: 'rule',
 	neverOpened: 'rule',
 	openedN: 'unmapped',

@@ -4,6 +4,7 @@ import { fail, redirect, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB, env, FINISH_SETUP_SENDING, mailToken, sendingUnconfigured } from '$lib/server/db';
 import { publicBaseUrlFor } from '$lib/server/public-url';
+import { loadRuleHealth } from '$lib/server/rule-health';
 import { MERGE_TAGS } from '$lib/server/email';
 import { readComposeBody, storedBlocks, bodyIsEmpty, bodyBlocksColumn, renderBody } from '$lib/server/compose-body';
 import { getSignature } from '$lib/server/email-signature';
@@ -319,8 +320,11 @@ export const load: PageServerLoad = async (event) => {
 	for (const r of segRows.results) dynCounts.set(r.id, await memberCount(db, r));
 	// #472: archived groups only when the draft being edited already uses them ("(archived)").
 	const keep = draft ? [draft.list_id, ...draft.include_ids, ...draft.exclude_ids] : [];
+	// #892: a broken segment (a rule names something deleted, or can't be read) is marked in the
+	// picker, so it isn't picked by mistake (a send to it is held anyway).
+	const broken = dynIds.size ? (await loadRuleHealth(db).catch(() => null))?.brokenSegments ?? new Set<number>() : new Set<number>();
 	const withCounts = forPicker(rows.results, keep).map((r) =>
-		dynIds.has(r.id) ? { ...r, recipients: dynCounts.get(r.id) ?? 0, dynamic: true } : r
+		dynIds.has(r.id) ? { ...r, recipients: dynCounts.get(r.id) ?? 0, dynamic: true, broken: broken.has(r.id) } : r
 	);
 
 	return {

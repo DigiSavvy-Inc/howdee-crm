@@ -81,15 +81,14 @@
 			Captured replies (Postmark Inbound) are forwarded to these inboxes — each forward has
 			Reply-To set to the original sender, so you can answer directly.
 			{#if data.envForwardTo}Leave empty to use the deployed default: <code>{data.envForwardTo}</code>.{/if}
-			{#if data.forwardFrom}Forwards come from <code>"Contact name via {data.branding.appName}" &lt;{data.forwardFrom}&gt;</code>
-				(<code>INBOUND_FORWARD_FROM</code>, else <code>REVIEW_FROM</code>, else <code>POSTMARK_FROM</code>; it must be on the
-				<code>POSTMARK_FROM</code> domain and an approved Postmark sender, or the forward falls back to <code>POSTMARK_FROM</code>).{/if}
+			{#if data.forwardFrom}Forwards come from <code>"Contact name via {data.branding.appName}" &lt;{data.forwardFrom}&gt;</code>.
+				This sender is set when the app is installed; it must be on your sending domain, or the forward comes from your
+				main sending address instead.{/if}
 		</p>
 		{#if !data.replyCapture}
 			<p class="notice" role="status">
-				Reply capture isn't set up, so there is nothing to forward. Set the <code>POSTMARK_INBOUND_ADDRESS</code> var and
-				the <code>INBOUND_KEY</code> secret, then point Postmark's inbound webhook at
-				<code>/api/inbound?key=&lt;INBOUND_KEY&gt;</code>.
+				Reply capture isn't set up, so there is nothing to forward. An admin can turn it on: the steps are in
+				<a href="/settings/setup">Settings → Setup</a>, under the optional features.
 			</p>
 		{/if}
 		<label>

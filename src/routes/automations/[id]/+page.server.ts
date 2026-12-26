@@ -1,4 +1,5 @@
 import { loadRuleRetention } from '$lib/server/rule-retention';
+import { retryOutcome } from '$lib/retry-outcome';
 import { error, fail, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
 import { triggerConfigForOutput } from '$lib/engagement-trigger';
 import { fromPreviousStats } from '$lib/server/automation-from-previous';
@@ -1197,8 +1198,8 @@ export const actions: Actions = {
 			.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(${maybeSentSql('e')}), 0) AS maybe FROM automation_enrollments e WHERE automation_id = ? AND status = 'failed'`)
 			.bind(id)
 			.first<{ n: number; maybe: number }>();
-		const maybeLeft = left?.maybe ?? 0;
-		return { retried: ids.length, stillFailed: (left?.n ?? 0) - maybeLeft, ...(maybeLeft ? { stillMaybeSent: maybeLeft } : {}) };
+		// #891: each button counts only its own kind of pass as still failed.
+		return retryOutcome(wantMaybe, ids.length, left?.n ?? 0, left?.maybe ?? 0);
 	},
 
 	retryEnrollment: async (event) => {

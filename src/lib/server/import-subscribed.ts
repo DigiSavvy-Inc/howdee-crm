@@ -37,8 +37,10 @@ export async function importSubscriptionPreview(
 	rows: Record<string, string>[],
 	emailCol: string,
 	subscribedCol: string
-): Promise<SubscribedCounts & { mapped: boolean }> {
-	const counts = { subscribed: 0, unsubscribed: 0, unclear: 0, priorOptOut: 0, mapped: !!subscribedCol };
+): Promise<SubscribedCounts & { mapped: boolean; newCount: number; existingCount: number }> {
+	// #891: `newCount` / `existingCount` = the file's distinct valid addresses that are new to the
+	// CRM / already contacts (who keep their status), so the preview can say them apart.
+	const counts = { subscribed: 0, unsubscribed: 0, unclear: 0, priorOptOut: 0, mapped: !!subscribedCol, newCount: 0, existingCount: 0 };
 	const seen = new Set<string>();
 	for (const r of rows) {
 		const email = String(r[emailCol] ?? '').trim().toLowerCase();
@@ -53,5 +55,7 @@ export async function importSubscriptionPreview(
 	const existing = await existingEmails(db, all);
 	const prior = await priorOptOuts(db, all.filter((e) => !existing.has(e)));
 	counts.priorOptOut = prior.size;
+	counts.existingCount = existing.size;
+	counts.newCount = all.length - existing.size;
 	return counts;
 }

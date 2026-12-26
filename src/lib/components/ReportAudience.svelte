@@ -50,7 +50,7 @@
 
 	<div class="grid">
 		<div>
-			<h3>Live segment</h3>
+			<h3>Dynamic segment</h3>
 			{#if audience.liveBlocker}
 				<p class="muted">{audience.liveBlocker}</p>
 			{:else}

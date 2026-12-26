@@ -13,10 +13,13 @@
 	import { assistantDraftUpdate } from '$lib/assistant.svelte';
 	import { viewEmailHref } from '$lib/view-email-href';
 	import { relTime } from '$lib/reltime';
+	import { accountTime } from '$lib/account-time';
 	import { ACTIVITY_FILTERS, ACTIVITY_SIZES, activityBadge, activityQuery, nextActivitySize } from '$lib/campaign-activity';
 	import { cohortRate, liftPoints, liftText } from '$lib/engagement-view';
 	import { onMount, untrack } from 'svelte';
 	let { data, form } = $props();
+	// #892: stored UTC times, shown in the account's time zone (Settings → Timezone).
+	const when = (v: string | null | undefined) => accountTime(v, data.tz);
 	// #119: one-time query-param flags set by the redirect right after scheduling/resend —
 	// show "(moved to Monday — weekdays only)" without persisting anything extra.
 	const schedMoved = $derived(page.url.searchParams.get('sched_moved') === '1');
@@ -256,11 +259,11 @@
 		To <strong>—</strong>
 	{/if}
 	· from {c.from_email}
-	{#if c.sent_at}· sent {c.sent_at} UTC{/if}
+	{#if c.sent_at}· sent {when(c.sent_at)}{/if}
 </p>
 {#if c.resent_at}
 	<p class="muted meta resend-note">
-		Resent{#if c.resend_subject}{' '}as “{c.resend_subject}”{/if} to {c.resend_recipients ?? 0} non-openers on {c.resent_at} UTC
+		Resent{#if c.resend_subject}{' '}as “{c.resend_subject}”{/if} to {c.resend_recipients ?? 0} non-openers on {when(c.resent_at)}
 	</p>
 {/if}
 
@@ -288,7 +291,7 @@
 	<!-- #883: a resend that never finished is not retried; an admin closes it. -->
 	<div class="notice warn" role="status">
 		<p>
-			A resend to non-openers was left unfinished{#if c.resend_claimed_at}{' '}(started {c.resend_claimed_at} UTC; {data.resendStopped.recorded} email{data.resendStopped.recorded === 1 ? '' : 's'} recorded as sent){:else}{' '}(when it started isn't known){/if}. It
+			A resend to non-openers was left unfinished{#if c.resend_claimed_at}{' '}(started {when(c.resend_claimed_at)}; {data.resendStopped.recorded} email{data.resendStopped.recorded === 1 ? '' : 's'} recorded as sent){:else}{' '}(when it started isn't known){/if}. It
 			is not started again, and some people may have received it.
 		</p>
 		<p>
@@ -304,7 +307,7 @@
 {:else if c.resend_status === 'sending'}
 	<!-- #883: a resend is claimed: Resend is off until it finishes. -->
 	<p class="notice warn" role="status">
-		A resend to non-openers is running{#if c.resend_claimed_at}{' '}(started {c.resend_claimed_at} UTC){/if}. Resend is off until it
+		A resend to non-openers is running{#if c.resend_claimed_at}{' '}(started {when(c.resend_claimed_at)}){/if}. Resend is off until it
 		finishes. If it stops part-way, it is not started again, and this page and the Dashboard say so after 30 minutes.
 	</p>
 {/if}
@@ -326,7 +329,7 @@
 	<!-- #883: the hold stays with a campaign taken back to a draft, canceled or duplicated. -->
 	<div class="notice warn" role="status">
 		<p>
-			<strong><Icon name="pause" size={16} /> Held</strong> since {c.held_at} UTC after a critical deliverability alert. It can't be sent,
+			<strong><Icon name="pause" size={16} /> Held</strong> since {when(c.held_at)} after a critical deliverability alert. It can't be sent,
 			and nothing else can be sent to its lists, until an admin releases it in <a href="/deliverability">Deliverability</a>.
 			{#if page.data.user?.role !== 'admin'}Only an admin can delete it or change who it goes to.{/if}
 		</p>
@@ -344,7 +347,7 @@
 	<div class="sched-banner">
 		<div class="sched-text">
 			<p>
-				<strong><Icon name="schedule" size={16} /> Auto-resend scheduled</strong> — resends to non-openers {data.resendSchedule ? data.resendSchedule.text : `at ${c.resend_at} UTC`}
+				<strong><Icon name="schedule" size={16} /> Auto-resend scheduled</strong> — resends to non-openers {data.resendSchedule ? data.resendSchedule.text : `at ${when(c.resend_at)}`}
 				{#if resendMoved}<strong>(moved to Monday — weekdays only)</strong>{/if}
 			</p>
 			{#if c.resend_subject}<p class="sched-note">As “{c.resend_subject}”</p>{/if}
@@ -374,7 +377,7 @@
 	</p>
 	{#if resendEditing}
 		<p class="muted resend-replace-note">
-			Currently scheduled for {data.resendSchedule ? data.resendSchedule.text : `${c.resend_at} UTC`}. Times are in the operator timezone.
+			Currently scheduled for {data.resendSchedule ? data.resendSchedule.text : `${when(c.resend_at)}`}. Times are in the operator timezone.
 		</p>
 	{/if}
 	<form
@@ -451,18 +454,18 @@
 	<div class="sched-banner">
 		<div class="sched-text">
 			<p>
-				<strong><Icon name="schedule" size={16} /> Scheduled</strong> — sends {c.scheduled_at} UTC
+				<strong><Icon name="schedule" size={16} /> Scheduled</strong> — sends {when(c.scheduled_at)}
 				{#if schedMoved}<strong>(moved to Monday — weekdays only)</strong>{/if}
 				{#if form?.sendingSoon}<strong>Pulled forward — sending on the next tick.</strong>{/if}
 				{#if form?.released}<strong>Released — back on its schedule.</strong>{/if}
 			</p>
-			{#if form?.recheckPassed}<p class="sched-note"><strong>Checks passed — it sends on the next heartbeat.</strong></p>{/if}
+			{#if form?.recheckPassed}<p class="sched-note"><strong>Checks passed — it sends within about a minute.</strong></p>{/if}
 			{#if form?.recheckFailed}<p class="sched-note"><strong>Still failing: {form.recheckFailed}.</strong> It stays held.</p>{/if}
-			{#if form?.sentAnyway}<p class="sched-note"><strong>Released to send anyway — it goes out on the next heartbeat.</strong></p>{/if}
+			{#if form?.sentAnyway}<p class="sched-note"><strong>Released to send anyway — it goes out within about a minute.</strong></p>{/if}
 			{#if c.held_at && c.held_reason === 'preflight'}
 				<!-- #479: held by its pre-send checks at the send time; never cancelled, never sent with the problem. -->
 				<p class="sched-note">
-					<strong><Icon name="pause" size={16} /> Held: {data.preflight?.summary ?? 'failed pre-send checks'}</strong> since {c.held_at} UTC. The links failed
+					<strong><Icon name="pause" size={16} /> Held: {data.preflight?.summary ?? 'failed pre-send checks'}</strong> since {when(c.held_at)}. The links failed
 					when the send was due and kept failing. It won't send until it passes a re-check{data.preflight?.canOverride ? ' or you send it anyway' : ''}.
 				</p>
 				{#if data.preflight}
@@ -483,29 +486,29 @@
 							</li>
 						{/each}
 					</ul>
-					{#if data.preflight.checkedAt}<p class="sched-note muted">Last checked {data.preflight.checkedAt} UTC.</p>{/if}
+					{#if data.preflight.checkedAt}<p class="sched-note muted">Last checked {when(data.preflight.checkedAt)}.</p>{/if}
 				{/if}
 			{:else if c.held_at && c.held_reason === 'audience'}
 				<!-- #836: the audience uses a deleted list or score; nothing was sent. -->
 				<p class="sched-note">
 					<strong><Icon name="pause" size={16} /> Held, not sent.</strong> The audience uses a deleted list, tag or score, or a segment
-					that does (since {c.held_at} UTC). Fix the audience, then open the campaign and schedule it again: choose Edit below.
+					that does (since {when(c.held_at)}). Fix the audience, then open the campaign and schedule it again: choose Edit below.
 				</p>
 			{:else if c.held_at}
 				<!-- #305: held by a critical deliverability alert; never cancelled. -->
 				<p class="sched-note">
-					<strong><Icon name="pause" size={16} /> Held</strong> since {c.held_at} UTC after a critical
+					<strong><Icon name="pause" size={16} /> Held</strong> since {when(c.held_at)} after a critical
 					<a href="/deliverability">deliverability alert</a> on this list. It won't send until an admin releases it.
 				</p>
 			{:else if c.preflight_retry_until}
 				<!-- #479: the send time came and a link failed; the tick keeps trying. -->
 				<p class="sched-note">
 					<strong>Waiting on links:</strong> a pre-send check failed at the send time ({data.preflight?.summary ?? 'see the checks'}). It's re-checked
-					every minute until {c.preflight_retry_until} UTC, then held.
+					every minute until {when(c.preflight_retry_until)}, then held.
 				</p>
 			{/if}
 			{#if !c.held_at}<p class="sched-note">
-				{#if c.best_time}Each contact then gets it at their best time within 24 hours. {/if}Fires on the next heartbeat, within ~1 min. Links are checked again then.
+				{#if c.best_time}Each contact then gets it at their best time within 24 hours. {/if}It goes out within about a minute of its time. Links are checked again then.
 			</p>{/if}
 		</div>
 		<span class="sched-actions">
@@ -544,7 +547,7 @@
 	<div class="sched-banner">
 		<div class="sched-text">
 			<p><strong>Canceled</strong> — this campaign was canceled before sending.</p>
-			{#if c.scheduled_at}<p class="sched-note">It was scheduled for {c.scheduled_at} UTC. Pick a new time in the editor.</p>{/if}
+			{#if c.scheduled_at}<p class="sched-note">It was scheduled for {when(c.scheduled_at)}. Pick a new time in the editor.</p>{/if}
 		</div>
 		<span class="sched-actions">
 			<form method="POST" action="?/editScheduled" use:enhance class="inline">
@@ -563,7 +566,7 @@
 			<p>
 				<strong><Icon name="best-time" size={16} /> Sending at each contact's best time</strong> — {bt.best.sent + bt.default.sent} sent, {waiting} still waiting
 			</p>
-			<p class="sched-note">The last ones go out within 24 hours of {c.sent_at} UTC.</p>
+			<p class="sched-note">The last ones go out within 24 hours of {when(c.sent_at)}.</p>
 		</div>
 	</div>
 {/if}
@@ -659,7 +662,7 @@
 			</dd>
 			{#if c.scheduled_at}
 				<dt>Scheduled time</dt>
-				<dd>{c.scheduled_at} UTC <span class="muted">(saved — schedule it from the editor)</span></dd>
+				<dd>{when(c.scheduled_at)} <span class="muted">(saved — schedule it from the editor)</span></dd>
 			{/if}
 		</dl>
 		<div class="draft-actions">
@@ -803,7 +806,7 @@
 		{:else}
 			<div class="table-wrap">
 				<table>
-					<thead><tr><th>Contact</th><th>Detail</th><th>When (UTC)</th></tr></thead>
+					<thead><tr><th>Contact</th><th>Detail</th><th>When</th></tr></thead>
 					<tbody>
 						{#each data.whoRows as row (row.email + row.when)}
 							<tr>
@@ -812,7 +815,7 @@
 									{#if row.recipient_id}<a class="muted view-as" href={viewEmailHref(c.id, { recipientId: row.recipient_id })} onclick={(e) => openAs(e, row.recipient_id!)}>view email</a>{/if}
 								</td>
 								<td class="muted">{row.extra ?? ''}</td>
-								<td class="muted">{row.when}</td>
+								<td class="muted">{when(row.when)}</td>
 							</tr>
 						{/each}
 					</tbody>
@@ -884,7 +887,7 @@
 							{#if e.contact_id}<a href="/contacts/{e.contact_id}">{e.who}</a>{:else}{e.who}{/if}
 							{#if e.recipient_id}<a class="muted view-as" href={viewEmailHref(c.id, { recipientId: e.recipient_id })} onclick={(ev) => openAs(ev, e.recipient_id!)}>view email</a>{/if}
 						</span>
-						<time class="muted activity-when" datetime={e.recorded_at.replace(' ', 'T') + 'Z'} title="{e.recorded_at} UTC">{relTime(e.recorded_at, activityNow)}</time>
+						<time class="muted activity-when" datetime={e.recorded_at.replace(' ', 'T') + 'Z'} title={when(e.recorded_at)}>{relTime(e.recorded_at, activityNow)}</time>
 					</li>
 				{/each}
 			</ul>
@@ -929,7 +932,7 @@
 				<li>
 					<div class="reply-head">
 						<span class="reply-from">{#if r.contact_id}<a href="/contacts/{r.contact_id}">{r.from_email}</a>{:else}{r.from_email}{/if}</span>
-						<span class="muted when">{r.received_at} UTC</span>
+						<span class="muted when">{when(r.received_at)}</span>
 					</div>
 					{#if r.subject}<div class="reply-subject">{r.subject}</div>{/if}
 					{#if r.text}<p class="reply-text">{r.text}</p>{/if}

@@ -27,12 +27,12 @@ function valueText(key: string, v: unknown): string | { error: string } {
 	return { error: `filter.${key} must be text or a number.` };
 }
 
-/** Same meaning when the canonical form reorders a list value (`cm`: conditions, any order). */
+/** Same meaning when the canonical form reorders a list value (`cm`: conditions, `tier`: tiers, any order). */
 function sameValue(key: string, given: string, canonical: string | undefined): boolean {
 	if (canonical === undefined) return false;
 	if (canonical === given) return true;
 	if (key === 'archived' && canonical === '1') return ['1', 'true', 'archived'].includes(given.toLowerCase());
-	if (key === 'cm') {
+	if (key === 'cm' || key === 'tier') {
 		const norm = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean).sort().join(',');
 		return norm(given) === norm(canonical);
 	}

@@ -2025,7 +2025,7 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				filters: NO_FILTERS,
 				columns: viewer.role === 'admin' ? ['cards', 'pipeline_value'] : ['cards'],
 				groupBy: 'pipeline_stage',
-				sort: { key: 'cards', dir: 'desc' },
+				// #892: no sort, so the stages come in funnel order (the engine's default for stages).
 				limit: 100,
 				chart: 'bar'
 			})
@@ -2923,6 +2923,13 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 			const others = [...totals.keys()].filter((code) => code !== currency);
 			if (others.length) result.note = `Also in ${others.map(currencyLabel).join(', ')}: pick the currency to see them`;
 			result.notices = [historyNotice(mirror), ...unsyncedNotice(mirror), zohoSyncText(mirror)];
+			// #892: how it is counted goes under How these are calculated; no data yet and freshness stay on top.
+			const history = historyNotice(mirror);
+			const counted = !!mirror.linked && !!mirror.start;
+			result.noticeLayout = {
+				status: [...(counted ? [] : [history]), ...unsyncedNotice(mirror), zohoSyncText(mirror)],
+				method: counted ? [history] : []
+			} satisfies NoticeLayout;
 			if (totals.size) {
 				const list = [...totals.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 				result.secondary = {
@@ -2990,10 +2997,10 @@ export const BUILT_IN_REPORTS: readonly BuiltInDef[] = [
 				{ chart: 'table', total: items.length, recordIds: page.map(({ o }) => o.id), links: { name: page.map(({ o }) => `/companies/${o.id}`) } }
 			);
 			result.rowLabel = { one: 'company', many: 'companies' };
-			result.notices = [
-				`${zohoSyncText(mirror)} Outstanding, Overdue and Last payment are as of each company’s latest sync: Overdue counts invoices past their due date on that sync’s day, not today.`,
-				...unsyncedNotice(mirror)
-			];
+			const asOf = 'Outstanding, Overdue and Last payment are as of each company’s latest sync: Overdue counts invoices past their due date on that sync’s day, not today.';
+			result.notices = [`${zohoSyncText(mirror)} ${asOf}`, ...unsyncedNotice(mirror)];
+			// #892: the same words, the method part under How these are calculated.
+			result.noticeLayout = { status: [zohoSyncText(mirror), ...unsyncedNotice(mirror)], method: [asOf] } satisfies NoticeLayout;
 			return result;
 		}
 	}

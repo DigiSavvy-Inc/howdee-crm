@@ -85,7 +85,7 @@ export async function loadAudience(
 		subscribed: counts?.subscribed ?? 0,
 		overCap: total > BULK_CAP,
 		liveBlocker:
-			liveSegmentBlocker(spec) ?? (specToSegmentRules(spec, viewer) ? null : 'This report can’t be saved as a live segment.'),
+			liveSegmentBlocker(spec) ?? (specToSegmentRules(spec, viewer) ? null : 'This report can’t be saved as a dynamic segment.'),
 		lists: lists.results ?? [],
 		tags: (tags.results ?? []).map((row) => row.name),
 		savedAs: savedAs.results ?? [],
@@ -147,7 +147,7 @@ export function audienceAction(op: Op) {
 			if (op === 'segment') {
 				const rules = specToSegmentRules(spec, viewer);
 				const blocker = liveSegmentBlocker(spec);
-				if (!rules || blocker) return fail(400, { audienceError: blocker ?? 'This report can’t be saved as a live segment.' });
+				if (!rules || blocker) return fail(400, { audienceError: blocker ?? 'This report can’t be saved as a dynamic segment.' });
 				// #839: the shared segment rule check, with the database: a filter "in / not in" a
 				// segment built from rules is refused (it would read that segment's stored members).
 				const checked = await checkSegmentRulesIn(db, JSON.stringify(rules));
@@ -168,7 +168,7 @@ export function audienceAction(op: Op) {
 					.bind(...compiled.binds)
 					.first<{ n: number }>();
 				return {
-					audienceSuccess: `Saved live segment “${name}” · ${fmt(count?.n ?? 0)} contacts now`,
+					audienceSuccess: `Saved dynamic segment “${name}” · ${fmt(count?.n ?? 0)} contacts now`,
 					audienceHref: `/lists/${row.id}`
 				} satisfies AudienceForm;
 			}

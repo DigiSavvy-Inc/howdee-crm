@@ -202,7 +202,8 @@
 	.hints li { margin-bottom: var(--space-xxs); }
 	.setting { display: inline-flex; align-items: center; gap: var(--space-xxs); font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); white-space: nowrap; }
 	.setting input { width: 4.5rem; }
-	.swatches { display: inline-flex; gap: var(--space-xxs); border: 0; padding: 0; margin: 0; }
+	/* #892: the colour dots wrap inside their card on phones (their focus ring included). */
+	.swatches { display: flex; flex-wrap: wrap; gap: var(--space-xs); max-width: 100%; min-width: 0; border: 0; padding: 4px; margin: 0; }
 	.swatch { position: relative; display: inline-block; width: 18px; height: 18px; border-radius: 50%; background: var(--sw); cursor: pointer; }
 	.swatch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
 	.swatch:has(input:checked) { outline: 2px solid var(--text); outline-offset: 2px; }

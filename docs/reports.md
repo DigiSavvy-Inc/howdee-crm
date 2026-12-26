@@ -21,6 +21,33 @@ A saved report may have its own question. In the builder, fill in **Question thi
 answers** (optional, up to 160 characters). It is saved with the report. Leave it blank and
 nothing is shown.
 
+## The sentence at the top (#892)
+
+A report opens with one plain sentence that states its result, above the notes and the table. The
+rules:
+
+- **It reads the rows on the page.** The sentence is written in the browser from the rows, the row
+  count and the columns the report already returned. It names a value a row shows; it never adds a
+  figure of its own. So a member's sentence can't hold money: the money columns are not in a
+  member's rows. The CSV, the API and the assistant do not have the sentence.
+- **It says what the column says.** "“Form” has the most won deals: 4 (40% of all won)" is the Won
+  deals and Share of all won cells of that row. "Today" figures say today.
+- **Ties are named as ties**: "“Form” and “Import” are level on the most won deals: 4 each."; with
+  three or more, "3 rows are level on ...".
+- **A cut list claims nothing it can't know.** When the report shows only some of its rows and they
+  are not in the order of that number, no "most" is given.
+- **An empty value is never 0.** Blank cells are left out, and when nothing has a value above zero
+  there is no sentence.
+- **Empty reports**: a report that already explains it is empty ("No deals were won in this
+  range.") keeps that text and gets no second sentence. A list of people or deals says plainly that
+  nobody matches.
+- **No honest sentence, no sentence.** Engagement by signup month, Automation step drop-off, List
+  and segment growth, Pipeline value over time, Hours per client over time and GitHub activity per
+  client over time have none: their answer is the shape of the chart. A builder or saved report has
+  one only when it is grouped (not by week or month) and has a count, hours or money column; it
+  names the row with the highest value of the column it is sorted by, else of its first such
+  column.
+
 ## Compare to the previous period
 
 A number on its own says little. With comparison on, a report also runs for the previous
@@ -34,6 +61,9 @@ as **Not compared**, each with a one-line reason.
   builder shows the previous window's dates (UTC) and which of your chosen numbers will be
   compared, and why the others won't. The box is off for every report that doesn't set it, so
   saved reports work as before.
+- **On the page (#892):** the previous and change columns are hidden until you tick **Show the
+  comparison** above the table. The line above the table always says what is compared with
+  what, and the CSV export has every column.
 - **On a built-in report:** use **Compare to** (Previous period / No comparison) above the
   results, then **Update**.
 
@@ -1166,6 +1196,24 @@ UTC days, exactly as in Win rate.
   contact arrived.
 - **No credit window**: the first touch is how the contact arrived, however long ago.
 
+### Revenue by first touch: one line per source on the page (#892)
+
+On the report's page each source is one line. Rows with the same plain source name are added
+together: Form's rows per form, stored `import` and `csv` (both "Import"), stored "Form" and
+"form". A line with more than one row says how many and opens to show them; a source with one row is
+shown as it is. The chart has one bar per source.
+
+- **The totals do not change.** Won deals, Value, Deals with a value, New contacts in range and Of
+  them, won a deal are the sums of the line's rows. The share, the average and % of them won are
+  worked out again from those sums by the same rules (never by averaging percentages).
+- **With the comparison shown**, a line's previous value is the sum over its rows, rows found only
+  in the previous period included.
+- **Only the page groups.** The CSV, the API, the assistant and Return on spend are unchanged: the
+  same rows, with the same labels, adding up to the same totals.
+- **Past the row limit** (100 rows), where the smallest are added into Other sources, the page
+  lists the rows as they are: a source's line could otherwise miss the part of it that is in Other
+  sources.
+
 ### Revenue by last touch: the counting rules
 
 - **Counted touches**, each strictly before the win and no more than 90 days before it (the
@@ -1582,7 +1630,7 @@ Thresholds are named constants at the top of `src/lib/server/reports/review.ts`.
 | --- | --- | --- | --- | --- |
 | Audience | Added as subscribers and Lost (total) from **Audience growth** by day, the days of the period added up: the report's own total over the days it shows. The card calls Lost "removals" (unsubscribes, hard bounces, spam complaints and other suppressions) and says that, added up day by day, a person can be counted on more than one day. Net = added − removals | 10 additions and removals, counted day by day (`MIN_AUDIENCE_MOVES`), in each period for a comparison | a net loss is `watch`; it is `act` only when the net loss is at least 2% (`AUDIENCE_ACT_LOSS_PCT`) of the subscribers at the start of the period (today's subscribers minus the period's net change) and at least 10 people (`AUDIENCE_ACT_MIN_LOSS`); the card says "about 2% or more of your subscribers"; `good` when added exceeds removals, else `info` | Audience growth · Contacts |
 | Went quiet | Went quiet and Came back from **Audience growth** by day, added up: the card says "moves into cool or cold" and "moves back to hot or warm, added up day by day" (someone who went quiet, came back and went quiet again counts twice) | the tier record covers every day of both periods; 10 moves either way (`MIN_TIER_MOVES`), in each period for a comparison | `watch` when Went quiet exceeds Came back by 5 or more (`QUIET_GAP`), `good` when Came back exceeds Went quiet, else `info` | Audience growth · Contacts whose tier dropped into cool or cold in the last days of the range (the Contacts "going cold" filter, range + 1 days) |
-| Cool or cold today | Audience growth's today line (read once, by the same run): subscribed contacts cool or cold ÷ subscribed contacts. **Today's figure**, never compared | 50 subscribed contacts (`MIN_SUBSCRIBED`) | `info` | Audience growth · "See cold contacts only" (Contacts filters one tier at a time) |
+| Cool or cold today | Audience growth's today line (read once, by the same run): subscribed contacts cool or cold ÷ subscribed contacts. **Today's figure**, never compared | 50 subscribed contacts (`MIN_SUBSCRIBED`) | `info` | Audience growth · "See cool and cold subscribers" (the same people the number counts) |
 | Click rate | Campaign performance's summary line for click rate (the rows' click rates pooled by Sent) over the campaigns sent in the email dates (the period minus its last 3 days), against the report's own comparison window. Opens are not the headline: Apple Mail and other privacy features open mail by themselves | 200 sent (`MIN_PERIOD_SENDS`), in each period for a comparison | `watch` when down 0.5 points or more (`CLICK_RATE_MOVE_POINTS`), `good` when up as much, else `info` | Campaign performance (email dates) |
 | Best campaign, weakest campaign | Click rate of each **Campaign performance** row with at least 100 sent (`MIN_CAMPAIGN_SENDS`), email dates. A tie reads "tied for", naming the campaign sent to more people | two such campaigns, with different click rates | best `good`, weakest `info` | Campaign performance (email dates) · that campaign |
 | Campaign bounce rate | Hard bounces ÷ sent over the same campaigns, once per contact, by the Deliverability rule for a hard bounce (`hardBounceSql`). No page shows this rate, so the headline gives the counts ("6 hard bounces of 400 sent, 1.5%"), and a note on every level says Campaign performance's Bounce rate also counts soft bounces and Deliverability counts per message | 200 sent | the admin's saved Deliverability alert levels (Settings on Deliverability; defaults 2% and 5%): at or over the warning level `watch`, at or over the critical level `act`, else `good` | "Campaign performance, all bounces" · Deliverability |
@@ -1653,7 +1701,7 @@ click Save draft.
 | Audience, removals outnumbered new subscribers | **See recent unsubscribes** (`/contacts?status=all&unsub_from=<first day>`: every unsubscribe from the period's first day to today, not only the counted ones) | none |
 | Audience, new subscribers outnumbered removals, or level | **See contacts added in this period** (`/contacts?added_from=<first day>&added_to=<last day>`: contacts created on those days by UTC day, with their status today). Card note: "The list shows contacts added on these days (UTC days) with their status today, so it can differ from the count." | **Save them as a segment**, named "Contacts added &lt;period&gt;" |
 | Went quiet | **Save contacts who are quiet now as a segment** (the Contacts "going cold" filter, range + 1 days: people cool or cold today whose last tier change was a recent drop; a snapshot, since the filter isn't a segment rule), named "Quiet now (review of &lt;period&gt;)". Card note: "The list shows who is quiet today, so it can differ from the count." The finding counts moves into cool or cold per day, so one person can count more than once. | **Draft a win-back email** (Act or Watch only) |
-| Cool or cold today | **See cold contacts only** (Contacts filters one tier at a time) | **Save cold contacts as a segment** (live: the tier is a segment rule; cold only, while the finding counts cool or cold), named "Cold contacts (review of &lt;period&gt;)" |
+| Cool or cold today | **See cool and cold subscribers** (`status=subscribed&tier=cool,cold`: the very people the number counts) | **Save them as a segment** (a hand-picked snapshot: "cool or cold" is an either-or the segment rules can't hold), named "Cool or cold (review of &lt;period&gt;)" |
 | Click rate | none: the report link is enough | none |
 | Best campaign, weakest campaign | Open the campaign | none |
 | Campaign bounce rate | **Open the suppressed list** (Deliverability, Suppressed contacts) | Admins: **Alert settings** (Settings → Deliverability) |

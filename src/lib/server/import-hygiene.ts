@@ -5,7 +5,7 @@ import { checkAddressSync, emailDomain, hygieneInvalid, hygieneNotes, type Hygie
 import { isEmail } from '$lib/csv';
 import { mxStatuses, type MxOptions } from './hygiene';
 
-/** Fresh MX lookups per request; the rest of a big file shows as "not checked". */
+/** DNS questions per request (MX, and A / AAAA for a domain without one); the rest of a big file shows as "not checked". */
 export const IMPORT_MX_LOOKUPS = 150;
 /** Rows listed in the preview's Hygiene table. */
 export const PREVIEW_ISSUE_CAP = 500;

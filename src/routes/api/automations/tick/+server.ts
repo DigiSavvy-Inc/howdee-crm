@@ -369,7 +369,7 @@ export const POST: RequestHandler = async (event) => {
 	const domainAuth = await guard('domain auth', () => runDomainAuthDaily(db, (event.platform?.env ?? {}) as DomainAuthEnv));
 
 	// Address hygiene backfill (#306): one batch of a running "Check existing contacts"
-	// pass (≤ 25 new domains). Never throws.
+	// pass (≤ 16 new domains). Never throws.
 	const hygiene = await guard('hygiene backfill', () => runHygieneBackfill(db));
 
 	// D1 backups to R2 (#308): one run per local day after 03:00, spread over ticks. Never throws.

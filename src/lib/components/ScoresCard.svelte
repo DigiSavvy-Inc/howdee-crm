@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { accountDay } from '$lib/account-time';
 	import { relTime } from '$lib/reltime';
 	import { SCORE_LIMITS, eventTypeLabel, pointsText, sourceText } from '$lib/scoring';
 	import type { ContactScore } from '$lib/server/scoring/contact';
@@ -9,10 +10,13 @@
 	let {
 		scores,
 		isAdmin,
+		tz = undefined,
 		form
 	}: {
 		scores: ContactScore[];
 		isAdmin: boolean;
+		/** #892: the account's time zone. */
+		tz?: string;
 		form: Record<string, unknown> | null | undefined;
 	} = $props();
 
@@ -24,7 +28,7 @@
 	}
 
 	function day(iso: string | null): string {
-		return iso ? iso.slice(0, 10) : '';
+		return accountDay(iso, tz);
 	}
 </script>
 

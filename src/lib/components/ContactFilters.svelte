@@ -5,6 +5,7 @@
 	import type { ContactsFilter } from '$lib/server/contacts-query';
 	import { conditionLabel, encodeCondition, groupMetrics, opsFor, visibleMetrics } from '$lib/company-metrics';
 	import { TIERS, TIER_LABELS } from '$lib/engagement-view';
+	import { tierListLabel } from '$lib/tier-list';
 	import { HYGIENE_FILTERS, HYGIENE_FILTER_LABELS } from '$lib/email-hygiene';
 	import { FILTER_SECTIONS, fieldMatches, sectionActiveCounts, type FilterSectionKey } from '$lib/contact-filter-sections';
 
@@ -304,7 +305,8 @@
 					<label hidden={!m('tier')}>
 						Engagement tier
 						<select name="tier">
-							<option value="" selected={!filter.tier}>— any —</option>
+							<option value="" selected={!filter.tier && !filter.tiers?.length}>— any —</option>
+							{#if filter.tiers?.length}<option value={filter.tiers.join(',')} selected>{tierListLabel(filter.tiers)}</option>{/if}
 							{#each TIERS as t (t)}<option value={t} selected={filter.tier === t}>{TIER_LABELS[t]}</option>{/each}
 						</select>
 					</label>

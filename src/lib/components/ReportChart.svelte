@@ -80,7 +80,7 @@
 	// Bar: one group per point, one bar per series.
 	function groupBox(i: number): { x: number; w: number } {
 		const gap = count > 1 ? 6 : 0;
-		const w = Math.min(multi ? 40 : 28, (INNER - gap * (count - 1)) / count);
+		const w = Math.min(multi ? 40 : count <= 6 ? 64 : 28, (INNER - gap * (count - 1)) / count);
 		const used = w * count + gap * (count - 1);
 		return { x: PAD_X + (INNER - used) / 2 + i * (w + gap), w };
 	}

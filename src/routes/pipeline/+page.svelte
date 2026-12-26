@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Icon from '$lib/components/Icon.svelte';
+	import { openDealsHeader, openDealsText } from '$lib/pipeline-header';
 	import SortCaret from '$lib/components/SortCaret.svelte';
 	import { enhance, deserialize } from '$app/forms';
 	import { goto, invalidateAll } from '$app/navigation';
@@ -41,7 +42,7 @@
 	const openStages = $derived(stages.filter((s) => s.kind === 'open'));
 	const closedStages = $derived(stages.filter((s) => s.kind !== 'open'));
 	const allCards = $derived(stages.flatMap((s) => s.cards));
-	const totalValue = $derived(allCards.reduce((a, c) => a + (c.value ?? 0), 0));
+	const openHeader = $derived(openDealsHeader(stages));
 	const stageTotal = (s: Stage) => s.cards.reduce((a, c) => a + (c.value ?? 0), 0);
 	// #790: an open column's weighted value and how many of its cards have none, active contacts
 	// only (`columnWeighted`, the loader's own numbers; re-run here so a drag updates them).
@@ -100,8 +101,10 @@
 	const now = $derived(new Date(data.now));
 
 	let error = $state<string | null>(null);
+	let dragWon = $state<string | null>(null); // #891: who was won by a drag (it posts without a form)
 	$effect(() => {
 		if (form?.pipelineError) error = form.pipelineError;
+		dragWon = null;
 	});
 
 	// ---- card menu (⋯) ----
@@ -143,6 +146,16 @@
 		closeMenus();
 		lostFor = { card, stageId, position, mark: stageId == null };
 		lostOpen = true;
+	}
+
+	// ---- #891: Mark won / a move into a won stage asks for the value when the card has none ----
+	let wonOpen = $state(false);
+	let wonFor = $state<{ card: Card; stageId: number | null; position?: number; mark: boolean } | null>(null);
+	const isWon = (stageId: number) => stages.find((s) => s.id === stageId)?.kind === 'won';
+	function openWon(card: Card, stageId: number | null, position?: number) {
+		closeMenus();
+		wonFor = { card, stageId, position, mark: stageId == null };
+		wonOpen = true;
 	}
 
 	// ---- add modal (contact typeahead → stage + value) ----
@@ -218,6 +231,11 @@
 			openLost(card, s.id, at);
 			return;
 		}
+		// #891: into a won stage with no value yet, ask for it first (Skip is fine).
+		if (card && s.kind === 'won' && card.stage_id !== s.id && card.value == null) {
+			openWon(card, s.id, at);
+			return;
+		}
 		await moveTo(id, s.id, at);
 	}
 
@@ -248,6 +266,7 @@
 		const res = await fetch('?/move', { method: 'POST', body: fd, headers: { 'x-sveltekit-action': 'true' } });
 		const result = deserialize(await res.text());
 		error = result.type === 'failure' ? String(result.data?.pipelineError ?? 'Move failed.') : null;
+		dragWon = result.type === 'success' && to.kind === 'won' && from.id !== to.id ? String(result.data?.pipelineOk ?? '') : null;
 		await invalidateAll();
 	}
 
@@ -296,6 +315,11 @@
 								<button type="button" role="menuitem" disabled={s.id === c.stage_id} onclick={() => openLost(c, s.id)}>
 									<span class="dot" style="background: {stageColorVar(s.color)}"></span>{s.name}…
 								</button>
+							{:else if s.kind === 'won' && c.value == null}
+								<!-- #891: no value yet: ask for it first, like Mark won. -->
+								<button type="button" role="menuitem" disabled={s.id === c.stage_id} onclick={() => openWon(c, s.id)}>
+									<span class="dot" style="background: {stageColorVar(s.color)}"></span>{s.name}…
+								</button>
 							{:else}
 								<form method="POST" action="?/move" use:enhance={closeAfter}>
 									<input type="hidden" name="contact_id" value={c.contact_id} />
@@ -308,11 +332,16 @@
 						{/each}
 					</div>
 				{/if}
-				<form method="POST" action="?/mark" use:enhance={closeAfter}>
-					<input type="hidden" name="contact_id" value={c.contact_id} />
-					<input type="hidden" name="kind" value="won" />
-					<button type="submit" role="menuitem"><Icon name="stage-won" size={16} />Mark won</button>
-				</form>
+				{#if c.value == null}
+					<!-- #891: no value yet: ask for it (or skip) before marking won. -->
+					<button type="button" role="menuitem" onclick={() => openWon(c, null)}><Icon name="stage-won" size={16} />Mark won…</button>
+				{:else}
+					<form method="POST" action="?/mark" use:enhance={closeAfter}>
+						<input type="hidden" name="contact_id" value={c.contact_id} />
+						<input type="hidden" name="kind" value="won" />
+						<button type="submit" role="menuitem"><Icon name="stage-won" size={16} />Mark won</button>
+					</form>
+				{/if}
 				<button type="button" role="menuitem" onclick={() => openLost(c, null)}><Icon name="stage-lost" size={16} />Mark lost…</button>
 				<button type="button" role="menuitem" onclick={() => openEdit(c)}><Icon name="edit" size={16} />Edit…</button>
 				<a role="menuitem" href="/contacts/{c.contact_id}"><Icon name="contacts" size={16} />Open contact</a>
@@ -414,9 +443,9 @@
 
 <div class="head">
 	<h1>Pipeline</h1>
-	<!-- #782: this counts every card shown on the board (open, won and lost; owner / search filter
-	     applied). With the Sales strip below (open cards only, whole pipeline) it says so in words. -->
-	<span class="muted count" title="Cards on the board, every stage (open, won and lost), with the filter applied">{#if data.summary}{allCards.length} {allCards.length === 1 ? 'card' : 'cards'} on the board, all stages · {formatValue(totalValue)}{:else}{allCards.length} · {formatValue(totalValue)}{/if}</span>
+	<!-- #891: open deals only, the Dashboard's rule (archived contacts' cards and won / lost cards not
+	     counted); the board's filter applies, so with no filter it equals the Dashboard. -->
+	<span class="muted count" title="Cards in an open stage, archived contacts left out, with the board's filter applied. With no filter this matches the Dashboard.">{openDealsText(openHeader.count)} · {formatValue(openHeader.value)}</span>
 	<div class="view-toggle" role="group" aria-label="View">
 		<a href={urlWith({ view: 'kanban' })} class:active={view === 'kanban'} aria-current={view === 'kanban' ? 'true' : undefined} data-sveltekit-reset="false"><Icon name="kanban" size={16} />Board</a>
 		<a href={urlWith({ view: 'list' })} class:active={view === 'list'} aria-current={view === 'list' ? 'true' : undefined} data-sveltekit-reset="false"><Icon name="list" size={16} />List</a>
@@ -483,7 +512,7 @@
 </div>
 
 {#if error}<p class="err" role="alert">{error}</p>{/if}
-{#if form?.pipelineOk && !error}<p class="ok" role="status">{form.pipelineOk}</p>{/if}
+{#if (dragWon || form?.pipelineOk) && !error}<p class="ok" role="status">{dragWon || form?.pipelineOk}</p>{/if}
 
 {#if view === 'kanban'}
 	<div class="board" onscroll={closeMenus}>
@@ -537,6 +566,12 @@
 												if (isLost(target) && target !== c.stage_id) {
 													sel.value = String(c.stage_id);
 													openLost(c, target);
+													return;
+												}
+												// #891: into a won stage with no value, ask for it first.
+												if (isWon(target) && target !== c.stage_id && c.value == null) {
+													sel.value = String(c.stage_id);
+													openWon(c, target);
 													return;
 												}
 												sel.form?.requestSubmit();
@@ -689,6 +724,43 @@
 				<button type="button" class="secondary" onclick={() => (lostOpen = false)}>Cancel</button>
 			</div>
 			{#if form?.pipelineError && lostOpen}<p class="err">{form.pipelineError}</p>{/if}
+		</form>
+	{/if}
+</Modal>
+
+<Modal title={wonFor ? `${wonFor.mark ? 'Mark won' : 'Move to a won stage'} · ${wonFor.card.name}` : 'Mark won'} bind:open={wonOpen}>
+	{#if wonFor}
+		<form
+			method="POST"
+			action={wonFor.mark ? '?/mark' : '?/move'}
+			class="mform"
+			use:enhance={() => async ({ result, update }) => {
+				if (result.type === 'success') {
+					wonOpen = false;
+					error = null;
+				}
+				await update({ navigate: false }); // keeps the list view and the board's filters
+			}}
+		>
+			<input type="hidden" name="contact_id" value={wonFor.card.contact_id} />
+			{#if wonFor.mark}
+				<input type="hidden" name="kind" value="won" />
+			{:else}
+				<input type="hidden" name="stage_id" value={wonFor.stageId} />
+				{#if wonFor.position !== undefined}<input type="hidden" name="position" value={wonFor.position} />{/if}
+			{/if}
+			<label>
+				What is this deal worth?
+				<!-- svelte-ignore a11y_autofocus -->
+				<input name="won_value" inputmode="numeric" placeholder="e.g. 1200" autocomplete="off" autofocus />
+			</label>
+			<p class="muted">The value counts toward Won this month and the reports. You can skip it and add it later with Edit.</p>
+			<div class="mactions">
+				<button type="submit">{wonFor.mark ? 'Mark won' : 'Move'}</button>
+				<button type="submit" class="secondary" name="skip_value" value="1" formnovalidate>Skip, no value</button>
+				<button type="button" class="secondary" onclick={() => (wonOpen = false)}>Cancel</button>
+			</div>
+			{#if form?.pipelineError && wonOpen}<p class="err">{form.pipelineError}</p>{/if}
 		</form>
 	{/if}
 </Modal>

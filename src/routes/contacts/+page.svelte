@@ -1,5 +1,6 @@
 <script lang="ts">
 	import Icon from '$lib/components/Icon.svelte';
+	import { unsubscribedWhyText, wasWere } from '$lib/import-summary';
 	import SortCaret from '$lib/components/SortCaret.svelte';
 	import { enhance, deserialize } from '$app/forms';
 	import { browser } from '$app/env';
@@ -344,7 +345,7 @@
 	type Preview = {
 		counts: { rows: number; syntax: number; invalid: number; disposable: number; noMx: number; role: number; typo: number; unchecked: number };
 		// #884: what the Subscribed column says, and new addresses that opted out before.
-		subscription?: { subscribed: number; unsubscribed: number; unclear: number; priorOptOut: number; mapped: boolean };
+		subscription?: { subscribed: number; unsubscribed: number; unclear: number; priorOptOut: number; mapped: boolean; newCount?: number; existingCount?: number };
 		issues: PreviewIssue[];
 		more: number;
 	};
@@ -562,6 +563,8 @@
 <div class="page-notices" bind:this={noticeArea}>
 	{#if form?.success}
 		<p class="notice ok" role="status">
+			<!-- #891: first, how many new contacts came in unsubscribed and why. -->
+			{#if 'unsubscribed' in form && form.unsubscribed && unsubscribedWhyText(form.unsubscribed)}<strong>{unsubscribedWhyText(form.unsubscribed)}</strong>{' '}{/if}
 			<!-- #822: the import always returns its target (and the also-segment or null). Svelte drops
 			     whitespace at block edges, so every joint below carries an explicit {' '}. -->
 			Imported <strong>{form.imported}</strong> into {form.target.kind} <a href="/lists/{form.target.id}">“{form.target.name}”</a>{#if form.also}{' '}and
@@ -572,9 +575,7 @@
 					>{#if form.hygiene.fixed}{form.hygiene.fixed} typo fix(es) applied.{' '}{/if}{#if form.hygiene.skipped}{form.hygiene.skipped}
 						skipped by hygiene (no mail server / disposable).{' '}{:else if form.hygiene.invalid}{form.hygiene.invalid} tagged
 						<code>hygiene:invalid</code> (new ones unsubscribed).{' '}{/if}{#if form.hygiene.role}{form.hygiene.role} role address(es).{' '}{/if}</span
-				>{#if form.hygiene.invalid && !form.hygiene.skipped}<a href="/contacts?hygiene=invalid">Review invalid</a>{/if}{/if}{#if form.subscription?.keptUnsubscribed}{' '}<span
-					class="muted">{form.subscription.keptUnsubscribed} kept unsubscribed: they were unsubscribed before.</span>{/if}{#if form.subscription?.unsubscribedByColumn}{' '}<span
-					class="muted">{form.subscription.unsubscribedByColumn} imported unsubscribed by the Subscribed column.</span>{/if}
+				>{#if form.hygiene.invalid && !form.hygiene.skipped}<a href="/contacts?hygiene=invalid">Review invalid</a>{/if}{/if}
 		</p>
 	{/if}
 	{#if form?.groupCreated}
@@ -590,12 +591,17 @@
 	{/if}
 	{#if form?.manualSuccess}
 		<p class="notice ok" role="status">
+			<!-- #891: first, who came in unsubscribed and why, with links (Contacts hides them). -->
+			{#if 'unsubscribed' in form && form.unsubscribed && unsubscribedWhyText(form.unsubscribed)}<strong>{unsubscribedWhyText(form.unsubscribed)}</strong>{' '}{/if}
+			{#if 'stayedUnsubscribed' in form && form.stayedUnsubscribed}<strong>{wasWere(form.stayedUnsubscribed)} already in the CRM and unsubscribed, and {form.stayedUnsubscribed === 1 ? 'stays' : 'stay'} unsubscribed.</strong>{' '}{/if}
+			{#if 'keptPeople' in form && form.keptPeople?.people.length}
+				Open{' '}{#each form.keptPeople.people as p, i (p.id)}{i ? ', ' : ''}<a href="/contacts/{p.id}">{p.email}</a>{/each}{#if form.keptPeople.more}{' '}and {form.keptPeople.more} more{/if}.
+			{/if}
 			Added <strong>{form.added}</strong> contact(s){#if form.listName} to “{form.listName}”{/if}.
 			{#if form.duplicates}<span class="muted"> {form.duplicates} duplicate(s) skipped.</span>{/if}
 			{#if form.invalid}<span class="muted"> {form.invalid} invalid skipped.</span>{/if}
 			{#if form.hygiene?.invalid}<span class="muted"> {form.hygiene.invalid} tagged <code>hygiene:invalid</code> (no mail server / disposable).</span>{/if}
 			{#if form.hygiene?.role}<span class="muted"> {form.hygiene.role} role address(es).</span>{/if}
-			{#if form.keptUnsubscribed}<span class="muted"> {form.keptUnsubscribed} kept unsubscribed: they were unsubscribed before.</span>{/if}
 			{#each form.hygiene?.suggestions ?? [] as sg (sg.email)}
 				<span class="muted"> {sg.email}: did you mean {sg.suggestion}?</span>
 			{/each}
@@ -669,6 +675,7 @@
 	clearHref={urlClearAll()}
 	form={form && 'viewSaved' in form ? form : null}
 	{mode}
+	hiddenCount={data.hidden ? data.hidden.unsubscribed + data.hidden.archived : 0}
 />
 
 <Modal title="Import a CSV" bind:open={importOpen}>
@@ -808,8 +815,9 @@
 					{#if preview.subscription}
 						{@const sub = preview.subscription}
 						<p class="hy-counts">
-							{#if sub.mapped}{sub.subscribed} subscribed · {sub.unsubscribed} unsubscribed · {sub.unclear} not clear (imported unsubscribed){:else}No Subscribed column: new contacts are subscribed{/if}{#if sub.priorOptOut}{' '}· <strong>{sub.priorOptOut}</strong> were unsubscribed before (kept unsubscribed){/if}
-							<span class="muted"> Existing contacts keep their status.</span>
+							{#if sub.mapped}{sub.subscribed} subscribed · {sub.unsubscribed} unsubscribed · {sub.unclear} not clear (imported unsubscribed){:else}No Subscribed column: new contacts are subscribed{/if}{#if sub.priorOptOut}{' '}· <strong>{wasWere(sub.priorOptOut)}</strong> unsubscribed before (kept unsubscribed){/if}
+							<!-- #891: new and existing contacts apart. -->
+							{#if sub.newCount !== undefined}<span class="muted"> {sub.newCount} new, {sub.existingCount} already in the CRM (they keep their status).</span>{:else}<span class="muted"> Existing contacts keep their status.</span>{/if}
 						</p>
 					{/if}
 					{#if preview.issues.length}

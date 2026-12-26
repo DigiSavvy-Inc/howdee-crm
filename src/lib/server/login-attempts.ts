@@ -90,11 +90,14 @@ export async function signInWithPassword(
 	input: { username: string; password: string; ip: string }
 ): Promise<PasswordSignIn> {
 	const username = normalizeUsername(input.username);
-	const key = usernameAttemptKey(username);
+	// #891: an email address finds its user too; failures count under that user's username either
+	// way, so typing the email instead of the username gives no extra tries. The answer is the same
+	// for every wrong sign-in.
+	const cred = username ? await findPasswordCredential(db, username) : null;
+	const key = usernameAttemptKey(cred ? normalizeUsername(cred.github_login) : username);
 	const minutes = await lockoutMinutes(db, key, input.ip);
 	if (minutes > 0) return { ok: false, status: 429, minutes };
 
-	const cred = username ? await findPasswordCredential(db, username) : null;
 	// Always runs the KDF (verifyPassword hashes against a dummy when there's no hash).
 	const match = await verifyPassword(input.password, cred?.password_hash);
 	if (!cred || !match || cred.disabled_at) {

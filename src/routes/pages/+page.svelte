@@ -26,7 +26,7 @@
 <p class="muted intro">
 	Simple hosted pages built from blocks — link them from emails (e.g. a “how you got on this
 	list” page), the unsubscribe flow, or anywhere. Published pages are public at
-	<code>{data.baseUrl}/p/&lt;slug&gt;</code>; drafts 404.
+	<code>{data.baseUrl}/p/&lt;slug&gt;</code>. Drafts are not visible to the public.
 </p>
 
 <Modal title="New page" bind:open={newOpen}>

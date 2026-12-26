@@ -694,7 +694,7 @@ describe('audience findings', () => {
 		const f = find(await review(), 'quiet_today')!;
 		expect(f).toMatchObject({ figure: reportPct(q.quiet, q.subscribed), today: true, level: 'info' });
 		expect(f.headline).toContain(`${q.quiet} of ${q.subscribed}`);
-		expect(f.action).toEqual({ href: '/contacts?tier=cold', label: 'See cold contacts only' });
+		expect(f.action).toEqual({ href: '/contacts?status=subscribed&tier=cool%2Ccold', label: 'See cool and cold subscribers' });
 	});
 });
 

@@ -3,7 +3,7 @@
 	// hidden `name` field per chosen group id (compose's include_id / exclude_id).
 	import Icon from '$lib/components/Icon.svelte';
 
-	type Group = { id: number; name: string; recipients: number; dynamic?: boolean };
+	type Group = { id: number; name: string; recipients: number; dynamic?: boolean; broken?: boolean };
 
 	let {
 		name,
@@ -76,6 +76,7 @@
 		{#each chosen as g (g.id)}
 			<span class="ap-chip">
 				{g.name}
+				{#if g.broken}<span class="ap-broken">broken</span>{/if}
 				<span class="muted">{g.recipients}</span>
 				<button type="button" class="ap-x" aria-label="Remove {g.name}" onclick={() => remove(g.id)}><Icon name="close" size={16} /></button>
 			</span>
@@ -113,7 +114,7 @@
 								add(g);
 							}}
 						>
-							<span>{g.name}</span>
+							<span>{g.name}{#if g.broken}<span class="ap-broken"> · broken: fix its rules first</span>{/if}</span>
 							<span class="muted">{g.recipients} subscribed</span>
 						</button>
 					</li>
@@ -124,6 +125,11 @@
 </div>
 
 <style>
+	.ap-broken {
+		color: var(--danger);
+		font-size: var(--size-xs);
+		line-height: var(--line-xs);
+	}
 	.picker {
 		position: relative;
 		display: flex;

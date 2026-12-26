@@ -1,7 +1,7 @@
 <script lang="ts">
 	// The /contacts Overview (#423): KPI tiles, growth, by source / by list, engagement mix,
 	// needs attention and the filter-aware activity feed — all over the contacts the
-	// page's filter matches. Collapsible (localStorage `contacts.overview`, open by default);
+	// page's filter matches. One row of tiles by default (#892); the rest opens (localStorage `contacts.overview`);
 	// the period lives in the URL (`?period=`). Tiles and rows are links to the matching
 	// /contacts filter.
 	import { enhance } from '$app/forms';
@@ -40,7 +40,8 @@
 		urlWith,
 		clearHref,
 		form = null,
-		mode = 'email'
+		mode = 'email',
+		hiddenCount = 0
 	}: {
 		overview: ContactsOverview;
 		feed: Feed;
@@ -49,18 +50,27 @@
 		filterParams: Record<string, string>;
 		urlWith: (o: Record<string, string | number | null>) => string;
 		clearHref: string;
-		form?: { viewSaved?: boolean; bulkSuccess?: string; bulkError?: string; bulkHref?: string | null } | null;
+		form?: { viewSaved?: boolean; bulkSuccess?: string; bulkError?: string; bulkHref?: string | null; emailHref?: string | null } | null;
 		/** #776: the viewer's workspace mode — orders the tiles (Email = as before). */
 		mode?: WorkspaceMode;
+		/** #892: unsubscribed + archived contacts the table hides, shown beside the Active contacts tile. */
+		hiddenCount?: number;
 	} = $props();
 	const tiles = $derived(orderByKeys(overview.tiles, (t) => t.key, MODE_CONFIG[parseWorkspaceMode(mode)].contactsTiles));
 
-	// Collapsed state per browser; SSR renders it open, the saved choice applies on mount.
+	// #892: the table comes first. By default the Overview is one row of tiles (`COMPACT_TILES`);
+	// "Show charts and activity" opens the rest. Saved per browser (`open` = everything shown);
+	// SSR renders the compact row, the saved choice applies on mount.
 	const LS_KEY = 'contacts.overview';
-	let open = $state(true);
+	const COMPACT_TILES = 4;
+	let open = $state(false);
 	onMount(() => {
-		if (localStorage.getItem(LS_KEY) === 'closed') open = false;
+		if (localStorage.getItem(LS_KEY) === 'open') open = true;
 	});
+	const shownTiles = $derived(open ? tiles : tiles.slice(0, COMPACT_TILES));
+	/** A tile's line under the number; the first tile says how many contacts are hidden. */
+	const subOf = (t: { key: string; sub?: string }) =>
+		t.key === 'contacts' && hiddenCount > 0 ? `${hiddenCount.toLocaleString('en-US')} hidden: unsubscribed or archived` : t.sub;
 	function toggle() {
 		open = !open;
 		if (browser) localStorage.setItem(LS_KEY, open ? 'open' : 'closed');
@@ -124,12 +134,7 @@
 
 <section class="card overview" aria-labelledby="ov-title">
 	<div class="ov-head">
-		<h2 id="ov-title">
-			<button type="button" class="ov-toggle" aria-expanded={open} aria-controls="ov-body" onclick={toggle}>
-				<span class="caret" class:shut={!open} aria-hidden="true"></span>
-				Overview
-			</button>
-		</h2>
+		<h2 id="ov-title">Overview</h2>
 		<nav class="seg" aria-label="Overview period">
 			{#each PERIODS as p (p.key)}
 				<a
@@ -166,7 +171,7 @@
 					<label>Segment name <input name="new_segment" required maxlength="60" placeholder="e.g. Hot leads, no deal" bind:value={segmentName} /></label>
 					{#if fromReview}<input type="hidden" name={FROM_REVIEW_FIELD} value="1" />{/if}
 					{#if actions.live}
-						<label class="radio"><input type="radio" name="live" value="1" bind:group={saveMode} /> Live segment: keeps matching as contacts change</label>
+						<label class="radio"><input type="radio" name="live" value="1" bind:group={saveMode} /> Dynamic segment: keeps matching as contacts change</label>
 						<label class="radio"><input type="radio" name="live" value="0" bind:group={saveMode} /> Snapshot of today's {fmt(overview.scopeCount)}</label>
 					{:else}
 						<input type="hidden" name="live" value="0" />
@@ -188,7 +193,7 @@
 
 	{#if form?.viewSaved && (form.bulkSuccess || form.bulkError)}
 		{#if form.bulkError}<p class="flash err" role="alert">{form.bulkError}</p>
-		{:else}<p class="flash ok" role="status">{form.bulkSuccess}.{#if form.bulkHref}{' '}<a href={form.bulkHref}>Open</a>{/if}</p>{/if}
+		{:else}<p class="flash ok" role="status">{form.bulkSuccess}.{#if form.bulkHref}{' '}<a href={form.bulkHref}>Open</a>{/if}{#if form.emailHref}{' '}· <a href={form.emailHref}>Email this group</a>{/if}</p>{/if}
 	{/if}
 
 	{#if scopeLabel}
@@ -198,16 +203,23 @@
 		</p>
 	{/if}
 
+	<StatGroup label="Contacts overview">
+		{#each shownTiles as t (t.key)}
+			<StatCell label={t.label} value={fmt(t.value)} sub={subOf(t)} href={t.href ?? undefined} />
+		{/each}
+	</StatGroup>
+
+	<p class="ov-more">
+		<button type="button" class="ov-toggle" aria-expanded={open} aria-controls="ov-body" onclick={toggle}>
+			<span class="caret" class:shut={!open} aria-hidden="true"></span>
+			{open ? 'Hide charts and activity' : 'Show charts and activity'}
+		</button>
+	</p>
+
 	<div id="ov-body" hidden={!open}>
 		{#if overview.approximate}
 			<p class="muted note">Over {fmt(50000)} contacts match — the charts below read the first {fmt(50000)} (approximate).</p>
 		{/if}
-
-		<StatGroup label="Contacts overview">
-			{#each tiles as t (t.key)}
-				<StatCell label={t.label} value={fmt(t.value)} sub={t.sub} href={t.href ?? undefined} />
-			{/each}
-		</StatGroup>
 
 		<!-- #825: a size container, so the cards lay out by the Overview's own width (it sits beside
 		     the groups rail): 1, 2 or 3 columns; Engagement mix spans two, so its table fits. -->
@@ -215,6 +227,14 @@
 		<div class="ov-grid">
 			<section class="card sub">
 				<h3>Growth <span class="muted">· {periodLabel}</span></h3>
+				<!-- #892: the chart's own window, so a different number from New in period is explained. -->
+				{#if overview.growth[0]}
+					<p class="muted note">
+						Added since {overview.growth[0].start}, by {overview.growthUnit}. {overview.growth[0].start === overview.periodStart
+							? 'Days follow the account time zone; New in period counts UTC days, so the two can differ slightly.'
+							: `New in period counts from ${overview.periodStart} (UTC days), so the bars can add up to a different number.`}
+					</p>
+				{/if}
 				<GrowthChart points={overview.growth} unit={overview.growthUnit} />
 			</section>
 
@@ -342,6 +362,10 @@
 		line-height: var(--line-m);
 		letter-spacing: var(--letter-spacing-m);
 	}
+	.ov-more {
+		margin: var(--space-xs) 0 0;
+		font-size: var(--size-s);
+	}
 	.ov-toggle {
 		display: inline-flex;
 		align-items: center;
@@ -353,6 +377,7 @@
 		color: var(--text);
 		font: inherit;
 		font-weight: var(--weight-ui-heavy);
+		min-height: 2.75rem;
 		cursor: pointer;
 	}
 	.caret {

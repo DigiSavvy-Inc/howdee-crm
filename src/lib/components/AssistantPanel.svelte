@@ -244,6 +244,17 @@
 				current.streaming = false;
 				return;
 			}
+			// #891: a Cancel that couldn't resume the turn (no model key, say) answers JSON, not a stream.
+			if ((res.headers.get('content-type') ?? '').includes('application/json')) {
+				const b = (await res.json().catch(() => ({}))) as { action?: ActionCard; note?: string };
+				if (b.action) {
+					upsertAction(items, current, b.action);
+					cardChanged(b.action);
+				}
+				current.text = b.note ?? '';
+				current.streaming = false;
+				return;
+			}
 			const reader = res.body.getReader();
 			const decoder = new TextDecoder();
 			const sse = new SseBuffer();

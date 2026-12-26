@@ -15,20 +15,20 @@ export function hasAudience(spec: Pick<ReportSpec, 'entity'>): boolean {
  */
 export function liveSegmentBlocker(spec: ReportSpec): string | null {
 	if (spec.entity === 'companies') {
-		return "Company reports expand to each company's contacts, which a live segment can't follow yet. Save as a list instead.";
+		return "Company reports expand to each company's contacts, which a dynamic segment can't follow yet. Save as a list instead.";
 	}
 	if (spec.entity !== 'contacts') return 'Only contact and company reports can be saved as contacts.';
 	if (spec.thresholds?.minSent != null) {
-		return `Thresholds like “at least ${spec.thresholds.minSent} sends” can't be expressed as a live segment yet. Save as a list instead.`;
+		return `Thresholds like “at least ${spec.thresholds.minSent} sends” can't be expressed as a dynamic segment yet. Save as a list instead.`;
 	}
 	if (spec.entityFilters?.length) {
-		return "The report's extra contact filters can't be expressed as a live segment yet. Use filter rules instead, or save as a list.";
+		return "The report's extra contact filters can't be expressed as a dynamic segment yet. Use filter rules instead, or save as a list.";
 	}
 	if (spec.timeRange && !('preset' in spec.timeRange && spec.timeRange.preset === 'all')) {
-		return "A time range can't be expressed as a live segment yet. Save as a list instead.";
+		return "A time range can't be expressed as a dynamic segment yet. Save as a list instead.";
 	}
 	if (!spec.filters.rules.length) {
-		return 'With no filters this report matches every contact. Add a filter to save a live segment, or save as a list.';
+		return 'With no filters this report matches every contact. Add a filter to save a dynamic segment, or save as a list.';
 	}
 	return null;
 }

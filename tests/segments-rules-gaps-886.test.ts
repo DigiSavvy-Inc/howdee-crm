@@ -137,7 +137,7 @@ describe('#886 1: Save as segment keeps the score filters', () => {
 			q: 'q=x', status: 'status=subscribed', source: 'source=web', company: 'company=Acme', companyId: 'company_id=3',
 			addedFrom: 'added_from=2026-01-01', addedTo: 'added_to=2026-01-02', inGroup: 'in=4', notInGroup: 'notin=4',
 			visited: 'visited=/pricing', site: 'site=any', hasCompany: 'has_company=yes', metrics: 'cm=hours_30d:gt:1',
-			tier: 'tier=hot', openedDays: 'opened_days=7', neverOpened: 'never_opened=1', openedN: 'opened_n=2&opened_of=3',
+			tier: 'tier=hot', tiers: 'tier=cool,cold', openedDays: 'opened_days=7', neverOpened: 'never_opened=1', openedN: 'opened_n=2&opened_of=3',
 			pipeline: 'pipeline=any', archived: 'archived=1', bounced: 'bounced=hard', spam: 'spam=1', campaign: 'campaign=5',
 			hygiene: 'hygiene=invalid', unsubFrom: 'unsub_from=2026-01-01', cooledDays: 'cooled_days=7', awaiting: 'awaiting=1',
 			noList: 'no_list=1', topicOut: 'topic_out=3', createdDays: 'created_days=7', form: 'form=any', score: 'score=1:gte:50',

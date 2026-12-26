@@ -9,6 +9,7 @@
 	import { deserialize, enhance } from '$app/forms';
 	import type { SubmitFunction } from '$app/forms';
 	import logomark from '$lib/assets/logomark.svg';
+	import { keptUnsubscribedNote } from '$lib/form-submission-note';
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import FieldCard from '$lib/components/forms/FieldCard.svelte';
@@ -185,7 +186,7 @@
 		menuOpen = false;
 		if (action === 'archive' && !confirm('Archive this form? Its page stops working; submissions are kept.')) return;
 		await post(action);
-		status = { kind: 'ok', text: action === 'unpublish' ? 'Unpublished. The page now 404s.' : action === 'archive' ? 'Archived.' : 'Restored as a draft.' };
+		status = { kind: 'ok', text: action === 'unpublish' ? 'Unpublished. The form is no longer visible to the public.' : action === 'archive' ? 'Archived.' : 'Restored as a draft.' };
 		await invalidateAll();
 	}
 
@@ -607,7 +608,9 @@
 								<td>
 									{#if s.held}<span class="badge sending" title={s.detail ?? ''}>Held</span>
 										{#each heldInfo(s.detail) as line, i (i)}<div class="muted small">{line}</div>{/each}
-									{:else}<span class="badge {s.status === 'spam' || s.status === 'rejected' ? 'failed' : 'draft'}" title={s.detail ?? ''}>{statusText[s.status] ?? s.status}</span>{/if}
+									{:else}<span class="badge {s.status === 'spam' || s.status === 'rejected' ? 'failed' : 'draft'}" title={s.detail ?? ''}>{statusText[s.status] ?? s.status}</span>
+										<!-- #891: shown as text, not only on hover. -->
+										{#if keptUnsubscribedNote(s.detail)}<div class="muted small">{keptUnsubscribedNote(s.detail)}</div>{/if}{/if}
 								</td>
 								{#if data.isAdmin}
 									<td class="right">

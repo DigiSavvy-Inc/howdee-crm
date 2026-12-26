@@ -16,9 +16,12 @@
 		NOTHING_COMPARABLE,
 		notComparableText,
 		type CompareCell,
-		type CompareMetric
+		type CompareMetric,
+		type ReportComparison
 	} from '$lib/report-compare';
 	import type { MetricFormat } from '$lib/report-metrics';
+	import { reportAnswer } from '$lib/report-answer';
+	import { firstTouchGroups } from '$lib/report-groups';
 	import { chartView, formatCell, headerText, heatmapGrid, periodLabel, recordHref, scrollHint, statusBox, tableLayout } from '$lib/report-view';
 	import { overflowWatch } from '$lib/overflow-watch';
 	import type { ReportSpec } from '$lib/report-spec';
@@ -29,6 +32,7 @@
 		result,
 		error,
 		tz,
+		builtIn = null,
 		onSort
 	}: {
 		spec: ReportSpec;
@@ -36,6 +40,8 @@
 		error: string | null;
 		/** Settings → Timezone for date-time cells (#456). */
 		tz?: string;
+		/** #892: the built-in's key, for the sentence at the top (null = a builder or saved report). */
+		builtIn?: string | null;
 		onSort?: (key: string) => void;
 	} = $props();
 
@@ -43,18 +49,34 @@
 	const linkKey = $derived(
 		result?.columns.find((column) => column.format === 'text')?.key ?? result?.columns[0]?.key ?? null
 	);
+	// #827: the previous period. Grouped and by-period results get a previous + change column after
+	// each compared number; a list of records gets a summary above the table instead.
+	const cmp = $derived(result?.compare ?? null);
+	const perRow = $derived(cmp && cmp.mode !== 'summary' ? cmp : null);
+	// #892: the answer first. The previous and change columns (and the rows only in the previous
+	// period) are hidden until the reader switches them on; the line above the table still says
+	// what is compared with what. The CSV export always has every column.
+	let showCompare = $state(false);
+	const tableCmp = $derived(showCompare ? perRow : null);
+	// #892: Revenue by first touch: one line per source, its rows on demand. The rows themselves (and
+	// the CSV, the API and the assistant) stay as they are.
+	const sources = $derived(result ? firstTouchGroups(builtIn, result, showCompare) : null);
+	// #892: one plain sentence first, written from the rows below it (null = none).
+	const answer = $derived(result && !error ? reportAnswer(builtIn, spec, result) : null);
 	const view = $derived(
 		result && chart !== 'table' && chart !== 'stat'
-			? chartView(result, { chart: chart === 'line' ? 'line' : 'bar', sort: spec.sort })
+			? chartView(sources ? { ...result, rows: sources.map((group) => group.row) } : result, { chart: chart === 'line' ? 'line' : 'bar', sort: spec.sort })
 			: null
 	);
 	// #454: weekday × hour rows; until a report returns them, a heatmap falls back to bars.
 	const heat = $derived(chart === 'heatmap' && result ? heatmapGrid(result.rows) : null);
 
-	// #827: the previous period. Grouped and by-period results get a previous + change column after
-	// each compared number; a list of records gets a summary above the table instead.
-	const cmp = $derived(result?.compare ?? null);
-	const perRow = $derived(cmp && cmp.mode !== 'summary' ? cmp : null);
+	// Which sources are open, and the previous-only rows a source line already holds.
+	let openSources = $state<string[]>([]);
+	const toggleSource = (source: string) =>
+		(openSources = openSources.includes(source) ? openSources.filter((item) => item !== source) : [...openSources, source]);
+	const absorbed = $derived(new Set(sources?.flatMap((group) => group.previous) ?? []));
+	const onlyPrevious = $derived(tableCmp?.onlyPrevious.filter((_, index) => !absorbed.has(index)) ?? []);
 	type Cell =
 		| { kind: 'value'; key: string; format: MetricFormat; label: string; short?: string; cents?: boolean; sortable: boolean }
 		| { kind: 'previous' | 'change'; key: string; metric: CompareMetric; label: string; sortable: false };
@@ -63,7 +85,7 @@
 		const out: Cell[] = [];
 		for (const column of result.columns) {
 			out.push({ kind: 'value', key: column.key, format: column.format, label: column.label, short: column.short, cents: column.cents, sortable: true });
-			const metric = perRow?.metrics.find((item) => item.key === column.key);
+			const metric = tableCmp?.metrics.find((item) => item.key === column.key);
 			if (metric) {
 				out.push({ kind: 'previous', key: `${column.key}:previous`, metric, label: compareLabel(metric, 'previous'), sortable: false });
 				out.push({ kind: 'change', key: `${column.key}:change`, metric, label: compareLabel(metric, 'change'), sortable: false });
@@ -109,11 +131,41 @@
 	{/if}
 {/snippet}
 
+{#snippet dataRow(index: number, part = false)}
+	{@const row = result!.rows[index]!}
+	<tr class:part>
+		{#each cells as cell (cell.key)}
+			{#if cell.kind === 'value'}
+				{@const text = cell.format === 'text' ? periodLabel(formatCell(row[cell.key], cell.format, tz), result!.currentPeriod) : formatCell(row[cell.key], cell.format, tz, cell.cents)}
+				{@const href = result!.links?.[cell.key]?.[index] ?? (cell.key === linkKey ? hrefFor(index) : null)}
+				<td class:num={numeric(cell)}>
+					{#if href}<a {href}>{text}</a>{:else}{text}{/if}
+				</td>
+			{:else}
+				{@render compareCell(cell.kind, cell.metric, tableCmp?.rows[index]?.[cell.metric.key] ?? null)}
+			{/if}
+		{/each}
+	</tr>
+{/snippet}
+
+{#snippet previousRow(only: ReportComparison['onlyPrevious'][number], part = false)}
+	<tr class:part>
+		{#each cells as cell (cell.key)}
+			{#if cell.kind === 'value'}
+				<td class:num={numeric(cell)}>{cell.key === tableCmp!.key ? only.label || 'n/a' : cell.key in only.current ? formatCell(only.current[cell.key] ?? null, cell.format, tz, cell.cents) : formatCell(only.fields[cell.key] ?? null, cell.format, tz)}</td>
+			{:else}
+				{@render compareCell(cell.kind, cell.metric, only.cells[cell.metric.key] ?? null)}
+			{/if}
+		{/each}
+	</tr>
+{/snippet}
+
 {#if error}
 	<p class="err" role="alert">{error}</p>
 {:else if result?.setup}
 	<p class="setup">{result.setup.text} <a href={result.setup.href}>{result.setup.link}</a></p>
 {:else if result}
+	{#if answer}<p class="answer">{answer}</p>{/if}
 	{#if notes}
 		<!-- #849: status notes in one short box; method notes are under How these are calculated. -->
 		{#if notes.status.length}
@@ -133,7 +185,7 @@
 		{#each result.notices ?? [] as notice (notice)}<p class="notice">{notice}</p>{/each}
 	{/if}
 	<p class="count">
-		{result.total} {result.total === 1 ? (result.rowLabel?.one ?? 'row') : (result.rowLabel?.many ?? 'rows')}
+		{#if sources && sources.length < result.rows.length}{sources.length} {sources.length === 1 ? 'source' : 'sources'} ·{' '}{/if}{result.total} {result.total === 1 ? (result.rowLabel?.one ?? 'row') : (result.rowLabel?.many ?? 'rows')}
 		{#if result.note}· {result.note}{:else if result.truncated}· showing first {result.rows.length}{/if}
 	</p>
 	{#if notes?.today}
@@ -155,6 +207,12 @@
 			{/if}
 			{#if cmp.incomplete}
 				<p class="count">Some rows have no known previous value: the previous period has more rows than it returned.</p>
+			{/if}
+			{#if perRow && perRow.metrics.length > 0}
+				<label class="compare-switch">
+					<input type="checkbox" bind:checked={showCompare} />
+					Show the comparison (previous period and change columns)
+				</label>
 			{/if}
 			{#if cmp.notComparable.length}
 				<details class="not-compared">
@@ -181,12 +239,12 @@
 		</StatGroup>
 	{/if}
 
-	{#if result.emptyText && result.rows.length === 0 && !perRow?.onlyPrevious.length}
+	{#if result.emptyText && result.rows.length === 0 && !tableCmp?.onlyPrevious.length}
 		<!-- #871: nothing in this period: a sentence, not an empty table. -->
 		<p class="setup">{result.emptyText}</p>
 	{:else}
 	{#if chart === 'stat'}
-		<ReportStat columns={result.columns} row={result.rows[0] ?? null} compare={perRow ? { metrics: perRow.metrics, cells: perRow.rows[0] ?? null } : null} />
+		<ReportStat columns={result.columns} row={result.rows[0] ?? null} compare={tableCmp ? { metrics: tableCmp.metrics, cells: tableCmp.rows[0] ?? null } : null} />
 	{:else if heat}
 		<EngagementHeatmap
 			heat={{ ...heat, total: result.heatmap?.total ?? heat.total, tz: result.heatmap?.tz ?? '', days: result.heatmap?.days ?? 0, proxySkipped: result.heatmap?.proxySkipped ?? 0, truncated: result.heatmap?.truncated ?? false }}
@@ -223,37 +281,43 @@
 				</tr>
 			</thead>
 			<tbody>
-				{#if result.rows.length === 0 && !perRow?.onlyPrevious.length}
+				{#if result.rows.length === 0 && !tableCmp?.onlyPrevious.length}
 					<tr><td class="empty" colspan={cells.length}>No rows match this report.</td></tr>
 				{:else}
-					{#each result.rows as row, index (index)}
-						<tr>
-							{#each cells as cell (cell.key)}
-								{#if cell.kind === 'value'}
-									{@const text = cell.format === 'text' ? periodLabel(formatCell(row[cell.key], cell.format, tz), result.currentPeriod) : formatCell(row[cell.key], cell.format, tz, cell.cents)}
-									{@const href = result.links?.[cell.key]?.[index] ?? (cell.key === linkKey ? hrefFor(index) : null)}
-									<td class:num={numeric(cell)}>
-										{#if href}<a {href}>{text}</a>{:else}{text}{/if}
-									</td>
-								{:else}
-									{@render compareCell(cell.kind, cell.metric, perRow?.rows[index]?.[cell.metric.key] ?? null)}
+					{#if sources}
+						{#each sources as group (group.source)}
+							{@const parts = group.rows.length + group.previous.length}
+							{#if parts === 1}
+								{@render dataRow(group.rows[0]!)}
+							{:else}
+								{@const open = openSources.includes(group.source)}
+								<tr>
+									{#each cells as cell (cell.key)}
+										{#if cell.kind !== 'value'}
+											{@render compareCell(cell.kind, cell.metric, group.cells?.[cell.metric.key] ?? null)}
+										{:else if cell.format === 'text'}
+											<td>
+												<button type="button" class="source-toggle" aria-expanded={open} onclick={() => toggleSource(group.source)}>
+													<span class="source-caret" class:open aria-hidden="true"></span>{group.source} <span class="muted">({parts} rows)</span>
+												</button>
+											</td>
+										{:else}
+											<td class="num">{formatCell(group.row[cell.key], cell.format, tz, cell.cents)}</td>
+										{/if}
+									{/each}
+								</tr>
+								{#if open}
+									{#each group.rows as index (index)}{@render dataRow(index, true)}{/each}
+									{#each group.previous as index (index)}{@render previousRow(tableCmp!.onlyPrevious[index]!, true)}{/each}
 								{/if}
-							{/each}
-						</tr>
-					{/each}
-					{#if perRow?.onlyPrevious.length}
-						<tr><td class="only-head" colspan={cells.length}>Only in the previous period</td></tr>
-						{#each perRow.onlyPrevious as only (only.label)}
-							<tr>
-								{#each cells as cell (cell.key)}
-									{#if cell.kind === 'value'}
-										<td class:num={numeric(cell)}>{cell.key === perRow.key ? only.label || 'n/a' : cell.key in only.current ? formatCell(only.current[cell.key] ?? null, cell.format, tz, cell.cents) : formatCell(only.fields[cell.key] ?? null, cell.format, tz)}</td>
-									{:else}
-										{@render compareCell(cell.kind, cell.metric, only.cells[cell.metric.key] ?? null)}
-									{/if}
-								{/each}
-							</tr>
+							{/if}
 						{/each}
+					{:else}
+						{#each result.rows as _, index (index)}{@render dataRow(index)}{/each}
+					{/if}
+					{#if onlyPrevious.length}
+						<tr><td class="only-head" colspan={cells.length}>Only in the previous period</td></tr>
+						{#each onlyPrevious as only (only.rowKey ?? only.label)}{@render previousRow(only)}{/each}
 					{/if}
 				{/if}
 			</tbody>
@@ -305,6 +369,15 @@
 					<dd>{column.definition}</dd>
 				</div>
 			{/each}
+			{#if sources?.some((group) => group.rows.length > 1)}
+				<div>
+					<dt>One line per source</dt>
+					<dd>
+						Rows with the same source are added together on this page; click a source to see its rows. The totals are the same. Shares and averages are worked
+						out from the added numbers. The CSV lists every row.
+					</dd>
+				</div>
+			{/if}
 			{#if notes?.method.length}
 				<div class="about-notes">
 					<dt>About these numbers</dt>
@@ -360,6 +433,43 @@
 		text-decoration: underline;
 		text-decoration-color: var(--accent);
 		cursor: pointer;
+	}
+	/* #892: the answer, before anything else. */
+	.answer {
+		margin: 0 0 var(--space-s);
+		color: var(--text);
+		font-size: var(--size-m);
+		line-height: var(--line-m);
+		letter-spacing: var(--letter-spacing-m);
+		font-weight: var(--weight-ui-heavy);
+		overflow-wrap: anywhere;
+	}
+	.source-toggle {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-xs);
+		min-height: 2.75rem;
+		padding: 0;
+		background: none;
+		border: none;
+		box-shadow: none;
+		font: inherit;
+		color: var(--text);
+		text-align: left;
+		cursor: pointer;
+	}
+	.source-caret {
+		width: 0.45rem;
+		height: 0.45rem;
+		border-right: 1.5px solid currentColor;
+		border-bottom: 1.5px solid currentColor;
+		transform: rotate(-45deg);
+	}
+	.source-caret.open {
+		transform: rotate(45deg);
+	}
+	tr.part td:first-child {
+		padding-left: var(--space-l);
 	}
 	.today-stat {
 		overflow-wrap: anywhere;
@@ -485,6 +595,14 @@
 	.count.warning {
 		color: var(--text);
 		font-weight: 600;
+	}
+	.compare-switch {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-xs);
+		min-height: 2.75rem;
+		font-size: var(--size-s);
+		line-height: var(--line-s);
 	}
 	.not-compared {
 		margin: 0 0 var(--space-s);

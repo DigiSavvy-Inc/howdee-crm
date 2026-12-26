@@ -76,7 +76,7 @@ export function sectionActiveCounts(f: ContactsFilter, opts: { toolbar?: boolean
 			f.companyId,
 			f.hasCompany
 		),
-		engagement: n(f.tier, f.openedDays, f.score, f.band, f.openedN && f.openedOf, f.neverOpened),
+		engagement: n(f.tier || f.tiers?.length, f.openedDays, f.score, f.band, f.openedN && f.openedOf, f.neverOpened),
 		deliverability: n(f.bounced, f.hygiene, f.spam, f.topicOut, f.campaign),
 		website: n(f.visited, f.site !== 'all'),
 		pipeline: n(f.pipeline) + f.metrics.length

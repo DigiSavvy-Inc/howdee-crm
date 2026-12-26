@@ -10,10 +10,11 @@
 	// bodies) only while open. "Open" goes to the full thread page.
 	import type { Conversation } from '$lib/server/conversations';
 	import { gmailThreadUrl } from '$lib/gmail-link';
+	import { timeIn } from '$lib/account-time';
 	import { relTime } from '$lib/reltime';
 	import { KIND_LABEL, convState, STATE_LABEL, threadHref, nextOpen } from '$lib/conversation-view';
 
-	let { conv }: { conv: Conversation } = $props();
+	let { conv, tz = undefined }: { conv: Conversation; tz?: string } = $props();
 
 	let open = $state(false);
 	let toggleBtn = $state<HTMLButtonElement>();
@@ -53,7 +54,7 @@
 			</span>
 			<span class="meta muted">
 				<span class="n" title="{conv.sent} sent · {conv.replies} replied"><Icon name="conversations" size={16} /> {conv.count}</span>
-				<time datetime={conv.last_at.replace(' ', 'T') + 'Z'} title="{conv.last_at} UTC">{relTime(conv.last_at)}</time>
+				<time datetime={conv.last_at.replace(' ', 'T') + 'Z'} title={timeIn(conv.last_at, tz)}>{relTime(conv.last_at)}</time>
 			</span>
 		</button>
 		<a class="open-link" href={threadHref(conv.key)}>Open</a>
@@ -61,7 +62,7 @@
 
 	{#if open}
 		<div class="body" id="conv-body-{conv.key}">
-			<ConversationTimeline {conv} />
+			<ConversationTimeline {conv} {tz} />
 			{#if conv.messages.some((m) => m.dir === 'out' && m.source !== 'gmail')}
 				<p class="muted small">
 					Sent emails are re-rendered with the contact's current data. Links are live — including

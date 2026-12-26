@@ -11,6 +11,7 @@
  */
 
 import { addScorePoints } from './scoring/contact';
+import { recordedText, subscribedWithOpenOptOut } from './resubscribe-record';
 import { pointsText, validateAdjust } from '$lib/scoring';
 import { autoEnroll, enrollContactsInAutomation, ensureTag } from './automations';
 import { deleteContactsByIds } from './contacts';
@@ -666,6 +667,9 @@ export async function bulkResubscribe(
 			if (blocked) ids = ids.filter((id) => !hard.has(id));
 		}
 	}
+	// #891: hand-picked people who are already subscribed but have an open opt-out: Resubscribe
+	// records their agreement (markResubscribed below), and the message says so.
+	const recorded = byHand && !opts.undoRecords ? await subscribedWithOpenOptOut(db, ids.filter((id) => !untouched.has(id))) : 0;
 	let changed = 0;
 	const changedIds: number[] = [];
 	for (const part of chunk(ids, BULK_CHUNK)) {
@@ -694,7 +698,9 @@ export async function bulkResubscribe(
 		skipped: already + blocked + sel.missing,
 		blocked,
 		message:
-			`Resubscribed ${fmt(changed)}${already ? ` · ${fmt(already)} already subscribed` : ''}` +
+			(recorded && !changed
+				? `${recordedText(recorded)}${already > recorded ? ` · ${fmt(already - recorded)} already subscribed` : ''}`
+				: `Resubscribed ${fmt(changed)}${already ? ` · ${fmt(already)} already subscribed` : ''}${recorded ? ` · ${recordedText(recorded)}` : ''}`) +
 			`${blocked ? ` · ${fmt(blocked)} skipped: suppressed in ${label} (bounce/spam)` : ''}${note}${missingNote(sel.missing)}`
 	};
 }

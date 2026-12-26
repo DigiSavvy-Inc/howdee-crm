@@ -338,8 +338,8 @@
 				<span class="muted synced">Last synced: {tm.timing_synced_at ? timeAgo(tm.timing_synced_at) : 'never'}</span>
 			</div>
 		{:else if !picking}
-			<p class="muted">No Timing project attached.</p>
-			<button type="button" class="secondary small" onclick={openPicker}>Attach a Timing project</button>
+			<p class="muted">No Timing project linked yet. Link one to see the hours tracked for this company.</p>
+			<button type="button" class="secondary small" onclick={openPicker}>Link a Timing project</button>
 		{/if}
 
 		{#if data.timingConfigured && picking}

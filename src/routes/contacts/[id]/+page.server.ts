@@ -5,6 +5,7 @@ import { error, fail, type Actions } from '@sveltejs/kit';
 import { fireTagRemovedTriggers, fireWatchedChange, watchSnapshot } from '$lib/server/contact-triggers';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
+import { getTimezone } from '$lib/server/settings';
 import { getMailProvider } from '$lib/server/mail';
 import { enrollContactsInAutomation, listActiveAutomations, restartEnrollment } from '$lib/server/automations';
 import { enrollSkipReason } from '$lib/server/enroll-reason';
@@ -326,6 +327,8 @@ export const load: PageServerLoad = async (event) => {
 
 	return {
 		contact,
+		// #892: the page shows times in the account's time zone.
+		tz: await getTimezone(db),
 		companyGroupId,
 		companyCard,
 		// The linked company's GitHub summary (#169), null until its repos have synced.

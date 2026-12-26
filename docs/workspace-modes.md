@@ -197,10 +197,10 @@ else 30 days, `stalledCardSql`). #788 also adds `weighted_value` / `weighted_exc
 (`salesDashboardFor` → `summary`), the Email / CRM Pipeline tile (`loadPipelineTile`, #782) and
 the Pipeline page's strip all call it, so they always agree.
 
-**Pipeline page header** (#782): the line next to the title counts every card on the board (open,
-won and lost, with the owner / search filter applied) and their value. In Sales mode, where the
-strip below counts open cards of the whole pipeline, it reads "N cards on the board, all stages ·
-$X"; in Email and CRM mode its text is unchanged ("N · $X"), with a tooltip saying what it counts.
+**Pipeline page header** (#891, was #782): the line next to the title reads "N open deals · $X" in
+every mode: cards in an open stage, archived contacts' cards left out (the Dashboard's rule,
+`loadPipelineSummary`), with the board's owner / search / quick filter applied. With no filter it
+equals the Dashboard's Pipeline tile. Won and lost cards stay on the board but aren't counted.
 
 The page's load calls `depends('app:user')`, so switching the mode re-runs it and the page
 re-orders without a reload.

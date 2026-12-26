@@ -306,7 +306,8 @@ describe('permissions', () => {
 		expect((await history(a)).at(-1)).toEqual({ from_stage_id: await stageId('Lead'), to_stage_id: prop, actor_kind: 'user', actor_id: 42 });
 
 		const won = await (boardActions.mark as any)(ev('/pipeline', 'member', { contact_id: String(a), kind: 'won' }));
-		expect(won).toEqual({ pipelineOk: 'Moved.' });
+		// #891: Mark won says who was won (and that no value is set yet).
+		expect(won).toEqual({ pipelineOk: 'Won: Ada. No value yet: add one with Edit when you know it.' });
 		expect((await cardFor(db, a)).card!.stage_kind).toBe('won');
 
 		const page = await (boardLoad as any)(ev('/pipeline', 'member'));

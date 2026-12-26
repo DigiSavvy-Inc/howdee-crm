@@ -42,10 +42,10 @@
 			<div class="or" aria-hidden="true"><span>or</span></div>
 		{/if}
 
-		<!-- #211: per-user password (username = GitHub login). -->
+		<!-- #211: per-user password (username = GitHub login). #891: the email address works too. -->
 		<form method="POST" action="?/password" use:enhance class="pwform userpw">
 			<label>
-				<span>Username</span>
+				<span>Username or email</span>
 				<input
 					name="username"
 					autocomplete="username"

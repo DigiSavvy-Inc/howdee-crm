@@ -7,36 +7,39 @@ export function isDisposable(domain: string): boolean {
 }
 
 /**
- * Confirm a domain can plausibly receive email (has MX, or an A record as the
+ * Confirm a domain can plausibly receive email (has MX, or an A / AAAA record as the
  * RFC 5321 fallback) via Cloudflare DNS-over-HTTPS. Fail-open: returns true on
  * any network/parse error so a real signup is never dropped over a flaky lookup.
  */
 export async function domainCanReceiveMail(domain: string): Promise<boolean> {
+	return (await domainMailStatus(domain)) !== 'none'; // 'unknown' (the lookup failed) -> accept
+}
+
+/** DNS questions one domain can take: MX, then A, then AAAA. */
+export const MAIL_LOOKUPS_MAX = 3;
+
+/**
+ * Tri-state lookup for address hygiene (#306): 'ok' (MX, or an address record as the fallback:
+ * A, or AAAA for a domain with only an IPv6 address, #891), 'none' (definitively none of them),
+ * 'unknown' (a lookup itself failed). `lookups` = the DNS questions it took, for the caps.
+ */
+export async function domainMailLookup(domain: string): Promise<{ status: MxStatus; lookups: number }> {
+	let lookups = 0;
 	try {
-		const mx = await dohHasType(domain, 'MX', 15);
-		if (mx) return true;
-		if (mx === null) return true; // lookup failed — accept rather than reject
-		const a = await dohHasType(domain, 'A', 1);
-		return a !== false; // null (error) -> accept; true -> accept; false -> reject
+		for (const [type, code] of [['MX', 15], ['A', 1], ['AAAA', 28]] as const) {
+			lookups++;
+			const found = await dohHasType(domain, type, code);
+			if (found === null) return { status: 'unknown', lookups };
+			if (found) return { status: 'ok', lookups };
+		}
+		return { status: 'none', lookups };
 	} catch {
-		return true;
+		return { status: 'unknown', lookups };
 	}
 }
 
-/**
- * Tri-state MX/A lookup for address hygiene (#306): 'ok' (MX, or an A record as the
- * fallback), 'none' (definitively neither), 'unknown' (the lookup itself failed).
- */
 export async function domainMailStatus(domain: string): Promise<MxStatus> {
-	try {
-		const mx = await dohHasType(domain, 'MX', 15);
-		if (mx) return 'ok';
-		if (mx === null) return 'unknown';
-		const a = await dohHasType(domain, 'A', 1);
-		return a === null ? 'unknown' : a ? 'ok' : 'none';
-	} catch {
-		return 'unknown';
-	}
+	return (await domainMailLookup(domain)).status;
 }
 
 async function dohHasType(name: string, type: string, code: number): Promise<boolean | null> {

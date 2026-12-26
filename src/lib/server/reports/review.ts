@@ -21,6 +21,7 @@ import { pooled, changeBetween } from '$lib/report-compare';
 import { reportPct } from '$lib/report-metrics';
 import type { ReportViewer } from '$lib/report-spec';
 import { ATTENTION_LIMIT, brokenAttention, type BrokenAttention } from '$lib/server/delete-impact';
+import { EMAIL_GROUP_NEEDS_FIX } from '$lib/email-group';
 import { normalizeAlertConfig } from '$lib/deliverability-alerts';
 import { getAlertConfig } from '$lib/server/deliverability-alerts';
 import {
@@ -443,8 +444,8 @@ export async function buildBusinessReview(db: D1Database, input: ReviewInput): P
 			changeUnit: null,
 			today: true,
 			report: { href: reportHref('audience-growth', cur, { by: 'day' }), label: 'Audience growth' },
-			// Contacts filters one tier at a time: this opens the cold ones and says so.
-			action: { href: '/contacts?tier=cold', label: 'See cold contacts only' },
+			// #891: the same people the number counts (subscribed, cool or cold, today).
+			action: { href: '/contacts?status=subscribed&tier=cool%2Ccold', label: 'See cool and cold subscribers' },
 			adminOnly: false
 		});
 	}
@@ -645,10 +646,13 @@ export function findingActions(f: ReviewFinding, ctx: ActionContext): ReviewActi
 			if (f.level === 'act' || f.level === 'watch') out.push(quiet(WIN_BACK_HREF, 'Draft a win-back email'));
 			break;
 		}
-		case 'quiet_today':
-			out.push(main(contactsHref({ tier: 'cold' }), 'See cold contacts only'));
-			out.push(quiet(contactsHref({ tier: 'cold' }, segmentName(`Cold contacts (review of ${period})`)), 'Save cold contacts as a segment'));
+		case 'quiet_today': {
+			// #891: the very people the number counts: subscribed, cool or cold, today.
+			const filters = { status: 'subscribed', tier: 'cool,cold' };
+			out.push(main(contactsHref(filters), 'See cool and cold subscribers'));
+			out.push(quiet(contactsHref(filters, segmentName(`Cool or cold (review of ${period})`)), 'Save them as a segment'));
 			break;
+		}
 		case 'bounce_rate':
 		case 'complaint_rate':
 			out.push(suppressed, alertSettings);
@@ -691,7 +695,11 @@ export function findingActions(f: ReviewFinding, ctx: ActionContext): ReviewActi
 			break;
 		default:
 			// Best and weakest campaign, Needs attention, Deals won, Wins from email: their one link.
-			if (f.action) out.push(main(f.action.href, f.action.label));
+			if (f.action) {
+				const step = main(f.action.href, f.action.label);
+				// #891: the segment Needs attention names is broken, so it gets no "Email this group": the note says why.
+				out.push(f.key === 'needs_attention' && f.action.href.startsWith('/lists/') ? { ...step, note: EMAIL_GROUP_NEEDS_FIX } : step);
+			}
 	}
 	return out.filter((a): a is ReviewAction => a != null).slice(0, 2);
 }

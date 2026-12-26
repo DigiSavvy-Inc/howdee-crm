@@ -1,3 +1,4 @@
+import { getTimezone } from '$lib/server/settings';
 import { error, fail, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
@@ -25,6 +26,8 @@ export const load: PageServerLoad = async (event) => {
 	const base = await publicBaseUrlFor(event);
 	return {
 		issue,
+		// #892: times in the account's time zone.
+		tz: await getTimezone(db),
 		url: issue.slug ? `${base}${ARCHIVE_PATH}/${issue.slug}` : null,
 		archiveEnabled: (await getArchiveSettings(db)).enabled,
 		mergeTags: MERGE_TAGS

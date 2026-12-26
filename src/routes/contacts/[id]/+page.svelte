@@ -9,6 +9,7 @@
 	import CompanyPicker from '$lib/components/CompanyPicker.svelte';
 	import TimingStats from '$lib/components/TimingStats.svelte';
 	import { relTime } from '$lib/reltime';
+	import { accountTime } from '$lib/account-time';
 	import TierBadge from '$lib/components/TierBadge.svelte';
 	import ScoresCard from '$lib/components/ScoresCard.svelte';
 	import RatingsCard from '$lib/components/RatingsCard.svelte';
@@ -27,6 +28,8 @@
 	import { MODE_CONFIG, parseWorkspaceMode } from '$lib/workspace-mode';
 	import { stepTagChanges, tagChangesText } from '$lib/automation-tags';
 	let { data, form } = $props();
+	// #892: stored UTC times, shown in the account's time zone (Settings → Timezone).
+	const when = (v: string | null | undefined) => accountTime(v, data.tz);
 	// Engagement card (#114).
 	const eng = $derived(data.engagement);
 	// #460: the "Set tier…" form starts on the current tier.
@@ -42,7 +45,7 @@
 		const u = data.unsubs[0];
 		if (c.subscribed || !u) return undefined;
 		const why = [u.reason, u.detail ? `(${u.detail})` : ''].filter(Boolean).join(' ');
-		return `Unsubscribed ${u.created_at.slice(0, 10)}${why ? ` · ${why}` : ''}`;
+		return `Unsubscribed ${when(u.created_at).slice(0, 10)}${why ? ` · ${why}` : ''}`;
 	});
 
 	let editingDetails = $state(false);
@@ -94,6 +97,7 @@
 	const pipelineEnhance = () => async ({ update }: { update: (o?: { reset?: boolean }) => Promise<void> }) => update({ reset: false });
 	// #788: the Move picker shows the lost-reason fields when the chosen stage is a lost one.
 	let plMoveTo = $state('');
+	const plMoveWon = $derived(data.pipelineStages.find((s) => String(s.id) === plMoveTo)?.kind === 'won');
 	const plMoveLost = $derived(data.pipelineStages.find((s) => String(s.id) === plMoveTo)?.kind === 'lost');
 	// After a successful move the picker goes back to "Move to…", so the reason fields close.
 	const pipelineMoveEnhance =
@@ -129,7 +133,7 @@
 	<!-- #280: archived — hidden from views and never sent to; history kept. -->
 	<p class="archived-banner" role="status">
 		<Icon name="alert" size={16} />
-		Archived on {c.archived_at.slice(0, 10)}. This contact is hidden from lists and never sent to. Restore to bring them back.
+		Archived on {when(c.archived_at).slice(0, 10)}. This contact is hidden from lists and never sent to. Restore to bring them back.
 	</p>
 {/if}
 
@@ -151,6 +155,7 @@
 				subscribed={!!c.subscribed}
 				email={c.email}
 				title={subTitle}
+				tz={data.tz}
 				error={form?.subError ?? null}
 				note={form?.subNote ?? null}
 				pending={!!c.confirm_pending}
@@ -188,7 +193,7 @@
 			{#if name}{c.email} · {/if}
 			{#if c.company}{#if c.company_id}<a href="/companies/{c.company_id}"><strong>{c.company}</strong></a>{:else if data.companyGroupId}<a href="/lists/{data.companyGroupId}"><strong>{c.company}</strong></a>{:else}<strong>{c.company}</strong>{/if} · {/if}
 			{#if c.source}from <strong>{c.source}</strong> · {/if}
-			added {c.created_at} UTC
+			added {when(c.created_at)}
 		</p>
 		{#if data.companyGithub}
 			{@const g = data.companyGithub}
@@ -212,7 +217,7 @@
 			<p class="muted company-proj">Timing · {data.companyCard.timing.project_name ?? data.companyCard.timing.project_id}</p>
 			<TimingStats timing={data.companyCard.timing} />
 		{:else}
-			<p class="muted company-proj">No Timing project attached.</p>
+			<p class="muted company-proj">No Timing project linked yet. An admin can link one on the company page.</p>
 		{/if}
 	</section>
 {/if}
@@ -516,11 +521,11 @@
 					</div>
 					{#if e.status === 'active'}
 						<p class="auto-detail muted">
-							at: {stepSummary(e)}{#if e.next_run_at}{' '}· next run {e.next_run_at} UTC{/if}
+							at: {stepSummary(e)}{#if e.next_run_at}{' '}· next run {when(e.next_run_at)}{/if}
 						</p>
 						{#if data.isAdmin && e.skip_state}
 							<!-- #811: a pressed skip not acted on yet. -->
-							<button type="button" class="secondary sm" disabled>{e.skip_state === 'settling' ? 'Skip is waiting for a recent click to be checked' : 'Skipped: moves on at the next heartbeat'}</button>
+							<button type="button" class="secondary sm" disabled>{e.skip_state === 'settling' ? 'Skip is waiting for a recent click to be checked' : 'Skipped: moves on within about a minute'}</button>
 						{:else if data.isAdmin && e.can_skip}
 							<!-- #811: the pass comes due now; a wait with lanes takes its time-out lane. -->
 							<form method="POST" action="?/skipWait" use:enhance class="auto-skip">
@@ -530,7 +535,7 @@
 						{/if}
 					{:else}
 						<p class="auto-detail muted">
-							went through {e.enrolled_at} → {e.ended_at ?? e.enrolled_at} UTC{#if e.completed_reason}{' '}· {completedReasonText(e.completed_reason)}{/if}
+							went through {when(e.enrolled_at)} → {when(e.ended_at ?? e.enrolled_at)}{#if e.completed_reason}{' '}· {completedReasonText(e.completed_reason)}{/if}
 						</p>
 						{#if e.status === 'failed' && e.last_error}
 							<p class="auto-err muted">{e.last_error}</p>
@@ -544,7 +549,7 @@
 								{#each data.enrollmentTimeline[e.id] as ev, i (i)}
 									{@const title = ev.step_id !== null ? (data.timelineStepTitles[ev.step_id] ?? '(deleted step)') : null}
 									<li>
-										<span class="muted">{ev.at} UTC</span>
+										<span class="muted">{when(ev.at)}</span>
 										{timelineText(ev, ev.kind === 'enrolled' || ev.kind === 'reached' ? title : null)}
 										{#if ev.kind !== 'enrolled' && ev.kind !== 'reached' && title}<span class="muted">· {title}</span>{/if}
 									</li>
@@ -583,7 +588,7 @@
 					<label>
 						<span>Email</span>
 						<select name="campaign_id" bind:value={simCampaign}>
-							{#each data.testTools.sends as sd (sd.recipient_id)}<option value={String(sd.campaign_id)}>{sd.subject} · {sd.sent_at ?? 'not dated'} UTC{sd.held ? ' · held for testing' : ''}</option>{:else}<option value="">No email sent to them yet</option>{/each}
+							{#each data.testTools.sends as sd (sd.recipient_id)}<option value={String(sd.campaign_id)}>{sd.subject} · {sd.sent_at ? when(sd.sent_at) : 'not dated'}{sd.held ? ' · held for testing' : ''}</option>{:else}<option value="">No email sent to them yet</option>{/each}
 						</select>
 					</label>
 				{/if}
@@ -637,7 +642,7 @@
 			{#if form?.ageNote}<p class="ok" role="status">{form.ageNote}</p>{/if}
 			{#if data.testTools.log.length > 0}
 				<ul class="muted auto-test-log">
-					{#each data.testTools.log as l, li (li)}<li>{l.at} UTC · {l.text}</li>{/each}
+					{#each data.testTools.log as l, li (li)}<li>{when(l.at)} · {l.text}</li>{/each}
 				</ul>
 			{/if}
 		</details>
@@ -654,7 +659,7 @@
 			<StagePill name={pc.stage_name} color={pc.stage_color} />
 			<span>{formatValue(pc.value)}</span>
 			{#if pc.owner_login}<span class="muted">· @{pc.owner_login}</span>{/if}
-			<span class="muted" title="{pc.entered_stage_at} UTC">· entered {daysSince(pc.entered_stage_at)} day{daysSince(pc.entered_stage_at) === 1 ? '' : 's'} ago</span>
+			<span class="muted" title={when(pc.entered_stage_at)}>· entered {daysSince(pc.entered_stage_at)} day{daysSince(pc.entered_stage_at) === 1 ? '' : 's'} ago</span>
 		</div>
 		<!-- #788: deal fields (dates are calendar dates in Settings → Timezone). -->
 		{#if plHasDeal}
@@ -673,11 +678,20 @@
 					{#each data.pipelineStages.filter((s) => s.id !== pc.stage_id) as s (s.id)}<option value={String(s.id)}>{s.name}</option>{/each}
 				</select>
 				{#if plMoveLost}<LostReasonFields idPrefix="pl-move-lost" />{/if}
+				{#if plMoveWon && pc.value == null}
+					<!-- #891: into a won stage with no value yet: the same optional box as Mark won. -->
+					<input name="won_value" inputmode="numeric" placeholder="Value (optional)" aria-label="Deal value for the move (optional)" autocomplete="off" class="pl-won-value" />
+				{/if}
 				<button type="submit" class="secondary">Move</button>
 			</form>
 			{#if pc.stage_kind !== 'won'}
-				<form method="POST" action="?/pipelineMark" use:enhance={pipelineEnhance}>
-					<input type="hidden" name="kind" value="won" /><button type="submit" class="secondary">Mark won</button>
+				<form method="POST" action="?/pipelineMark" use:enhance={pipelineEnhance} class="enroll-inline">
+					<input type="hidden" name="kind" value="won" />
+					{#if pc.value == null}
+						<!-- #891: no value yet: type it here, or leave it blank to skip. -->
+						<input name="won_value" inputmode="numeric" placeholder="Value (optional)" aria-label="Deal value (optional)" autocomplete="off" class="pl-won-value" />
+					{/if}
+					<button type="submit" class="secondary">Mark won</button>
 				</form>
 			{/if}
 			<form method="POST" action="?/pipelineRemove" use:enhance={pipelineEnhance}>
@@ -720,7 +734,7 @@
 			{#each data.pipeline.history as h (h.id)}
 				<li>
 					<span title={h.note ?? undefined}>{historyMoveText(h)}</span>
-					<span class="muted">{historyByText(h)} · <span title="{h.created_at} UTC">{relTime(h.created_at)}</span></span>
+					<span class="muted">{historyByText(h)} · <span title={when(h.created_at)}>{relTime(h.created_at)}</span></span>
 				</li>
 			{/each}
 		</ul>
@@ -737,7 +751,7 @@
 			<p class="muted">
 				<strong>{u.reason || 'No reason given'}</strong>
 				{#if u.detail} — {u.detail}{/if}
-				· {u.created_at} UTC
+				· {when(u.created_at)}
 			</p>
 		{/each}
 	</section>
@@ -820,23 +834,23 @@
 	{/if}
 	{#if form?.tierError}<p class="notice err" role="alert">{form.tierError}</p>{/if}
 	{#if eng.stale}
-		<p class="muted eng-note">Updating — the profile refreshes on the next heartbeat ticks.</p>
+		<p class="muted eng-note">Updating: the new figures show in a minute or two.</p>
 	{/if}
 </section>
 {/snippet}
 
 {#snippet card_scores()}
 <!-- Scores (#466): custom scores from Settings → Scoring. -->
-<ScoresCard scores={data.scores} isAdmin={data.isAdmin} {form} />
+<ScoresCard scores={data.scores} isAdmin={data.isAdmin} tz={data.tz} {form} />
 {/snippet}
 
 {#snippet card_ratings()}
 <!-- Ratings (#589): what they rated us through a form's Rating question; hidden when none. -->
-{#if data.ratings.length}<RatingsCard ratings={data.ratings} />{/if}
+{#if data.ratings.length}<RatingsCard ratings={data.ratings} tz={data.tz} />{/if}
 {/snippet}
 
 {#snippet card_forms()}
-{#if data.formSubmissions.length}<FormsCard submissions={data.formSubmissions} email={data.contact.email} />{/if}
+{#if data.formSubmissions.length}<FormsCard submissions={data.formSubmissions} email={data.contact.email} tz={data.tz} />{/if}
 {/snippet}
 
 {#snippet card_site()}
@@ -855,14 +869,14 @@
 	{#if form?.trackingError}<p class="err">{form.trackingError}</p>{/if}
 	{#if data.siteActivity.lastSeen}
 		<dl class="sa-stats">
-			<div><dt>Last seen</dt><dd>{data.siteActivity.lastSeen} UTC</dd></div>
+			<div><dt>Last seen</dt><dd>{when(data.siteActivity.lastSeen)}</dd></div>
 			<div><dt>Pageviews 30 d</dt><dd>{data.siteActivity.pageviews30d}</dd></div>
 			{#if data.siteActivity.firstTouch}
 				<div>
 					<dt>First touch</dt>
 					<dd>
 						{Object.entries(data.siteActivity.firstTouch.utm).map(([k, v]) => `${k}: ${v}`).join(' · ')}
-						<span class="muted">({data.siteActivity.firstTouch.at} UTC)</span>
+						<span class="muted">({when(data.siteActivity.firstTouch.at)})</span>
 					</dd>
 				</div>
 			{/if}
@@ -896,7 +910,7 @@
 						{:else if a.campaign_id}<a href={viewEmailHref(a.campaign_id, { contactId: c.id })}>{a.label}</a>
 						{:else if a.label}<span class="muted">{a.label}</span>{/if}
 					</span>
-					<span class="act-when muted">{a.at} UTC</span>
+					<span class="act-when muted">{when(a.at)}</span>
 				</li>
 			{/each}
 		</ul>
@@ -911,7 +925,7 @@
 		<p class="muted">No emails sent to or received from this contact yet.</p>
 	{:else}
 		{#each data.conversations as conv (conv.key)}
-			<ConversationThread {conv} />
+			<ConversationThread {conv} tz={data.tz} />
 		{/each}
 
 		{#if data.historyTotal > 20}
@@ -1105,6 +1119,7 @@
 	.pl-actions { display: flex; flex-wrap: wrap; gap: var(--space-xs); align-items: center; }
 	.pl-actions form { margin: 0; }
 	.pl-actions .enroll-inline { margin: 0; }
+	.pl-won-value { width: 9rem; min-width: 0; }
 	.pl-remove { color: var(--danger); }
 	.pl-deal { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-xxs); margin: 0 0 var(--space-s); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.pl-deal div { display: flex; gap: var(--space-xs); flex-wrap: wrap; }

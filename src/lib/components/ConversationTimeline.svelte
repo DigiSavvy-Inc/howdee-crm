@@ -8,10 +8,11 @@
 	// `collapsible` keeps #226's "Show N earlier messages" split (over the tree order).
 	import ConversationMessage from '$lib/components/ConversationMessage.svelte';
 	import type { Conversation } from '$lib/server/conversations';
+	import { timeIn } from '$lib/account-time';
 	import { relTime } from '$lib/reltime';
 	import { messageAuthor, splitTimeline, threadTree } from '$lib/conversation-view';
 
-	let { conv, collapsible = false }: { conv: Conversation; collapsible?: boolean } = $props();
+	let { conv, collapsible = false, tz = undefined }: { conv: Conversation; collapsible?: boolean; tz?: string } = $props();
 
 	const msgKey = (m: Conversation['messages'][number]) =>
 		m.source === 'gmail' ? `g${m.mail_message_id}` : m.dir + (m.recipient_id ?? m.reply_id);
@@ -43,10 +44,10 @@
 			{#if it.parent && it.depth > it.levelNarrow}
 				<p class="replying muted" class:narrow={it.depth <= it.level}>
 					<span aria-hidden="true">↳</span> replying to {messageAuthor(it.parent, conv)},
-					<time datetime={it.parent.at.replace(' ', 'T') + 'Z'} title="{it.parent.at} UTC">{relTime(it.parent.at)}</time>
+					<time datetime={it.parent.at.replace(' ', 'T') + 'Z'} title={timeIn(it.parent.at, tz)}>{relTime(it.parent.at)}</time>
 				</p>
 			{/if}
-			<ConversationMessage m={it.m} {conv} />
+			<ConversationMessage m={it.m} {conv} {tz} />
 		</li>
 	{/each}
 </ol>

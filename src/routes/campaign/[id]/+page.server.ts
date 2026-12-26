@@ -285,6 +285,8 @@ export const load: PageServerLoad = async (event) => {
 
 	return {
 		campaign,
+		// #892: the page shows times in the account's time zone.
+		tz: await getTimezone(db),
 		deliverabilityHold: !!state?.held,
 		resendStopped: state?.resend_stopped ? { recorded: state.resend_recorded } : null,
 		queueStopped: !!state?.queue_stopped,

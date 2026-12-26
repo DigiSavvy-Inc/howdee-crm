@@ -708,7 +708,7 @@ describe('second review (#825)', () => {
 			locals: { user: admin },
 			request: new Request('https://app.test/contacts?/saveView', { method: 'POST', body: fd })
 		});
-		expect(r.bulkSuccess).toMatch(/Saved live segment/);
+		expect(r.bulkSuccess).toMatch(/Saved dynamic segment/);
 		const stored = await one<{ rules: string }>(`SELECT rules FROM lists WHERE name = 'Live view'`);
 		const checked = checkSegmentRules(stored.rules);
 		expect(checked.ok).toBe(true);

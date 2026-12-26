@@ -720,7 +720,7 @@
 				<p class="pending">The builder is filled in from your description. Check it, then run it. Nothing is saved until you click Save.</p>
 				<button type="button" onclick={() => schedule()}>Run</button>
 			{:else}
-				<ReportResults spec={draft} result={data.result} error={shownError} tz={data.tz} onSort={readOnly ? undefined : setSort} />
+				<ReportResults spec={draft} result={data.result} error={shownError} tz={data.tz} builtIn={data.builtIn?.key ?? null} onSort={readOnly ? undefined : setSort} />
 			{/if}
 		</section>
 		{#if data.builtIn && !data.builtIn.custom}

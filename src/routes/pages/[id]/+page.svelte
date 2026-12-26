@@ -8,6 +8,8 @@
 	import Breadcrumbs from '$lib/components/Breadcrumbs.svelte';
 	import StickyActions from '$lib/components/StickyActions.svelte';
 	import { renderPageHtml, type Block } from '$lib/blocks';
+	import { leaveGuard } from '$lib/leave-guard';
+	import type { SubmitFunction } from '$app/forms';
 	let { data, form } = $props();
 
 	let blocks = $state<Block[]>(data.page.blocks);
@@ -16,6 +18,14 @@
 	const publicUrl = $derived(`${data.baseUrl}/p/${slug}`);
 	// #261: Desktop / Mobile preview = the public page's own HTML, with unsaved changes.
 	const renderPreview = async (b: Block[]) => renderPageHtml(title, b);
+
+	// #891: ask before unsaved changes are lost.
+	const guard = leaveGuard(() => ({ blocks, title, slug }));
+	/** After a save (success) or a delete (redirect), nothing is left to lose. */
+	const keepSaved: SubmitFunction = () => {
+		const posted = guard.posting();
+		return async ({ result, update }) => posted(result, () => update({ reset: false }));
+	};
 </script>
 
 <svelte:head><title>Edit: {data.page.title}</title></svelte:head>
@@ -26,7 +36,7 @@
 	use:noImplicitSubmit
 	method="POST"
 	action="?/save"
-	use:enhance={() => async ({ update }) => update({ reset: false })}
+	use:enhance={keepSaved}
 	class="editor"
 >
 	<div class="head">
@@ -50,7 +60,7 @@
 	{#if form?.error}<p class="err">{form.error}</p>{/if}
 	{#if form?.saved}<p class="ok">Saved.</p>{/if}
 
-	<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks name="blocks" target="page" placeholder="Start your page, or type '/' for blocks" preview={renderPreview} selectionActions={editorActions('page', data.editorAsk)} slashActions={editorSlashActions('page', data.editorAsk)} />
+	<BlockEditor upload={uploadMedia} brandLogos={editorLogos(data.brandKit)} swatches={editorSwatches(data.brandKit)} bind:blocks name="blocks" target="page" placeholder="Start your page, or type '/' for blocks" preview={renderPreview} selectionActions={editorActions('page', data.editorAsk)} slashActions={editorSlashActions('page', data.editorAsk)} onready={(b) => { blocks = b; guard.loaded('blocks'); }} />
 </form>
 
 <div class="row2">
@@ -63,9 +73,9 @@
 	<span class="muted hint">
 		{data.page.published
 			? 'Live — remember to Save your block changes first; Publish only flips visibility.'
-			: 'Drafts return 404 publicly. Save your blocks, then publish when ready.'}
+			: 'Drafts are not visible to the public. Save your blocks, then publish when ready.'}
 	</span>
-	<form method="POST" action="?/delete" use:enhance class="inline del-form">
+	<form method="POST" action="?/delete" use:enhance={keepSaved} class="inline del-form">
 		<button type="submit" class="danger">Delete page</button>
 	</form>
 </div>

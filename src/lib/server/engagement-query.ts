@@ -20,6 +20,14 @@ export function tierClause(tier: TierName, idExpr: string, negate = false): Clau
 	};
 }
 
+/** #891: the contact's tier is any of `tiers` (one bound value: the list as JSON). */
+export function tiersClause(tiers: readonly TierName[], idExpr: string): Clause {
+	return {
+		clause: `COALESCE((SELECT ce.tier FROM contact_engagement ce WHERE ce.contact_id = ${idExpr}), 'new') IN (SELECT value FROM json_each(?))`,
+		binds: [JSON.stringify(tiers)]
+	};
+}
+
 /** Opened any email in the last `days` days (`negate`: not in that window). */
 export function openedWithinClause(days: number, idExpr: string, negate = false, since?: string): Clause {
 	// #809: `since` = a rules wait's "Only count what happens after the wait starts".

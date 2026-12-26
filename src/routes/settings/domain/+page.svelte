@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { confirmed } from '$lib/confirmed';
 	let { data, form } = $props();
 
 	let busy = $state<string | null>(null);
@@ -63,10 +64,8 @@
 	<p class="muted small">Just the hostname — no <code>https://</code>, no path.</p>
 	{#if errorFor('save')}<p class="err">{errorFor('save')}</p>{/if}
 	{#if data.domain}
-		<form method="POST" action="?/clear" use:enhance={({ cancel }) => {
-			if (!confirm('Clear the custom domain? Links go back to the wrangler var and the redirect turns off.')) cancel();
-			return track('clear')();
-		}}>
+		<!-- #891: Cancel in the question posts nothing and leaves the buttons enabled. -->
+		<form method="POST" action="?/clear" use:enhance={confirmed('Clear the custom domain? Links go back to the wrangler var and the redirect turns off.', track('clear'))}>
 			<button type="submit" class="secondary sm" disabled={busy !== null}>Clear</button>
 		</form>
 	{/if}

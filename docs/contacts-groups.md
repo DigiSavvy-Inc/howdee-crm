@@ -71,7 +71,7 @@ delete) happen in place.
   filter combines too many segment rules. Remove a filter and try again." Bulk "all matching"
   refuses with the same message and changes nothing.
 - **Save as segment** in the Overview: when **In group** or **Not in group** is a rule-based
-  segment, the view can't be a live segment (a segment rule about a group only sees stored
+  segment, the view can't be a dynamic segment (a segment rule about a group only sees stored
   members, and a rule-based segment has none), so it is saved as a hand-picked snapshot of
   exactly the people the table shows. **Create report** is not offered for such a view; a note
   says to remove that filter first.
@@ -141,7 +141,7 @@ the same banner text as the Lists, Segments and Tags pages.
   is turned into a hand-picked one, every segment that names it (at any depth) is counted again on
   the next load, so a count taken while one of them was broken is not shown once it is fixed.
 - Saving a segment's rules (the segment page, "Save as segment" in the Overview, "Exclude these" /
-  "Require this", "Exclude from this segment", a report saved as a live segment, the assistant's segment
+  "Require this", "Exclude from this segment", a report saved as a dynamic segment, the assistant's segment
   tools) recounts that
   segment at once.
 
@@ -806,7 +806,7 @@ rule-based segment can't be named there:
 - the segment rule editor and the scoring condition editor don't offer rule-based segments in the
   **List / group** picker, and neither does the report builder's filter picker;
 - saving refuses it with "Condition 2 names «VIPs», a segment built from rules. ..." wherever rules
-  are stored: **Save rules** and the live count on a segment's page, **Save as live segment** on a
+  are stored: **Save rules** and the live count on a segment's page, **Save as dynamic segment** on a
   report, **Save as segment** on the Contacts page, a scoring condition, and the assistant's create
   and edit segment tools.
 

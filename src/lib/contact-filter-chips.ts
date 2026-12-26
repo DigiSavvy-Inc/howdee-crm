@@ -9,6 +9,7 @@
 import type { ContactsFilter } from '$lib/server/contacts-query';
 import { conditionLabel, encodeCondition } from '$lib/company-metrics';
 import { TIER_LABELS } from '$lib/engagement-view';
+import { tierListLabel } from '$lib/tier-list';
 import { HYGIENE_FILTER_LABELS } from '$lib/email-hygiene';
 
 export type FilterChip = {
@@ -92,6 +93,7 @@ export function contactFilterChips(f: ContactsFilter, names: ChipNames = {}): Fi
 
 	// Engagement
 	if (f.tier) chips.push({ kind: 'tier', label: `Tier: ${TIER_LABELS[f.tier]}`, clear: ['tier'] });
+	else if (f.tiers?.length) chips.push({ kind: 'tier', label: `Tier: ${tierListLabel(f.tiers)}`, clear: ['tier'] });
 	if (f.openedDays) chips.push({ kind: 'opened_days', label: `Opened in the last ${f.openedDays} days`, clear: ['opened_days'] });
 	if (f.neverOpened) chips.push({ kind: 'never_opened', label: 'Never opened', clear: ['never_opened'] });
 	if (f.openedN && f.openedOf) {

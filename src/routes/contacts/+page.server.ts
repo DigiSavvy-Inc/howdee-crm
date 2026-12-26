@@ -1,4 +1,7 @@
 import { RULE_KINDS } from '$lib/condition-rules';
+import { unsubscribedWhy } from '$lib/import-summary';
+import { keptUnsubscribedPeople } from '$lib/server/kept-unsubscribed';
+import { composeForGroupHref } from '$lib/email-group';
 import { fail, isActionFailure, redirect, type Actions, type RequestEvent } from '@sveltejs/kit';
 import { impactIsEmpty } from '$lib/delete-impact';
 import { anyWatching, fireTagRemovedTriggers, fireWatchedChanges, watchSnapshots, type WatchValues } from '$lib/server/contact-triggers';
@@ -497,6 +500,7 @@ function scopeLabel(
 	if (f.site !== 'all') parts.push(f.site === 'any' ? 'has site activity' : 'no site activity');
 	if (f.hasCompany) parts.push(f.hasCompany === 'yes' ? 'has a company' : 'no company');
 	if (f.tier) parts.push(`tier ${f.tier}`);
+	else if (f.tiers?.length) parts.push(`tier ${f.tiers.join(' or ')}`);
 	if (f.openedDays) parts.push(`opened in ${f.openedDays}d`);
 	if (f.neverOpened) parts.push('never opened');
 	if (f.openedN && f.openedOf) parts.push(`opened ${f.openedN} of last ${f.openedOf}`);
@@ -835,6 +839,14 @@ export const actions: Actions = {
 			keptUnsubscribed: newRows.filter((r) => prior.has(r.email)).length,
 			unsubscribedByColumn: subscribedCol ? newRows.filter((r) => !prior.has(r.email) && parseSubscribedCell(r.subscribedCell) !== 'yes').length : 0
 		};
+		// #891: the result's first line: how many new contacts came in unsubscribed, and why.
+		const unsubscribed = unsubscribedWhy(
+			newRows.map((r) => ({
+				invalid: hygieneInvalid(byEmail.get(r.email)!),
+				prior: prior.has(r.email),
+				columnNo: !!subscribedCol && parseSubscribedCell(r.subscribedCell) !== 'yes'
+			}))
+		);
 
 		const source = file.name.slice(0, 120);
 		for (const part of chunk(rows, 50)) {
@@ -927,7 +939,8 @@ export const actions: Actions = {
 			target: summary(target, 0),
 			also: also ? summary(also, 1) : null,
 			hygiene,
-			subscription
+			subscription,
+			unsubscribed
 		};
 	},
 
@@ -1004,6 +1017,13 @@ export const actions: Actions = {
 		// #884: a new address that opted out before (and was deleted) is added unsubscribed.
 		const manualExisting = await existingEmails(db, rows.map((r) => r.email));
 		const manualPrior = await priorOptOuts(db, rows.map((r) => r.email).filter((e) => !manualExisting.has(e)));
+		// #891: checked before the write, so a new address with no mail server (or a throwaway one) is
+		// added unsubscribed, as an import does by default.
+		const { byEmail, unchecked } = await hygieneForEmails(rows.map((r) => r.email));
+		const manualInvalid = (email: string) => {
+			const h = byEmail.get(email);
+			return !!h && hygieneInvalid(h);
+		};
 		const upsert = db.prepare(
 			`INSERT INTO contacts (email, name, first_name, last_name, source, added_via, subscribed)
 			 VALUES (?, ?, ?, ?, ?, 'manual', ?)
@@ -1031,7 +1051,7 @@ export const actions: Actions = {
 			before.clear();
 		}
 		for (const part of chunk(rows, 50)) {
-			await db.batch(part.map((r) => upsert.bind(r.email, r.name, r.first, r.last, source, manualPrior.has(r.email) ? 0 : 1)));
+			await db.batch(part.map((r) => upsert.bind(r.email, r.name, r.first, r.last, source, manualPrior.has(r.email) || manualInvalid(r.email) ? 0 : 1)));
 			if (listId) {
 				const res = await db.batch(part.map((r) => link.bind(listId, r.email)));
 				for (const r of res) joined.push(...((r.results ?? []) as { contact_id: number }[]).map((x) => x.contact_id));
@@ -1041,7 +1061,6 @@ export const actions: Actions = {
 		if (before.size) await fireWatchedChanges(db, before);
 
 		// #306: hygiene — stored and tagged, never a reject; typo suggestions go in the banner.
-		const { byEmail, unchecked } = await hygieneForEmails(rows.map((r) => r.email));
 		try {
 			await recordForEmails(db, byEmail, rows.map((r) => r.email));
 		} catch (e) {
@@ -1063,6 +1082,13 @@ export const actions: Actions = {
 			}
 		}
 
+		// #891: why new contacts came in unsubscribed, and links to everyone here who is unsubscribed
+		// (an existing contact keeps their status), since Contacts hides unsubscribed people.
+		const unsubscribed = unsubscribedWhy(
+			rows.filter((r) => !manualExisting.has(r.email)).map((r) => ({ invalid: manualInvalid(r.email), prior: manualPrior.has(r.email), columnNo: false }))
+		);
+		const keptPeople = await keptUnsubscribedPeople(db, rows.map((r) => r.email));
+
 		return {
 			manualSuccess: true,
 			added: rows.length,
@@ -1070,7 +1096,10 @@ export const actions: Actions = {
 			duplicates,
 			listName: listName || null,
 			hygiene,
-			keptUnsubscribed: manualPrior.size
+			keptUnsubscribed: manualPrior.size,
+			unsubscribed,
+			keptPeople,
+			stayedUnsubscribed: Math.max(0, keptPeople.people.length + keptPeople.more - unsubscribed.total)
 		};
 	},
 
@@ -1158,10 +1187,12 @@ export const actions: Actions = {
 			const compiled = compileSegment(set);
 			const count = await db.prepare(`SELECT COUNT(*) AS n FROM (${compiled.sql})`).bind(...compiled.binds).first<{ n: number }>();
 			return {
-				bulkSuccess: `Saved live segment “${name}” · ${(count?.n ?? 0).toLocaleString('en-US')} contacts now`,
+				bulkSuccess: `Saved dynamic segment “${name}” · ${(count?.n ?? 0).toLocaleString('en-US')} contacts now`,
 				affected: count?.n ?? 0,
 				skipped: 0,
 				bulkHref: `/lists/${row.id}`,
+				// #891: "Email this group" right after the save (opens Compose; nothing is sent).
+				emailHref: composeForGroupHref(row.id),
 				viewSaved: true
 			};
 		}

@@ -166,7 +166,7 @@ describe('each finding’s next steps', () => {
 				.filter((n): n is string => n != null);
 		const now = names(ctx());
 		expect(new Set(now)).toEqual(
-			new Set(['Contacts added 16 May to 14 Jun 2026', 'Quiet now (review of 16 May to 14 Jun 2026)', 'Cold contacts (review of 16 May to 14 Jun 2026)'])
+			new Set(['Contacts added 16 May to 14 Jun 2026', 'Quiet now (review of 16 May to 14 Jun 2026)', 'Cool or cold (review of 16 May to 14 Jun 2026)'])
 		);
 		// The next week, and the same week in another range, give other names.
 		const later = reviewPeriods(new Date(NOW.getTime() + 7 * 86_400_000), UTC, '30d').current;
@@ -188,13 +188,13 @@ describe('each finding’s next steps', () => {
 		}
 	});
 
-	it('cool or cold today: see cold contacts, save them as a live segment', () => {
+	it('cool or cold today: see the cool and cold subscribers it counts, save them as a segment (#891)', () => {
 		const [a, b] = actionsFor('quiet_today', 'info', ctx());
-		expect(a).toEqual({ kind: 'main', label: 'See cold contacts only', href: '/contacts?tier=cold' });
+		expect(a).toEqual({ kind: 'main', label: 'See cool and cold subscribers', href: '/contacts?status=subscribed&tier=cool%2Ccold' });
 		expect(b!.kind).toBe('quiet');
-		expect(b!.label).toBe('Save cold contacts as a segment');
-		expect(query(b!.href).get('tier')).toBe('cold');
-		expect(query(b!.href).get(SAVE_SEGMENT_PARAM)).toBe('Cold contacts (review of 16 May to 14 Jun 2026)');
+		expect(b!.label).toBe('Save them as a segment');
+		expect(query(b!.href).get('tier')).toBe('cool,cold');
+		expect(query(b!.href).get(SAVE_SEGMENT_PARAM)).toBe('Cool or cold (review of 16 May to 14 Jun 2026)');
 	});
 
 	it('click rate has no next step (the report link is enough)', () => {
@@ -426,11 +426,11 @@ describe('buildBusinessReview', () => {
 		for (const user of [{ role: 'admin' as const }, { role: 'member' as const }]) {
 			const r = await buildBusinessReview(db, { now: NOW, zone: UTC, range: '30d', user });
 			const f = r.findings.find((x) => x.key === 'quiet_today');
-			expect(f?.actions?.[0]).toEqual({ kind: 'main', label: 'See cold contacts only', href: '/contacts?tier=cold' });
-			expect(f!.actions![1]!.label).toBe('Save cold contacts as a segment');
-			expect(query(f!.actions![1]!.href).get(SAVE_SEGMENT_PARAM)).toBe(`Cold contacts (review of ${shortPeriodText(r.range)})`);
-			// The email's one link is unchanged.
-			expect(f?.action).toEqual({ href: '/contacts?tier=cold', label: 'See cold contacts only' });
+			expect(f?.actions?.[0]).toEqual({ kind: 'main', label: 'See cool and cold subscribers', href: '/contacts?status=subscribed&tier=cool%2Ccold' });
+			expect(f!.actions![1]!.label).toBe('Save them as a segment');
+			expect(query(f!.actions![1]!.href).get(SAVE_SEGMENT_PARAM)).toBe(`Cool or cold (review of ${shortPeriodText(r.range)})`);
+			// The email's one link is the first next step (#891: the people the number counts).
+			expect(f?.action).toEqual({ href: '/contacts?status=subscribed&tier=cool%2Ccold', label: 'See cool and cold subscribers' });
 			for (const finding of r.findings) {
 				expect(Array.isArray(finding.actions)).toBe(true);
 				expect(finding.actions!.length).toBeLessThanOrEqual(2);

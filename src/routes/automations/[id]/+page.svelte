@@ -473,7 +473,7 @@
 	const waitingTotal = $derived(waitingSteps.reduce((n, st) => n + st.waiting, 0));
 	// #396: the status strip under the header — meaning, since when, who's waiting, next due.
 	const status = $derived(
-		statusLine({ status: a.status, since: data.statusSince, waiting: data.counts.active, nextRunAt: data.nextRunAt, now: data.now })
+		statusLine({ status: a.status, since: data.statusSince, waiting: data.counts.active, nextRunAt: data.nextRunAt, now: data.now, stepCount: data.steps.length, triggerCount: data.triggers.length })
 	);
 	const statusTone = $derived(
 		statusToneOf({ status: a.status, failed: data.counts.failed, pendingTriggers: data.pendingTriggers, nextRunAt: data.nextRunAt, now: data.now })
@@ -4140,7 +4140,7 @@
 						<p class="hint muted">
 							Posts JSON about the contact and this automation. 10 second timeout, no retry, redirects not followed, at most 60 calls a minute per
 							automation. With a secret, each call carries an {WEBHOOK_SIGNATURE_HEADER} header (HMAC-SHA256); the secret is stored encrypted and
-							never shown again.{data.mailKeySet ? '' : ' Storing a secret needs MAIL_TOKEN_KEY.'}
+							never shown again.{data.mailKeySet ? '' : ' Storing a secret needs the app’s encryption key: Settings → Setup says how to set it.'}
 						</p>
 					{:else if editActionKind === 'adjust_score'}
 						<div class="row two">
@@ -4934,7 +4934,7 @@
 		box-shadow: 0 0 0 var(--border-s) var(--border);
 		border-radius: var(--radius);
 		padding: var(--space-s) var(--space-s);
-		max-height: 96px;
+		/* #892: a tile grows with its text (it was cut off at 96px). */
 		box-sizing: border-box;
 		min-width: 0;
 		overflow: hidden;
@@ -4973,9 +4973,7 @@
 		font-size: var(--size-s);
 		line-height: var(--line-s);
 		letter-spacing: var(--letter-spacing-s);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 	}
 	/* #805: the "Starts when" list — one row per start trigger, "or" between them. It grows past
 	   the tiles' 96px, and with several starts takes the whole row. */
@@ -4997,8 +4995,10 @@
 		display: grid;
 		gap: var(--space-xxs);
 	}
+	/* #892: Edit and Remove go under the text when the tile is narrow, so the text never breaks mid-word. */
 	.starts .start {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-xs);
 		min-width: 0;
@@ -5006,7 +5006,7 @@
 		line-height: var(--line-s);
 	}
 	.starts .start-body {
-		flex: 1;
+		flex: 1 1 11rem;
 		min-width: 0;
 		display: flex;
 		flex-direction: column;
@@ -5016,11 +5016,14 @@
 		line-height: var(--line-xs);
 		overflow-wrap: anywhere;
 	}
+	/* #892: the trigger reads in full (it wraps), in body text, never cut off with an ellipsis. */
 	.starts .start-text {
 		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
+		white-space: normal;
+		color: var(--text);
+		font-size: var(--size-m);
+		line-height: var(--line-m);
 	}
 	.starts .start-actions {
 		display: inline-flex;
@@ -5056,14 +5059,8 @@
 		border: 0;
 	}
 	@media (max-width: 600px) {
-		.starts .start {
-			flex-wrap: wrap;
-		}
 		.starts .start-body {
 			flex-basis: 100%;
-		}
-		.starts .start-text {
-			white-space: normal;
 		}
 	}
 	.tile .counts {
@@ -5076,20 +5073,13 @@
 		line-height: var(--line-m);
 		letter-spacing: var(--letter-spacing-m);
 	}
-	/* #228: the four enrollment counts stay on one line from 1280px; each may shrink
-	   (ellipsis) rather than wrap. Narrower screens wrap as before. */
-	@media (min-width: 1280px) {
-		.tile .counts {
-			flex-wrap: nowrap;
-			gap: var(--space-xxs) var(--space-s);
-		}
-		.tile .counts li {
-			flex: 0 1 auto;
-			min-width: 0;
-			white-space: nowrap;
-			overflow: hidden;
-			text-overflow: ellipsis;
-		}
+	/* #892: each count keeps its number and word together and wraps as a whole, in body text,
+	   never cut off (#228 shrank them with an ellipsis at 1280px and up). */
+	.tile .counts li {
+		white-space: nowrap;
+		color: var(--text);
+		font-size: var(--size-m);
+		line-height: var(--line-m);
 	}
 	.err {
 		color: var(--danger);
@@ -6710,6 +6700,17 @@
 	.edit-actions {
 		display: flex;
 		gap: var(--space-xs);
+	}
+	/* #892: Save and Cancel stay at the bottom of the drawer (its own scroll box) while you scroll,
+	   for the trigger and every step. The drawer pads by --space-m, so the bar sits on that edge. */
+	.drawer .edit-actions {
+		position: sticky;
+		bottom: calc(-1 * var(--space-m));
+		z-index: 2;
+		margin: var(--space-s) calc(-1 * var(--space-m)) calc(-1 * var(--space-m));
+		padding: var(--space-s) var(--space-m);
+		background: var(--surface);
+		box-shadow: 0 calc(-1 * var(--border-s)) 0 var(--border);
 	}
 	.engagement {
 		border: 0;

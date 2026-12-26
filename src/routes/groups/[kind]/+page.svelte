@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { groupKindHelp } from '$lib/group-kind-help';
 	import { enhance } from '$app/forms';
 	import { tick, untrack } from 'svelte';
 	import { afterNavigate, goto } from '$app/navigation';
@@ -183,6 +184,9 @@
 	{/if}
 </div>
 
+<!-- #892: what this kind of group is, in one sentence. -->
+{#if groupKindHelp(data.kind)}<p class="muted kind-help">{groupKindHelp(data.kind)}</p>{/if}
+
 {#if canCreate}
 	<Modal title="New {kindWord}" bind:open={createOpen}>
 		<form
@@ -208,6 +212,20 @@
 				Origin / consent <span class="muted">(optional — how do contacts get here?)</span>
 				<input name="origin" maxlength="500" placeholder="e.g. Double opt-in via website footer form" autocomplete="off" />
 			</label>
+			{#if data.kind === 'segment'}
+				<!-- #891: like Contacts' New segment (#826): the new segment opens, with its rule editor for rules. -->
+				<fieldset class="build-choice">
+					<legend>How do people get into it?</legend>
+					<label>
+						<input type="radio" name="build" value="rules" checked />
+						<span><strong>By rules</strong> <span class="muted">It fills itself with everyone who matches. You set the rules next.</span></span>
+					</label>
+					<label>
+						<input type="radio" name="build" value="hand" />
+						<span><strong>By hand</strong> <span class="muted">Import a CSV into it or tick contacts in the table.</span></span>
+					</label>
+				</fieldset>
+			{/if}
 			<button type="submit">Create {kindWord}</button>
 		</form>
 		{#if form?.error}<p class="err">{form.error}</p>{/if}
@@ -239,7 +257,7 @@
 			{:else if data.archived}
 				No archived {data.plural.toLowerCase()}.
 			{:else}
-				No {data.plural.toLowerCase()} yet.
+				No {data.plural.toLowerCase()} yet. {data.kind === 'company' ? '' : groupKindHelp(data.kind)}
 				{#if data.kind === 'company'}Set a contact's company and it groups here automatically.{/if}
 			{/if}
 		</p>
@@ -519,6 +537,9 @@
 </Modal>
 
 <style>
+	.kind-help {
+		margin: 0 0 var(--space-s);
+	}
 	.head { display: flex; align-items: baseline; gap: var(--space-s); margin-bottom: var(--space-m); flex-wrap: wrap; row-gap: var(--space-s); }
 	h1 { margin: 0; }
 	.count { margin-right: auto; }
@@ -534,6 +555,10 @@
 	.create-form { display: flex; flex-direction: column; gap: var(--space-s); margin: 0; }
 	.create-form label { display: flex; flex-direction: column; gap: var(--space-xxs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
 	.create-form button { align-self: flex-start; }
+	.build-choice { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-xs); min-width: 0; }
+	.build-choice legend { padding: 0; margin-bottom: var(--space-xxs); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); }
+	.create-form .build-choice label { flex-direction: row; gap: var(--space-xs); align-items: flex-start; }
+	.build-choice label input { margin-top: 0.2em; flex: none; }
 	.err { color: var(--danger); font-size: var(--size-s); line-height: var(--line-s); letter-spacing: var(--letter-spacing-s); margin: var(--space-xs) 0 0; }
 	.kind-chip { white-space: nowrap; }
 	.desc { font-size: var(--size-xs); line-height: var(--line-xs); letter-spacing: var(--letter-spacing-xs); max-width: 28rem; }

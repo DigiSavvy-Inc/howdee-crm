@@ -67,7 +67,11 @@
 				<label>
 					<span>Setup token</span>
 					<input type="password" name="token" autocomplete="off" bind:value={token} required />
-					{#if fromLink}<span class="hint">Filled in from your setup link.</span>{/if}
+					{#if fromLink}<span class="hint">Filled in from your setup link.</span>
+					{:else}<span class="hint"
+							>The setup link the install printed fills this in for you. Otherwise type the value you chose when you set the
+							<code>SETUP_TOKEN</code> secret in Cloudflare.</span
+						>{/if}
 				</label>
 				<label>
 					<span>Name</span>

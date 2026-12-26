@@ -26,8 +26,10 @@ describe('#429 StatGroup rows', () => {
 
 	it('the Contacts overview renders all its tiles as cells of one group', () => {
 		expect(overview).toMatch(
-			/<StatGroup[^>]*>\s*\{#each (?:overview\.)?tiles as t \(t\.key\)\}\s*<StatCell [^>]*\/>\s*\{\/each\}\s*<\/StatGroup>/
+			/<StatGroup[^>]*>\s*\{#each shownTiles as t \(t\.key\)\}\s*<StatCell [^>]*\/>\s*\{\/each\}\s*<\/StatGroup>/
 		);
+		// #892: one row of tiles by default, all of them once the Overview is opened.
+		expect(overview).toContain('const shownTiles = $derived(open ? tiles : tiles.slice(0, COMPACT_TILES));');
 		// #776: `tiles` is the overview's tiles ordered by workspace mode.
 		expect(overview).toMatch(/orderByKeys\(overview\.tiles/);
 	});

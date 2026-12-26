@@ -15,11 +15,12 @@
 	import { viewEmailHref } from '$lib/view-email-href';
 	import { withBaseTargetBlank } from '$lib/email-preview-html';
 	import { gmailThreadUrl } from '$lib/gmail-link';
+	import { timeIn } from '$lib/account-time';
 	import { relTime } from '$lib/reltime';
 	import { messageAuthor, messageKindLabel, messageVerb } from '$lib/conversation-view';
 	import { displayText, originalSrcdoc } from '$lib/email-text';
 
-	let { m, conv }: { m: ConvMessage; conv: Pick<Conversation, 'contact_id' | 'name' | 'email'> } = $props();
+	let { m, conv, tz = undefined }: { m: ConvMessage; conv: Pick<Conversation, 'contact_id' | 'name' | 'email'>; tz?: string } = $props();
 
 	const ours = $derived(m.dir === 'out');
 	const author = $derived(messageAuthor(m, conv));
@@ -89,17 +90,17 @@
 		{/if}
 		<strong class="author">{author}</strong>
 		<span class="muted verb">{messageVerb(m)}</span>
-		<time class="muted when" datetime={m.at.replace(' ', 'T') + 'Z'} title="{m.at} UTC">{relTime(m.at)}</time>
+		<time class="muted when" datetime={m.at.replace(' ', 'T') + 'Z'} title={timeIn(m.at, tz)}>{relTime(m.at)}</time>
 		<span class="spacer"></span>
 		<span class="badge draft">{messageKindLabel(m)}</span>
 		{#if m.source !== 'gmail' && ours}
 			{#if m.status === 'error'}<span class="badge failed">Send failed</span>{/if}
 			{#if m.signals}
 				{#if m.signals.opens > 0}
-					<span class="badge sent" title="First opened {m.signals.first_open} UTC">Opened{#if m.signals.opens > 1} ×{m.signals.opens}{/if}</span>
+					<span class="badge sent" title="First opened {m.signals.first_open ? timeIn(m.signals.first_open, tz) : ''}">Opened{#if m.signals.opens > 1} ×{m.signals.opens}{/if}</span>
 				{/if}
 				{#if m.signals.clicks > 0}
-					<span class="badge sent" title="First clicked {m.signals.first_click} UTC">Clicked{#if m.signals.clicks > 1} ×{m.signals.clicks}{/if}</span>
+					<span class="badge sent" title="First clicked {m.signals.first_click ? timeIn(m.signals.first_click, tz) : ''}">Clicked{#if m.signals.clicks > 1} ×{m.signals.clicks}{/if}</span>
 				{/if}
 				{#if m.signals.bounced}<span class="badge failed">Bounced</span>{/if}
 				{#if m.signals.spam}<span class="badge failed">Spam</span>{/if}

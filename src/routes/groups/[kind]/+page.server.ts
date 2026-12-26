@@ -1,4 +1,4 @@
-import { error, fail, type Actions } from '@sveltejs/kit';
+import { error, fail, redirect, type Actions } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDB } from '$lib/server/db';
 import {
@@ -246,10 +246,14 @@ export const actions: Actions = {
 		if (existing) return fail(400, { error: `A ${kind} named “${name}” already exists.` });
 		const description = String(data.get('description') ?? '').trim().slice(0, 500) || null;
 		const origin = String(data.get('origin') ?? '').trim().slice(0, 500) || null;
-		await db
-			.prepare('INSERT INTO lists (name, kind, description, origin) VALUES (?, ?, ?, ?)')
+		const created = await db
+			.prepare('INSERT INTO lists (name, kind, description, origin) VALUES (?, ?, ?, ?) RETURNING id')
 			.bind(name, kind, description, origin)
-			.run();
+			.first<{ id: number }>();
+		// #891: a new segment opens at once, with its rule editor when it is built by rules.
+		if (kind === 'segment' && created) {
+			redirect(303, data.get('build') === 'hand' ? `/lists/${created.id}` : `/lists/${created.id}?rules=open`);
+		}
 		return { ok: true };
 	},
 

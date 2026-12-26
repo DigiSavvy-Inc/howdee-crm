@@ -94,11 +94,13 @@ export type GroupInfo = {
 
 export type TriggerAutomation = { id: number; name: string; status: string; trigger_list_id: number };
 
-/** SQL: how many campaigns only leave group `l` out of their audience (they don't send to it). */
+/** SQL: how many campaigns only leave group `l` out of their audience (they don't send to it).
+ *  #891: starts from the group's own `campaign_audiences` rows (indexed by list_id) instead of
+ *  scanning every campaign per group. One row per (campaign, group) (the primary key), so an
+ *  exclude row means no include row for that pair: the same numbers as before. */
 export const leftOutCampaignsSql = (l: string) =>
-	`(SELECT COUNT(*) FROM campaigns lc WHERE lc.list_id IS NOT ${l}.id
-	    AND EXISTS (SELECT 1 FROM campaign_audiences la WHERE la.campaign_id = lc.id AND la.list_id = ${l}.id AND la.mode = 'exclude')
-	    AND NOT EXISTS (SELECT 1 FROM campaign_audiences la WHERE la.campaign_id = lc.id AND la.list_id = ${l}.id AND la.mode = 'include'))`;
+	`(SELECT COUNT(*) FROM campaign_audiences la JOIN campaigns lc ON lc.id = la.campaign_id
+	    WHERE la.list_id = ${l}.id AND la.mode = 'exclude' AND lc.list_id IS NOT ${l}.id)`;
 
 /** The groups among `ids` (unknown ids don't come back), in id order. */
 export async function loadGroups(db: D1Database, rawIds: unknown[]): Promise<GroupInfo[]> {

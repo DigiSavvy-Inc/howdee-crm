@@ -131,6 +131,9 @@ export type StatusInput = {
 	waiting: number;
 	nextRunAt: string | null;
 	now: string;
+	/** #892: a draft's line says what is still missing. Left out = the old wording. */
+	stepCount?: number;
+	triggerCount?: number;
 };
 
 /** The one-line strip under the header: what the status means, since when, and for a live
@@ -156,9 +159,18 @@ export function statusLine(s: StatusInput): { title: string; meaning: string; de
 	}
 	return {
 		title: since ? `Draft · created ${since}` : 'Draft',
-		meaning: 'Nothing runs yet. Add steps and a trigger, then activate.',
+		meaning: draftMeaning(s),
 		detail: ''
 	};
+}
+
+/** #892: what a draft still needs. Steps and a start trigger both there = ready to activate. */
+function draftMeaning(s: StatusInput): string {
+	if (s.stepCount === undefined || s.triggerCount === undefined) return 'Nothing runs yet. Add steps and a trigger, then activate.';
+	if (s.stepCount > 0 && s.triggerCount > 0) return 'Nothing runs yet. Steps and a trigger are in place: activate it to start.';
+	if (s.stepCount > 0) return 'Nothing runs yet. Add a trigger, or enroll people by hand after you activate it.';
+	if (s.triggerCount > 0) return 'Nothing runs yet. Add steps, then activate.';
+	return 'Nothing runs yet. Add steps and a trigger, then activate.';
 }
 
 export type StatusToneInput = {

@@ -3,14 +3,15 @@
 	// question, newest first — the value out of the highest in its style (stars / hearts filled up
 	// to it, the face, or the number), the question, the form (linked) and the date. The page hides
 	// the card when there are none.
+	import { accountDay } from '$lib/account-time';
 	import { ratingGlyph, ratingSpoken, ratingText } from '$lib/form-rating';
 	import type { ContactRatingRow } from '$lib/server/contact-ratings';
 
-	let { ratings }: { ratings: ContactRatingRow[] } = $props();
+	let { ratings, tz = undefined }: { ratings: ContactRatingRow[]; tz?: string } = $props();
 
 	const settings = (r: ContactRatingRow) => ({ style: r.style, min: r.low, max: r.high, low_label: '', high_label: '' });
 	const steps = (r: ContactRatingRow) => Array.from({ length: r.high - r.low + 1 }, (_, i) => r.low + i);
-	const day = (iso: string) => iso.slice(0, 10);
+	const day = (iso: string) => accountDay(iso, tz);
 </script>
 
 <section class="card ratings">

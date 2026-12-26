@@ -4,11 +4,21 @@
 	import ReportStat from '$lib/components/ReportStat.svelte';
 	import BusinessAsk from '$lib/components/BusinessAsk.svelte';
 	import { chartView, formatCell, heatmapGrid } from '$lib/report-view';
+	import { snapshot } from '$app/navigation';
 
 	let { data } = $props();
 
 	let query = $state('');
 	let folder = $state('');
+	// #892: the search and folder survive Back (and Forward) to this page.
+	snapshot({
+		id: 'reports-library',
+		capture: () => ({ query, folder }),
+		restore: (v) => {
+			query = typeof v?.query === 'string' ? v.query : '';
+			folder = typeof v?.folder === 'string' ? v.folder : '';
+		}
+	});
 
 	const visible = $derived(
 		data.library.filter((item) => {

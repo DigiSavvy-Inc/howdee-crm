@@ -1,6 +1,7 @@
 <script lang="ts">
 	// #483: the newsletter archive's web-only version of one issue. Saving never touches the
 	// sent email; Reset clears the web version (the page renders from the email again).
+	import { accountTime } from '$lib/account-time';
 	import { enhance } from '$app/forms';
 	import { noImplicitSubmit } from '$lib/no-implicit-submit';
 	import { beforeNavigate } from '$app/navigation';
@@ -86,7 +87,7 @@
 	This changes the web page in the newsletter archive only. The email that was sent is unchanged, and the send log, resends and reports keep using it.
 </p>
 <p class="muted meta">
-	{#if data.issue.editedAt}<span class="badge type">edited for web</span> Saved {data.issue.editedAt} UTC ·{:else}No web version yet: the page shows the email. ·{/if}
+	{#if data.issue.editedAt}<span class="badge type">edited for web</span> Saved {accountTime(data.issue.editedAt, data.tz)} ·{:else}No web version yet: the page shows the email. ·{/if}
 	{#if data.issue.published && data.url}In the archive: <a href={data.url} target="_blank" rel="noopener">{data.url}</a>{:else}Not published yet: publish it from <a href="/campaign/{data.issue.id}">the campaign page</a>.{/if}
 	{#if !data.archiveEnabled}(The archive is off: <a href="/settings/newsletter">turn it on</a>.){/if}
 </p>

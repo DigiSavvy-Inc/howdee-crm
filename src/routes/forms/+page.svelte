@@ -17,7 +17,7 @@
 <p class="muted intro">
 	Hosted sign-up and feedback forms. A submission creates or updates the contact, fills the
 	fields you map, and can add tags, lists and topics. Published forms are public at
-	<code>{data.baseUrl}/f/&lt;slug&gt;</code>; drafts 404.
+	<code>{data.baseUrl}/f/&lt;slug&gt;</code>. Drafts are not visible to the public.
 </p>
 
 <nav class="views" aria-label="Form views">

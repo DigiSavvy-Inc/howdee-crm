@@ -1418,6 +1418,8 @@ function orderBy(spec: ReportSpec, pieces: Piece[], fallback = ''): string {
 			return ` ORDER BY ${sqlIdent(spec.sort.key)} ${dir}`;
 		}
 	}
+	// #892: pipeline stages read in funnel order (the board's order), not alphabetically.
+	if (spec.groupBy === 'pipeline_stage' && spec.entity === 'pipeline') return ' ORDER BY MIN(ps.position) ASC, g ASC';
 	if (spec.groupBy && spec.entity !== 'campaigns') return ' ORDER BY g ASC';
 	return fallback ? ` ORDER BY ${fallback}` : '';
 }

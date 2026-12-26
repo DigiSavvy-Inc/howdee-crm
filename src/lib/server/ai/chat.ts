@@ -191,6 +191,26 @@ export async function handleChat(event: RequestEvent, opts: { fetch?: typeof fet
 	return streamTurn(event, { db, user, cfg, threadId, model, effort, prelude, fetch: opts.fetch });
 }
 
+/** #891: what the panel shows after a Cancel that couldn't resume the turn. */
+export const CANCELLED_WITHOUT_TURN = 'Cancelled. Nothing was changed.';
+
+/** #891: whether a paused turn can go on (the same checks Approve runs before resuming). */
+async function canResumeTurn(
+	db: D1Database,
+	event: RequestEvent,
+	cfg: Awaited<ReturnType<typeof getAssistantConfig>>,
+	available: boolean,
+	userId: number,
+	threadModel: string
+): Promise<boolean> {
+	if (!available) return false;
+	if (!(await spendCheck(db, cfg, userId)).ok) return false;
+	const stored = configModelInfo(cfg, threadModel);
+	const model = stored && cfg.allowedModels.includes(stored.id) && supportsTools(stored) ? stored : featureModel(cfg, 'chat');
+	if (!model) return false;
+	return !(await modelKeyProblem(db, event.platform?.env, model));
+}
+
 export async function handleAction(event: RequestEvent, opts: { fetch?: typeof fetch } = {}): Promise<Response> {
 	const user = event.locals.user;
 	if (!user) return json({ error: 'Not signed in.' }, { status: 401 });
@@ -241,6 +261,14 @@ export async function handleAction(event: RequestEvent, opts: { fetch?: typeof f
 	if (!thread) return json({ error: 'Conversation not found.' }, { status: 404 });
 	const cfg = await getAssistantConfig(db);
 	const avail = await availability(db, cfg, event.platform?.env, user);
+	// #891: Cancel needs no model: when the turn can't be resumed (no key, no access, a cap, no
+	// model), the card is still cancelled, the paused call answered, and nothing else runs.
+	if (op === 'cancel' && !(await canResumeTurn(db, event, cfg, avail.available, user.id, thread.model))) {
+		const c = await resolvePending(ctx, row, 'cancel', writeTool);
+		if (!c.ok) return json({ error: c.error, action: c.card ?? cardOf(row) }, { status: c.status });
+		await appendMessage(db, thread.id, { role: 'tool', content: [c.result] });
+		return json({ action: c.card, note: CANCELLED_WITHOUT_TURN });
+	}
 	if (!avail.available) return json({ error: avail.message, reason: avail.reason }, { status: avail.reason === 'no_key' ? 503 : 403 });
 	const spend = await spendCheck(db, cfg, user.id);
 	if (!spend.ok) return json({ error: spend.message, reason: 'cap' }, { status: 429 });
